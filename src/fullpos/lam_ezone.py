@@ -16,9 +16,8 @@ transforms (:class:`fullpos.spectral.LamSpectralTransform`):
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 import math
-import os
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
@@ -316,7 +315,6 @@ def _run_ezone_lazy_slabbed(
     blk_fn: Callable[[np.ndarray], np.ndarray],
 ) -> Any:
     """Run a LAM E-zone kernel lazily over a Dask array, honoring planner leading-chunk sizing."""
-    import dask.array as dask_da
 
     work_dtype = np.dtype(np.float32) if darr.dtype == np.float32 else np.dtype(np.float64)
     out_ny, out_nx = out_shape_2d

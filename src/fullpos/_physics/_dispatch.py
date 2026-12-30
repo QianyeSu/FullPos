@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import nullcontext
-from functools import lru_cache
 import dataclasses
 import inspect
 import math
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import nullcontext
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -23,6 +23,13 @@ from .._resource_budget import (
     resolve_slab_chunk_size,
     resource_budget,
     scoped_threads,
+)
+from .._units import (
+    PintContext,
+    convert_to_si,
+    is_pint_dataarray,
+    merge_pint_context,
+    wrap_pint_output,
 )
 from .._vertical._stream_dispatch import (
     VerticalStreamPlan,
@@ -40,13 +47,6 @@ from .._vertical.constants import (
     coerce_constants,
     format_history_with_constants,
 )
-from .._units import (
-    PintContext,
-    convert_to_si,
-    is_pint_dataarray,
-    merge_pint_context,
-    wrap_pint_output,
-)
 from .._xarray_compat import (
     import_xarray,
     is_dask_array,
@@ -59,7 +59,7 @@ from ..errors import (
     FullposDimensionError,
     FullposTypeError,
 )
-from ..metadata import append_history, wrap_xarray_dataarray
+from ..metadata import wrap_xarray_dataarray
 from ..native import load_native_fn
 
 if TYPE_CHECKING:
@@ -286,7 +286,7 @@ def _dim_gt1(val: Any) -> bool:
 def _shapes_compatible(actual: tuple[Any, ...], expected: tuple[Any, ...]) -> bool:
     if len(actual) != len(expected):
         return False
-    for a, b in zip(actual, expected):
+    for a, b in zip(actual, expected, strict=False):
         if not _is_nan_val(a) and not _is_nan_val(b) and int(a) != int(b):
             return False
     return True
@@ -483,7 +483,7 @@ def _plan_eager_leading_slabs(
             for i in range(len(shape))
         )
         eff_spatial_dims = tuple(d for d in eff_dims if d != "_v_")
-        sizes_map = dict(zip(eff_dims, shape))
+        sizes_map = dict(zip(eff_dims, shape, strict=False))
         if explicit_int is not None and eff_spatial_dims:
             target_sp = next(
                 (d for d in eff_spatial_dims if int(sizes_map[d]) > 1),
@@ -1026,7 +1026,7 @@ def _run_eager_column_slabs(
             if sel:
                 blk_shape = tuple(
                     len(range(*sel[d].indices(int(sz)))) if d in sel else int(sz)
-                    for d, sz in zip(eff_prim_dims, primary_shape)
+                    for d, sz in zip(eff_prim_dims, primary_shape, strict=False)
                 )
                 blk_v_axis = v_axis
                 blk_spatial = blk_shape[:blk_v_axis] + blk_shape[blk_v_axis + 1 :]
@@ -1109,14 +1109,19 @@ def _run_eager_column_slabs(
                         target = tuple(sel.get(d, slice(None)) for d in dims_k)
                     _stitch_target_into(stitched[key], out_blk[key], target)
             else:
-                def _stitch_val(buf: np.ndarray | None, part: np.ndarray) -> np.ndarray:
+                def _stitch_val(
+                    buf: np.ndarray | None,
+                    part: np.ndarray,
+                    *,
+                    _sel: dict[str, slice] = sel,
+                ) -> np.ndarray:
                     arr = np.asarray(part)
                     is_3d = arr.ndim == len(eff_prim_dims)
                     dims_k = eff_prim_dims if is_3d else eff_spatial_dims
                     if buf is None:
                         shape_k = full_shape if is_3d else spatial_shape
                         buf = np.empty(shape_k, dtype=arr.dtype)
-                    target = tuple(sel.get(d, slice(None)) for d in dims_k)
+                    target = tuple(_sel.get(d, slice(None)) for d in dims_k)
                     _stitch_target_into(buf, arr, target)
                     return buf
 
@@ -1146,7 +1151,7 @@ def _has_finite_chunks(chunks_t: Any) -> bool:
 def _is_valid_chunk_tuple(target_chunks: Any, shape: tuple[int, ...]) -> bool:
     if not isinstance(target_chunks, tuple) or len(target_chunks) != len(shape):
         return False
-    for dim_c, dim_len in zip(target_chunks, shape):
+    for dim_c, dim_len in zip(target_chunks, shape, strict=False):
         if isinstance(dim_c, tuple):
             if any(_is_nan_val(sz) for sz in dim_c) or sum(int(sz) for sz in dim_c) != dim_len:
                 return False
@@ -1364,7 +1369,7 @@ def _execute_slabbed_arrays(
                         )
                         for i, p in enumerate(piece)
                     )
-                for buf, part in zip(out_multi, piece):
+                for buf, part in zip(out_multi, piece, strict=False):
                     buf[start:stop] = part
             else:
                 if out_single is None:
@@ -1406,7 +1411,7 @@ def _wrap_pointwise_outputs(
                 history_entry=history_op,
                 constants=resolved_constants,
             )
-            for arr, out_name in zip(result, names)
+            for arr, out_name in zip(result, names, strict=False)
         )
     out_name = output_names[0] if output_names else None
     return preserve_coords(
@@ -1475,7 +1480,7 @@ def run_pointwise_slabbed(
             else tuple(f"input_{i}" for i in range(len(raw_all)))
         )
         converted: list[Any] = []
-        for idx, (item, q_spec) in enumerate(zip(raw_all, input_units)):
+        for idx, (item, q_spec) in enumerate(zip(raw_all, input_units, strict=False)):
             arg_name = names[idx] if idx < len(names) else f"input_{idx}"
             conv_item, item_pint = convert_to_si(item, q_spec, name=arg_name)
             pint_ctx = merge_pint_context(pint_ctx, item_pint)
@@ -1509,7 +1514,7 @@ def run_pointwise_slabbed(
         work_dtype = _resolve_work_dtype(all_inputs)
     else:
         work_dtype = _resolve_work_dtype(
-            [item for item, dt in zip(all_inputs, input_dtypes) if dt is None]
+            [item for item, dt in zip(all_inputs, input_dtypes, strict=False) if dt is None]
         )
 
     has_unknown_shape = any(
@@ -1722,7 +1727,7 @@ def run_pointwise_slabbed(
                                 np.empty(bcast_shape, dtype=np.dtype(p.dtype))
                                 for p in block_res
                             )
-                        for buf, part in zip(out_multi, block_res):
+                        for buf, part in zip(out_multi, block_res, strict=False):
                             _stitch_target_into(buf, np.asarray(part), target)
                     else:
                         if out_single is None:
@@ -2011,7 +2016,7 @@ def run_column_streamed(
                 f"extra_units length ({len(extra_units)}) must match extra_arrays length ({len(extra_arrays)})"
             )
         conv_extras: list[Any] = []
-        for idx, (arr, u_spec) in enumerate(zip(extra_arrays, extra_units)):
+        for idx, (arr, u_spec) in enumerate(zip(extra_arrays, extra_units, strict=False)):
             e_name = extra_names[idx] if (extra_names and idx < len(extra_names)) else f"extra_{idx}"
             c_arr, e_pint = convert_to_si(arr, u_spec, name=e_name)
             pint_ctx = merge_pint_context(pint_ctx, e_pint)
@@ -2126,7 +2131,7 @@ def run_column_streamed(
                     (),
                     {
                         "dims": np_dims,
-                        "sizes": dict(zip(np_dims, raw_arr.shape)),
+                        "sizes": dict(zip(np_dims, raw_arr.shape, strict=False)),
                         "size": int(raw_arr.size),
                         "dtype": raw_arr.dtype,
                     },

@@ -63,11 +63,9 @@ from .regridder import (
 )
 from .unstructured import (
     dispatch_unstructured_method,
-    is_unstructured_method,
     knn_interpolate,
     resolve_unstructured_dispatch,
 )
-
 
 if TYPE_CHECKING:
     import xarray as xr

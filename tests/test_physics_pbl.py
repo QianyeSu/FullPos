@@ -334,8 +334,6 @@ def test_pbl_mocked_streaming_layouts_and_dtypes(
     q_da = xr.DataArray(q_arr, dims=u_da.dims, coords=u_da.coords)
     p_da = xr.DataArray(p_arr, dims=u_da.dims, coords=u_da.coords)
     geom_da = xr.DataArray(geom_arr, dims=u_da.dims, coords=u_da.coords)
-    khfl_da = xr.DataArray(khfl_arr, dims=("time", "lat", "lon"))
-    kqfl_da = xr.DataArray(kqfl_arr, dims=("time", "lat", "lon"))
 
     blh_da = u_da.fp.diagnose_pbl_height(
         v_da, t_da, q_da, geom_da, chunks={"level": 2, "lat": 2}, auto_stream=True, num_threads=1

@@ -541,7 +541,6 @@ def test_area_regional_shift_explicit_axis_slab_spy_healpix_cache_and_csr_parity
 
     # 3. Explicit axis=(1, 2) and axis=(0, 1) obey chunk_size/budget slabbing (spy check)
     import fullpos.area as area_mod
-
     from fullpos._resource_budget import ResourceBudget
 
     crop_calls = 0

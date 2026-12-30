@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
 import textwrap
+from pathlib import Path
 
 import pytest
-
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _FENCED_PYTHON_RE = re.compile(r"```python\n(.*?)```", re.DOTALL)

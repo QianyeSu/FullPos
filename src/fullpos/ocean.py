@@ -36,8 +36,8 @@ preserving 2D curvilinear horizontal coordinates (e.g. ORCA ``latitude`` /
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
 import math
+from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
 
 import numpy as np
@@ -1092,7 +1092,7 @@ def ocean_potential_density(
             xr = import_xarray()
             ordered = sorted(da_inputs, key=lambda item: -item[1].ndim)
             bcast_das = xr.broadcast(*(da for _, da in ordered))
-            bcast_map = {k: da for (k, _), da in zip(ordered, bcast_das)}
+            bcast_map = {k: da for (k, _), da in zip(ordered, bcast_das, strict=False)}
             if "t" in bcast_map:
                 temperature = bcast_map["t"]
             if "s" in bcast_map:
@@ -2895,7 +2895,7 @@ def _stream_ocean_lazy_vertical(
     tile_grid = np.empty(non_v_numblocks if non_v_numblocks else (), dtype=object)
     iter_indices = list(np.ndindex(*non_v_numblocks)) if non_v_numblocks else [()]
     for nv_idx in iter_indices:
-        nv_shape = tuple(c[i] for c, i in zip(non_v_chunks, nv_idx))
+        nv_shape = tuple(c[i] for c, i in zip(non_v_chunks, nv_idx, strict=False))
         nv_loc_list = [nv_offsets[d][i] for d, i in enumerate(nv_idx)]
         full_loc_prefix = tuple(nv_loc_list[:axis])
         full_loc_suffix = tuple(nv_loc_list[axis:])
@@ -2955,13 +2955,18 @@ def _stream_ocean_lazy_vertical(
             ks: int,
             ke: int,
             extra: int = 0,
+            *,
+            _nv_idx: tuple[int, ...] = nv_idx,
+            _nv_loc_list: list[tuple[int, int]] = nv_loc_list,
+            _full_loc_prefix: tuple[tuple[int, int], ...] = full_loc_prefix,
+            _full_loc_suffix: tuple[tuple[int, int], ...] = full_loc_suffix,
         ) -> Any:
             if grid is not None:
                 if darr.ndim == 1:
                     return grid[kb]
                 b_idx = tuple(
-                    0 if darr.chunks[d if d < axis else d + 1] == (1,) else nv_idx[d]
-                    for d in range(len(nv_idx))
+                    0 if darr.chunks[d if d < axis else d + 1] == (1,) else _nv_idx[d]
+                    for d in range(len(_nv_idx))
                 )
                 return grid[b_idx[:axis] + (kb,) + b_idx[axis:]]
             if darr is not None:
@@ -2970,8 +2975,8 @@ def _stream_ocean_lazy_vertical(
                     return sub.to_delayed().ravel()[0]
                 # Rechunk only the single chunk slice of src_edges `[ks:ke+1]` on this tile.
                 sl = tuple(
-                    slice(None) if darr.chunks[d if d < axis else d + 1] == (1,) else slice(*nv_loc_list[d])
-                    for d in range(len(nv_idx))
+                    slice(None) if darr.chunks[d if d < axis else d + 1] == (1,) else slice(*_nv_loc_list[d])
+                    for d in range(len(_nv_idx))
                 )
                 full_sl = sl[:axis] + (slice(ks, ke + extra),) + sl[axis:]
                 sub = darr[full_sl].rechunk({axis: -1})
@@ -2979,7 +2984,7 @@ def _stream_ocean_lazy_vertical(
             if np_arr is not None and np_dims is not None:
                 if np_arr.ndim == 1 and (not any(d != vdim for d in np_dims) or np_dims[0] not in base_dims):
                     return np.asarray(np_arr[ks : ke + extra])
-                loc = full_loc_prefix + ((ks, ke + extra),) + full_loc_suffix
+                loc = _full_loc_prefix + ((ks, ke + extra),) + _full_loc_suffix
                 sl_np = _slice_aux_for_block(np_arr, np_dims, base_dims, loc, None)
                 return _align_sliced_to_dims(sl_np, np_dims, base_dims)
             return None
@@ -3514,7 +3519,7 @@ def _interpolate_chunked(
         for k, (arr_np, arr_dims) in np_sliced.items():
             resolved[k] = _slice_aux_for_block(arr_np, arr_dims, base_dims, loc, vdim)
         v_1d_blk: np.ndarray | None = None
-        for k, blk, sq_axes, post_dims in zip(dask_names, extra_blks, dask_squeeze, dask_dims):
+        for k, blk, sq_axes, post_dims in zip(dask_names, extra_blks, dask_squeeze, dask_dims, strict=False):
             b_np = np.asarray(blk)
             if sq_axes:
                 b_np = np.squeeze(b_np, axis=sq_axes)

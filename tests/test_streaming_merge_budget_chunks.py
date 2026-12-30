@@ -17,7 +17,11 @@ import fullpos._vertical.diagnostics as diag_mod
 import fullpos._vertical.mass_streamfunction as msf_mod
 import fullpos._vertical.streaming as stream_mod
 import fullpos._vertical.thermodynamics as thermo_mod
-from fullpos._resource_budget import ResourceBudget, active_num_threads, active_rayon_threads
+from fullpos._resource_budget import (
+    ResourceBudget,
+    active_num_threads,
+    active_rayon_threads,
+)
 from fullpos.xarray_accessor import _resolve_stream_common_args
 
 
@@ -252,7 +256,7 @@ def test_adaptive_vertical_chunker_respects_outer_scoped_threads(
 def test_diagnose_msl_and_wrappers_chunks_and_budget_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    nlev, ny, nx = 6, 4, 3
+    ny, nx = 4, 3
     rng = np.random.default_rng(123)
     ps = xr.DataArray(rng.uniform(95_000.0, 101_000.0, size=(ny, nx)), dims=("lat", "lon"))
     orog = xr.DataArray(rng.uniform(0.0, 1_500.0, size=(ny, nx)), dims=("lat", "lon"))

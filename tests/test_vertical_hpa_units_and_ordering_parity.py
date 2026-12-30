@@ -11,6 +11,7 @@ import pytest
 import xarray as xr
 
 import fullpos._fullpos_rs as rs
+from fullpos import vertical_interpolate
 from fullpos._resource_budget import ResourceBudget, resource_budget
 from fullpos._vertical import (
     thermodynamics as _thermo_mod,
@@ -28,7 +29,6 @@ from fullpos._vertical.mass_streamfunction import (
     StreamingMassStreamfunctionAccumulator,
     mass_streamfunction,
 )
-from fullpos import vertical_interpolate
 from fullpos._vertical.streaming import (
     StreamingBudgetAccumulator,
     StreamingColumnIntegralAccumulator,

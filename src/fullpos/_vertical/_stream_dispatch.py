@@ -11,7 +11,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
-import math
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -44,20 +43,6 @@ from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import pressure_coord_in_pa
-from ._lazy_blocks import (
-    TargetPressureSpec,
-    has_lazy_input,
-    map_lazy_geopotential_interp,
-    map_lazy_scalar_interp,
-    map_lazy_wind_pair_interp,
-)
-from ._level_order import hybrid_stream_direction
-from ._shape_utils import (
-    dim_sizes_equal as _dim_sizes_equal,
-    is_unknown_size as _is_unknown_size,
-    shape_has_unknown as _shape_has_unknown,
-    shapes_equal as _shapes_equal,
-)
 from ._hybrid import (
     _HYBRID_DIM_CANDIDATES,
     _find_hybrid_dim,
@@ -67,6 +52,19 @@ from ._hybrid import (
     _normalize_surface_pressure,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
+)
+from ._lazy_blocks import (
+    TargetPressureSpec,
+    has_lazy_input,
+    map_lazy_geopotential_interp,
+    map_lazy_scalar_interp,
+    map_lazy_wind_pair_interp,
+)
+from ._shape_utils import (
+    dim_sizes_equal as _dim_sizes_equal,
+    is_unknown_size as _is_unknown_size,
+    shape_has_unknown as _shape_has_unknown,
+    shapes_equal as _shapes_equal,
 )
 from .common import build_vertical_coords
 from .constants import format_history_with_constants
@@ -2109,7 +2107,7 @@ def construct_dataset_nan_safe(
     indexes: dict[Any, Any] = {}
     for name, da in data_vars.items():
         variables[name] = xr_mod.Variable(da.dims, da.data, dict(da.attrs))
-        for dim, size in zip(da.dims, da.shape):
+        for dim, size in zip(da.dims, da.shape, strict=False):
             if dim in dims:
                 if not _dim_sizes_equal(dims[dim], size):
                     raise ValueError(

@@ -17,7 +17,12 @@ import fullpos._physics.clouds_fog as cf_mod
 import fullpos._physics.eddy_diffusivity as eddy_mod
 import fullpos._physics.pbl as pbl_mod
 import fullpos.physics as fp_physics
-from fullpos._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray, is_dataset
+from fullpos._xarray_compat import (
+    is_dask_array,
+    is_dask_xarray,
+    is_dataarray,
+    is_dataset,
+)
 
 sys.dont_write_bytecode = True
 

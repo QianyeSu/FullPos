@@ -8,13 +8,16 @@ import numpy as np
 import pytest
 
 import fullpos as fp
-from fullpos._vertical.column_cumsum import StreamingColumnCumsumAccumulator, column_cumsum
+from fullpos._vertical.column_cumsum import (
+    StreamingColumnCumsumAccumulator,
+    column_cumsum,
+)
 from fullpos._vertical.hybrid_dynamics import (
     StreamingColumnTracerAccumulator,
     diagnose_geopotential_gradient,
     diagnose_gpcty,
-    diagnose_gphpre_extended,
     diagnose_gpgrxyb,
+    diagnose_gphpre_extended,
     diagnose_gppwc,
     diagnose_gptco3,
     diagnose_pressure_gradient_force,
@@ -127,7 +130,7 @@ def test_column_integral_level_first_and_level_last_p_chunk_parity() -> None:
         acc_ivt = StreamingColumnIntegralAccumulator.half_pressure_chunked("ivt", ncol, nlev, vertical_axis=v_ax)
         for ks, ke in ((3, 6), (0, 3)):
             acc_ivt.update_ivt(ks, ke, q_3d[ks:ke], u_3d[ks:ke], v_3d[ks:ke], p_chunk=ph_3d[ks : ke + 1])
-        for got, exp in zip(acc_ivt.finalize(), ref_ivt):
+        for got, exp in zip(acc_ivt.finalize(), ref_ivt, strict=False):
             np.testing.assert_allclose(got, exp, rtol=1e-12, atol=1e-12, equal_nan=True)
 
         acc_ene = StreamingColumnIntegralAccumulator.half_pressure_chunked(

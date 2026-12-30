@@ -23,13 +23,13 @@ from ._common import (
     pressure_to_pa_obj,
     pressure_unit_scale_to_pa,
 )
-from ._level_order import hybrid_stream_direction
 from ._hybrid import (
     _coefficients_from_source,
     _find_surface_pressure_in_dataset,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
 )
+from ._level_order import hybrid_stream_direction
 from ._stream_dispatch import (
     _HEIGHT_DIM_CANDIDATES,
     _PRESSURE_DIM_CANDIDATES,

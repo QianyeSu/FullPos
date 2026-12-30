@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -37,7 +36,7 @@ def test_openifs_cy49r1_physics_golden_fixture_valid() -> None:
     assert prov["routine_or_api"] == "SATUR,CUADJTQ,VEXCS,VUPDZ0,SPPCFL,VOSKIN"
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_physics_cases() -> dict[str, Any]:
     return load_golden_fixture(PHYSICS_FIXTURE_PATH)["cases"]
 
@@ -114,8 +113,7 @@ def test_golden_cuadjtq_parity(dtype: type[np.floating[Any]]) -> None:
 def test_golden_vexcs_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_native_backend():
         pytest.skip("compiled fullpos._fullpos_rs extension not available")
-    from fullpos import ThermodynamicConstants
-    from fullpos import physics as fp_phys
+    from fullpos import ThermodynamicConstants, physics as fp_phys
 
     tc = ThermodynamicConstants()
     sc = fp_phys.SurfaceLayerConstants()
@@ -238,8 +236,7 @@ def test_golden_vexcs_parity(dtype: type[np.floating[Any]]) -> None:
 def test_golden_vupdz0_and_sea_roughness_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_native_backend():
         pytest.skip("compiled fullpos._fullpos_rs extension not available")
-    from fullpos import ThermodynamicConstants
-    from fullpos import physics as fp_phys
+    from fullpos import ThermodynamicConstants, physics as fp_phys
 
     tc = ThermodynamicConstants()
     sc = fp_phys.SurfaceLayerConstants()
@@ -407,8 +404,6 @@ def test_golden_voskin_parity(dtype: type[np.floating[Any]]) -> None:
     tc = fp_phys.ThermodynamicConstants()
     sc = fp_phys.SurfaceLayerConstants()
     retv_exact = (tc.rv - tc.rd) / tc.rd
-    ssr_f64 = np.asarray(case["ssr"], dtype=np.float64)
-    slr_f64 = np.asarray(case["slr"], dtype=np.float64)
     sshf_f64 = np.asarray(case["sshf"], dtype=np.float64)
     slhf_f64 = np.asarray(case["slhf"], dtype=np.float64)
     ewss_f64 = np.asarray(case["ewss"], dtype=np.float64)
@@ -418,8 +413,6 @@ def test_golden_voskin_parity(dtype: type[np.floating[Any]]) -> None:
     t_prev_f64 = np.asarray(case["t_skin_prev"], dtype=np.float64)
     sst_f64 = np.asarray(case["sst"], dtype=np.float64)
     if is_f32:
-        ssr_in = _arr(case["ssr"], dt).astype(np.float64)
-        slr_in = _arr(case["slr"], dt).astype(np.float64)
         sshf_in = _arr(case["sshf"], dt).astype(np.float64)
         slhf_in = _arr(case["slhf"], dt).astype(np.float64)
         ewss_in = _arr(case["ewss"], dt).astype(np.float64)
@@ -428,7 +421,7 @@ def test_golden_voskin_parity(dtype: type[np.floating[Any]]) -> None:
         v_in = _arr(case["v"], dt).astype(np.float64)
         t_prev_in = _arr(case["t_skin_prev"], dt).astype(np.float64)
     else:
-        ssr_in, slr_in, sshf_in, slhf_in = ssr_f64, slr_f64, sshf_f64, slhf_f64
+        sshf_in, slhf_in = sshf_f64, slhf_f64
         ewss_in, nsss_in, u_in, v_in, t_prev_in = ewss_f64, nsss_f64, u_f64, v_f64, t_prev_f64
     zrowq = slhf_in / tc.lv
     zrowt = sshf_in / tc.cp_dry

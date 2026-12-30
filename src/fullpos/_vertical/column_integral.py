@@ -10,12 +10,9 @@ import numpy as np
 
 from .._resource_budget import (
     _DEFAULT_PLANNER_POLICY,
-    DataFootprint,
     OperatorCostProfile,
-    PlannerPolicy,
     _resolve_per_worker_budget_bytes,
     get_active_resource_budget,
-    plan_dynamic_batch_size,
     resolve_planner_policy_dict,
     resolve_slab_chunk_size,
     resource_budget,
@@ -33,8 +30,6 @@ from .._xarray_compat import (
 from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn as _native_col_fn
-from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
-from ._shape_utils import dim_sizes_equal, is_unknown_size, shape_has_unknown, shapes_equal
 from ._common import (
     align_nd_da_canonical,
     align_surface_da_canonical,
@@ -50,10 +45,16 @@ from ._hybrid import (
     _find_hybrid_dim,
     _find_surface_pressure_in_dataset,
     _is_lnsp_dataarray,
-    _normalize_surface_pressure,
     _parse_hybrid_coeffs,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_subset,
+)
+from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
+from ._shape_utils import (
+    dim_sizes_equal,
+    is_unknown_size,
+    shape_has_unknown,
+    shapes_equal,
 )
 from ._stream_dispatch import (
     _prod,

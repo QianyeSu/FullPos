@@ -9,7 +9,11 @@ from .._units import convert_to_si
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
 from ..errors import FullposDimensionError
 from ..native import get_native_module
-from ._hybrid import _coefficients_from_source, _find_hybrid_dim, _resolve_core_tuvq_names
+from ._hybrid import (
+    _coefficients_from_source,
+    _find_hybrid_dim,
+    _resolve_core_tuvq_names,
+)
 from ._lazy_blocks import (
     TargetPressureSpec,
     has_lazy_input,
@@ -633,7 +637,7 @@ def _interpolate_model_levels_apache(
             use_ctstar=(oro1_da is not None or oro2_da is not None),
             constants=constants,
         )
-        output_values: dict[str, Any] = dict(zip(out_names, lazy_arrays))
+        output_values: dict[str, Any] = dict(zip(out_names, lazy_arrays, strict=False))
         selections: list[dict[str, slice]] = []
         single_chunk = True
     else:
@@ -687,7 +691,7 @@ def _interpolate_model_levels_apache(
             pairs.extend([(u_n, nu), (v_n, nv)])
         if has_q and nq is not None and q_n is not None:
             pairs.append((q_n, nq))
-        pairs.extend(zip(tracer_names, ntrs))
+        pairs.extend(zip(tracer_names, ntrs, strict=False))
         if single_chunk:
             for name, native_arr in pairs:
                 output_values[name] = unflatten_output_columns(native_arr, t_block, hybrid_dim, nout)

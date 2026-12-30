@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
 import math
 import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
@@ -65,7 +65,6 @@ from .profiles import (
     fpfilter_profile,
     infer_ntrunc_from_nspec2,
 )
-
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -430,7 +429,6 @@ def _filter_data_array_gaussian(
     target_dims = (*leading_dims, *horizontal_dims)
     transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
     leading_shape = transposed.shape[: len(leading_dims)]
-    h_shape = _horizontal_shape(grid)
     nfields = 1 if not leading_shape else int(np.prod(leading_shape))
     work_dtype = np.dtype(np.float32) if transposed.dtype == np.float32 else np.dtype(np.float64)
 

@@ -22,10 +22,9 @@ Conventions & contracts:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
 import math
-import os
 import threading
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -67,7 +66,6 @@ from .errors import (
 )
 from .grids import GaussianGrid
 from .native import add_native_runtime_dir, native_runtime_info
-
 
 _NATIVE_STATUS_LOCK = threading.Lock()
 _NATIVE_FAILURE: Exception | None = None

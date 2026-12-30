@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import platform
+import sys
 from collections.abc import Callable
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version as _package_version
-import platform
-import sys
 
 import numpy as np
 

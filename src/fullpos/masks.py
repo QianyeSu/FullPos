@@ -13,7 +13,7 @@ from ._resource_budget import (
     resource_budget,
     scoped_threads,
 )
-from ._xarray_compat import import_xarray, is_dask_xarray, is_xarray
+from ._xarray_compat import is_dask_xarray, is_xarray
 from .grids import (
     GaussianGrid,
     RegularLatLonGrid,
@@ -24,7 +24,6 @@ from .grids import (
     regular_longitudes,
 )
 from .metadata import _DERIVED_VAR_ATTRS, wrap_xarray_dataarray
-
 
 if TYPE_CHECKING:
     import xarray as xr

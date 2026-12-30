@@ -35,7 +35,6 @@ from fullpos.grids import (
 from fullpos.mass_correction import _resolve_spectral_grid
 from fullpos.metadata import infer_source_grid, resolve_source_grid, resolve_target_grid
 
-
 # ---------------------------------------------------------------------------
 # Issue #227: schmidt_rotate_winds inverse-permutation axis restoration
 # ---------------------------------------------------------------------------

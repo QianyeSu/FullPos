@@ -551,7 +551,11 @@ def test_cgrid_dataarray_alignment_geometry_dims_operators_and_e3() -> None:
     """Verify canonical DataArray alignment across ArakawaCGrid, dim extraction, operators, and e3."""
     xr = pytest.importorskip("xarray")
     dask_da = pytest.importorskip("dask.array")
-    from fullpos.ocean_cgrid import _extract_cgrid_da_dims, _prepare_e3, _prepare_e3_data
+    from fullpos.ocean_cgrid import (
+        _extract_cgrid_da_dims,
+        _prepare_e3,
+        _prepare_e3_data,
+    )
 
     # 1. Square ArakawaCGrid with transposed t_lon("x", "y"), metric, and mask DataArrays
     n = 4

@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
 import gc
 import json
 import math
 import os
 import pathlib
+from dataclasses import asdict, dataclass
+
 try:
     import resource
 except ImportError:  # pragma: no cover - Windows
@@ -17,7 +18,8 @@ except ImportError:  # pragma: no cover - Windows
 import sys
 import tempfile
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 sys.dont_write_bytecode = True
 
@@ -263,7 +265,7 @@ def evaluate_parity_gate(
     eff_rtol = float(rtol)
     eff_atol = float(atol)
 
-    for a_raw, r_raw in zip(actual_list, ref_list):
+    for a_raw, r_raw in zip(actual_list, ref_list, strict=False):
         a_arr = np.asarray(a_raw)
         r_arr = np.asarray(r_raw)
         if a_arr.shape != r_arr.shape:
@@ -495,10 +497,11 @@ def _warmup_fullpos(eff_threads: int) -> None:
     """Pre-warm lazy submodule imports and Rayon thread pool once outside kernel timings."""
     import importlib
 
-    import fullpos as fp
-    from fullpos.grids import parse_grid
-    import fullpos.physics as fpp
     import numpy as np
+
+    import fullpos as fp
+    import fullpos.physics as fpp
+    from fullpos.grids import parse_grid
 
     for mod_name in (
         "fullpos.vertical",

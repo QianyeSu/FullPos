@@ -1,8 +1,8 @@
-from importlib.metadata import PackageNotFoundError
 import json
-from pathlib import Path
 import subprocess
 import sys
+from importlib.metadata import PackageNotFoundError
+from pathlib import Path
 
 try:
     import tomllib
@@ -12,9 +12,9 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
 import pytest
 
 import fullpos
-from fullpos import backend_info, capabilities, doctor
 import fullpos.cli as fullpos_cli
 import fullpos.diagnostics as fullpos_diagnostics
+from fullpos import backend_info, capabilities, doctor
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _EXPECTED_ECOSYSTEM_PACKAGES = (

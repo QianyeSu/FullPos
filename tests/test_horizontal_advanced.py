@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -642,7 +642,7 @@ def test_horizontal_advanced_fortran_contiguous_and_strided_views_match_c_order(
         np.asfortranarray(ca),
         np.asfortranarray(sa),
     )
-    for a, b in zip(rt_for, rt_ref):
+    for a, b in zip(rt_for, rt_ref, strict=False):
         np.testing.assert_array_equal(a, b)
 
     # 5. projected_grid_forward with F-contiguous float64 coords

@@ -362,8 +362,7 @@ def test_cf_hybrid_sigma_end_to_end_matches_ecmwf_grib_pv_across_vertical_apis()
 
 def test_cf_hybrid_ilev_before_lev_uppercase_cam_vars_and_bare_pressure_level_da() -> None:
     xr = pytest.importorskip("xarray")
-    from fullpos._vertical import _hybrid as hy
-    from fullpos._vertical import sl3d
+    from fullpos._vertical import _hybrid as hy, sl3d
 
     cf_ds, _, _ = _make_cam_cf_dataset(
         nlev=6, ny=3, nx=4, p0_val=100_000.0, p0_units="Pa", with_winds_and_div=True

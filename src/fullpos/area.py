@@ -14,10 +14,10 @@ Provides :func:`crop_area` and :func:`shift_longitude` for NumPy arrays,
 
 from __future__ import annotations
 
+import math
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-import math
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
@@ -40,7 +40,13 @@ from ._resource_budget import (
     resolve_slab_chunk_size,
     scoped_threads,
 )
-from ._xarray_compat import import_xarray, is_dask_array, is_dask_xarray, is_dataarray, is_dataset
+from ._xarray_compat import (
+    import_xarray,
+    is_dask_array,
+    is_dask_xarray,
+    is_dataarray,
+    is_dataset,
+)
 from .grids import (
     CurvilinearGrid,
     GaussianGrid,

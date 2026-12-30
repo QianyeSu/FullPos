@@ -79,7 +79,7 @@ def _grid_latlon_rad(grid) -> tuple[np.ndarray, np.ndarray]:
     if hasattr(parsed, "is_reduced") and parsed.is_reduced and not hasattr(parsed, "nside") and not hasattr(parsed, "lats"):
         lats_1d = np.deg2rad(gaussian_latitudes(parsed.nlat))
         assert parsed.pl is not None
-        lat_parts = [np.full(int(n), float(la), dtype=np.float64) for la, n in zip(lats_1d, parsed.pl)]
+        lat_parts = [np.full(int(n), float(la), dtype=np.float64) for la, n in zip(lats_1d, parsed.pl, strict=False)]
         lon_parts = [
             np.arange(int(n), dtype=np.float64) * (2.0 * np.pi / int(n)) for n in parsed.pl
         ]
@@ -125,15 +125,20 @@ def _icosphere_mesh(subdivisions: int) -> tuple[np.ndarray, np.ndarray, np.ndarr
     for _ in range(subdivisions):
         mid_cache: dict[tuple[int, int], int] = {}
 
-        def midpoint(a: int, b: int) -> int:
+        def midpoint(
+            a: int,
+            b: int,
+            *,
+            _mid_cache: dict[tuple[int, int], int] = mid_cache,
+        ) -> int:
             key = (a, b) if a < b else (b, a)
-            if key in mid_cache:
-                return mid_cache[key]
+            if key in _mid_cache:
+                return _mid_cache[key]
             m = v_list[a] + v_list[b]
             m /= np.linalg.norm(m)
             idx = len(v_list)
             v_list.append(m)
-            mid_cache[key] = idx
+            _mid_cache[key] = idx
             return idx
 
         new_faces = []

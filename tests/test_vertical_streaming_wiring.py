@@ -11,8 +11,7 @@ import numpy as np
 import pytest
 
 import fullpos as fp
-from fullpos._resource_budget import ResourceBudget, resource_budget
-from fullpos.grids import gaussian_latitudes, regular_longitudes
+from fullpos._resource_budget import resource_budget
 from fullpos._vertical import (
     _stream_dispatch as sd,
     conservative as cons_mod,
@@ -21,6 +20,7 @@ from fullpos._vertical import (
     pressure as pressure_mod,
     streaming as stream_mod,
 )
+from fullpos.grids import gaussian_latitudes, regular_longitudes
 
 xr = pytest.importorskip("xarray")
 

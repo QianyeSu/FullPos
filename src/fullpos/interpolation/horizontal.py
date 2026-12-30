@@ -20,9 +20,9 @@ from .._resource_budget import _validate_chunk_size_arg, map_blocks_with_context
 from .._types import GridLike
 from .._xarray_compat import (
     import_xarray,
-    is_dataarray,
     is_dask_array,
     is_dask_xarray,
+    is_dataarray,
     is_dataset,
     is_xarray,
 )
@@ -43,11 +43,9 @@ from ..grids import (
     _regular_longitudes_ro,
     grid_latitudes,
     grid_longitudes,
-    is_curvilinear_grid,
     is_healpix_grid,
     is_projected_grid,
     is_regular_latlon_grid,
-    is_unstructured_grid,
     parse_grid,
 )
 from ..metadata import (
@@ -74,11 +72,6 @@ from .conservative import (
     conservative_interpolate,
     healpix_interpolate,
 )
-from .unstructured import (
-    dispatch_unstructured_method,
-    is_unstructured_method,
-    resolve_unstructured_dispatch,
-)
 from .kernels import (
     _horizontal_halo_kernel_batch_prepared,
     _horizontal_halo_kernel_single_prepared,
@@ -99,6 +92,11 @@ from .kernels import (
     horizontal_regular_kernel_batch,
     rotate_tensor_field_kernel,
     rotate_vector_field_kernel,
+)
+from .unstructured import (
+    dispatch_unstructured_method,
+    is_unstructured_method,
+    resolve_unstructured_dispatch,
 )
 
 _ORIG_HALO_SINGLE = horizontal_halo_kernel
@@ -1934,7 +1932,7 @@ def _validate_dataset_request(
             source = _resolve_labeled_source(
                 data_array, source_grid=eff_src, source_pl=source_pl
             )
-        except ValueError:
+        except ValueError as exc:
             if (
                 variables is None
                 and skip_non_horizontal
@@ -1942,7 +1940,9 @@ def _validate_dataset_request(
             ):
                 resolved[name_key] = None
                 continue
-            raise ValueError(f"variable {name!r} does not have supported horizontal dimensions")
+            raise ValueError(
+                f"variable {name!r} does not have supported horizontal dimensions"
+            ) from exc
         _resolve_named_chunks(
             data_array, [str(dim) for dim in data_array.dims if dim not in source["dims"]], chunks
         )
@@ -2311,7 +2311,7 @@ def _rotate_field_tuple(
         xr = import_xarray()
         return tuple(
             xr.DataArray(r, dims=f.dims, coords=f.coords, name=f.name, attrs=dict(f.attrs))
-            for r, f in zip(raw_outs, aligned_fields)
+            for r, f in zip(raw_outs, aligned_fields, strict=False)
         )
 
     if has_dask:

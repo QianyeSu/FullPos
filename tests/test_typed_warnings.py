@@ -12,17 +12,17 @@ import numpy as np
 import pytest
 
 import fullpos as fp
+import fullpos.grids as grids_mod
+import fullpos.interpolation.conservative as conservative_mod
+import fullpos.interpolation.regridder as regridder_mod
+import fullpos.spectral as spectral_mod
+import fullpos.xarray_accessor as accessor_mod
 from fullpos.errors import (
     FullposBackendError,
     FullposFallbackWarning,
     FullposOptionWarning,
     FullposWarning,
 )
-import fullpos.grids as grids_mod
-import fullpos.interpolation.conservative as conservative_mod
-import fullpos.interpolation.regridder as regridder_mod
-import fullpos.spectral as spectral_mod
-import fullpos.xarray_accessor as accessor_mod
 
 
 def test_warning_hierarchy_and_lazy_exports() -> None:

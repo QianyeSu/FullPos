@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import multiprocessing as mp
 import os
@@ -9,6 +8,7 @@ import stat
 import struct
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -510,7 +510,7 @@ def test_atomic_replace_retries_transient_win32_permission_error(
         attempts += 1
         if attempts <= 3:
             err = PermissionError(13, "Access is denied")
-            setattr(err, "winerror", 5)
+            err.winerror = 5
             raise err
         real_replace(src, dst)
 
@@ -536,7 +536,7 @@ def test_atomic_replace_retries_transient_win32_permission_error(
         nonlocal exhausted_attempts
         exhausted_attempts += 1
         err = PermissionError(13, "Sharing violation")
-        setattr(err, "winerror", 32)
+        err.winerror = 32
         raise err
 
     monkeypatch.setattr(weights_mod.time, "sleep", exhausted_sleeps.append)

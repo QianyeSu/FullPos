@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -556,7 +555,6 @@ def _array_vertical_chunks(chunks: Any, *, axis: int, ndim: int) -> Any:
     """
     if not isinstance(chunks, Mapping):
         return chunks
-    norm = axis % ndim
     out: dict[str, Any] = {}
     for key, size in chunks.items():
         is_axis = isinstance(key, int) and not isinstance(key, bool) and -ndim <= key < ndim
@@ -918,7 +916,7 @@ def _align_da_half_pressures(
             p_other = tuple(s for i, s in enumerate(p_half.shape) if i != v_axis)
             ref_other = tuple(s for i, s in enumerate(reference.shape) if i != v_axis)
             if len(p_other) != len(ref_other) or not all(
-                _dim_size_equal(a, b) for a, b in zip(p_other, ref_other)
+                _dim_size_equal(a, b) for a, b in zip(p_other, ref_other, strict=False)
             ):
                 raise ValueError(
                     f"{name} non-vertical shape {p_other} must match values non-vertical shape {ref_other}"

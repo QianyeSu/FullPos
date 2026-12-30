@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import pathlib
 import pickle
 import subprocess
@@ -16,7 +15,6 @@ import xarray as xr
 import fullpos
 import fullpos._physics.convection as conv_mod
 import fullpos.physics as fp_physics
-import fullpos.xarray_accessor as xa
 from fullpos._resource_budget import resource_budget
 from fullpos._xarray_compat import is_dask_array, is_dask_xarray
 
@@ -375,7 +373,6 @@ def _make_mock_conv_registry(calls: list[tuple[str, dict[str, Any]]]) -> dict[st
         q_u: Any, l_u: Any, mfu: Any, rain: Any, kcbot: Any, kctop: Any, ldcum: Any, **kw: Any
     ) -> dict[str, np.ndarray]:
         dt = q_u.dtype
-        ncol = q_u.shape[1]
         return {
             "arprc": rain.astype(dt),
             "ktopc": np.asarray(kctop, dtype=np.uint32),

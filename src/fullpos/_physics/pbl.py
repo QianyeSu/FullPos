@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-import math
 from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget
-from .._units import convert_to_si, is_pint_dataarray, is_pint_quantity, merge_pint_context
-from .._vertical._stream_dispatch import detect_vertical_dim, resolve_leading_slab_chunks
-from .._vertical.config import _ConfigMixin, _check_nonneg, _check_pos, _coerce_config_obj
+from .._units import (
+    convert_to_si,
+    is_pint_dataarray,
+    is_pint_quantity,
+    merge_pint_context,
+)
+from .._vertical._stream_dispatch import (
+    detect_vertical_dim,
+    resolve_leading_slab_chunks,
+)
+from .._vertical.config import (
+    _check_nonneg,
+    _check_pos,
+    _coerce_config_obj,
+    _ConfigMixin,
+)
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -32,13 +45,11 @@ from ._dispatch import (
     _extract_surface_1d,
     _is_nan_val,
     _normalize_axis,
-    _pack_vertical_2d,
+    _pack_vertical_2d as _pack_vertical_2d,
     _resolve_vertical_layout,
     _resolve_work_dtype,
-    _restore_3d_from_2d,
     _shapes_compatible,
     _slice_3d_block,
-    _unpack_vertical_2d,
     preserve_coords,
     run_column_streamed,
     run_pointwise_slabbed,
@@ -73,7 +84,7 @@ class PblHeightConfig(_ConfigMixin):
         return load_native_fn("PblConstants")(ri_crit=float(self.ri_crit))
 
 
-PblHeightConfigLike = Union[PblHeightConfig, Mapping[str, Any], str, None]
+PblHeightConfigLike = PblHeightConfig | Mapping[str, Any] | str | None
 
 _DEFAULT_PBL_HEIGHT_CONFIG = PblHeightConfig()
 
@@ -656,7 +667,7 @@ def diagnose_eis(
         input_names=("t_sfc", "q_sfc", "p_sfc", "t_upper", "p_upper", "geom_upper", "p_mid", "lcl"),
         output_units=tuple(_PBL_FIELD_ATTRS[k]["units"] for k in _EIS_FIELDS),
     )
-    return _apply_dict_attrs(dict(zip(_EIS_FIELDS, outputs)), keep_attrs=keep_attrs)
+    return _apply_dict_attrs(dict(zip(_EIS_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs)
 
 
 def diagnose_inversion_strength(
@@ -774,7 +785,7 @@ def diagnose_convective_velocity_scale(
         input_names=("khfl", "kqfl", "t_bot", "q_bot", "blh"),
         output_units=tuple(_PBL_FIELD_ATTRS[k]["units"] for k in _CONV_VEL_FIELDS),
     )
-    return _apply_dict_attrs(dict(zip(_CONV_VEL_FIELDS, outputs)), keep_attrs=keep_attrs)
+    return _apply_dict_attrs(dict(zip(_CONV_VEL_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs)
 
 
 def _extract_bot_level(

@@ -8,9 +8,17 @@ from typing import Any, Literal
 import numpy as np
 
 from .._grid_utils import _chunk_slices
-from .._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
+from .._resource_budget import (
+    OperatorCostProfile,
+    resolve_slab_chunk_size,
+    scoped_threads,
+)
 from .._xarray_compat import is_dask_array
-from .profiles import expand_profile_to_coefficients, fpfilter_profile, infer_ntrunc_from_nspec2
+from .profiles import (
+    expand_profile_to_coefficients,
+    fpfilter_profile,
+    infer_ntrunc_from_nspec2,
+)
 
 
 @dataclass(frozen=True)

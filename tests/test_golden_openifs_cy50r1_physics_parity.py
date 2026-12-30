@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -57,7 +56,7 @@ def _has_tactic_native() -> bool:
     return "tactic" in SEA_SALT_SCHEMES and "tactic" in DUST_EMISSION_SCHEMES
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(PHYSICS_FIXTURE_PATH)["cases"]
 
@@ -289,7 +288,6 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity(dtype: Any) -> None:
     pgeo = _arr(c["pgeo"], dt)
     pgeoh = _arr(c["pgeoh"], dt)
     pten = _arr(c["pten"], dt)
-    pqen = _arr(c["pqen"], dt)
     ptenh = _arr(c["ptenh"], dt)
     pqenh = _arr(c["pqenh"], dt)
     pqsen = _arr(c["pqsen"], dt)
@@ -435,7 +433,10 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity(dtype: Any) -> None:
 def test_tactic_cy50r1_golden_parity(dtype: Any) -> None:
     if not _has_tactic_native():
         pytest.skip("native extension does not expose CY50R1 TACTIC schemes")
-    from fullpos.physics import diagnose_dust_emission_potential, diagnose_sea_salt_emission
+    from fullpos.physics import (
+        diagnose_dust_emission_potential,
+        diagnose_sea_salt_emission,
+    )
 
     tactic = _load_cases()["tactic"]
     dt = np.dtype(dtype)

@@ -681,7 +681,7 @@ def test_direct_pyo3_vertical_diagnostics_fortran_order_safety():
     # 2. diagnose_tropopause_pressure
     tr_c = rs.diagnose_tropopause_pressure(t_c, None, ak, bk, ps, q_c, orog, None, 2)
     tr_f = rs.diagnose_tropopause_pressure(t_f, None, ak, bk, ps, q_f, orog, None, 2)
-    for a, b in zip(tr_c, tr_f):
+    for a, b in zip(tr_c, tr_f, strict=False):
         np.testing.assert_array_equal(a, b)
 
     # 3 & 4. pressure_ppvvel & column_pressure_ppvvel
@@ -712,11 +712,11 @@ def test_direct_pyo3_vertical_diagnostics_fortran_order_safety():
     # 7. diagnose_cape_cin
     cp_c = rs.diagnose_cape_cin(t_c, q_c, None, ak, bk, ps)
     cp_f = rs.diagnose_cape_cin(t_f, q_f, None, ak, bk, ps)
-    for a, b in zip(cp_c, cp_f):
+    for a, b in zip(cp_c, cp_f, strict=False):
         np.testing.assert_array_equal(a, b, strict=False)
 
     # 8. diagnose_srh
     sr_c = rs.diagnose_srh(u_c, v_c, orog, t_c, q_c, ak, bk, ps)
     sr_f = rs.diagnose_srh(u_f, v_f, orog, t_f, q_f, ak, bk, ps)
-    for a, b in zip(sr_c, sr_f):
+    for a, b in zip(sr_c, sr_f, strict=False):
         np.testing.assert_array_equal(a, b)

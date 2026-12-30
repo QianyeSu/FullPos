@@ -1,7 +1,11 @@
 from pathlib import Path
 
 import fullpos.native as native_module
-from fullpos.native import native_library_names_for_platform, native_prefix, native_runtime_dir
+from fullpos.native import (
+    native_library_names_for_platform,
+    native_prefix,
+    native_runtime_dir,
+)
 
 
 def test_native_prefix_uses_environment_override(monkeypatch) -> None:

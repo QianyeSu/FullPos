@@ -38,7 +38,7 @@ def test_lazy_import_and_reflectivity_configs() -> None:
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
-    from fullpos import SimRefMaxConfig, SimReflectivityConfig
+    from fullpos import SimReflectivityConfig, SimRefMaxConfig
 
     cfg_max = SimRefMaxConfig()
     assert cfg_max.max_height_m == 3000.0

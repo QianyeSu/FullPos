@@ -40,7 +40,6 @@ from fullpos import (
 )
 from fullpos.grids import parse_grid
 
-
 # ---------------------------------------------------------------------------
 # 1. Lambert Azimuthal Equal Area (LAEA, GDT 3.140)
 # ---------------------------------------------------------------------------

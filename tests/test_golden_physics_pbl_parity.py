@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -70,7 +69,7 @@ def test_openifs_cy49r1_physics_pbl_golden_fixture_valid() -> None:
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_pbl_cases() -> dict[str, Any]:
     return load_golden_fixture(PHYSICS_PBL_FIXTURE_PATH)["cases"]
 
@@ -131,8 +130,7 @@ def test_golden_vdfdpbl_parity(dtype: type[np.floating[Any]]) -> None:
 def test_golden_vdfeis_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_pbl_native():
         pytest.skip("compiled fullpos._fullpos_rs PBL extension not available")
-    from fullpos import ThermodynamicConstants
-    from fullpos import physics as fp_phys
+    from fullpos import ThermodynamicConstants, physics as fp_phys
 
     tc = ThermodynamicConstants()
     pc = fp_phys.PblConstants()
@@ -175,7 +173,6 @@ def test_golden_vdfeis_parity(dtype: type[np.floating[Any]]) -> None:
         p_sfc_64 = p[-1].astype(np.float64)
         t_up_64 = t[k_upper].astype(np.float64)
         p_up_64 = p[k_upper].astype(np.float64)
-        geom_up_64 = geom[k_upper].astype(np.float64)
         p_mid_64 = p[k_mid].astype(np.float64)
 
         exp_lts = t_up_64 * (pc.eis_p_ref_pa / p_up_64) ** tc.rkappa - t_sfc_64 * (

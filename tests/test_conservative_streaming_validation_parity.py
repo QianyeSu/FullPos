@@ -204,7 +204,10 @@ def test_valid_hybrid_inputs_value_parity(axis, dtype, use_xarray):
 
 def test_numpy_mapping_chunks_set_vertical_chunk():
     """An integer-keyed ``chunks`` mapping addresses the NumPy vertical axis."""
-    from fullpos._vertical.conservative import _array_vertical_chunks, _resolve_remap_stream_plan
+    from fullpos._vertical.conservative import (
+        _array_vertical_chunks,
+        _resolve_remap_stream_plan,
+    )
 
     chunks = _array_vertical_chunks({-1: 2}, axis=-1, ndim=3)
     plan = _resolve_remap_stream_plan(

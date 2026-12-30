@@ -6,7 +6,6 @@ from .._spectral_common import _infer_ntrunc_from_nspec2
 from ..errors import FullposBackendError
 from ..native import add_native_runtime_dir
 
-
 _NATIVE_CESARO_PROFILE_FN = None
 
 

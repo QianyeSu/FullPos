@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
-from dataclasses import dataclass
 import fnmatch
 import json
 import os
@@ -14,6 +12,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 sys.dont_write_bytecode = True
 
@@ -424,6 +424,18 @@ def build_local_commands(
     if plan.type_check or plan.python_test:
         commands.append(
             ["ruff", "check", "--no-cache", "src/fullpos", "tests", "tools", "docs/conf.py"]
+        )
+        commands.append(
+            [
+                "ruff",
+                "format",
+                "--check",
+                "--no-cache",
+                "src/fullpos",
+                "tests",
+                "tools",
+                "docs/conf.py",
+            ]
         )
         for py_ver in ("3.10", "3.12"):
             commands.append(

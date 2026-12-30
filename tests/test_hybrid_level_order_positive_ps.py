@@ -9,8 +9,7 @@ import pytest
 import xarray as xr
 
 import fullpos as fp
-from fullpos._vertical import thermodynamics as thermo_mod
-from fullpos._vertical import weather as weather_mod
+from fullpos._vertical import thermodynamics as thermo_mod, weather as weather_mod
 from fullpos._vertical._level_order import (
     hybrid_levels_reversed,
     hybrid_stream_direction,

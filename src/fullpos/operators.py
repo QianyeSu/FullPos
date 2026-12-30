@@ -23,9 +23,9 @@ and valid CF-1.8 ``grid_mapping`` / 0-D CRS coordinates on same-grid outputs.
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, overload
-import weakref
 
 import numpy as np
 
@@ -39,11 +39,6 @@ from ._resource_budget import (
     scoped_threads,
 )
 from ._xarray_compat import import_xarray, is_dask_array, is_dataarray
-from .interpolation._grid_utils import (
-    _align_labeled_mask,
-    _extract_da_horiz_dims as _extract_da_horiz_dims,
-    _grid_horiz_shape as _grid_horiz_shape,
-)
 from .grids import (
     EARTH_RADIUS_ECMWF,
     CubedSphereGrid,
@@ -59,6 +54,11 @@ from .grids import (
     parse_grid,
     regular_latlon_grid,
     unstructured_grid,
+)
+from .interpolation._grid_utils import (
+    _align_labeled_mask,
+    _extract_da_horiz_dims as _extract_da_horiz_dims,
+    _grid_horiz_shape as _grid_horiz_shape,
 )
 from .metadata import append_history, infer_source_grid
 from .native import load_native_fn

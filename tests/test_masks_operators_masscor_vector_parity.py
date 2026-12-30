@@ -10,7 +10,11 @@ import xarray as xr
 from fullpos.grids import curvilinear_grid, regular_latlon_grid
 from fullpos.interpolation import vector as vec_mod
 from fullpos.interpolation.vector import cartesian_3d_to_uv, uv_to_cartesian_3d
-from fullpos.masks import _nearest_lat_indices, _nearest_periodic_lon_indices, land_sea_mask_to_grid
+from fullpos.masks import (
+    _nearest_lat_indices,
+    _nearest_periodic_lon_indices,
+    land_sea_mask_to_grid,
+)
 from fullpos.mass_correction import (
     diagnose_gpmasscor,
     solve_spherical_poisson,

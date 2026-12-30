@@ -6,11 +6,11 @@ code paths by inspecting ``sys.modules.get("xarray")`` first.
 
 from __future__ import annotations
 
+import sys
+import threading
 from collections.abc import Callable, Sequence
 from importlib.abc import Loader, MetaPathFinder
 from importlib.machinery import ModuleSpec
-import sys
-import threading
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 

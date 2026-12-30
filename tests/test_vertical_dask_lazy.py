@@ -18,10 +18,12 @@ from fullpos import (
 )
 from fullpos._vertical import _lazy_blocks
 
+_FLOAT64_DTYPE = np.dtype(np.float64)
+
 
 def _make_hybrid_state(
     *,
-    dtype: np.dtype = np.dtype(np.float64),
+    dtype: np.dtype = _FLOAT64_DTYPE,
     reversed_levels: bool = False,
     n_time: int = 4,
     n_lev: int = 8,

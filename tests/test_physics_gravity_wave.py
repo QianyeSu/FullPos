@@ -517,7 +517,7 @@ def test_gwd_unknown_chunk_single_exec_and_mixed_eager_inputs(
     assert len(calls) == 0
     computed_setup = dask.compute(*nan_setup.values())
     assert len(calls) == n_blocks, f"expected {n_blocks} calls for setup, got {len(calls)}"
-    for key, val in zip(nan_setup, computed_setup):
+    for key, val in zip(nan_setup, computed_setup, strict=False):
         np.testing.assert_allclose(val, eager_setup[key])
 
     calls.clear()
@@ -528,7 +528,7 @@ def test_gwd_unknown_chunk_single_exec_and_mixed_eager_inputs(
     assert len(calls) == 0
     computed_drag = dask.compute(*nan_drag.values())
     assert len(calls) == n_blocks, f"expected {n_blocks} calls for drag, got {len(calls)}"
-    for key, val in zip(nan_drag, computed_drag):
+    for key, val in zip(nan_drag, computed_drag, strict=False):
         np.testing.assert_allclose(val, eager_drag[key])
 
     calls.clear()
@@ -538,7 +538,7 @@ def test_gwd_unknown_chunk_single_exec_and_mixed_eager_inputs(
     assert len(calls) == 0
     computed_spec = dask.compute(*nan_spec.values())
     assert len(calls) == n_blocks, f"expected {n_blocks} calls for spectral, got {len(calls)}"
-    for key, val in zip(nan_spec, computed_spec):
+    for key, val in zip(nan_spec, computed_spec, strict=False):
         np.testing.assert_allclose(val, eager_spec[key])
 
     # 2) Eager np.ndarray primary + multi-chunk NaN-chunk Dask + eager extra np.ndarray inputs
@@ -549,7 +549,7 @@ def test_gwd_unknown_chunk_single_exec_and_mixed_eager_inputs(
     assert len(calls) == 0
     res_prim_eager = dask.compute(*mixed_prim_eager_spec.values())
     assert len(calls) == n_blocks
-    for key, val in zip(mixed_prim_eager_spec, res_prim_eager):
+    for key, val in zip(mixed_prim_eager_spec, res_prim_eager, strict=False):
         np.testing.assert_allclose(val, eager_spec[key])
 
     calls.clear()
@@ -559,7 +559,7 @@ def test_gwd_unknown_chunk_single_exec_and_mixed_eager_inputs(
     assert len(calls) == 0
     res_drag_eager = dask.compute(*mixed_prim_eager_drag.values())
     assert len(calls) == n_blocks
-    for key, val in zip(mixed_prim_eager_drag, res_drag_eager):
+    for key, val in zip(mixed_prim_eager_drag, res_drag_eager, strict=False):
         np.testing.assert_allclose(val, eager_drag[key])
 
     # 3) NaN-chunk Dask primary + mixed known-chunk Dask + eager np.ndarray extra inputs
@@ -571,7 +571,7 @@ def test_gwd_unknown_chunk_single_exec_and_mixed_eager_inputs(
     assert len(calls) == 0
     res_nan_prim = dask.compute(*mixed_nan_prim_setup.values())
     assert len(calls) == n_blocks
-    for key, val in zip(mixed_nan_prim_setup, res_nan_prim):
+    for key, val in zip(mixed_nan_prim_setup, res_nan_prim, strict=False):
         np.testing.assert_allclose(val, eager_setup[key])
 
 
@@ -1131,7 +1131,7 @@ def test_sso_drag_half_dim_slabbed_and_dask_parity(
     assert any(np.isnan(c) for c in lazy_unknown["soteu"].chunks[1])
     computed_unknown = dask.compute(*lazy_unknown.values())
     _assert_sso_drag_parity(
-        dict(zip(lazy_unknown, computed_unknown)),
+        dict(zip(lazy_unknown, computed_unknown, strict=False)),
         {k: v.values for k, v in mono.items()},
     )
 
@@ -1150,7 +1150,7 @@ def test_sso_drag_half_dim_slabbed_and_dask_parity(
     assert any(np.isnan(c) for c in lazy_case_a_nan["soteu"].chunks[1])
     computed_case_a_nan = dask.compute(*lazy_case_a_nan.values())
     _assert_sso_drag_parity(
-        dict(zip(lazy_case_a_nan, computed_case_a_nan)),
+        dict(zip(lazy_case_a_nan, computed_case_a_nan, strict=False)),
         {k: v.values for k, v in mono.items()},
     )
 
@@ -1175,7 +1175,7 @@ def test_sso_drag_half_dim_slabbed_and_dask_parity(
         for k, v in mono.items()
     }
     _assert_sso_drag_parity(
-        dict(zip(lazy_case_a_last, computed_case_a_last)),
+        dict(zip(lazy_case_a_last, computed_case_a_last, strict=False)),
         mono_last,
     )
 

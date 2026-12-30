@@ -15,7 +15,12 @@ from fullpos import (
     vertical_capabilities,
     vertical_interpolate,
 )
-from fullpos.grids import gaussian_latitudes, octahedral_pl, parse_grid, regular_longitudes
+from fullpos.grids import (
+    gaussian_latitudes,
+    octahedral_pl,
+    parse_grid,
+    regular_longitudes,
+)
 from fullpos.native import add_native_runtime_dir
 
 

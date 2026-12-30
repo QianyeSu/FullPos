@@ -390,7 +390,10 @@ def _diagnose_pv_from_dataset(
     validate_same_coords(reference, humidity)
     temperature = _with_reference_attrs_for_diagnostic(temperature, reference)
 
-    from .diagnostics import _resolve_checked_hybrid_coefficients, diagnose_potential_vorticity
+    from .diagnostics import (
+        _resolve_checked_hybrid_coefficients,
+        diagnose_potential_vorticity,
+    )
 
     vdim = _find_hybrid_dim(reference)
     pv_chunks = resolve_leading_chunks_arg(chunks, reference.dims, vdim=vdim, label="reference")

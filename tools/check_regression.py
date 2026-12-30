@@ -4,7 +4,6 @@ import argparse
 import json
 from pathlib import Path
 
-
 DEFAULT_REPORT = Path("validation_roundtrip_o320_o480_o320_t_137.json")
 
 

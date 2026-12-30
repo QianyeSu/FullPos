@@ -7,9 +7,9 @@ This module uses only Python stdlib imports at module load time so importing
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
-import inspect
 from typing import Any
 
 _UNSET: Any = object()

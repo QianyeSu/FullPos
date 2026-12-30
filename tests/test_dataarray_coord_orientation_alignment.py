@@ -8,8 +8,8 @@ import pytest
 import xarray as xr
 
 import fullpos as fp
-from fullpos.interpolation._grid_utils import _gaussian_latitudes_ecmwf_ro
 from fullpos.grids import GaussianGrid, RegularLatLonGrid, parse_grid
+from fullpos.interpolation._grid_utils import _gaussian_latitudes_ecmwf_ro
 from fullpos.interpolation.xarray import regrid_data_array
 from fullpos.surface import masked_regrid_values
 

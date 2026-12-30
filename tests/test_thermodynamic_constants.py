@@ -156,7 +156,12 @@ def test_thermodynamic_constants_exports_immutability_and_lazy_import() -> None:
 
 
 def test_thermodynamic_constants_validation_errors() -> None:
-    from fullpos import ThermodynamicConstants, column_integral, diagnose_tcwv, vertical_interpolate
+    from fullpos import (
+        ThermodynamicConstants,
+        column_integral,
+        diagnose_tcwv,
+        vertical_interpolate,
+    )
 
     fields = (
         "rd",

@@ -8,10 +8,10 @@ while keeping pure-NumPy and already-SI paths zero-copy and free of eager
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import re
 import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -1012,7 +1012,7 @@ def wrap_pint_output(
             return result
         return tuple(
             _wrap_single_pint(v, pint_ctx, u)
-            for v, u in zip(result, units_seq)
+            for v, u in zip(result, units_seq, strict=False)
         )
     if isinstance(output_units, str):
         return _wrap_single_pint(result, pint_ctx, output_units)

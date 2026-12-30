@@ -20,11 +20,9 @@ if TYPE_CHECKING:
 
     from ._grid_utils import is_grid_mapping_coord as is_grid_mapping_coord
     from .grids import (
-        CubedSphereGrid,
         CurvilinearGrid,
         GaussianGrid,
         HealpixGrid,
-        ProjectedGrid,
         RegularLatLonGrid,
         UnstructuredGrid,
     )
@@ -458,7 +456,7 @@ def infer_source_grid(
                     tuple(str(d) for d in obj.dims),
                 )
             except ValueError:
-                raise exc
+                raise exc from None
         if isinstance(inferred, g.RegularLatLonGrid):
             _verify_regular_ll_coords(obj, inferred)
         return inferred

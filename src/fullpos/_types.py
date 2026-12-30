@@ -13,8 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 if TYPE_CHECKING:
     import numpy as np
     import xarray as xr
-    from numpy.typing import ArrayLike as _NumpyArrayLike
-    from numpy.typing import NDArray
+    from numpy.typing import ArrayLike as _NumpyArrayLike, NDArray
 
     from .grids import (
         CubedSphereGrid,

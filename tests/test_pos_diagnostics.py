@@ -387,7 +387,7 @@ def test_diagnose_relative_humidity_hybrid_pressure_ice_clip_and_percent():
     p_pa = np.array([30000.0, 50000.0, 85000.0, 100000.0])
     t_vals = np.array([235.0, 258.0, 278.0, 293.0])
     q_sat_m = np.array(
-        [_es_ecmwf(t, False) / (p * (RETV + 1.0) - RETV * _es_ecmwf(t, False)) for t, p in zip(t_vals, p_pa)]
+        [_es_ecmwf(t, False) / (p * (RETV + 1.0) - RETV * _es_ecmwf(t, False)) for t, p in zip(t_vals, p_pa, strict=False)]
     )
     t_pl = xr.DataArray(t_vals[:, None], dims=("pressure", "point"), coords={"pressure": p_pa})
     q_pl = xr.DataArray(q_sat_m[:, None], dims=("pressure", "point"), coords={"pressure": p_pa})

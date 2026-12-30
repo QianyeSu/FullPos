@@ -16,11 +16,11 @@ import fullpos
 from fullpos import Regridder
 from fullpos.grids import curvilinear_grid, regular_latlon_grid, unstructured_grid
 from fullpos.interpolation._weights import (
+    _HEADER_PREFIX_END,
+    _HEADER_STRUCT,
     DEFAULT_MAX_GRID_METADATA_BYTES,
     DEFAULT_MAX_METADATA_BYTES,
     FPW_HEADER_SIZE,
-    _HEADER_PREFIX_END,
-    _HEADER_STRUCT,
     _align64,
     _decode_ndarray,
     _default_grid_metadata_budget_bytes,

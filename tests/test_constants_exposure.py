@@ -2014,12 +2014,12 @@ def test_exposed_configs_bolton_lcl_convection_microphysics_and_vertical() -> No
     import fullpos.api as fp_api
     import fullpos.physics as fpp
     import fullpos.vertical as fpv
-    from fullpos import _fullpos_rs as rs
     from fullpos import (
         BunkersConfig,
         PpExtrapConfig,
         PpThpwConfig,
         WindGustConfig,
+        _fullpos_rs as rs,
         diagnose_cloud_base,
         diagnose_geopotential,
         diagnose_msl,

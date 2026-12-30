@@ -6,6 +6,7 @@ import xarray as xr
 
 from fullpos import (
     SpectralFilter,
+    _fullpos_rs,
     filter_spectral_coefficients,
     fpfilter_profile,
     generic_spectral_filter,
@@ -13,7 +14,6 @@ from fullpos import (
     spectral_fit,
     spectral_synthesis,
 )
-from fullpos import _fullpos_rs
 from fullpos.filters import (
     StretchedSpectralFilter,
     apply_stretched_filter,

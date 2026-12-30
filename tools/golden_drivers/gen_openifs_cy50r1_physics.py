@@ -844,7 +844,7 @@ def _build_downdraft_and_cupdra_cases(lib: ctypes.CDLL) -> dict[str, Any]:
             "pmfds": pmfds_lfs.tolist(),
             "pmfdq": pmfdq_lfs.tolist(),
             "pdmfdep": pdmfdep_lfs.tolist(),
-            "kdtop_1idx": [int(k) if int(d) != 0 else -1 for k, d in zip(kdtop_lfs.tolist(), lddraf_lfs.tolist())],
+            "kdtop_1idx": [int(k) if int(d) != 0 else -1 for k, d in zip(kdtop_lfs.tolist(), lddraf_lfs.tolist(), strict=False)],
             "lddraf": lddraf_lfs.tolist(),
         },
         "downdraft_golden": {

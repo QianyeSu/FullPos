@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 import xarray as xr
 
-import fullpos as fp
 from fullpos._physics._dispatch import preserve_coords
 from fullpos._vertical.streaming import (
     StreamingBudgetAccumulator,
@@ -193,7 +192,7 @@ def test_vector_cartesian_transforms_preserve_and_drop_attrs() -> None:
         assert "GRIB_paramId" not in comp.attrs
         assert "GRIB_shortName" not in comp.attrs
         assert "standard_name" not in comp.attrs
-        assert f"uv_to_cartesian_3d" in comp.attrs["history"]
+        assert "uv_to_cartesian_3d" in comp.attrs["history"]
         assert f"component={comp_name}" in comp.attrs["history"]
         assert "prior-step" in comp.attrs["history"]
 

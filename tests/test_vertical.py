@@ -4,8 +4,11 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from fullpos import diagnose_potential_vorticity, vertical_capabilities, vertical_interpolate
-from fullpos.grids import gaussian_latitudes, regular_longitudes
+from fullpos import (
+    diagnose_potential_vorticity,
+    vertical_capabilities,
+    vertical_interpolate,
+)
 from fullpos._vertical.common import SUPPORTED_VERTICAL_TARGETS
 from fullpos._vertical.pos import (
     dispatch_vertical_interpolate,
@@ -20,6 +23,7 @@ from fullpos._vertical.pressure import (
     pressure_capabilities,
 )
 from fullpos._vertical.validation import metric_block, pressure_metric_summary
+from fullpos.grids import gaussian_latitudes, regular_longitudes
 
 
 def test_vertical_capabilities_reports_native_pressure_target() -> None:
@@ -591,7 +595,7 @@ def test_native_apache_lescale_uses_target_surface_pressure() -> None:
     lescale = _vertical_native.apache_pressure_interpolate(t, u, v, q, ak, bk, ps, targets, target_ps, True)
 
     max_diffs = []
-    for base, scaled in zip(baseline, lescale):
+    for base, scaled in zip(baseline, lescale, strict=False):
         assert scaled.shape == (2, 2)
         assert np.isfinite(scaled).all()
         max_diffs.append(float(np.max(np.abs(scaled - base))))

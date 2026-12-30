@@ -616,7 +616,7 @@ def test_caas_filter_tuple_axis_and_grib_metadata_preservation() -> None:
     assert "caas_filter" in ds_filt.attrs["history"]
 
     # 3. HEALPix Ring<->Nested & Coarsen/Refine with local bounds
-    for ord_src, ord_tgt, n_src, n_tgt in [
+    for ord_src, ord_tgt, n_src, _n_tgt in [
         ("H16", "H8", "H16", "H8"),
         ("HN16", "H8", "HN16", "H8"),
         ("H8", "H16", "H8", "H16"),

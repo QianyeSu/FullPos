@@ -85,7 +85,7 @@ def _assert_bit_exact(a, b) -> None:
     elif isinstance(a, tuple):
         assert isinstance(b, tuple)
         assert len(a) == len(b)
-        for xa, xb in zip(a, b):
+        for xa, xb in zip(a, b, strict=False):
             _assert_bit_exact(xa, xb)
     elif a is None:
         assert b is None

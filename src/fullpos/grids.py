@@ -24,15 +24,15 @@ methods always return writable copies.
 
 from __future__ import annotations
 
+import json
+import math
+import re
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
-import json
-import math
-import re
 from typing import TYPE_CHECKING, Any
-import warnings
 
 import numpy as np
 
@@ -696,7 +696,7 @@ def _gaussian_latitudes_ecmwf_ro(nlat: int) -> np.ndarray:
     try:
         from . import _ectrans
 
-        fn = getattr(_ectrans, "gaussian_latitudes_ecmwf")
+        fn = _ectrans.gaussian_latitudes_ecmwf
     except (ImportError, AttributeError) as exc:
         fallback_reason = (
             f"Native '_ectrans.gaussian_latitudes_ecmwf' is unavailable "

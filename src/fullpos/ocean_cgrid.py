@@ -22,9 +22,9 @@ kinematics and coastline-aware vector remapping for ``NEMO`` / ``ORCA``, ``MITgc
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-import math
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -1006,7 +1006,7 @@ def _extract_e3_block(
         else:
             sl = tuple(slice(loc[i][0], loc[i][1]) for i in range(lead_ndim)) + (slice(None), slice(None))
             resolved[key] = np.ascontiguousarray(arr_np[sl], dtype=np.float64)
-    for (key, is_2d), blk in zip(dask_e3_meta, extra_blks):
+    for (key, is_2d), blk in zip(dask_e3_meta, extra_blks, strict=False):
         arr_b = np.asarray(blk, dtype=np.float64)
         if is_2d and lead_ndim > 0:
             arr_b = np.squeeze(arr_b, axis=tuple(range(lead_ndim)))

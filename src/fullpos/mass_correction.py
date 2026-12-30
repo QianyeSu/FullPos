@@ -3,9 +3,9 @@ and OpenIFS CY49R1 ``GPMASSCOR`` surface-pressure mass conservation."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
-import math
 from typing import TYPE_CHECKING, Any, Literal, Union
 
 import numpy as np
@@ -16,7 +16,11 @@ from ._grid_utils import (
     _move_horizontal_to_end_inv_perm,
     _native_pl,
 )
-from ._physics._dispatch import _extract_eager_array, _has_lazy_storage, _resolve_work_dtype
+from ._physics._dispatch import (
+    _extract_eager_array,
+    _has_lazy_storage,
+    _resolve_work_dtype,
+)
 from ._resource_budget import (
     _validate_chunk_size_arg,
     map_blocks_with_context,

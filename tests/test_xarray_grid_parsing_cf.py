@@ -27,7 +27,6 @@ from fullpos.grids import (
 from fullpos.interpolation._grid_utils import _target_horiz_vars
 from fullpos.metadata import infer_source_grid, resolve_source_grid, resolve_target_grid
 
-
 # ---------------------------------------------------------------------------
 # 1. Classification of 180x360, 360x720, 720x1440, odd-lat, regional, Gaussian
 # ---------------------------------------------------------------------------

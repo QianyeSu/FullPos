@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from importlib.metadata import PackageNotFoundError
-from pathlib import Path
 import subprocess
 import sys
+from importlib.metadata import PackageNotFoundError
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -20,7 +20,10 @@ from fullpos.grids import (
     parse_grid,
 )
 from fullpos.interpolation.conservative import conservative_interpolate
-from fullpos.vertical import StreamingBudgetAccumulator, StreamingColumnIntegralAccumulator
+from fullpos.vertical import (
+    StreamingBudgetAccumulator,
+    StreamingColumnIntegralAccumulator,
+)
 
 
 def test_streaming_vertical_access_keeps_grids_unloaded(tmp_path: Path) -> None:

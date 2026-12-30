@@ -38,13 +38,16 @@ def _hybrid_l16() -> tuple[np.ndarray, np.ndarray]:
     return ak, bk
 
 
+_FLOAT64_DTYPE: np.dtype[np.floating] = np.dtype(np.float64)
+
+
 def _make_atmos_state(
     nt: int = 3,
     nlev: int = 16,
     ny: int = 3,
     nx: int = 4,
     *,
-    dtype: np.dtype[np.floating] = np.dtype(np.float64),
+    dtype: np.dtype[np.floating] = _FLOAT64_DTYPE,
 ) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(99)
     ak, bk = _hybrid_l16()

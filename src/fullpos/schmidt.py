@@ -22,7 +22,6 @@ regridding between arbitrary Gaussian grids and tilted/stretched Schmidt poles:
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, overload
 
@@ -585,7 +584,6 @@ def _map_blocks_schmidt_single(
     eff_chunk: int,
     blk_fn: Callable[[np.ndarray], np.ndarray],
 ) -> Any:
-    import dask.array as dask_da
 
     d_ready = _rechunk_for_schmidt(d_in, src_hndim, eff_chunk)
     lead_chunks = d_ready.chunks if src_hndim == 0 else d_ready.chunks[:-src_hndim]

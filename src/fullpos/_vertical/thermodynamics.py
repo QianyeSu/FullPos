@@ -6,7 +6,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .._resource_budget import scoped_threads
-from .._units import convert_to_si, extract_pint_context, merge_pint_context, wrap_pint_output
+from .._units import (
+    convert_to_si,
+    extract_pint_context,
+    merge_pint_context,
+    wrap_pint_output,
+)
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from ..errors import FullposDimensionError
 from ..grids import GaussianGrid
@@ -53,7 +58,6 @@ from ._stream_dispatch import (
 from .column_integral import (
     _auto_lead_chunks_for_budget,
     _budget_ctx,
-    _has_lazy_vertical_chunks,
     _iter_contiguous_col_slices,
     _prod,
     _resolve_col_batch_size,
@@ -78,7 +82,6 @@ from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
     format_history_with_configs,
-    format_history_with_constants,
     gravity_for_constants,
 )
 from .diagnostics import (

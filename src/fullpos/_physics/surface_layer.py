@@ -9,12 +9,12 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._vertical.config import (
-    _ConfigMixin,
     _check_bool,
     _check_int,
     _check_nonneg,
     _check_pos,
     _coerce_config_obj,
+    _ConfigMixin,
     resolve_config_fields,
 )
 from .._vertical.constants import (
@@ -148,9 +148,9 @@ class OceanSkinConfig(_ConfigMixin):
         _check_bool(self.langmuir, "OceanSkinConfig.langmuir")
 
 
-MoninObukhovFluxConfigLike = Union[MoninObukhovFluxConfig, Mapping[str, Any], str, None]
-MoninObukhovProfileConfigLike = Union[MoninObukhovProfileConfig, Mapping[str, Any], str, None]
-OceanSkinConfigLike = Union[OceanSkinConfig, Mapping[str, Any], str, None]
+MoninObukhovFluxConfigLike = MoninObukhovFluxConfig | Mapping[str, Any] | str | None
+MoninObukhovProfileConfigLike = MoninObukhovProfileConfig | Mapping[str, Any] | str | None
+OceanSkinConfigLike = OceanSkinConfig | Mapping[str, Any] | str | None
 
 _DEFAULT_MO_FLUX_CONFIG = MoninObukhovFluxConfig()
 _DEFAULT_MO_PROFILE_CONFIG = MoninObukhovProfileConfig()
@@ -317,7 +317,7 @@ def _run_surface_dict_op(
     if is_dataarray(outputs[0]):
         xr_mod = import_xarray()
         data_vars = {}
-        for name, da in zip(field_names, outputs):
+        for name, da in zip(field_names, outputs, strict=False):
             if keep_attrs and name in _FIELD_ATTRS:
                 _set_da_attrs(da, _FIELD_ATTRS[name])
             data_vars[name] = da
@@ -327,7 +327,7 @@ def _run_surface_dict_op(
             else {}
         )
         return xr_mod.Dataset(data_vars, attrs=ds_attrs)
-    return dict(zip(field_names, outputs))
+    return dict(zip(field_names, outputs, strict=False))
 
 
 def diagnose_monin_obukhov_from_fluxes(
@@ -611,7 +611,7 @@ def diagnose_sea_roughness(
         output_units=("m", "m", "m"),
     )
     if keep_attrs:
-        for name, out in zip(("z0m", "z0h", "z0q"), (z0m, z0h, z0q)):
+        for name, out in zip(("z0m", "z0h", "z0q"), (z0m, z0h, z0q), strict=False):
             _set_da_attrs(out, _FIELD_ATTRS[name])
     return z0m, z0h, z0q
 

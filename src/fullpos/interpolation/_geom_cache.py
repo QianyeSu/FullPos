@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
 import contextlib
 import contextvars
 import threading
+from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import Any
 
@@ -16,7 +16,12 @@ from ..grids import (
     ProjectedGrid,
     RegularLatLonGrid,
 )
-from ._grid_utils import _CF_LAT_ATTRS, _CF_LON_ATTRS, _grid_horiz_shape, _target_horiz_coords
+from ._grid_utils import (
+    _CF_LAT_ATTRS,
+    _CF_LON_ATTRS,
+    _grid_horiz_shape,
+    _target_horiz_coords,
+)
 
 _ACTIVE_PREPARED_GEOM: contextvars.ContextVar[_PreparedGeometryCache | None] = (
     contextvars.ContextVar("fullpos_active_prepared_geom", default=None)

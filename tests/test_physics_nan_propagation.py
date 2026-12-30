@@ -8,7 +8,6 @@ import sys
 from typing import Any
 
 import numpy as np
-import pytest
 
 import fullpos.physics as fp_physics
 
@@ -219,7 +218,6 @@ def test_convection_downdraft_nan_propagation() -> None:
     pgeo = np.ascontiguousarray(c["pgeo"], dtype=np.float64)
     pgeoh = np.ascontiguousarray(c["pgeoh"], dtype=np.float64)
     pten = np.ascontiguousarray(c["pten"], dtype=np.float64)
-    pqen = np.ascontiguousarray(c["pqen"], dtype=np.float64)
     ptenh = np.ascontiguousarray(c["ptenh"], dtype=np.float64)
     pqenh = np.ascontiguousarray(c["pqenh"], dtype=np.float64)
     pqsen = np.ascontiguousarray(c["pqsen"], dtype=np.float64)

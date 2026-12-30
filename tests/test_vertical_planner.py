@@ -10,7 +10,12 @@ import numpy as np
 import pytest
 
 import fullpos as fp
-from fullpos._resource_budget import PlannerPolicy, ResourceBudget, active_num_threads, resource_budget
+from fullpos._resource_budget import (
+    PlannerPolicy,
+    ResourceBudget,
+    active_num_threads,
+    resource_budget,
+)
 from fullpos._vertical import (
     pressure as pressure_mod,
     streaming as stream_mod,

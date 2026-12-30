@@ -12,7 +12,11 @@ from typing import Any
 
 import numpy as np
 
-from .._resource_budget import active_num_threads, map_blocks_with_context, scoped_threads
+from .._resource_budget import (
+    active_num_threads,
+    map_blocks_with_context,
+    scoped_threads,
+)
 from .._units import is_pint_quantity
 from .._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray
 from ..errors import FullposDimensionError
@@ -184,7 +188,7 @@ def _rechunk_lazy_axiswise(
             f"cannot align lazy auxiliary with {len(arr.chunks)} dims to target with {len(target_chunks)} dims"
         )
     rechunk_map: dict[int, Any] = {}
-    for ax, (cur_ax, tgt_ax) in enumerate(zip(arr.chunks, target_chunks)):
+    for ax, (cur_ax, tgt_ax) in enumerate(zip(arr.chunks, target_chunks, strict=False)):
         if v_axis_to_merge is not None and ax == v_axis_to_merge:
             if len(cur_ax) > 1:
                 if axis_has_unknown_chunks(cur_ax):

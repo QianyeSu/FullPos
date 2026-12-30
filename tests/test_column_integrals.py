@@ -610,7 +610,7 @@ def test_column_integral_edge_case_regressions() -> None:
         skipna=True,
         axis=-1,
     )
-    for a, b, c in zip(e_hyb_m1, e_hyb_ax0, e_phalf):
+    for a, b, c in zip(e_hyb_m1, e_hyb_ax0, e_phalf, strict=False):
         np.testing.assert_allclose(a, b.reshape(-1), rtol=1.0e-12, atol=1.0e-6)
         np.testing.assert_allclose(a, c, rtol=1.0e-12, atol=1.0e-6)
 
@@ -658,7 +658,7 @@ def test_column_integral_edge_case_regressions() -> None:
                 skipna=sk,
                 axis=-1,
             )
-            for a, b, c in zip(e_1d_m1, e_1d_ax0, e_nd_ref):
+            for a, b, c in zip(e_1d_m1, e_1d_ax0, e_nd_ref, strict=False):
                 np.testing.assert_allclose(a, b.reshape(-1), rtol=1.0e-13, atol=1.0e-6)
                 np.testing.assert_allclose(a, c, rtol=1.0e-13, atol=1.0e-6)
 

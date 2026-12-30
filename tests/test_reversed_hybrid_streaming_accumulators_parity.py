@@ -15,7 +15,6 @@ import numpy as np
 import pytest
 
 from fullpos import (
-    diagnose_precipitation_type,
     diagnose_tropopause,
     diagnose_wind_gust,
     mass_streamfunction,

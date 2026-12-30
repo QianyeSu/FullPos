@@ -12,7 +12,13 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .grids import GaussianGrid, RegularLatLonGrid, grid_latitudes, grid_longitudes, parse_grid
+from .grids import (
+    GaussianGrid,
+    RegularLatLonGrid,
+    grid_latitudes,
+    grid_longitudes,
+    parse_grid,
+)
 
 if TYPE_CHECKING:
     import xarray as xr

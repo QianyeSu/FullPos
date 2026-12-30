@@ -4,14 +4,20 @@ zero-3D cross-chunk ``StreamingMassStreamfunctionAccumulator``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import math
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from .._resource_budget import scoped_threads
-from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset, is_xarray
+from .._xarray_compat import (
+    import_xarray,
+    is_dask_array,
+    is_dataarray,
+    is_dataset,
+    is_xarray,
+)
 from ..grids import (
     EARTH_RADIUS_ECMWF,
     CubedSphereGrid,

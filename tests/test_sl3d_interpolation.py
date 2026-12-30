@@ -1323,7 +1323,12 @@ def test_laitlif_comad_add_and_two_dimensional_parity():
 def test_laitlif_xarray_accessor_and_dask():
     xr = pytest.importorskip("xarray")
     da_mod = pytest.importorskip("dask.array")
-    from fullpos import PlannerPolicy, ResourceBudget, interpolate_3d_points, sample_trajectories
+    from fullpos import (
+        PlannerPolicy,
+        ResourceBudget,
+        interpolate_3d_points,
+        sample_trajectories,
+    )
 
     grid = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
     lats = grid.lat_values()

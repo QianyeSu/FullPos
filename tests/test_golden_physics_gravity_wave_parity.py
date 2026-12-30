@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -77,7 +76,7 @@ def test_openifs_cy49r1_physics_gravity_wave_golden_fixture_valid() -> None:
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(PHYSICS_GWD_FIXTURE_PATH)["cases"]
 

@@ -24,9 +24,9 @@ Supports:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import itertools
 import math
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
@@ -40,13 +40,16 @@ from .._grid_utils import (
     _resolve_horizontal_axes,
     _resolve_input_horiz_shape,
 )
-from .._resource_budget import _validate_chunk_size_arg, map_blocks_with_context, scoped_threads
+from .._resource_budget import (
+    _validate_chunk_size_arg,
+    map_blocks_with_context,
+    scoped_threads,
+)
 from .._types import GridLike
 from .._xarray_compat import (
-    import_xarray,
-    is_dataarray,
     is_dask_array,
     is_dask_xarray,
+    is_dataarray,
     is_dataset,
 )
 from ..grids import (

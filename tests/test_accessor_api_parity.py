@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -233,13 +233,13 @@ def test_accessor_forwards_budget_chunks_and_threads_without_dropping(
         )
         return ns["_spy"]
 
+    import fullpos._vertical.column_integral as col_mod
+    import fullpos._vertical.conservative as cons_mod
+    import fullpos._vertical.sl3d as sl3d_mod
     import fullpos.interpolation.api as interp_api
     import fullpos.interpolation.zarr_io as zarr_io
     import fullpos.ocean as ocean_mod
     import fullpos.ocean_cgrid as cgrid_mod
-    import fullpos._vertical.column_integral as col_mod
-    import fullpos._vertical.conservative as cons_mod
-    import fullpos._vertical.sl3d as sl3d_mod
 
     monkeypatch.setattr(
         interp_api,

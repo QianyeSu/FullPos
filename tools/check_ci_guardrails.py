@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import ast
 import concurrent.futures
-from dataclasses import dataclass
 import json
 import os
 import pathlib
@@ -16,6 +15,7 @@ import subprocess
 import sys
 import time
 import zlib
+from dataclasses import dataclass
 
 sys.dont_write_bytecode = True
 
@@ -456,7 +456,6 @@ def _find_language_clones(
         if len(postings) < 2 or len(postings) > 64:
             continue
         for i, (fa_idx, pa) in enumerate(postings):
-            ta = files[fa_idx]
             for fb_idx, pb in postings[i + 1 :]:
                 if fa_idx == fb_idx and abs(pb - pa) < min_tokens:
                     continue

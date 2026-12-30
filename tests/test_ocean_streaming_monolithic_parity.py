@@ -122,7 +122,6 @@ def test_renamed_vdim_transposed_aux_parity_all_modes(shape_yx: tuple[int, int])
             np.testing.assert_allclose(np.asarray(got_da), ref_arr, rtol=1e-13, atol=1e-13, equal_nan=True)
 
     # 4D ("time", "depth", "y", "x") with 3D transposed auxiliary ("y", "depth_w", "x") in Dask single-chunk
-    nt = 2
     v4 = np.stack([vals_np, vals_np + 2.0], axis=0)
     da4 = xr.DataArray(v4, dims=("time", "depth", "y", "x")).chunk({"time": 1, "depth": nz, "y": 3, "x": 3})
     sz4_dask = da_sz_trans.chunk({"y": 3, "z_in": nz, "x": 3})

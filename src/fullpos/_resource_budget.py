@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import contextvars
+import math
 import numbers
 import os
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, fields
-import math
 from typing import Any, Literal
 
 from ._runtime_config import parse_memory_size_bytes

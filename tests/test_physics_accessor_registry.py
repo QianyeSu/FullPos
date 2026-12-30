@@ -716,7 +716,6 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
     )
 
     # --- 11. diagnose_surface_energy_balance ---
-    ones_t = da1(np.ones((2, 9)), dims=("x", "tile"))
     sskm1m = da1(np.full((2, 9), 288000.0), dims=("x", "tile"))
     qskm1m = da1(np.full((2, 9), 0.008), dims=("x", "tile"))
     dqsdt = da1(np.full((2, 9), 0.0005), dims=("x", "tile"))

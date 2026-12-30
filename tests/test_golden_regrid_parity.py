@@ -9,7 +9,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -34,7 +33,7 @@ def _has_netcdf_engine() -> bool:
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(FIXTURE_PATH)["cases"]
 
@@ -687,7 +686,11 @@ def test_vector_regrid_and_wind_rotation_parity(dtype) -> None:
     xr = pytest.importorskip("xarray")
     pytest.importorskip("dask.array")
     from fullpos import regrid_vector
-    from fullpos.grids import curvilinear_grid, lambert_conformal_grid, polar_stereographic_grid
+    from fullpos.grids import (
+        curvilinear_grid,
+        lambert_conformal_grid,
+        polar_stereographic_grid,
+    )
     from fullpos.interpolation.horizontal import rotate_winds_to_grid
 
     dt = np.dtype(dtype)
@@ -837,7 +840,7 @@ def test_zarr_and_stream_regrid_parity(tmp_path: pathlib.Path, dtype) -> None:
     u0 = np.asarray(c_gl["src_u"], dtype=np.float64)
     v0 = np.asarray(c_gl["src_v"], dtype=np.float64)
 
-    nt, nl = 3, 2
+    nt = 3
     t_scale = np.array([[1.0, 0.95], [1.02, 0.97], [0.98, 0.93]], dtype=np.float64)
     w_scale = np.array([[1.0, 0.7], [0.8, 0.5], [1.1, 0.6]], dtype=np.float64)
     t_arr = (t_scale[:, :, None, None] * t0[None, None, :, :]).astype(dt)

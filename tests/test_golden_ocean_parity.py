@@ -31,7 +31,7 @@ def _has_native_backend() -> bool:
         return False
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(FIXTURE_PATH)["cases"]
 

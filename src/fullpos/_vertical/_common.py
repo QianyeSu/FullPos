@@ -14,7 +14,12 @@ from .._units import (
 )
 from .._xarray_compat import is_dataarray
 from ._hybrid import _normalize_surface_pressure, _pressure_unit_scale_to_pa
-from ._shape_utils import dim_sizes_equal, is_unknown_size, shape_has_unknown, shapes_equal
+from ._shape_utils import (
+    dim_sizes_equal,
+    is_unknown_size,
+    shape_has_unknown,
+    shapes_equal,
+)
 
 if TYPE_CHECKING:
     import xarray as xr

@@ -198,7 +198,7 @@ def test_accumulators_reject_mismatched_layouts() -> None:
 
 def test_matching_strided_coord_and_field_layout_parity() -> None:
     """Verify matching 3D (n_outer, cl, n_inner) fields and coordinates match 2D (ncol, cl)."""
-    no, cl, ni = 3, 2, 4
+    no, ni = 3, 4
     ncol = no * ni
     nlev = 4
     rng = np.random.default_rng(206)

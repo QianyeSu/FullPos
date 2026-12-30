@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import math
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
@@ -750,7 +750,7 @@ def diagnose_precip_type(
         input_names=("fplcl", "fplcn", "fplsl", "fplsn", "rainfrac_toprfz", "t2m"),
         output_units=tuple(_CLOUD_FOG_ATTRS[k]["units"] for k in _PRECIP_TYPE_FIELDS),
     )
-    return _apply_cf_attrs(dict(zip(_PRECIP_TYPE_FIELDS, outputs)), keep_attrs=keep_attrs)
+    return _apply_cf_attrs(dict(zip(_PRECIP_TYPE_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs)
 
 
 def diagnose_visibility(
@@ -816,7 +816,7 @@ def diagnose_visibility(
         input_names=("p", "t", "ql", "qi", "qr", "qs", "aer_ext"),
         output_units=tuple(_CLOUD_FOG_ATTRS[k]["units"] for k in _VISIBILITY_FIELDS),
     )
-    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs)), keep_attrs=keep_attrs)
+    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs)
 
 
 def diagnose_visibility_with_aerosol_model(
@@ -884,7 +884,7 @@ def diagnose_visibility_with_aerosol_model(
         input_names=("p", "t", "ql", "qi", "qr", "qs", "rh", "aer_mass_conc"),
         output_units=tuple(_CLOUD_FOG_ATTRS[k]["units"] for k in _VISIBILITY_FIELDS),
     )
-    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs)), keep_attrs=keep_attrs)
+    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs)
 
 
 def diagnose_sea_fog(

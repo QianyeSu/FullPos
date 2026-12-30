@@ -158,7 +158,7 @@ def test_rust_u128_planner_multistage_and_tile_repack_from_python() -> None:
     tiles = rs.repack_contiguous_tiles(arr, [1, 2, 4])
     reconstructed = np.empty_like(arr)
     for starts, sub_shape, raw in tiles:
-        sl = tuple(slice(s, s + n) for s, n in zip(starts, sub_shape))
+        sl = tuple(slice(s, s + n) for s, n in zip(starts, sub_shape, strict=False))
         reconstructed[sl] = np.frombuffer(raw, dtype=np.float32).reshape(sub_shape)
     np.testing.assert_array_equal(reconstructed, arr)
 
@@ -436,7 +436,7 @@ def test_planner_coalesce_cap_shard_div_chunks_compat_cf_and_multistage(
         False,
     )
     assert raw_shard["strategy"] == "zarr_v3_sharded"
-    for s, w in zip(raw_shard["shard_chunks"], raw_shard["write_chunks"]):
+    for s, w in zip(raw_shard["shard_chunks"], raw_shard["write_chunks"], strict=False):
         assert s % w == 0
 
     # End-to-end non-divisible sharded regrid parity

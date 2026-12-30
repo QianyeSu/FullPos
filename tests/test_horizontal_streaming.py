@@ -13,15 +13,16 @@ import xarray as xr
 from fullpos import _resource_budget as rb_mod
 from fullpos._resource_budget import resource_budget
 from fullpos.grids import UnstructuredGrid
-from fullpos.interpolation import api as interp_api
-from fullpos.interpolation import conservative as cons_mod
-from fullpos.interpolation import gridbox_stats as gbs_mod
-from fullpos.interpolation import horizontal as horiz_mod
-from fullpos.interpolation import regridder as reg_mod
-from fullpos.interpolation import unstructured as unst_mod
-from fullpos.interpolation import vector as vec_mod
+from fullpos.interpolation import (
+    api as interp_api,
+    conservative as cons_mod,
+    gridbox_stats as gbs_mod,
+    horizontal as horiz_mod,
+    regridder as reg_mod,
+    unstructured as unst_mod,
+    vector as vec_mod,
+)
 from fullpos.interpolation.regridder import DEFAULT_CHUNK_SIZE, Regridder
-
 
 _HAS_DASK = importlib.util.find_spec("dask") is not None
 

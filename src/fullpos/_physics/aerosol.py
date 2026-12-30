@@ -19,7 +19,7 @@ from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._column_batch import run_multi_field_column_op
-from ._dispatch import _apply_dict_field_attrs, preserve_coords, run_pointwise_slabbed
+from ._dispatch import _apply_dict_field_attrs, run_pointwise_slabbed
 from .clouds_fog import _normalize_enum
 from .moist_thermo import (
     MoistThermoConstantsLike,
@@ -448,7 +448,7 @@ def _resolve_species_list(
                 raise ValueError(
                     f"species sequence must have {NUM_AERO_SPECIES} items, got {len(species)}"
                 )
-            return list(zip(AERO_SPECIES_NAMES, species))
+            return list(zip(AERO_SPECIES_NAMES, species, strict=False))
         raise TypeError(
             "species must be a Mapping, xarray.Dataset, or 11-element Sequence of arrays"
         )
@@ -952,7 +952,7 @@ class _AerosolDatasetMixin:
             (kw_species[k], (k,), k) for k in AERO_SPECIES_NAMES
         )
         vals = self._resolve_ds(specs)
-        return dict(zip(AERO_SPECIES_NAMES, vals))
+        return dict(zip(AERO_SPECIES_NAMES, vals, strict=False))
 
     def diagnose_sea_salt_emission(
         self,

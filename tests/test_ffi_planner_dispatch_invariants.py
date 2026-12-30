@@ -350,10 +350,10 @@ def test_surface_reflectivity_and_sim_ref_max_honor_budgets_and_parity(
 
         orig_plan = rb_mod.plan_dynamic_batch_size
 
-        def spy_plan(*args, **kwargs):
+        def spy_plan(*args, _orig_plan=orig_plan, **kwargs):
             nonlocal plan_calls
             plan_calls += 1
-            return orig_plan(*args, **kwargs)
+            return _orig_plan(*args, **kwargs)
 
         with patch.object(rb_mod, "plan_dynamic_batch_size", side_effect=spy_plan):
             got_b = fp.diagnose_sim_ref_max(
@@ -622,8 +622,6 @@ def test_surface_to_column_op_honors_chunks_and_budget_on_numpy_and_dataarray() 
     prel_np = rng.uniform(-1e-3, 1e-3, size=(ny, nx))
     prem_np = rng.uniform(-1e-3, 1e-3, size=(ny, nx))
     ps_da = xr.DataArray(ps_np, dims=("lat", "lon"))
-    prel_da = xr.DataArray(prel_np, dims=("lat", "lon"))
-    prem_da = xr.DataArray(prem_np, dims=("lat", "lon"))
 
     # Validation parity on NumPy and DataArray
     for bad in (-5, 0):
@@ -670,17 +668,17 @@ def test_surface_to_column_op_honors_chunks_and_budget_on_numpy_and_dataarray() 
     # NumPy: axis=0 and axis=-1 with integer chunks=3, max_mem="1 KiB", and resource_budget
     for ax in (0, -1):
         n_np_mono, ref_np = count_gphpre_slabs(
-            lambda: fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, axis=ax, chunks=None)
+            lambda _ax=ax: fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, axis=_ax, chunks=None)
         )
         n_np_int, got_np_int = count_gphpre_slabs(
-            lambda: fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, axis=ax, chunks=3)
+            lambda _ax=ax: fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, axis=_ax, chunks=3)
         )
         n_np_mem, got_np_mem = count_gphpre_slabs(
-            lambda: fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, axis=ax, max_mem="1 KiB")
+            lambda _ax=ax: fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, axis=_ax, max_mem="1 KiB")
         )
         with fp.resource_budget(max_mem="1 KiB"):
             n_np_ctx, got_np_ctx = count_gphpre_slabs(
-                lambda: fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, axis=ax, chunks="auto")
+                lambda _ax=ax: fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, axis=_ax, chunks="auto")
             )
         assert n_np_mono == 1
         assert n_np_int == 4

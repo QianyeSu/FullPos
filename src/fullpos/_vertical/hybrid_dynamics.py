@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
-import math
 from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
 from .._physics._column_batch import (
-    _align_column_sfc, _apply_field_attrs, _dtype_from_kind,
-    _extract_eager_column_sfc, _extract_sfc_flat, _plan_eager_leading_slabs,
-    _raw_chunk_sizes, run_multi_field_column_op,
+    _align_column_sfc,
+    _apply_field_attrs,
+    _dtype_from_kind,
+    _extract_eager_column_sfc,
+    _extract_sfc_flat,
+    _raw_chunk_sizes,
+    run_multi_field_column_op,
 )
 from .._physics._dispatch import (
-    _extract_eager_array, _has_lazy_storage, _resolve_work_dtype,
-    _stitch_target_into, _to_lazy_block_array,
+    _extract_eager_array,
+    _has_lazy_storage,
+    _plan_eager_leading_slabs,
+    _resolve_work_dtype,
+    _stitch_target_into,
+    _to_lazy_block_array,
 )
 from .._resource_budget import (
     ResourceBudget,
@@ -31,7 +39,11 @@ from ._common import normalize_surface_pressure_to_pa
 from ._hybrid import _resolve_hybrid_coeffs_from_context
 from ._shape_utils import shapes_equal
 from ._stream_dispatch import resolve_leading_slab_chunks
-from .constants import ThermodynamicConstantsLike, coerce_constants, format_history_with_constants
+from .constants import (
+    ThermodynamicConstantsLike,
+    coerce_constants,
+    format_history_with_constants,
+)
 
 if TYPE_CHECKING:
     from .._fullpos_rs import HybridDynamicsConstants as HybridDynamicsConstants
@@ -202,7 +214,7 @@ def _normalize_surface_item(
     arr = _extract_eager_array(item)
     if len(arr.shape) != len(spatial_shape) or any(
         not (isinstance(exp, float) and math.isnan(exp)) and int(got) != int(exp)
-        for got, exp in zip(arr.shape, spatial_shape)
+        for got, exp in zip(arr.shape, spatial_shape, strict=False)
     ):
         raise ValueError(f"{name} shape {arr.shape!r} does not match {spatial_shape!r}")
     return arr
@@ -311,7 +323,7 @@ def _run_surface_to_column_op(
     def _eval_block(blk_vals: Sequence[Any]) -> tuple[np.ndarray, ...]:
         blk_shape = np.asarray(blk_vals[0]).shape
         sfc_1d: dict[str, np.ndarray] = {}
-        for (name, _, dk), arr in zip(aligned_sfc, blk_vals):
+        for (name, _, dk), arr in zip(aligned_sfc, blk_vals, strict=False):
             if arr is None:
                 continue
             dt = np.dtype(np.float64) if dk == "f64" else _dtype_from_kind(dk, work_dtype)

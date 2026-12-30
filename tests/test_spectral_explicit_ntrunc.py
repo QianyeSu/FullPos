@@ -6,15 +6,6 @@ import sys
 import numpy as np
 import pytest
 import xarray as xr
-from fullpos._vertical.diagnostics import _normalize_ntrunc
-from fullpos.grids import classic_reduced_grid_from_pl, parse_grid
-from fullpos.spectral import (
-    spectral_fit_batch,
-    spectral_fit_chunks,
-    spectral_regrid_batch,
-    spectral_synthesis_batch,
-    spectral_synthesis_chunks,
-)
 
 from fullpos import (
     bandpass_spectral_filter,
@@ -32,6 +23,15 @@ from fullpos import (
     spectral_synthesis_values,
     spectral_vordiv,
     spectral_wind_synthesis,
+)
+from fullpos._vertical.diagnostics import _normalize_ntrunc
+from fullpos.grids import classic_reduced_grid_from_pl, parse_grid
+from fullpos.spectral import (
+    spectral_fit_batch,
+    spectral_fit_chunks,
+    spectral_regrid_batch,
+    spectral_synthesis_batch,
+    spectral_synthesis_chunks,
 )
 
 

@@ -624,7 +624,7 @@ def _align_broadcast_query_coords(
     xr = import_xarray()
     da_items: list[tuple[int, Any]] = []
     np_items: list[tuple[int, np.ndarray]] = []
-    for idx, (val, flag) in enumerate(zip(inputs, is_da)):
+    for idx, (val, flag) in enumerate(zip(inputs, is_da, strict=False)):
         if flag:
             da_items.append((idx, val))
         else:
@@ -645,7 +645,7 @@ def _align_broadcast_query_coords(
                 da_coords[cname_s] = (tuple(str(d) for d in cval.dims), cval.values, dict(cval.attrs))
 
     aligned_arrs: list[np.ndarray | None] = [None, None, None]
-    for (idx, _), b_da in zip(da_items, bcast_das):
+    for (idx, _), b_da in zip(da_items, bcast_das, strict=False):
         aligned_arrs[idx] = np.asarray(b_da.values, dtype=np.float64)
     for idx, arr in np_items:
         aligned_arrs[idx] = arr
@@ -2078,7 +2078,7 @@ def _interpolate_3d_dataarray(
                 targs.qlat_rad,
                 targs.qlon_rad,
                 targs.qlev_flat,
-                lambda la, lo, lv, su, sv, sw, _vals=vals, _bat=batched: fn(
+                lambda la, lo, lv, su, sv, sw, _vals=vals, _bat=batched, _fn=fn: _fn(
                     _vals,
                     nloen_i32,
                     src_lats_rad,
@@ -2113,7 +2113,7 @@ def _interpolate_3d_dataarray(
                 targs.qlat_rad,
                 targs.qlon_rad,
                 targs.qlev_flat,
-                lambda la, lo, lv, su, sv, sw, _vals=vals, _sp=sp_vals, _bat=batched: fn(
+                lambda la, lo, lv, su, sv, sw, _vals=vals, _sp=sp_vals, _bat=batched, _fn=fn: _fn(
                     _vals,
                     nloen_i32,
                     src_lats_rad,
@@ -2334,7 +2334,7 @@ def _interpolate_3d_dataset(
                         targs.qlat_rad,
                         targs.qlon_rad,
                         targs.qlev_flat,
-                        lambda la, lo, lv, su, sv, sw, _gv=group_vals: press_many(
+                        lambda la, lo, lv, su, sv, sw, _gv=group_vals, _pm=press_many: _pm(
                             _gv,
                             nloen_i32,
                             src_lats_rad,
@@ -2362,7 +2362,7 @@ def _interpolate_3d_dataset(
                             targs.qlat_rad,
                             targs.qlon_rad,
                             targs.qlev_flat,
-                            lambda la, lo, lv, su, sv, sw, _gv=group_vals, _sp=sp_vals: hybrid_many(
+                            lambda la, lo, lv, su, sv, sw, _gv=group_vals, _sp=sp_vals, _hm=hybrid_many: _hm(
                                 _gv,
                                 nloen_i32,
                                 src_lats_rad,
@@ -2397,7 +2397,7 @@ def _interpolate_3d_dataset(
                                 targs.qlat_rad,
                                 targs.qlon_rad,
                                 targs.qlev_flat,
-                                lambda la, lo, lv, su, sv, sw, _gvb=gv_b, _spb=sp_flat[b]: hybrid_many(
+                                lambda la, lo, lv, su, sv, sw, _gvb=gv_b, _spb=sp_flat[b], _hm=hybrid_many: _hm(
                                     _gvb,
                                     nloen_i32,
                                     src_lats_rad,
@@ -2424,7 +2424,7 @@ def _interpolate_3d_dataset(
                     tuple(selection.get(d, slice(None)) for d in batch_dims)
                     + (slice(None),) * len(targs.q_shape)
                 )
-                for idx_orig, res_arr in zip(idx_group, res_list):
+                for idx_orig, res_arr in zip(idx_group, res_list, strict=False):
                     blk_arr = _restore_vertical_axis(
                         np.asarray(res_arr),
                         batch_shape=blk_batch_shape,

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import pickle
 import tracemalloc
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -21,7 +21,6 @@ from fullpos.grids import (
     GaussianGrid,
     HealpixGrid,
     ProjectedGrid,
-    RegularLatLonGrid,
     UnstructuredGrid,
     gaussian_latitudes,
     lambert_conformal_grid,

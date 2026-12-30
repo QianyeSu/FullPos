@@ -12,7 +12,6 @@ from typing import Any
 import numpy as np
 import pytest
 import xarray as xr
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 sys.dont_write_bytecode = True
@@ -38,7 +37,7 @@ def _has_turbulence_edr_native() -> bool:
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(GOLDEN_PATH)["cases"]
 
@@ -230,7 +229,11 @@ def test_golden_cy50r1_diag_turb_presets_and_branches_parity(dtype: type[np.floa
 def test_golden_cy50r1_suedrd_multilayer_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_turbulence_edr_native():
         pytest.skip("compiled fullpos._fullpos_rs turbulence_edr extension not available")
-    from fullpos.physics import LowLevelEdrConfig, diagnose_low_level_edr, diagnose_multilayer_edr
+    from fullpos.physics import (
+        LowLevelEdrConfig,
+        diagnose_low_level_edr,
+        diagnose_multilayer_edr,
+    )
 
     case = _load_cases()["suedrd_multilayer"]
     dt = np.dtype(dtype)

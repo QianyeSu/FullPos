@@ -324,6 +324,22 @@ if TYPE_CHECKING:
         run_column_streamed as run_column_streamed,
         run_pointwise_slabbed as run_pointwise_slabbed,
     )
+    from .aerosol import (
+        AERO_SPECIES_NAMES as AERO_SPECIES_NAMES,
+        DUST_EMISSION_SCHEMES as DUST_EMISSION_SCHEMES,
+        NUM_AERO_SPECIES as NUM_AERO_SPECIES,
+        NUM_RH_BINS as NUM_RH_BINS,
+        RRHTAB as RRHTAB,
+        RSSDENS_RHTAB as RSSDENS_RHTAB,
+        RSSGROWTH_RHTAB as RSSGROWTH_RHTAB,
+        SEA_SALT_SCHEMES as SEA_SALT_SCHEMES,
+        AerosolConstants as AerosolConstants,
+        CamsHygroscopicExtinction as CamsHygroscopicExtinction,
+        diagnose_aerosol_lidar_532nm as diagnose_aerosol_lidar_532nm,
+        diagnose_aerosol_optics_550nm as diagnose_aerosol_optics_550nm,
+        diagnose_dust_emission_potential as diagnose_dust_emission_potential,
+        diagnose_sea_salt_emission as diagnose_sea_salt_emission,
+    )
     from .aerosol_deposition import (
         AEROSOL_DRYDEP_SCHEMES as AEROSOL_DRYDEP_SCHEMES,
         DRYDEP_LAMINAR_SCHEMES as DRYDEP_LAMINAR_SCHEMES,
@@ -344,22 +360,6 @@ if TYPE_CHECKING:
         diagnose_eqsam4clim as diagnose_eqsam4clim,
         diagnose_eqsam4clim_ifs as diagnose_eqsam4clim_ifs,
         diagnose_gas_dry_deposition_velocity as diagnose_gas_dry_deposition_velocity,
-    )
-    from .aerosol import (
-        AERO_SPECIES_NAMES as AERO_SPECIES_NAMES,
-        DUST_EMISSION_SCHEMES as DUST_EMISSION_SCHEMES,
-        NUM_AERO_SPECIES as NUM_AERO_SPECIES,
-        NUM_RH_BINS as NUM_RH_BINS,
-        RRHTAB as RRHTAB,
-        RSSDENS_RHTAB as RSSDENS_RHTAB,
-        RSSGROWTH_RHTAB as RSSGROWTH_RHTAB,
-        SEA_SALT_SCHEMES as SEA_SALT_SCHEMES,
-        AerosolConstants as AerosolConstants,
-        CamsHygroscopicExtinction as CamsHygroscopicExtinction,
-        diagnose_aerosol_lidar_532nm as diagnose_aerosol_lidar_532nm,
-        diagnose_aerosol_optics_550nm as diagnose_aerosol_optics_550nm,
-        diagnose_dust_emission_potential as diagnose_dust_emission_potential,
-        diagnose_sea_salt_emission as diagnose_sea_salt_emission,
     )
     from .cloud_optics_mcica import (
         PRECIP_XFU_STATS as PRECIP_XFU_STATS,
@@ -405,14 +405,6 @@ if TYPE_CHECKING:
         diagnose_visibility as diagnose_visibility,
         diagnose_visibility_with_aerosol_model as diagnose_visibility_with_aerosol_model,
     )
-    from .eddy_diffusivity import (
-        EddyDiffusivityConstants as EddyDiffusivityConstants,
-        EddyDiffusivityConstantsLike as EddyDiffusivityConstantsLike,
-        LowLevelEdrConfig as LowLevelEdrConfig,
-        LowLevelEdrConfigLike as LowLevelEdrConfigLike,
-        diagnose_eddy_diffusivity as diagnose_eddy_diffusivity,
-        diagnose_low_level_edr as diagnose_low_level_edr,
-    )
     from .convection import (
         CONVECTION_TYPE_CODES as CONVECTION_TYPE_CODES,
         LIGHTNING_MODES as LIGHTNING_MODES,
@@ -436,6 +428,14 @@ if TYPE_CHECKING:
         diagnose_lightning_and_nox as diagnose_lightning_and_nox,
         diagnose_lightning_nox as diagnose_lightning_nox,
         diagnose_simplified_updraft as diagnose_simplified_updraft,
+    )
+    from .eddy_diffusivity import (
+        EddyDiffusivityConstants as EddyDiffusivityConstants,
+        EddyDiffusivityConstantsLike as EddyDiffusivityConstantsLike,
+        LowLevelEdrConfig as LowLevelEdrConfig,
+        LowLevelEdrConfigLike as LowLevelEdrConfigLike,
+        diagnose_eddy_diffusivity as diagnose_eddy_diffusivity,
+        diagnose_low_level_edr as diagnose_low_level_edr,
     )
     from .gravity_wave import (
         SPECTRAL_BINS_OPERATIONAL as SPECTRAL_BINS_OPERATIONAL,

@@ -23,7 +23,6 @@ from fullpos.grids import (
 )
 from fullpos.interpolation import normalize_nonlinear_policy
 
-
 POLICIES = (
     "missing_if_all_missing",
     "missing_if_any_missing",

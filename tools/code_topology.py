@@ -54,7 +54,7 @@ def _parse_lazy_exports() -> tuple[dict[str, tuple[str, str]], list[str]]:
         if val_node is None:
             continue
         if targets[0].id == "_OBJECT_EXPORTS" and isinstance(val_node, ast.Dict):
-            for k, v in zip(val_node.keys, val_node.values):
+            for k, v in zip(val_node.keys, val_node.values, strict=False):
                 if isinstance(k, ast.Constant) and isinstance(v, ast.Tuple) and len(v.elts) == 2:
                     mod, attr = (e.value for e in v.elts if isinstance(e, ast.Constant))
                     exports[str(k.value)] = (str(mod), str(attr))

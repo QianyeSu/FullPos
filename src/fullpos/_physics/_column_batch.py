@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from functools import partial
-import math
 from typing import Any
 
 import numpy as np
@@ -17,14 +17,14 @@ from .._resource_budget import (
     resource_budget,
     scoped_threads,
 )
-from .._vertical._stream_dispatch import resolve_leading_slab_chunks
-from .._vertical.constants import format_history_with_constants
 from .._units import (
     PintContext,
     convert_to_si,
     merge_pint_context,
     wrap_pint_output,
 )
+from .._vertical._stream_dispatch import resolve_leading_slab_chunks
+from .._vertical.constants import format_history_with_constants
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from ..metadata import append_history
 from ._dispatch import (
@@ -42,12 +42,10 @@ from ._dispatch import (
     _merge_budget_policy,
     _pack_boxed_tuple,
     _pack_vertical_2d,
-    _plan_eager_leading_slabs,
     _resolve_column_primary,
     _resolve_work_dtype,
     _restore_3d_from_2d,
     _run_eager_column_slabs,
-    _slice_3d_block,
     _to_lazy_block_array,
     _unpack_boxed_slot,
     _unpack_vertical_2d,
@@ -233,7 +231,6 @@ def _build_unknown_chunk_outputs(
     *,
     subcolumn_count: int | None = None,
 ) -> dict[str, Any]:
-    import dask.array as lazy_da
 
     sp_chunks = _find_spatial_chunks(
         primary,
@@ -805,17 +802,17 @@ def run_multi_field_column_op(
         with budget_ctx, scoped_threads(num_threads):
             full_2d = {
                 name: to_2d(np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype))
-                for (name, _, dkind), arr in zip(aligned_full, blk_full)
+                for (name, _, dkind), arr in zip(aligned_full, blk_full, strict=False)
                 if arr is not None
             }
             half_2d = {
                 name: to_2d(np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype))
-                for (name, _, dkind), arr in zip(aligned_half, blk_half)
+                for (name, _, dkind), arr in zip(aligned_half, blk_half, strict=False)
                 if arr is not None
             }
             sfc_1d = {
                 name: _extract_sfc_flat(arr, _dtype_from_kind(dkind, work_dtype), blk_spatial)
-                for (name, _, dkind), arr in zip(aligned_sfc, blk_sfc)
+                for (name, _, dkind), arr in zip(aligned_sfc, blk_sfc, strict=False)
                 if arr is not None
             }
             raw_res = (

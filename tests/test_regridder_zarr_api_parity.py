@@ -9,7 +9,12 @@ import pytest
 import xarray as xr
 
 import fullpos as fp
-from fullpos.grids import gaussian_latitudes, parse_grid, regular_latlon_grid, regular_longitudes
+from fullpos.grids import (
+    gaussian_latitudes,
+    parse_grid,
+    regular_latlon_grid,
+    regular_longitudes,
+)
 from fullpos.interpolation import Regridder, load_weights, regrid, regrid_values
 from fullpos.interpolation.zarr_io import plan_stream_regrid, regrid_zarr, stream_regrid
 
@@ -170,16 +175,16 @@ def test_mixed_dtype_batch_and_slab_parity(tmp_path: Path, method: str, target_n
 
         out_unchunked = reg.regrid_fields_batch(pair, chunk_size=None)
         out_chunked = reg.regrid_fields_batch(pair, chunk_size=1)
-        for got, exp in zip(out_unchunked, expected):
+        for got, exp in zip(out_unchunked, expected, strict=False):
             assert got.dtype == np.float64
             np.testing.assert_allclose(got, exp, rtol=1e-12, atol=1e-12, equal_nan=True)
-        for got, exp in zip(out_chunked, expected):
+        for got, exp in zip(out_chunked, expected, strict=False):
             assert got.dtype == np.float64
             np.testing.assert_allclose(got, exp, rtol=1e-12, atol=1e-12, equal_nan=True)
 
         if reg_pre is not None:
             out_pre = reg_pre.regrid_fields_batch(pair)
-            for got, p_exp in zip(out_unchunked, out_pre):
+            for got, p_exp in zip(out_unchunked, out_pre, strict=False):
                 np.testing.assert_allclose(got, p_exp, rtol=1e-12, atol=1e-12, equal_nan=True)
 
         for reuse_flag in (True, False):

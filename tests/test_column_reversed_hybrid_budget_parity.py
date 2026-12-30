@@ -10,7 +10,10 @@ import xarray as xr
 
 import fullpos
 import fullpos._vertical.hybrid_dynamics as hd
-from fullpos._vertical._level_order import hybrid_levels_reversed, pressure_levels_reversed
+from fullpos._vertical._level_order import (
+    hybrid_levels_reversed,
+    pressure_levels_reversed,
+)
 from fullpos._vertical.column_cumsum import column_cumsum
 from fullpos._vertical.column_integral import diagnose_column_energy
 

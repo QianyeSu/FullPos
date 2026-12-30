@@ -13,11 +13,10 @@ import fullpos
 import fullpos._physics._dispatch as disp_mod
 import fullpos._physics.aerosol as aero_mod
 import fullpos._physics.cloud_optics_mcica as mcica_mod
-import fullpos._physics.clouds_fog as cf_mod
 import fullpos._physics.pbl as pbl_mod
 import fullpos.physics as fp_physics
 from fullpos._resource_budget import PlannerPolicy, ResourceBudget, resource_budget
-from fullpos._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray
+from fullpos._xarray_compat import is_dask_array, is_dataarray
 
 HAS_DASK = importlib.util.find_spec("dask") is not None
 

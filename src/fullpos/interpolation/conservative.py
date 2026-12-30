@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
 import math
-import os
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 import warnings
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 import numpy as np
 
@@ -30,31 +29,16 @@ from .._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
     can_monolithic_auto_slab,
-    get_active_resource_budget,
     has_explicit_slab_override,
     map_blocks_with_context,
     resolve_slab_chunk_size,
     scoped_threads,
 )
-from ._geom_cache import get_active_prepared_geom
-from ._grid_utils import (
-    _apply_var_attrs_patch,
-    _build_grid_attr_patch,
-    _extract_da_horiz_dims,
-    _finalize_dataset_coords_and_attrs,
-    _grid_horiz_shape,
-    _grid_size,
-    _move_horiz_to_end,
-    _prepare_horiz_batch_mask as _prepare_conservative_mask,
-    _restore_horiz_axes,
-    _target_horiz_coords,
-    _target_horiz_vars,
-)
 from .._xarray_compat import (
     import_xarray,
-    is_dataarray,
     is_dask_array,
     is_dask_xarray,
+    is_dataarray,
     is_dataset,
     is_xarray,
 )
@@ -77,14 +61,26 @@ from ..metadata import (
     append_history,
     clear_grid_grib_attrs,
     format_regrid_history,
-    has_grid_metadata,
     infer_source_grid,
     preserve_source_grid_attrs,
     update_target_grid_attrs,
 )
 from ..native import load_native_fn
+from ._geom_cache import get_active_prepared_geom
+from ._grid_utils import (
+    _apply_var_attrs_patch,
+    _build_grid_attr_patch,
+    _extract_da_horiz_dims,
+    _finalize_dataset_coords_and_attrs,
+    _grid_horiz_shape,
+    _grid_size,
+    _move_horiz_to_end,
+    _prepare_horiz_batch_mask as _prepare_conservative_mask,
+    _restore_horiz_axes,
+    _target_horiz_coords,
+    _target_horiz_vars,
+)
 from ._policy import normalize_nonlinear_policy
-
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -476,7 +472,7 @@ def _apply_lazy_da_named_chunks(
     if chunks is not None:
         resolved = _resolve_horiz_named_chunks(da_in, leading_dims, chunks)
         if resolved is not None:
-            for d, csz in zip(leading_dims, resolved):
+            for d, csz in zip(leading_dims, resolved, strict=False):
                 if d in chunks:
                     rechunk_map[d] = csz
     if da_in.chunks is not None:

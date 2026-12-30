@@ -8,14 +8,14 @@ differential-operator, vertical, ocean, Arakawa-C, and streaming pipelines.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
-from importlib import import_module
 import inspect
 import math
 import numbers
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 import warnings
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
+from importlib import import_module
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from . import _xarray_compat
 from ._physics._accessor_registry import (
@@ -55,8 +55,8 @@ from ._vertical._hybrid_dynamics_accessor import (
 )
 from ._xarray_compat import (
     import_xarray,
-    is_dataarray,
     is_dask_xarray,
+    is_dataarray,
     is_dataset,
     register_xarray_accessor,
 )

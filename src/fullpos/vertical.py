@@ -138,21 +138,6 @@ if TYPE_CHECKING:
         diagnose_ivt as diagnose_ivt,
         diagnose_tcwv as diagnose_tcwv,
     )
-    from ._vertical.mass_streamfunction import (
-        StreamingMassStreamfunctionAccumulator as StreamingMassStreamfunctionAccumulator,
-        mass_streamfunction as mass_streamfunction,
-    )
-    from ._vertical.vertical_velocity import (
-        StreamingVerticalVelocityAccumulator as StreamingVerticalVelocityAccumulator,
-        vertical_velocity as vertical_velocity,
-    )
-    from ._vertical.vfe import (
-        VfeConfig as VfeConfig,
-        VfeConfigLike as VfeConfigLike,
-        coerce_vfe_config as coerce_vfe_config,
-        verderfe as verderfe,
-        verints as verints,
-    )
     from ._vertical.common import (
         SUPPORTED_VERTICAL_TARGETS as SUPPORTED_VERTICAL_TARGETS,
     )
@@ -173,12 +158,12 @@ if TYPE_CHECKING:
         WindGustConfig as WindGustConfig,
         WindGustConfigLike as WindGustConfigLike,
     )
-    from ._vertical.constants import (
-        ThermodynamicConstants as ThermodynamicConstants,
-    )
     from ._vertical.conservative import (
         pressure_half_levels_from_centers as pressure_half_levels_from_centers,
         vertical_conservative_remap as vertical_conservative_remap,
+    )
+    from ._vertical.constants import (
+        ThermodynamicConstants as ThermodynamicConstants,
     )
     from ._vertical.diagnostics import (
         diagnose_geopotential as diagnose_geopotential,
@@ -198,6 +183,10 @@ if TYPE_CHECKING:
         diagnose_gppwc as diagnose_gppwc,
         diagnose_gptco3 as diagnose_gptco3,
         diagnose_pressure_gradient_force as diagnose_pressure_gradient_force,
+    )
+    from ._vertical.mass_streamfunction import (
+        StreamingMassStreamfunctionAccumulator as StreamingMassStreamfunctionAccumulator,
+        mass_streamfunction as mass_streamfunction,
     )
     from ._vertical.remap_927 import (
         apache_pressure_interpolate as apache_pressure_interpolate,
@@ -241,6 +230,17 @@ if TYPE_CHECKING:
         gpept as gpept,
         gpiet as gpiet,
         pressure_pp2dint as pressure_pp2dint,
+    )
+    from ._vertical.vertical_velocity import (
+        StreamingVerticalVelocityAccumulator as StreamingVerticalVelocityAccumulator,
+        vertical_velocity as vertical_velocity,
+    )
+    from ._vertical.vfe import (
+        VfeConfig as VfeConfig,
+        VfeConfigLike as VfeConfigLike,
+        coerce_vfe_config as coerce_vfe_config,
+        verderfe as verderfe,
+        verints as verints,
     )
     from ._vertical.weather import (
         diagnose_cloud_base as diagnose_cloud_base,

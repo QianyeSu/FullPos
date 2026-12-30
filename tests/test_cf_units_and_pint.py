@@ -17,7 +17,6 @@ from fullpos._units import (
 )
 from fullpos._vertical._common import resolve_pressure_scale_to_pa
 
-
 # ---------------------------------------------------------------------------
 # 1. Core _units engine: conversions, affine temperature, zero-copy, errors
 # ---------------------------------------------------------------------------

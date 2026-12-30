@@ -202,7 +202,7 @@ def test_spectral_reuse_buffer_parity(
     v_parts: list[np.ndarray] = []
     u_ptrs: list[int] = []
     v_ptrs: list[int] = []
-    for k0, k1, u_slab, v_slab in iter_spectral_wind_synthesis_slabs(
+    for _k0, _k1, u_slab, v_slab in iter_spectral_wind_synthesis_slabs(
         vor, div, grid=g, chunk_size=3, bottom_up=bottom_up, reuse_buffer=True
     ):
         assert u_slab.dtype == np.dtype(dtype)

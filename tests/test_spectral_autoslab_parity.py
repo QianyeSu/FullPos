@@ -435,7 +435,6 @@ def test_464_run_slabbed_batch_respects_operator_table_budget_and_synthesis_no_f
     cols = 16
     itemsize = 8
     arr = np.arange(nfield * cols, dtype=np.float64).reshape((nfield, cols))
-    raw_bytes = arr.nbytes  # 1024 B -> raw * 3 = 3072 B
     # avail * 0.5 = 8192 B: raw*3 (3072) <= 8192, but raw*3 + table + state (3072 + 12288 = 15360) > 8192.
     tight_hw = SimpleNamespace(
         per_worker_available_bytes=16384,
@@ -464,8 +463,13 @@ def test_464_run_slabbed_batch_respects_operator_table_budget_and_synthesis_no_f
     for op_arg in (op, lambda: op):
         seen: list[tuple[int, int]] = []
 
-        def _run_chunk(start: int, stop: int) -> np.ndarray:
-            seen.append((start, stop))
+        def _run_chunk(
+            start: int,
+            stop: int,
+            *,
+            _seen: list[tuple[int, int]] = seen,
+        ) -> np.ndarray:
+            _seen.append((start, stop))
             return arr[start:stop] * 2.0
 
         with resource_budget(slab_min_levels=1, slab_min_chunk_bytes=128):
@@ -488,7 +492,6 @@ def test_464_run_slabbed_batch_respects_operator_table_budget_and_synthesis_no_f
     # 2. spectral_synthesis on non-contiguous input slices slabs without full upfront _ensure_work_contiguous copy.
     grid = parse_grid("F16")
     ntrunc = grid.n - 1
-    nspec2 = (ntrunc + 1) * (ntrunc + 2)
     full_c = _make_coeffs(8, ntrunc, np.dtype(np.float64), seed=901)
     # Create non-contiguous array by placing spectral axis first (moved = moveaxis(..., 0, -1) is non-contiguous).
     non_contig = np.ascontiguousarray(full_c.T)  # (nspec2, 8)

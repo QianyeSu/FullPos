@@ -15,7 +15,6 @@ from fullpos._vertical.streaming import (
     StreamingVerticalInterpAccumulator,
 )
 
-
 # ---------------------------------------------------------------------------
 # #199: StreamingOceanVerticalAccumulator parity
 # ---------------------------------------------------------------------------

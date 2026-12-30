@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+import fullpos.schmidt as schmidt_mod
 from fullpos import (
     LamSpectralTransform,
     resource_budget,
@@ -21,7 +22,6 @@ from fullpos import (
     schmidt_spectral_regrid_vector,
     schmidt_spectral_synthesis,
 )
-import fullpos.schmidt as schmidt_mod
 
 
 def _make_scalar_cube(

@@ -29,9 +29,9 @@ from fullpos import (
     ThermodynamicConstants,
     horizontal_interpolate,
     regular_latlon_grid,
+    spectral as spectral_mod,
     spectral_filter_fused,
 )
-from fullpos import spectral as spectral_mod
 from fullpos.errors import format_error_message
 from fullpos.filters import spectral as filter_spectral_mod
 from fullpos.grids import (
@@ -245,7 +245,11 @@ def test_python_validators_raise_typed_errors_with_hints() -> None:
         Regridder("O4", "O8", method="linear", bogus_kwarg=1)
 
     # _physics/_dispatch.py
-    from fullpos._physics._dispatch import _normalize_axis, _resolve_column_primary, _validate_integer_cast
+    from fullpos._physics._dispatch import (
+        _normalize_axis,
+        _resolve_column_primary,
+        _validate_integer_cast,
+    )
 
     with pytest.raises(FullposTypeError, match="Hint:"):
         _validate_integer_cast(np.array([1.5]), np.dtype(np.uint8))

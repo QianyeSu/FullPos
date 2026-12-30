@@ -8,7 +8,6 @@ import sys
 
 import numpy as np
 import pytest
-from fullpos.grids import parse_grid
 
 from fullpos import (
     schmidt_coordinates,
@@ -24,6 +23,7 @@ from fullpos import (
     spectral_vordiv,
     stretched_map_factor,
 )
+from fullpos.grids import parse_grid
 
 
 def _synthetic_low_degree_spec(ntrunc: int, max_deg: int, nfield: int = 1) -> np.ndarray:

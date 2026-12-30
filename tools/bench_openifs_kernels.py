@@ -4,14 +4,15 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
 import importlib.util
 import inspect
 import pathlib
 import shutil
 import subprocess
 import sys
-from typing import Any, Callable
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 sys.dont_write_bytecode = True
 
@@ -272,8 +273,9 @@ def build_synthetic_inputs(
     grid_override: Any = None,
 ) -> dict[str, Any]:
     """Build deterministic atmospheric & oceanic inputs for all benchmark kernels."""
-    from fullpos.grids import parse_grid, regular_latlon_grid
     import numpy as np
+
+    from fullpos.grids import parse_grid, regular_latlon_grid
 
     dt = np.float32 if dtype_str == "float32" else np.float64
     rng = np.random.default_rng(42)
@@ -464,9 +466,10 @@ def build_synthetic_inputs(
 
 def load_grib_inputs(grib_path: pathlib.Path, dtype_str: str) -> dict[str, Any]:
     """Load GRIB2 fields read-only via gribx.GribIndex.from_bytes() with zero .idx sidecars."""
-    from fullpos.grids import GaussianGrid, parse_grid
     import gribx
     import numpy as np
+
+    from fullpos.grids import GaussianGrid, parse_grid
 
     raw = grib_path.read_bytes()
     idx = gribx.GribIndex.from_bytes(raw)
@@ -507,10 +510,11 @@ def load_grib_inputs(grib_path: pathlib.Path, dtype_str: str) -> dict[str, Any]:
 
 def prepare_kernel_inputs(kernel: str, inputs: dict[str, Any]) -> dict[str, Any]:
     """Pre-compute per-kernel derived arrays and zero-copy DataArrays outside the timer."""
-    import fullpos as fp
-    from fullpos.grids import regular_latlon_grid
     import numpy as np
     import xarray as xr
+
+    import fullpos as fp
+    from fullpos.grids import regular_latlon_grid
 
     eff = KERNEL_ALIASES.get(kernel, kernel)
     nlev, nlat, nlon, dt = inputs["nlev"], inputs["nlat"], inputs["nlon"], inputs["dtype"]
@@ -835,6 +839,7 @@ def run_openifs_fortran_kernel(
 ) -> tuple[Any, float, int] | None:
     """Run compiled OpenIFS Fortran kernel on NPROMA blocks and return (outputs, best_s, threads_used)."""
     import time
+
     import numpy as np
 
     spec = KERNEL_BY_NAME.get(KERNEL_ALIASES.get(kernel, kernel))
@@ -1006,7 +1011,7 @@ def run_openifs_fortran_kernel(
         return (
             {
                 key: _unpack_nproma_3d(arr, nlat, nlon, nlev, nproma, out_dt)
-                for key, arr in zip(out_names, outs)
+                for key, arr in zip(out_names, outs, strict=False)
             },
             best_dt,
             1,

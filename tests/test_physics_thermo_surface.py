@@ -742,6 +742,7 @@ def test_surface_layer_option_overrides_budget_policy_and_accessors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import xarray as xr
+
     import fullpos._physics._dispatch as dispatch_mod
 
     fullpos.register_xarray_accessor()

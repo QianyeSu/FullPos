@@ -542,7 +542,6 @@ def _run_frame_op(
             return out
 
     if is_dask_array(data):
-        import dask.array as dask_da
 
         rechunk_spec = {i: -1 for i in range(data.ndim - n_tail, data.ndim)}
         d_in = data.rechunk(rechunk_spec)

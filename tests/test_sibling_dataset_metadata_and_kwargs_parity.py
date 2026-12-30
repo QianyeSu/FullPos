@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 import xarray as xr
 
-import fullpos as fp
 from fullpos import (
     bandpass_spectral_filter,
     cesaro_summation_filter,
@@ -26,7 +25,6 @@ from fullpos import (
     spectral_filter,
     spectral_synthesis,
 )
-from fullpos.spectral import spectral_synthesis_chunks
 from fullpos._resource_budget import ResourceBudget
 from fullpos.grids import parse_grid
 from fullpos.physics import (
@@ -36,6 +34,7 @@ from fullpos.physics import (
     diagnose_satur,
     diagnose_wet_bulb_temperature,
 )
+from fullpos.spectral import spectral_synthesis_chunks
 
 
 def _make_hybrid_fixture(nlev: int = 5, ny: int = 3, nx: int = 4):

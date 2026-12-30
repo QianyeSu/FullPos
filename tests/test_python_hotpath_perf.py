@@ -523,7 +523,9 @@ def test_native_vertical_dataset_shared_target_pressure_cache_hit_and_bit_exact(
     import fullpos._vertical.height as height_mod
     import fullpos._vertical.potential_temperature as theta_mod
     from fullpos._vertical.height import interpolate_to_height_above_orography
-    from fullpos._vertical.potential_temperature import interpolate_to_potential_temperature
+    from fullpos._vertical.potential_temperature import (
+        interpolate_to_potential_temperature,
+    )
     from fullpos._vertical.pressure import interpolate_to_pressure
 
     nlev, ncol = 12, 16

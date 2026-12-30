@@ -476,7 +476,13 @@ def _make_hydrostatic_dataset(
     with_grid_mapping: bool = True,
 ) -> xr.Dataset:
     """Create a hydrostatically balanced 3D/4D dataset on Gaussian or RegularLatLon grid."""
-    from fullpos.grids import _packed_latitudes_ro, _packed_longitudes_ro, grid_latitudes, grid_longitudes, parse_grid
+    from fullpos.grids import (
+        _packed_latitudes_ro,
+        _packed_longitudes_ro,
+        grid_latitudes,
+        grid_longitudes,
+        parse_grid,
+    )
 
     g = parse_grid(grid) if isinstance(grid, str) else grid
     if hasattr(g, "is_reduced") and g.is_reduced:
@@ -974,7 +980,7 @@ def test_apache_lescale_masked_fast_math_parity() -> None:
         t, u, v, q, ak, bk, ps1, p_upper, ps2,
         lescale=False, source_orography=poro1, target_orography=poro2, pdpblc=17500.0, use_ctstar=True,
     )
-    for a, b in zip(res_on, res_off):
+    for a, b in zip(res_on, res_off, strict=False):
         assert np.array_equal(a, b)
 
     # Mixed upper-air + PBL + subsurface levels parity against pure scalar step-by-step reference
@@ -999,6 +1005,7 @@ def test_apache_lescale_masked_fast_math_parity() -> None:
 def test_apache_pressure_interpolate_dataset_honors_use_ctstar() -> None:
     """Dataset dispatch must forward ApacheConfig.use_ctstar / use_ctstar matching ndarray path."""
     import xarray as xr
+
     from fullpos.vertical import ApacheConfig, apache_pressure_interpolate
 
     ak = np.array([0.0, 10000.0, 20000.0, 0.0, 0.0], dtype=np.float64)

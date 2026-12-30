@@ -332,6 +332,38 @@ def test_ci_plan_cli_writes_all_expected_github_outputs(
     ]
 
 
+def test_build_local_commands_includes_ci_ruff_lint_and_format_checks() -> None:
+    plan = fast_verify.build_verification_plan(
+        ["src/fullpos/api.py"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    commands = fast_verify.build_local_commands(
+        plan, base_ref="origin/main", skip_rust=True
+    )
+    assert [
+        "ruff",
+        "check",
+        "--no-cache",
+        "src/fullpos",
+        "tests",
+        "tools",
+        "docs/conf.py",
+    ] in commands
+    assert [
+        "ruff",
+        "format",
+        "--check",
+        "--no-cache",
+        "src/fullpos",
+        "tests",
+        "tools",
+        "docs/conf.py",
+    ] in commands
+
+
 def test_ci_plan_cli_private_repo_omits_windows(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,

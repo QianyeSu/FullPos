@@ -183,7 +183,7 @@ def test_repack_contiguous_tiles_parity_and_two_stage_wiring(
         tiles = rs.repack_contiguous_tiles(arr, [2, 2, 4])
         reconstructed = np.empty_like(arr)
         for starts, sub_shape, buf in tiles:
-            sl = tuple(slice(s, s + n) for s, n in zip(starts, sub_shape))
+            sl = tuple(slice(s, s + n) for s, n in zip(starts, sub_shape, strict=False))
             reconstructed[sl] = np.frombuffer(buf, dtype=dt).reshape(sub_shape)
         np.testing.assert_array_equal(reconstructed, arr)
 

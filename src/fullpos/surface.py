@@ -1,16 +1,14 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from functools import partial
-import math
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 import numpy as np
 
 from ._dataset_dispatch import dispatch_dataset_variables
-from ._physics._dispatch import _shapes_compatible, _validate_shared_dataarray_coords
-
 from ._grid_utils import (
     _chunk_slices,
     _find_packed_dim,
@@ -26,6 +24,7 @@ from ._grid_utils import (
     _restore_horizontal_order,
 )
 from ._mask_validation import coerce_bool_mask, coerce_lazy_bool_mask
+from ._physics._dispatch import _shapes_compatible, _validate_shared_dataarray_coords
 from ._resource_budget import (
     OperatorCostProfile,
     PlannerPolicy,
@@ -68,7 +67,6 @@ from .metadata import (
     wrap_xarray_dataarray,
     wrap_xarray_dataset,
 )
-
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -135,7 +133,6 @@ def _lazy_move_axes_to_end(
 ) -> tuple[Any, tuple[int, ...], tuple[int, ...] | None, tuple[int, ...]]:
     import dask.array as dask_da
 
-    horiz_ndim = len(expected_shape)
     axes_norm = _resolve_horizontal_axes(darr, expected_shape, axis)
     lead_axes = tuple(i for i in range(darr.ndim) if i not in axes_norm)
     perm = lead_axes + axes_norm
@@ -1835,7 +1832,7 @@ def diagnose_surface_achmt(
 
         def _blk_achmt(*blocks: np.ndarray) -> np.ndarray:
             full: list[np.ndarray | None] = [None] * 10
-            for idx, b in zip(active_pos, blocks):
+            for idx, b in zip(active_pos, blocks, strict=False):
                 full[idx] = b
             res = diagnose_surface_achmt_kernel(
                 full[0],
@@ -2036,7 +2033,6 @@ def _lazy_modify_precip(
     budget: ResourceBudget | None,
     policy: PlannerPolicy | None = None,
 ) -> Any:
-    import dask.array as dask_da
 
     _validate_chunk_size_arg(chunk_size, 1)
     rechunk_spec = {darr.ndim - tail_ndim + i: -1 for i in range(tail_ndim)}
@@ -2883,7 +2879,7 @@ def diagnose_simulated_reflectivity(
 
         def _blk_refl(*blocks: np.ndarray) -> np.ndarray:
             full: list[np.ndarray | None] = [None] * 9
-            for idx, b in zip(active_pos, blocks):
+            for idx, b in zip(active_pos, blocks, strict=False):
                 full[idx] = b
             res = diagnose_simulated_reflectivity_kernel(
                 full[0],

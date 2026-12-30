@@ -36,6 +36,7 @@ def _load_native_fn(name: str):
 
 _I32_MIN = -(1 << 31)
 _I32_MAX = (1 << 31) - 1
+_FLOAT64_DTYPE: np.dtype[Any] = np.dtype(np.float64)
 
 
 def _contains_bool(obj: Any) -> bool:
@@ -1322,7 +1323,7 @@ def _resolve_nloen(
     return _native_pl_i32(grid)
 
 
-def _default_pwxy(kfproma: int, pwxy, dtype: np.dtype = np.dtype(np.float64)) -> np.ndarray:
+def _default_pwxy(kfproma: int, pwxy, dtype: np.dtype = _FLOAT64_DTYPE) -> np.ndarray:
     if pwxy is None:
         return np.zeros((kfproma, 12), dtype=dtype, order="F")
     return _as_fortran_float(pwxy, dtype, name="pwxy")

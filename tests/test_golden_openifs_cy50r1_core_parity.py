@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -36,7 +35,7 @@ def _has_pos_refl_native() -> bool:
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(CORE_FIXTURE_PATH)["cases"]
 
@@ -203,7 +202,11 @@ def test_verints_xarray_and_dask_cy50r1_golden_parity() -> None:
 def test_reflectivity_gpprs0d_and_sim_ref_max_cy50r1_golden_parity(dtype: Any) -> None:
     if not _has_pos_refl_native():
         pytest.skip("native extension does not expose CY50R1 reflectivity/clipping symbols")
-    from fullpos import clip_physical_fields, diagnose_sim_ref_max, diagnose_simulated_reflectivity
+    from fullpos import (
+        clip_physical_fields,
+        diagnose_sim_ref_max,
+        diagnose_simulated_reflectivity,
+    )
 
     case = _load_cases()["reflectivity_fphor12"]
     dt = np.dtype(dtype)
@@ -287,6 +290,7 @@ def test_reflectivity_gpprs0d_and_sim_ref_max_cy50r1_golden_parity(dtype: Any) -
 def _has_laitlif_native() -> bool:
     try:
         import inspect
+
         import fullpos._fullpos_rs as rs
     except ImportError:
         return False

@@ -101,7 +101,7 @@ def _by_level_metrics(
     coord = field.coords.get(level_dim)
     rows = []
     for index, (source_level, restored_level) in enumerate(
-        zip(original_by_level, restored_by_level)
+        zip(original_by_level, restored_by_level, strict=False)
     ):
         metrics = _error_metrics(
             np.asarray(source_level, dtype=np.float64),

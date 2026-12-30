@@ -6,7 +6,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
 _NATIVE_LIB_STEMS = (
     "transi_dp",
     "trans_dp",

@@ -13,13 +13,13 @@ from __future__ import annotations
 import argparse
 import ctypes
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any
 import urllib.request
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -305,7 +305,7 @@ def _build_eqsam4clim_case(lib: ctypes.CDLL) -> dict[str, Any]:
     }
     for row in points:
         (pp, tt, rh, nh4, na, kk, ca, mg, so4, hso4, no3, cl, plp, prp, wh_in, dd) = row
-        for key, val in zip(cols, row):
+        for key, val in zip(cols, row, strict=False):
             cols[key].append(val)
         wh = _f64([wh_in])
         ypa = _f64([nh4, na, kk, ca, mg])

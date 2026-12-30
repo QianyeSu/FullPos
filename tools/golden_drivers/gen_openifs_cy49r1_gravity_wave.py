@@ -733,7 +733,7 @@ def _build_sso_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> dict[st
     assert float(ptau_in[nlev, 1]) > 0.0, "Expected nonzero ptau_sfc in col 1"
     assert float(ptau_in[nlev, 2]) > 0.0, "Expected nonzero ptau_sfc in col 2"
     assert kcrit[2] > 1, f"Expected critical level in col 2, got kcrit={kcrit[2]}"
-    assert abs(float(pulow[3])) < gwd_def["gvsec"], f"Expected |PULOW| < GVSEC in col 3"
+    assert abs(float(pulow[3])) < gwd_def["gvsec"], "Expected |PULOW| < GVSEC in col 3"
     assert float(pgamma_setup[3]) == gwd_def["gtsec"], "Expected PGAMMA clamped to GTSEC"
     assert np.all(np.asarray(gwdrag_golden["lphylin_false"]["psoteu"])[:, 4] == 0.0)
     assert np.all(np.asarray(gwdrag_golden["lphylin_false"]["psobeta"])[:, 4] == 0.0)

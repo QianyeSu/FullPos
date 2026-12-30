@@ -29,7 +29,11 @@ from fullpos import (
     stream_regrid,
     voronoi_interpolate,
 )
-from fullpos._resource_budget import PlannerPolicy, resolve_slab_chunk_size, resource_budget
+from fullpos._resource_budget import (
+    PlannerPolicy,
+    resolve_slab_chunk_size,
+    resource_budget,
+)
 from fullpos.filters.profiles import low_pass_filter_profile
 from fullpos.grids import (
     _parse_grid_str,
@@ -40,7 +44,6 @@ from fullpos.grids import (
 )
 from fullpos.spectral import _slice_batch_contiguous
 from fullpos.xarray_accessor import _resolve_stream_common_args
-
 
 # ---------------------------------------------------------------------------
 # Issue #239: Spectral / Filter / PyO3 / Glue
@@ -873,6 +876,7 @@ def test_438_fe_space_view_off_disk_fallback_and_coastal_lsm(tmp_path: Path) -> 
 def test_464_healpix_gm_schmidt_and_filter_root_causes() -> None:
     import dask.array as da
 
+    import fullpos.schmidt as schmidt_mod
     from fullpos import (
         SpectralFilter,
         _fullpos_rs,
@@ -886,7 +890,6 @@ def test_464_healpix_gm_schmidt_and_filter_root_causes() -> None:
     from fullpos._grid_utils import _native_pl
     from fullpos.filters.profiles import fpfilter_profile, gaussian_filter_profile
     from fullpos.interpolation import healpix_interpolate
-    import fullpos.schmidt as schmidt_mod
 
     # 1. HEALPix ang2pix boundary at |z| = 2/3 & tt = 3.5 - ulp (no panic, no hang, nearest center)
     lat_b = -41.810314895778596

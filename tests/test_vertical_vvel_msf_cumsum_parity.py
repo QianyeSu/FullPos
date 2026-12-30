@@ -5,7 +5,6 @@ import pytest
 
 import fullpos as fp
 from fullpos import (
-    StreamingColumnCumsumAccumulator,
     StreamingMassStreamfunctionAccumulator,
     StreamingVerticalVelocityAccumulator,
     apache_pressure_interpolate,

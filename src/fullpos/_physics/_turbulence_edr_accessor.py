@@ -2,17 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from .._resource_budget import PlannerPolicy, ResourceBudget
-from .._vertical.constants import ThermodynamicConstantsLike
-
 if TYPE_CHECKING:
-    from .turbulence_edr import (
-        MultiLayerEdrConstantsLike,
-        UpperLevelEdrConstantsLike,
-    )
+    pass
 
 
 class _TurbulenceEdrDataArrayMixin:
@@ -101,7 +95,7 @@ class _TurbulenceEdrDatasetMixin:
             )
             for name, val in zip(
                 ("t", "p", "geom", "dudx", "dvdx", "vor", "div"),
-                self._resolve_ds(grad_specs),
+                self._resolve_ds(grad_specs), strict=False,
             ):
                 kwargs[name] = val
 
@@ -154,7 +148,7 @@ class _TurbulenceEdrDatasetMixin:
         else:
             resolved = {
                 name: self._resolve_opt_ds(val, name)
-                for name, val in zip(names, explicit)
+                for name, val in zip(names, explicit, strict=False)
             }
         return self._call_physics(
             "diagnose_multilayer_edr",
