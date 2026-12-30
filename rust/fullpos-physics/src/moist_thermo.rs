@@ -264,26 +264,60 @@ impl MoistThermoSource for CustomThermo {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CustomMoist {
     m: MoistThermoConstants,
+    t_ref: f64,
     inv_rtice_span: f64,
     inv_rticecu_span: f64,
+    t_safe_min: f64,
+    r2es: f64,
+    ralvdcp: f64,
+    ralsdcp: f64,
+    r5les: f64,
+    r5ies: f64,
+    r5alvcp: f64,
+    r5alscp: f64,
 }
 
 impl CustomMoist {
-    fn new(m: MoistThermoConstants) -> Result<Self> {
-        m.validate()?;
-        Ok(Self {
+    #[inline(always)]
+    fn from_merged(
+        tc: CustomThermo,
+        m: MoistThermoConstants,
+        inv_rtice_span: f64,
+        inv_rticecu_span: f64,
+    ) -> Self {
+        let t_ref = tc.t_ref();
+        let ralvdcp = tc.ralvdcp();
+        let ralsdcp = tc.ralsdcp();
+        let r2es = if m.es_triple_point == ES_TRIPLE_POINT {
+            tc.r2es()
+        } else {
+            m.es_triple_point * tc.rd() / tc.rv()
+        };
+        let r5les = m.r3les * (t_ref - m.r4les);
+        let r5ies = m.r3ies * (t_ref - m.r4ies);
+        Self {
             m,
-            inv_rtice_span: 1.0 / m.rtice_offset,
-            inv_rticecu_span: 1.0 / m.rticecu_offset,
-        })
+            t_ref,
+            inv_rtice_span,
+            inv_rticecu_span,
+            t_safe_min: m.r4les.max(m.r4ies) + 1.0,
+            r2es,
+            ralvdcp,
+            ralsdcp,
+            r5les,
+            r5ies,
+            r5alvcp: r5les * ralvdcp,
+            r5alscp: r5ies * ralsdcp,
+        }
     }
 
     #[inline(always)]
     fn from_thermo(tc: CustomThermo) -> Self {
         let rtice_offset = tc.rtice_offset();
         let inv_rtice_span = tc.inv_rtice_span();
-        Self {
-            m: MoistThermoConstants {
+        Self::from_merged(
+            tc,
+            MoistThermoConstants {
                 r3les: tc.r3les(),
                 r3ies: tc.r3ies(),
                 r4les: tc.r4les(),
@@ -296,8 +330,8 @@ impl CustomMoist {
                 rlpal2: RLPAL2,
             },
             inv_rtice_span,
-            inv_rticecu_span: inv_rtice_span,
-        }
+            inv_rtice_span,
+        )
     }
 
     #[inline(always)]
@@ -309,51 +343,87 @@ impl CustomMoist {
     }
 
     #[inline(always)]
-    pub(crate) fn r3les(self) -> f64 {
+    pub(crate) fn t_ref(&self) -> f64 {
+        self.t_ref
+    }
+    #[inline(always)]
+    pub(crate) fn r3les(&self) -> f64 {
         self.m.r3les
     }
     #[inline(always)]
-    pub(crate) fn r3ies(self) -> f64 {
+    pub(crate) fn r3ies(&self) -> f64 {
         self.m.r3ies
     }
     #[inline(always)]
-    pub(crate) fn r4les(self) -> f64 {
+    pub(crate) fn r4les(&self) -> f64 {
         self.m.r4les
     }
     #[inline(always)]
-    pub(crate) fn r4ies(self) -> f64 {
+    pub(crate) fn r4ies(&self) -> f64 {
         self.m.r4ies
     }
     #[inline(always)]
-    pub(crate) fn es_triple_point(self) -> f64 {
+    pub(crate) fn es_triple_point(&self) -> f64 {
         self.m.es_triple_point
     }
     #[inline(always)]
-    pub(crate) fn rtice_offset(self) -> f64 {
+    pub(crate) fn rtice_offset(&self) -> f64 {
         self.m.rtice_offset
     }
     #[inline(always)]
-    pub(crate) fn rticecu_offset(self) -> f64 {
+    pub(crate) fn rticecu_offset(&self) -> f64 {
         self.m.rticecu_offset
     }
     #[inline(always)]
-    pub(crate) fn inv_rtice_span(self) -> f64 {
+    pub(crate) fn inv_rtice_span(&self) -> f64 {
         self.inv_rtice_span
     }
     #[inline(always)]
-    pub(crate) fn inv_rticecu_span(self) -> f64 {
+    pub(crate) fn inv_rticecu_span(&self) -> f64 {
         self.inv_rticecu_span
     }
     #[inline(always)]
-    pub(crate) fn zqmax(self) -> f64 {
+    pub(crate) fn t_safe_min(&self) -> f64 {
+        self.t_safe_min
+    }
+    #[inline(always)]
+    pub(crate) fn r2es(&self) -> f64 {
+        self.r2es
+    }
+    #[inline(always)]
+    pub(crate) fn ralvdcp(&self) -> f64 {
+        self.ralvdcp
+    }
+    #[inline(always)]
+    pub(crate) fn ralsdcp(&self) -> f64 {
+        self.ralsdcp
+    }
+    #[inline(always)]
+    pub(crate) fn r5les(&self) -> f64 {
+        self.r5les
+    }
+    #[inline(always)]
+    pub(crate) fn r5ies(&self) -> f64 {
+        self.r5ies
+    }
+    #[inline(always)]
+    pub(crate) fn r5alvcp(&self) -> f64 {
+        self.r5alvcp
+    }
+    #[inline(always)]
+    pub(crate) fn r5alscp(&self) -> f64 {
+        self.r5alscp
+    }
+    #[inline(always)]
+    pub(crate) fn zqmax(&self) -> f64 {
         self.m.zqmax
     }
     #[inline(always)]
-    pub(crate) fn rlpal1(self) -> f64 {
+    pub(crate) fn rlpal1(&self) -> f64 {
         self.m.rlpal1
     }
     #[inline(always)]
-    pub(crate) fn rlpal2(self) -> f64 {
+    pub(crate) fn rlpal2(&self) -> f64 {
         self.m.rlpal2
     }
 }
@@ -395,7 +465,13 @@ pub(crate) fn resolve_moist_with_thermo(
             if m.rtice_offset == RTICE_OFFSET {
                 m.rtice_offset = tc.rtice_offset();
             }
-            CustomMoist::new(m)
+            let (inv_rtice_span, inv_rticecu_span) = (1.0 / m.rtice_offset, 1.0 / m.rticecu_offset);
+            Ok(CustomMoist::from_merged(
+                tc,
+                m,
+                inv_rtice_span,
+                inv_rticecu_span,
+            ))
         }
     }
 }
@@ -458,11 +534,11 @@ macro_rules! dispatch_batch_moist {
 }
 
 #[inline(always)]
-pub(crate) fn clamp_t_safe(t: f64, mc: CustomMoist) -> f64 {
+pub(crate) fn clamp_t_safe(t: f64, mc: &CustomMoist) -> f64 {
     if !t.is_finite() {
         return f64::NAN;
     }
-    t.max(mc.r4les().max(mc.r4ies()) + 1.0)
+    t.max(mc.t_safe_min())
 }
 
 #[inline(always)]
@@ -495,7 +571,7 @@ fn phase_alpha(
     water_only: bool,
     convective: bool,
     t_ref: f64,
-    mc: CustomMoist,
+    mc: &CustomMoist,
 ) -> f64 {
     if water_only {
         1.0
@@ -511,18 +587,11 @@ fn phase_alpha(
 }
 
 #[inline(always)]
-fn r5_coeffs(tc: CustomThermo, mc: CustomMoist) -> (f64, f64, f64, f64) {
-    let t_ref = tc.t_ref();
-    let r5les = mc.r3les() * (t_ref - mc.r4les());
-    let r5ies = mc.r3ies() * (t_ref - mc.r4ies());
-    (r5les, r5ies, r5les * tc.ralvdcp(), r5ies * tc.ralsdcp())
-}
-
-#[inline(always)]
-pub(crate) fn foedem_from_alpha(t_safe: f64, alpha: f64, tc: CustomThermo, mc: CustomMoist) -> f64 {
+pub(crate) fn foedem_from_alpha(t_safe: f64, alpha: f64, mc: &CustomMoist) -> f64 {
     let dl = t_safe - mc.r4les();
     let di = t_safe - mc.r4ies();
-    let (_, _, r5alvcp, r5alscp) = r5_coeffs(tc, mc);
+    let r5alvcp = mc.r5alvcp();
+    let r5alscp = mc.r5alscp();
     if alpha >= 1.0 {
         r5alvcp / (dl * dl)
     } else if alpha <= 0.0 {
@@ -533,23 +602,13 @@ pub(crate) fn foedem_from_alpha(t_safe: f64, alpha: f64, tc: CustomThermo, mc: C
 }
 
 #[inline(always)]
-pub(crate) fn foeldcpm_from_alpha(alpha: f64, tc: CustomThermo) -> f64 {
+pub(crate) fn foeldcpm_from_alpha(alpha: f64, mc: &CustomMoist) -> f64 {
     if alpha >= 1.0 {
-        tc.ralvdcp()
+        mc.ralvdcp()
     } else if alpha <= 0.0 {
-        tc.ralsdcp()
+        mc.ralsdcp()
     } else {
-        alpha * tc.ralvdcp() + (1.0 - alpha) * tc.ralsdcp()
-    }
-}
-
-#[inline(always)]
-fn eff_r2es(tc: CustomThermo, mc: CustomMoist) -> f64 {
-    let es0 = mc.es_triple_point();
-    if es0 == ES_TRIPLE_POINT {
-        tc.r2es()
-    } else {
-        es0 * tc.rd() / tc.rv()
+        alpha * mc.ralvdcp() + (1.0 - alpha) * mc.ralsdcp()
     }
 }
 
@@ -599,9 +658,9 @@ pub(crate) fn tetens_liquid_ice_es_and_desu(
 }
 
 #[inline(always)]
-pub(crate) fn zew_from_alpha(t_safe: f64, alpha: f64, tc: CustomThermo, mc: CustomMoist) -> f64 {
-    let t_ref = tc.t_ref();
-    let r2es = eff_r2es(tc, mc);
+pub(crate) fn zew_from_alpha(t_safe: f64, alpha: f64, mc: &CustomMoist) -> f64 {
+    let t_ref = mc.t_ref();
+    let r2es = mc.r2es();
     if alpha >= 1.0 {
         r2es * tetens_single_phase_factor(t_safe, t_ref, mc.r3les(), mc.r4les(), 0.0, true).0
     } else if alpha <= 0.0 {
@@ -614,16 +673,11 @@ pub(crate) fn zew_from_alpha(t_safe: f64, alpha: f64, tc: CustomThermo, mc: Cust
 }
 
 #[inline(always)]
-pub(crate) fn eval_mixed_terms(
-    t_safe: f64,
-    alpha: f64,
-    tc: CustomThermo,
-    mc: CustomMoist,
-) -> (f64, f64, f64) {
+pub(crate) fn eval_mixed_terms(t_safe: f64, alpha: f64, mc: &CustomMoist) -> (f64, f64, f64) {
     (
-        zew_from_alpha(t_safe, alpha, tc, mc),
-        foedem_from_alpha(t_safe, alpha, tc, mc),
-        foeldcpm_from_alpha(alpha, tc),
+        zew_from_alpha(t_safe, alpha, mc),
+        foedem_from_alpha(t_safe, alpha, mc),
+        foeldcpm_from_alpha(alpha, mc),
     )
 }
 
@@ -755,36 +809,36 @@ pub fn foeewm(temperature: f64) -> f64 {
 #[inline]
 pub fn foeewmcu(temperature: f64) -> f64 {
     let mc = default_custom_moist();
-    let t_safe = clamp_t_safe(temperature, mc);
-    zew_from_alpha(t_safe, foealfcu(t_safe), default_custom_thermo(), mc)
+    let t_safe = clamp_t_safe(temperature, &mc);
+    zew_from_alpha(t_safe, foealfcu(t_safe), &mc)
 }
 
 /// Mixed-phase `FOEDEM(T)` = `(L / c_pd) * d(ln e_s) / dT` (`fcttre.func.h`).
 #[inline]
 pub fn foedem(temperature: f64) -> f64 {
     let mc = default_custom_moist();
-    let t_safe = clamp_t_safe(temperature, mc);
-    foedem_from_alpha(t_safe, foealfa(t_safe), default_custom_thermo(), mc)
+    let t_safe = clamp_t_safe(temperature, &mc);
+    foedem_from_alpha(t_safe, foealfa(t_safe), &mc)
 }
 
 /// Convective mixed-phase `FOEDEMCU(T)` (`fcttre.func.h`).
 #[inline]
 pub fn foedemcu(temperature: f64) -> f64 {
     let mc = default_custom_moist();
-    let t_safe = clamp_t_safe(temperature, mc);
-    foedem_from_alpha(t_safe, foealfcu(t_safe), default_custom_thermo(), mc)
+    let t_safe = clamp_t_safe(temperature, &mc);
+    foedem_from_alpha(t_safe, foealfcu(t_safe), &mc)
 }
 
 /// Mixed-phase latent heat over dry `c_p`: `FOELDCPM(T)` \[K\] (`fcttre.func.h`).
 #[inline]
 pub fn foeldcpm(temperature: f64) -> f64 {
-    foeldcpm_from_alpha(foealfa(temperature), default_custom_thermo())
+    foeldcpm_from_alpha(foealfa(temperature), &default_custom_moist())
 }
 
 /// Convective mixed-phase latent heat over dry `c_p`: `FOELDCPMCU(T)` \[K\] (`fcttre.func.h`).
 #[inline]
 pub fn foeldcpmcu(temperature: f64) -> f64 {
-    foeldcpm_from_alpha(foealfcu(temperature), default_custom_thermo())
+    foeldcpm_from_alpha(foealfcu(temperature), &default_custom_moist())
 }
 
 // ---------------------------------------------------------------------------
@@ -803,10 +857,10 @@ fn satur_with_tc(
     if !p.is_finite() || !t.is_finite() || p <= 0.0 {
         return f64::NAN;
     }
-    let t_safe = clamp_t_safe(t, mc);
+    let t_safe = clamp_t_safe(t, &mc);
     let convective = !ldphylin && matches!(flag, SaturFlag::Convection);
-    let alpha = phase_alpha(t_safe, false, false, convective, tc.t_ref(), mc);
-    let zew = zew_from_alpha(t_safe, alpha, tc, mc);
+    let alpha = phase_alpha(t_safe, false, false, convective, tc.t_ref(), &mc);
+    let zew = zew_from_alpha(t_safe, alpha, &mc);
     let zqs = (zew / p).min(mc.zqmax());
     let zcor = 1.0 / (1.0 - tc.retv() * zqs);
     zqs * zcor
@@ -867,11 +921,8 @@ pub(crate) fn satur_qsat_with_moist_opt(
                 rtice_offset,
                 ..*m
             };
-            let mc = CustomMoist {
-                m: merged,
-                inv_rtice_span,
-                inv_rticecu_span: 1.0 / merged.rticecu_offset,
-            };
+            let mc =
+                CustomMoist::from_merged(tc, merged, inv_rtice_span, 1.0 / merged.rticecu_offset);
             satur_with_tc(p, t, SaturFlag::Cloud, false, tc, mc)
         }
         _ => satur_with_tc(
@@ -969,8 +1020,7 @@ fn saturation_state_with_tc(
             alpha_and_deriv_span(t_safe, t_ref, mc.rtice_offset(), mc.inv_rtice_span())
         }
     };
-    let (r5les, r5ies, _, _) = r5_coeffs(tc, mc);
-    let r2es = eff_r2es(tc, mc);
+    let (r5les, r5ies, r2es) = (mc.r5les(), mc.r5ies(), mc.r2es());
     let (zew, dzew_dt) = if alpha >= 1.0 {
         let (ew, desu_w) =
             tetens_single_phase_factor(t_safe, t_ref, mc.r3les(), mc.r4les(), r5les, true);
@@ -1091,9 +1141,9 @@ fn cuadjtq_step(
     tc: CustomThermo,
     mc: CustomMoist,
 ) -> (f64, f64) {
-    let t_safe = clamp_t_safe(t, mc);
-    let alpha = phase_alpha(t_safe, ldphylin, water_only, convective, tc.t_ref(), mc);
-    let (zew, foedem_val, foeldcpm_val) = eval_mixed_terms(t_safe, alpha, tc, mc);
+    let t_safe = clamp_t_safe(t, &mc);
+    let alpha = phase_alpha(t_safe, ldphylin, water_only, convective, tc.t_ref(), &mc);
+    let (zew, foedem_val, foeldcpm_val) = eval_mixed_terms(t_safe, alpha, &mc);
     let zqsat_raw = zew * zqp;
     let zqmax = mc.zqmax();
     let zqsat = if ldphylin {

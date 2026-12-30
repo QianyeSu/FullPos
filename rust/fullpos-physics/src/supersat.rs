@@ -22,7 +22,7 @@ use crate::execution::{validate_top_down_fields, VerticalOrder};
 use crate::moist_thermo::{
     clamp_t_safe, default_custom_moist, foedem_from_alpha, foeldcpm_from_alpha,
     mixed_alpha_from_span, resolve_moist_with_thermo, zew_from_alpha, CustomMoist,
-    MoistThermoConstants, MoistThermoSource,
+    MoistThermoConstants,
 };
 
 // ---------------------------------------------------------------------------
@@ -200,42 +200,48 @@ impl CloudSatAdjConstants {
 
 #[derive(Debug, Clone, Copy)]
 struct CustomSupersatEnv {
-    tc: CustomThermo,
     mc: CustomMoist,
     cs: CloudSatAdjConstants,
-    r5les: f64,
+    rg: f64,
+    zrdcp: f64,
+    retv: f64,
 }
 
 impl CustomSupersatEnv {
     #[inline]
     fn new(tc: CustomThermo, mc: CustomMoist, cs: CloudSatAdjConstants) -> Self {
-        let r5les = mc.r3les() * (tc.t_ref() - mc.r4les());
-        Self { tc, mc, cs, r5les }
+        Self {
+            mc,
+            cs,
+            rg: tc.g(),
+            zrdcp: tc.rd() / tc.cp_dry(),
+            retv: tc.retv(),
+        }
     }
 
     #[inline(always)]
     fn rg(&self) -> f64 {
-        self.tc.g()
+        self.rg
     }
     #[inline(always)]
     fn zrdcp(&self) -> f64 {
-        self.tc.rd() / self.tc.cp_dry()
+        self.zrdcp
     }
     #[inline(always)]
     fn retv(&self) -> f64 {
-        self.tc.retv()
+        self.retv
     }
     #[inline(always)]
     fn rtt(&self) -> f64 {
-        self.tc.t_ref()
+        self.mc.t_ref()
     }
     #[inline(always)]
     fn ralvdcp(&self) -> f64 {
-        self.tc.ralvdcp()
+        self.mc.ralvdcp()
     }
     #[inline(always)]
     fn ralsdcp(&self) -> f64 {
-        self.tc.ralsdcp()
+        self.mc.ralsdcp()
     }
     #[inline(always)]
     fn r4les(&self) -> f64 {
@@ -243,7 +249,7 @@ impl CustomSupersatEnv {
     }
     #[inline(always)]
     fn r5les(&self) -> f64 {
-        self.r5les
+        self.mc.r5les()
     }
     #[inline(always)]
     fn zqmax(&self) -> f64 {
@@ -309,35 +315,35 @@ impl CustomSupersatEnv {
     fn foealfa(&self, t: f64) -> f64 {
         mixed_alpha_from_span(
             t,
-            self.tc.t_ref(),
+            self.mc.t_ref(),
             self.mc.rtice_offset(),
             self.mc.inv_rtice_span(),
         )
     }
     #[inline(always)]
     fn foeeliq(&self, t: f64) -> f64 {
-        let ts = clamp_t_safe(t, self.mc);
-        zew_from_alpha(ts, 1.0, self.tc, self.mc)
+        let ts = clamp_t_safe(t, &self.mc);
+        zew_from_alpha(ts, 1.0, &self.mc)
     }
     #[inline(always)]
     fn foeew_water_ice(&self, t: f64) -> f64 {
-        let ts = clamp_t_safe(t, self.mc);
-        let alpha = if t >= self.tc.t_ref() { 1.0 } else { 0.0 };
-        zew_from_alpha(ts, alpha, self.tc, self.mc)
+        let ts = clamp_t_safe(t, &self.mc);
+        let alpha = if t >= self.mc.t_ref() { 1.0 } else { 0.0 };
+        zew_from_alpha(ts, alpha, &self.mc)
     }
     #[inline(always)]
     fn foeewm(&self, t: f64) -> f64 {
-        let ts = clamp_t_safe(t, self.mc);
-        zew_from_alpha(ts, self.foealfa(ts), self.tc, self.mc)
+        let ts = clamp_t_safe(t, &self.mc);
+        zew_from_alpha(ts, self.foealfa(ts), &self.mc)
     }
     #[inline(always)]
     fn foedem(&self, t: f64) -> f64 {
-        let ts = clamp_t_safe(t, self.mc);
-        foedem_from_alpha(ts, self.foealfa(ts), self.tc, self.mc)
+        let ts = clamp_t_safe(t, &self.mc);
+        foedem_from_alpha(ts, self.foealfa(ts), &self.mc)
     }
     #[inline(always)]
     fn foeldcpm(&self, t: f64) -> f64 {
-        foeldcpm_from_alpha(self.foealfa(t), self.tc)
+        foeldcpm_from_alpha(self.foealfa(t), &self.mc)
     }
 }
 
@@ -1494,6 +1500,7 @@ pub fn diagnose_cloud_satadj_batch_with_constants<T: FullposFloat>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::moist_thermo::MoistThermoSource;
 
     #[test]
     fn cloud_satadj_constants_validation_and_defaults() {
