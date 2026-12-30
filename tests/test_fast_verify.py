@@ -95,9 +95,13 @@ def test_pure_python_pr_runs_l1_on_fast_linux_matrix() -> None:
     assert plan.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm")
     assert plan.python_matrix == fast_verify.FAST_PYTHON_MATRIX
     assert plan.python_matrix == (
-        {"os": "ubuntu-24.04", "python-version": "3.10"},
-        {"os": "ubuntu-24.04", "python-version": "3.12"},
-        {"os": "windows-latest", "python-version": "3.12"},
+        {
+            "os": "ubuntu-24.04",
+            "python-version": "3.10",
+            "numpy-spec": "numpy>=1.26,<2",
+        },
+        {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+        {"os": "windows-latest", "python-version": "3.12", "numpy-spec": "numpy>=2"},
     )
 
 
@@ -196,6 +200,12 @@ def test_full_ci_label_promotes_pr_to_full_matrices_and_all_crates() -> None:
     assert plan.rust_crates == tuple(sorted(fast_verify.PURE_RUST_CRATES))
     assert plan.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert plan.python_matrix == fast_verify.FULL_PYTHON_MATRIX
+    assert all(
+        cell["numpy-spec"] == "numpy>=1.26,<2"
+        if cell["python-version"] == "3.10"
+        else cell["numpy-spec"] == "numpy>=2"
+        for cell in plan.python_matrix
+    )
 
 
 def test_push_to_main_uses_full_matrices_and_skips_docs_only() -> None:
@@ -236,6 +246,12 @@ def test_schedule_always_runs_full_suite_even_with_empty_diff() -> None:
     assert plan.rust_crates == tuple(sorted(fast_verify.PURE_RUST_CRATES))
     assert plan.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert plan.python_matrix == fast_verify.FULL_PYTHON_MATRIX
+    assert all(
+        cell["numpy-spec"] == "numpy>=1.26,<2"
+        if cell["python-version"] == "3.10"
+        else cell["numpy-spec"] == "numpy>=2"
+        for cell in plan.python_matrix
+    )
 
 
 def test_private_repo_respects_single_os_unless_workflow_dispatch_full_matrix() -> None:
@@ -333,9 +349,13 @@ def test_ci_plan_cli_writes_all_expected_github_outputs(
         "ubuntu-24.04-arm",
     ]
     assert json.loads(parsed["python_matrix"]) == [
-        {"os": "ubuntu-24.04", "python-version": "3.10"},
-        {"os": "ubuntu-24.04", "python-version": "3.12"},
-        {"os": "windows-latest", "python-version": "3.12"},
+        {
+            "os": "ubuntu-24.04",
+            "python-version": "3.10",
+            "numpy-spec": "numpy>=1.26,<2",
+        },
+        {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+        {"os": "windows-latest", "python-version": "3.12", "numpy-spec": "numpy>=2"},
     ]
 
 
@@ -400,8 +420,12 @@ def test_ci_plan_cli_private_repo_omits_windows(
     assert json.loads(parsed["rust_os_matrix"]) == ["ubuntu-24.04"]
     python_matrix = json.loads(parsed["python_matrix"])
     assert python_matrix == [
-        {"os": "ubuntu-24.04", "python-version": "3.10"},
-        {"os": "ubuntu-24.04", "python-version": "3.12"},
+        {
+            "os": "ubuntu-24.04",
+            "python-version": "3.10",
+            "numpy-spec": "numpy>=1.26,<2",
+        },
+        {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
     ]
     assert all(cell["os"] != "windows-latest" for cell in python_matrix)
 

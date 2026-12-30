@@ -212,7 +212,7 @@ jobs:
           python -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/fullpos tools
 
   python-test:
-    name: Python ${{ matrix.python-version }} wheel & pytest (${{ matrix.os }})
+    name: Python ${{ matrix.python-version }} (${{ matrix.numpy-spec }}) wheel & pytest (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.python_test == 'true'
     timeout-minutes: 25
@@ -241,9 +241,12 @@ jobs:
 
       - name: Build dist wheel, verify packaging (<= 9.50 MiB) & zero external Fortran/BLAS linkage
         shell: bash
+        env:
+          NUMPY_SPEC: ${{ matrix.numpy-spec }}
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip "maturin>=1.0,<2.0" numpy xarray pytest "dask[array]" zarr scipy pyproj
+          python -m pip install --upgrade pip "maturin>=1.0,<2.0" "$NUMPY_SPEC" xarray pytest "dask[array]" zarr scipy pyproj
+          python -B -c 'import os, numpy as np; spec = os.environ["NUMPY_SPEC"]; actual = int(np.__version__.split(".", 1)[0]); expected = 1 if "<2" in spec else 2; assert actual == expected, f"Expected NumPy {expected}.x for {spec!r}, got {np.__version__}"; print(f"Verified NumPy {np.__version__} for {spec!r}")'
           PY_EXE="$(python -B -c 'import sys; print(sys.executable)')"
           maturin build --profile dist --strip --out "$RUNNER_TEMP/wheels" -i "$PY_EXE"
           WHL="$(python -B -c 'import os, pathlib; print(next(pathlib.Path(os.environ["RUNNER_TEMP"], "wheels").glob("fullpos-*.whl")))')"

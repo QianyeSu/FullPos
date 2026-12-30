@@ -175,20 +175,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m venv "$RUNNER_TEMP/verify-venv"
-          "$RUNNER_TEMP/verify-venv/bin/python" -m pip install --upgrade pip numpy xarray
           WHL=$(find dist -name 'fullpos-*-cp312-*manylinux*.whl' | head -n 1)
           test -n "$WHL"
           echo "Testing $WHL"
-          "$RUNNER_TEMP/verify-venv/bin/python" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
-          "$RUNNER_TEMP/verify-venv/bin/python" -B - <<'PY'
-          import pathlib, subprocess
+          for spec_pair in "verify-venv:numpy>=2:2" "verify-venv-numpy1:numpy>=1.26,<2:1"; do
+            IFS=':' read -r venv_name numpy_spec expected_major <<< "$spec_pair"
+            VENV_PY="$RUNNER_TEMP/${venv_name}/bin/python"
+            python -m venv "$RUNNER_TEMP/${venv_name}"
+            "$VENV_PY" -m pip install --upgrade pip "$numpy_spec" xarray
+            "$VENV_PY" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+            EXPECTED_NUMPY_MAJOR="$expected_major" "$VENV_PY" -B - <<'PY'
+          import os, pathlib, subprocess
           import numpy as np
           import fullpos
           import fullpos._fullpos_rs as rs
 
+          expected_major = int(os.environ["EXPECTED_NUMPY_MAJOR"])
+          actual_major = int(np.__version__.split(".", 1)[0])
+          assert actual_major == expected_major, f"Expected NumPy {expected_major}.x, got {np.__version__}"
           info = rs.backend_info()
-          print("version:", fullpos.__version__, "backend_info:", info)
+          print("numpy:", np.__version__, "version:", fullpos.__version__, "backend_info:", info)
           assert info["backend"] == "rust" and info["standalone"] is True, info
 
           lats = fullpos.grid_latitudes("N32")
@@ -203,8 +209,9 @@ jobs:
           print(ldd_out)
           for forbidden in ("libgfortran", "libopenblas", "libtrans", "libfiat"):
               assert forbidden not in ldd_out, f"unexpected runtime dependency: {forbidden}"
-          print("LINUX_WHEEL_SMOKE_OK")
+          print(f"LINUX_WHEEL_SMOKE_OK numpy={np.__version__}")
           PY
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -312,22 +319,28 @@ jobs:
         run: |
           set -euo pipefail
           ls -lh dist/*.whl
-          python -m venv "$RUNNER_TEMP/verify-venv"
-          "$RUNNER_TEMP/verify-venv/bin/python" -m pip install --upgrade pip numpy xarray
           WHL=$(find dist -name 'fullpos-*-cp312-*manylinux*aarch64*.whl' | head -n 1)
           test -n "$WHL"
           echo "Testing $WHL ($(stat -c%s "$WHL") bytes)"
-          "$RUNNER_TEMP/verify-venv/bin/python" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
-          "$RUNNER_TEMP/verify-venv/bin/python" -B - <<'PY'
-          import pathlib, platform, re, subprocess
+          for spec_pair in "verify-venv:numpy>=2:2" "verify-venv-numpy1:numpy>=1.26,<2:1"; do
+            IFS=':' read -r venv_name numpy_spec expected_major <<< "$spec_pair"
+            VENV_PY="$RUNNER_TEMP/${venv_name}/bin/python"
+            python -m venv "$RUNNER_TEMP/${venv_name}"
+            "$VENV_PY" -m pip install --upgrade pip "$numpy_spec" xarray
+            "$VENV_PY" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+            EXPECTED_NUMPY_MAJOR="$expected_major" "$VENV_PY" -B - <<'PY'
+          import os, pathlib, platform, re, subprocess
           import numpy as np
           import fullpos
           import fullpos._fullpos_rs as rs
 
+          expected_major = int(os.environ["EXPECTED_NUMPY_MAJOR"])
+          actual_major = int(np.__version__.split(".", 1)[0])
+          assert actual_major == expected_major, f"Expected NumPy {expected_major}.x, got {np.__version__}"
           arch = platform.machine()
           assert arch == "aarch64", f"Expected native aarch64 runner, got {arch!r}"
           info = rs.backend_info()
-          print("arch:", arch, "version:", fullpos.__version__, "backend_info:", info)
+          print("arch:", arch, "numpy:", np.__version__, "version:", fullpos.__version__, "backend_info:", info)
           assert info["backend"] == "rust" and info["standalone"] is True, info
 
           lats = fullpos.grid_latitudes("N32")
@@ -345,8 +358,9 @@ jobs:
                   assert not re.search(rf"(^|[\s/]){re.escape(forbidden)}", line), (
                       f"unexpected runtime dependency {forbidden!r} in: {line}"
                   )
-          print("LINUX_AARCH64_WHEEL_SMOKE_OK")
+          print(f"LINUX_AARCH64_WHEEL_SMOKE_OK numpy={np.__version__}")
           PY
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -449,20 +463,27 @@ jobs:
             matches=("$RUNNER_TOOL_CACHE"/Python/3.12.*/*/bin/python3.12)
             PY312="${matches[${#matches[@]}-1]}"
             test -x "$PY312"
-            "$PY312" -m venv "$RUNNER_TEMP/verify-venv"
-            "$RUNNER_TEMP/verify-venv/bin/python" -m pip install --upgrade pip numpy xarray
+            "$PY312" -V
             WHL=$(find dist -name 'fullpos-*-cp312-*arm64.whl' | head -n 1)
             test -n "$WHL"
             echo "Testing $WHL"
-            "$RUNNER_TEMP/verify-venv/bin/python" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
-            "$RUNNER_TEMP/verify-venv/bin/python" -B - <<'PY'
-          import pathlib, subprocess
+            for spec_pair in "verify-venv:numpy>=2:2" "verify-venv-numpy1:numpy>=1.26,<2:1"; do
+              IFS=':' read -r venv_name numpy_spec expected_major <<< "$spec_pair"
+              VENV_PY="$RUNNER_TEMP/${venv_name}/bin/python"
+              "$PY312" -m venv "$RUNNER_TEMP/${venv_name}"
+              "$VENV_PY" -m pip install --upgrade pip "$numpy_spec" xarray
+              "$VENV_PY" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+              EXPECTED_NUMPY_MAJOR="$expected_major" "$VENV_PY" -B - <<'PY'
+          import os, pathlib, subprocess
           import numpy as np
           import fullpos
           import fullpos._fullpos_rs as rs
 
+          expected_major = int(os.environ["EXPECTED_NUMPY_MAJOR"])
+          actual_major = int(np.__version__.split(".", 1)[0])
+          assert actual_major == expected_major, f"Expected NumPy {expected_major}.x, got {np.__version__}"
           info = rs.backend_info()
-          print("version:", fullpos.__version__, "backend_info:", info)
+          print("numpy:", np.__version__, "version:", fullpos.__version__, "backend_info:", info)
           assert info["backend"] == "rust" and info["standalone"] is True, info
 
           lats = fullpos.grid_latitudes("N32")
@@ -477,8 +498,9 @@ jobs:
           print(otool_out)
           for forbidden in ("libgfortran", "libopenblas", "libtrans", "libfiat"):
               assert forbidden not in otool_out, f"unexpected runtime dependency: {forbidden}"
-          print("MACOS_ARM64_WHEEL_SMOKE_OK")
+          print(f"MACOS_ARM64_WHEEL_SMOKE_OK numpy={np.__version__}")
           PY
+            done
           else
             WHL=$(find dist -name 'fullpos-*-cp312-*x86_64.whl' | head -n 1)
             test -f "$WHL"
@@ -576,19 +598,19 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $py312 = (Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\3.12.*\x64\python.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
-          & $py312 -m venv "$env:RUNNER_TEMP\verify-venv"
-          $vpy = "$env:RUNNER_TEMP\verify-venv\Scripts\python.exe"
-          & $vpy -m pip install --upgrade pip numpy xarray
           $whl = (Get-ChildItem dist\fullpos-*-cp312-*win_amd64.whl | Select-Object -First 1).FullName
           Write-Host "Testing $whl"
-          & $vpy -B -m pip install --no-deps --force-reinstall --no-cache-dir $whl
           $smoke = @'
+          import os
           import numpy as np
           import fullpos
           import fullpos._fullpos_rs as rs
 
+          expected_major = int(os.environ["EXPECTED_NUMPY_MAJOR"])
+          actual_major = int(np.__version__.split(".", 1)[0])
+          assert actual_major == expected_major, f"Expected NumPy {expected_major}.x, got {np.__version__}"
           info = rs.backend_info()
-          print("version:", fullpos.__version__, "backend_info:", info)
+          print("numpy:", np.__version__, "version:", fullpos.__version__, "backend_info:", info)
           assert info["backend"] == "rust" and info["standalone"] is True, info
 
           lats = fullpos.grid_latitudes("N32")
@@ -597,9 +619,25 @@ jobs:
           assert len(lats_rs) == 32 and abs(float(lats_rs[0]) + float(lats_rs[-1])) < 1e-12
           out = fullpos.regrid_values(np.ones((32, 64), dtype=np.float64), source_grid="F16", target_grid="O16")
           assert np.allclose(out, 1.0, atol=1e-12)
-          print("WINDOWS_WHEEL_SMOKE_OK")
+          print(f"WINDOWS_WHEEL_SMOKE_OK numpy={np.__version__}")
           '@
-          $smoke | & $vpy -B -
+          $cases = @(
+            @{ Name = "verify-venv"; Spec = "numpy>=2"; Major = "2" },
+            @{ Name = "verify-venv-numpy1"; Spec = "numpy>=1.26,<2"; Major = "1" }
+          )
+          foreach ($case in $cases) {
+            $venvDir = Join-Path $env:RUNNER_TEMP $case.Name
+            & $py312 -m venv $venvDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $vpy = Join-Path $venvDir "Scripts\python.exe"
+            & $vpy -m pip install --upgrade pip $case.Spec xarray
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $vpy -B -m pip install --no-deps --force-reinstall --no-cache-dir $whl
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:EXPECTED_NUMPY_MAJOR = $case.Major
+            $smoke | & $vpy -B -
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
