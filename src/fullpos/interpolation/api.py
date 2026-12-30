@@ -867,7 +867,7 @@ def _dispatch_healpix_route(
         skip_non_horizontal=skip_non_horizontal,
         **knn_kw,
     )
-    if fb_rad > 0:
+    if fb_rad > 0 and eff_policy in {"renormalize", "missing_if_all_missing"}:
         fb_k = 4 * (fb_rad + 1) ** 2
         if src_npoints is not None:
             fb_k = min(src_npoints, fb_k)
