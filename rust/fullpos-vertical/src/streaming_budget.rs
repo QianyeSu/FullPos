@@ -28,6 +28,7 @@ use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, HydrostaticStreamState,
     MergeableAccumulator, StreamingAccumulator, StreamingMemoryEstimate,
 };
+use crate::streaming_column::validate_half_pressures_typed;
 
 const NUM_BUDGET_MOMENTS: usize = 18;
 
@@ -798,6 +799,14 @@ impl StreamingBudgetAccumulator {
                 actual: p_half_chunk.len().to_string(),
             });
         }
+        validate_half_pressures_typed(
+            p_half_chunk,
+            p_is_1d,
+            chunk_half_levels,
+            n_outer,
+            n_inner,
+            self.hydrostatic.is_reversed(),
+        )?;
         let custom_opt = if use_default_thermo(Some(self.hydrostatic.constants())) {
             None
         } else {
@@ -2900,5 +2909,263 @@ mod tests {
         assert!(empty_mom.m_h_storage.is_empty());
         let empty_fin = empty_acc.finalize_budget(&[], &[]).unwrap();
         assert!(empty_fin.m_total_storage.is_empty());
+    }
+
+    #[test]
+    fn pressure_chunk_rejects_invalid_half_pressures_and_preserves_state() {
+        let tc = ThermodynamicConstants::default();
+        let nlev = 6usize;
+
+        // Helper to build a 3D p_half array of shape (n_outer, n_half, n_inner) from per-column profiles.
+        let pack_p_half = |profiles: &[Vec<f64>], n_outer: usize, n_inner: usize| -> Vec<f64> {
+            let n_half = profiles[0].len();
+            let mut out = vec![0.0_f64; n_outer * n_half * n_inner];
+            for o in 0..n_outer {
+                for i in 0..n_inner {
+                    let col = o * n_inner + i;
+                    for k in 0..n_half {
+                        out[o * n_half * n_inner + k * n_inner + i] = profiles[col][k];
+                    }
+                }
+            }
+            out
+        };
+
+        let make_bad_profiles = |reversed: bool| -> Vec<(&'static str, Vec<f64>)> {
+            if !reversed {
+                vec![
+                    ("inverted", vec![0.0, 50_000.0, 40_000.0, 70_000.0]),
+                    ("duplicate", vec![0.0, 30_000.0, 30_000.0, 70_000.0]),
+                    ("negative", vec![-100.0, 20_000.0, 50_000.0, 70_000.0]),
+                ]
+            } else {
+                vec![
+                    ("inverted", vec![100_000.0, 70_000.0, 80_000.0, 40_000.0]),
+                    ("duplicate", vec![100_000.0, 70_000.0, 70_000.0, 40_000.0]),
+                    ("negative", vec![100_000.0, 70_000.0, 40_000.0, -50.0]),
+                ]
+            }
+        };
+
+        for &reversed in &[false, true] {
+            for &skipna in &[false, true] {
+                let cfg = BudgetConfig {
+                    skipna,
+                    input_itemsize: 8,
+                    ..BudgetConfig::default()
+                };
+                for &(n_outer, n_inner) in &[(2usize, 1usize), (2usize, 3usize)] {
+                    let ncol = n_outer * n_inner;
+                    let chunk_levels = 3usize;
+                    let n_elems = ncol * chunk_levels;
+                    let u = vec![5.0_f64; n_elems];
+                    let v = vec![-2.0_f64; n_elems];
+                    let q = vec![0.005_f64; n_elems];
+                    let t = vec![280.0_f64; n_elems];
+                    let phi = vec![10_000.0_f64; n_elems];
+
+                    let valid_first = if !reversed {
+                        vec![70_000.0, 85_000.0, 95_000.0, 100_000.0]
+                    } else {
+                        vec![100_000.0, 95_000.0, 85_000.0, 70_000.0]
+                    };
+                    let (first_ks, first_ke, second_ks, second_ke) = if !reversed {
+                        (3, 6, 0, 3)
+                    } else {
+                        (0, 3, 3, 6)
+                    };
+
+                    for &p_is_1d in &[true, false] {
+                        for (label, bad_prof) in make_bad_profiles(reversed) {
+                            let mut acc = StreamingBudgetAccumulator::new_pressure(
+                                ncol, nlev, reversed, None, tc, cfg,
+                            )
+                            .unwrap();
+
+                            // Accumulate one valid chunk first so we can verify state is preserved on error.
+                            let p_first = if p_is_1d {
+                                valid_first.clone()
+                            } else {
+                                pack_p_half(&vec![valid_first.clone(); ncol], n_outer, n_inner)
+                            };
+                            acc.update_pressure_chunk::<f64, f64, f64>(
+                                first_ks,
+                                first_ke,
+                                &u,
+                                &v,
+                                &q,
+                                &t,
+                                &p_first,
+                                p_is_1d,
+                                Some(&phi),
+                                n_outer,
+                                n_inner,
+                            )
+                            .unwrap();
+                            let snap = acc.finalize().unwrap();
+                            assert_eq!(acc.levels_accumulated(), chunk_levels);
+
+                            // Put the invalid profile in the last column for 3D to exercise strided/tiled scans.
+                            let p_bad = if p_is_1d {
+                                bad_prof.clone()
+                            } else {
+                                let valid_second = if !reversed {
+                                    vec![0.0, 20_000.0, 50_000.0, 70_000.0]
+                                } else {
+                                    vec![70_000.0, 50_000.0, 20_000.0, 0.0]
+                                };
+                                let mut profs = vec![valid_second; ncol];
+                                profs[ncol - 1] = bad_prof.clone();
+                                pack_p_half(&profs, n_outer, n_inner)
+                            };
+
+                            let err = acc
+                                .update_pressure_chunk::<f64, f64, f64>(
+                                    second_ks,
+                                    second_ke,
+                                    &u,
+                                    &v,
+                                    &q,
+                                    &t,
+                                    &p_bad,
+                                    p_is_1d,
+                                    Some(&phi),
+                                    n_outer,
+                                    n_inner,
+                                )
+                                .expect_err(&format!(
+                                    "expected InvalidArgument for {label} \
+                                     (reversed={reversed}, skipna={skipna}, p_is_1d={p_is_1d}, \
+                                      n_outer={n_outer}, n_inner={n_inner})"
+                                ));
+                            assert!(
+                                matches!(err, FullposError::InvalidArgument(_)),
+                                "unexpected error variant for {label}: {err:?}"
+                            );
+
+                            // Verify levels_accumulated and moments are unchanged after rejection.
+                            assert_eq!(acc.levels_accumulated(), chunk_levels);
+                            let after = acc.finalize().unwrap();
+                            assert_eq!(after.m_dry, snap.m_dry);
+                            assert_eq!(after.m_q, snap.m_q);
+                            assert_eq!(after.m_h, snap.m_h);
+                            assert_eq!(after.m_h_storage, snap.m_h_storage);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Valid chunks with NaN half-pressures preserve existing skipna behavior.
+        let ncol = 1usize;
+        let u = vec![4.0_f64; nlev];
+        let v = vec![-1.0_f64; nlev];
+        let q = vec![0.004_f64; nlev];
+        let t = vec![275.0_f64; nlev];
+        let phi = vec![5_000.0_f64; nlev];
+        let p_with_nan = [
+            0.0,
+            20_000.0,
+            f64::NAN,
+            60_000.0,
+            80_000.0,
+            90_000.0,
+            100_000.0,
+        ];
+
+        let cfg_skip = BudgetConfig {
+            skipna: true,
+            input_itemsize: 8,
+            ..BudgetConfig::default()
+        };
+        let mut acc_skip =
+            StreamingBudgetAccumulator::new_pressure(ncol, nlev, false, None, tc, cfg_skip)
+                .unwrap();
+        acc_skip
+            .update_pressure_chunk::<f64, f64, f64>(
+                0,
+                nlev,
+                &u,
+                &v,
+                &q,
+                &t,
+                &p_with_nan,
+                true,
+                Some(&phi),
+                1,
+                1,
+            )
+            .unwrap();
+        let mom_skip = acc_skip.finalize().unwrap();
+        // Layers 1 and 2 touch p_half[2] = NaN and are skipped; remaining dp sum is
+        // (20_000 - 0) + (80_000 - 60_000) + (90_000 - 80_000) + (100_000 - 90_000) = 60_000 Pa.
+        let expected_m_dry = (1.0 - 0.004) * 60_000.0 / tc.g;
+        assert_close_nan(&mom_skip.m_dry, &[expected_m_dry], 1e-12, 1e-12);
+
+        let cfg_noskip = BudgetConfig {
+            skipna: false,
+            input_itemsize: 8,
+            ..BudgetConfig::default()
+        };
+        let mut acc_noskip =
+            StreamingBudgetAccumulator::new_pressure(ncol, nlev, false, None, tc, cfg_noskip)
+                .unwrap();
+        acc_noskip
+            .update_pressure_chunk::<f64, f64, f64>(
+                0,
+                nlev,
+                &u,
+                &v,
+                &q,
+                &t,
+                &p_with_nan,
+                true,
+                Some(&phi),
+                1,
+                1,
+            )
+            .unwrap();
+        let mom_noskip = acc_noskip.finalize().unwrap();
+        assert!(mom_noskip.m_dry[0].is_nan());
+
+        // Empty (ncol == 0) boundary: 1D invalid p_half is rejected, 3D empty p_half succeeds.
+        let mut empty_1d =
+            StreamingBudgetAccumulator::new_pressure(0, 3, false, None, tc, cfg_skip).unwrap();
+        let err_empty_1d = empty_1d
+            .update_pressure_chunk::<f64, f64, f64>(
+                0,
+                3,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[0.0, 50_000.0, 40_000.0, 100_000.0],
+                true,
+                None,
+                0,
+                1,
+            )
+            .unwrap_err();
+        assert!(matches!(err_empty_1d, FullposError::InvalidArgument(_)));
+        assert_eq!(empty_1d.levels_accumulated(), 0);
+
+        let mut empty_3d =
+            StreamingBudgetAccumulator::new_pressure(0, 3, false, None, tc, cfg_skip).unwrap();
+        empty_3d
+            .update_pressure_chunk::<f64, f64, f64>(
+                0,
+                3,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                false,
+                None,
+                0,
+                1,
+            )
+            .unwrap();
+        assert_eq!(empty_3d.levels_accumulated(), 3);
     }
 }
