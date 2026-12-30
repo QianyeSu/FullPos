@@ -58,6 +58,7 @@ from ..metadata import (
 from ._geom_cache import _freeze_ro_array, use_prepared_geom
 from ._grid_utils import (
     _align_labeled_mask,
+    _grid_horiz_shape,
     _move_source_to_end,
     _normalize_axis,
     _target_horiz_coords,
@@ -310,16 +311,34 @@ def horizontal_interpolate(
             raise TypeError(
                 f"horizontal_interpolate() got unexpected keyword argument(s) for method={method!r}: {bad}"
             )
+        unsupported_cons = [
+            name
+            for name, active in (
+                ("fallback_radius", int(fallback_radius) > 0),
+                ("average_radius", int(average_radius) != 1),
+                ("shape_preserving", bool(shape_preserving)),
+            )
+            if active
+        ]
+        if unsupported_cons:
+            raise FullposNotImplementedError(
+                f"horizontal_interpolate() does not support {', '.join(unsupported_cons)} "
+                f"with method={method!r}"
+            )
         if target_grid is None:
             raise ValueError("target_grid is required for method='conservative'")
+        eff_cons_values = _replace_missing_sentinel_with_nan(
+            values, missing_value, is_xarray_mode=is_xarray(values)
+        )
+        eff_axis = -1 if axis is None else axis
         with use_prepared_geom(_prepared_geom):
-            return conservative_interpolate(
-                values,
+            out = conservative_interpolate(
+                eff_cons_values,
                 source_grid=source_grid,
                 target_grid=target_grid,
                 source_mask=source_mask,
                 missing_policy=policy,
-                axis=-1 if axis is None else axis,
+                axis=eff_axis,
                 chunk_size=chunk_size,
                 chunks=chunks,
                 num_threads=num_threads,
@@ -327,6 +346,20 @@ def horizontal_interpolate(
                 variables=variables,
                 skip_non_horizontal=skip_non_horizontal,
             )
+        if target_mask is not None:
+            out = _apply_target_mask_to_output(
+                out,
+                target_mask=target_mask,
+                target_grid=target_grid,
+                input_obj=values,
+                source_grid=source_grid,
+                axis=eff_axis,
+                is_xarray_mode=is_xarray(values),
+                variables=variables,
+                skip_non_horizontal=skip_non_horizontal,
+                keep_attrs=keep_attrs,
+            )
+        return out
 
     unstructured_dispatch = resolve_unstructured_dispatch(
         source_grid, method, method_kwargs
@@ -729,6 +762,147 @@ def _extract_target_mask_array(
             f"target_mask must have target horizontal shape {target_shape}, got {mask.shape}"
         )
     return mask
+
+
+def _replace_missing_sentinel_with_nan(
+    obj: Any,
+    missing_value: Any,
+    *,
+    is_xarray_mode: bool,
+    src_hp_npoints: int | None = None,
+) -> Any:
+    if missing_value is None:
+        return obj
+    mv = float(missing_value)
+    if np.isnan(mv):
+        return obj
+    if is_xarray_mode and is_dataset(obj):
+        out_vars: dict[str, Any] = {}
+        for name, da in obj.data_vars.items():
+            name_s = str(name)
+            if da.ndim > 0 and (
+                src_hp_npoints is None
+                or any(int(s) == src_hp_npoints for s in da.shape)
+            ):
+                out_vars[name_s] = da.where(da != mv)
+            else:
+                out_vars[name_s] = da
+        return obj.assign(out_vars)
+    if is_xarray_mode and is_dataarray(obj):
+        return obj.where(obj != mv)
+    if is_dask_array(obj):
+        import dask.array as lazy_mod
+
+        dt = np.float32 if np.dtype(obj.dtype) == np.float32 else np.float64
+        arr_f = obj.astype(dt) if np.dtype(obj.dtype) != dt else obj
+        return lazy_mod.where(arr_f == mv, dt(np.nan), arr_f)
+    arr = np.asarray(obj)
+    dt = np.float32 if arr.dtype == np.float32 else np.float64
+    arr_f = np.asarray(arr, dtype=dt)
+    return np.where(arr_f == mv, dt(np.nan), arr_f)
+
+
+def _apply_target_mask_to_output(
+    out: Any,
+    *,
+    target_mask: Any,
+    target_grid: Any,
+    input_obj: Any,
+    source_grid: Any = None,
+    axis: int | tuple[int, ...] | None = -1,
+    is_xarray_mode: bool = False,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
+    keep_attrs: bool = True,
+) -> Any:
+    if target_mask is None:
+        return out
+    tgt_parsed = parse_grid(target_grid)
+    t_shape = _grid_horiz_shape(tgt_parsed)
+    t_mask = _extract_target_mask_array(target_mask, t_shape, target_grid=tgt_parsed)
+    if t_mask is None:
+        return out
+    if is_xarray_mode and is_dataarray(out):
+        t_hdims, _ = _target_horiz_coords(tgt_parsed)
+        xr = import_xarray()
+        saved_attrs = dict(out.attrs) if keep_attrs else {}
+        saved_name = out.name
+        masked = out.where(xr.DataArray(t_mask, dims=t_hdims))
+        masked.attrs = saved_attrs
+        masked.name = saved_name
+        return masked
+    if is_xarray_mode and is_dataset(out):
+        from .regridder import _has_horizontal_dims_for_grid
+
+        t_hdims, _ = _target_horiz_coords(tgt_parsed)
+        xr = import_xarray()
+        t_mask_da = xr.DataArray(t_mask, dims=t_hdims)
+        selected_set = None if variables is None else {str(v) for v in variables}
+        ds_source_grid = (
+            _infer_dataset_source_grid_fallback(input_obj)
+            if (
+                selected_set is None
+                and skip_non_horizontal
+                and source_grid is None
+                and is_dataset(input_obj)
+            )
+            else None
+        )
+        for _name in list(out.data_vars):
+            da = out[_name]
+            if (
+                selected_set is None
+                and skip_non_horizontal
+                and is_dataset(input_obj)
+                and _name in input_obj.data_vars
+            ):
+                src_da = input_obj[_name]
+                eff_src = _effective_dataset_var_source_grid(
+                    src_da, source_grid, ds_source_grid
+                )
+                if eff_src is None:
+                    try:
+                        eff_src = infer_source_grid(src_da)
+                    except ValueError:
+                        eff_src = None
+                if eff_src is not None:
+                    if not _has_horizontal_dims_for_grid(src_da, parse_grid(eff_src)):
+                        continue
+                elif not (
+                    ("latitude" in src_da.coords or "lat" in src_da.coords)
+                    and ("longitude" in src_da.coords or "lon" in src_da.coords)
+                ):
+                    continue
+            if all(d in da.dims for d in t_hdims) and (
+                tuple(int(da.sizes[d]) for d in t_hdims) == t_shape
+            ):
+                saved_var_attrs = dict(da.attrs) if keep_attrs else {}
+                masked_da = da.where(t_mask_da)
+                masked_da.attrs = saved_var_attrs
+                out[_name] = masked_da
+        return out
+
+    in_ndim = (
+        int(input_obj.ndim)
+        if hasattr(input_obj, "ndim")
+        else int(np.asarray(input_obj).ndim)
+    )
+    out_ndim = int(out.ndim)
+    if axis is None or axis == -1:
+        tgt_start = out_ndim - len(t_shape)
+    elif isinstance(axis, tuple):
+        norm_axes = tuple(a if a >= 0 else a + in_ndim for a in axis)
+        tgt_start = min(norm_axes)
+    else:
+        tgt_start = axis if axis >= 0 else axis + in_ndim
+    b_shape = (1,) * tgt_start + t_shape + (1,) * (out_ndim - tgt_start - len(t_shape))
+    t_mask_b = t_mask.reshape(b_shape)
+    fill_nan = np.dtype(out.dtype).type(np.nan)
+    if is_dask_array(out):
+        import dask.array as lazy_mod
+
+        return lazy_mod.where(t_mask_b, out, fill_nan)
+    return np.where(t_mask_b, out, fill_nan)
 
 
 def _target_deg_arrays(resolved_target: dict) -> tuple[np.ndarray, np.ndarray]:

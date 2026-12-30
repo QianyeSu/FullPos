@@ -10,11 +10,11 @@ from .._grid_utils import (
     _grid_name,
     _infer_dataset_source_grid_fallback,
     _is_invalid_grid_metadata,
-    _normalize_horizontal_axes,
 )
 from .._resource_budget import _validate_chunk_size_arg, scoped_threads
 from .._types import GridLike
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from ..errors import FullposNotImplementedError
 from ..grids import (
     CubedSphereGrid,
     GaussianGrid,
@@ -48,12 +48,14 @@ from ._grid_utils import (
     _CF_LON_ATTRS,
     _copy_non_horiz_coords,
     _copy_skipped_non_horiz_vars,
-    _grid_horiz_shape,
-    _target_horiz_coords,
 )
 from ._policy import resolve_optional_nonlinear_policy
 from .conservative import ChunkSizeSpec, conservative_interpolate, healpix_interpolate
-from .horizontal import horizontal_interpolate
+from .horizontal import (
+    _apply_target_mask_to_output,
+    _replace_missing_sentinel_with_nan,
+    horizontal_interpolate,
+)
 from .regridder import (
     Regridder,
     _has_horizontal_dims_for_grid,
@@ -153,6 +155,7 @@ def _extract_conservative_kwargs(
     max_val = method_kwargs.pop("max_val", None)
     src_mask = method_kwargs.pop("src_mask", None)
     source_mask = method_kwargs.pop("source_mask", None)
+    target_mask = method_kwargs.pop("target_mask", None)
     stat = method_kwargs.pop("stat", None)
     quantile = method_kwargs.pop("quantile", None)
     weighted_quantile = bool(method_kwargs.pop("weighted_quantile", False))
@@ -187,6 +190,7 @@ def _extract_conservative_kwargs(
         "max_val": max_val,
         "src_mask": src_mask,
         "source_mask": source_mask,
+        "target_mask": target_mask,
         "stat": stat,
         "quantile": quantile,
         "weighted_quantile": weighted_quantile,
@@ -373,6 +377,7 @@ def _try_dispatch_unstructured_or_conservative(
         cons_kw = _extract_conservative_kwargs(
             normalized, method, method_kwargs, caller=caller
         )
+        tgt_mask = cons_kw.pop("target_mask", None)
         policy = resolve_optional_nonlinear_policy(
             nonlinear=nonlinear,
             missing_policy=missing_policy,
@@ -380,7 +385,7 @@ def _try_dispatch_unstructured_or_conservative(
         )
         with use_prepared_geom(_prepared_geom):
             if is_xarray_mode:
-                return conservative_interpolate(
+                out = conservative_interpolate(
                     obj_or_values,
                     source_grid=source_grid,
                     target_grid=target_grid,
@@ -393,16 +398,31 @@ def _try_dispatch_unstructured_or_conservative(
                     num_threads=num_threads,
                     **cons_kw,
                 )
-            return conservative_interpolate(
-                obj_or_values,
-                source_grid=source_grid,
+            else:
+                out = conservative_interpolate(
+                    obj_or_values,
+                    source_grid=source_grid,
+                    target_grid=target_grid,
+                    missing_policy=policy,
+                    axis=axis,
+                    chunk_size=chunk_size,
+                    num_threads=num_threads,
+                    **cons_kw,
+                )
+        if tgt_mask is not None:
+            out = _apply_target_mask_to_output(
+                out,
+                target_mask=tgt_mask,
                 target_grid=target_grid,
-                missing_policy=policy,
+                input_obj=obj_or_values,
+                source_grid=source_grid,
                 axis=axis,
-                chunk_size=chunk_size,
-                num_threads=num_threads,
-                **cons_kw,
+                is_xarray_mode=is_xarray_mode,
+                variables=variables,
+                skip_non_horizontal=skip_non_horizontal,
+                keep_attrs=keep_attrs,
             )
+        return out
 
     dispatched = resolve_unstructured_dispatch(source_grid, method, method_kwargs)
     if dispatched is None:
@@ -596,42 +616,52 @@ def _regrid_dataset_with_cache(
     return out
 
 
-def _replace_missing_sentinel_with_nan(
-    obj: Any,
-    missing_value: Any,
+_HEALPIX_FAST_METHODS = frozenset(
+    {
+        "linear",
+        "bilinear",
+        "fpint4",
+        "fpint4x",
+        "4",
+        "nearest",
+        "nearest_neighbour",
+        "nearest_neighbor",
+        "fpnear",
+        "nn",
+    }
+)
+
+
+def _merge_fallback_output(
+    primary: Any,
+    fallback: Any,
     *,
     is_xarray_mode: bool,
-    src_hp_npoints: int | None = None,
+    keep_attrs: bool,
 ) -> Any:
-    if missing_value is None:
-        return obj
-    mv = float(missing_value)
-    if np.isnan(mv):
-        return obj
-    if is_xarray_mode and is_dataset(obj):
-        out_vars: dict[str, Any] = {}
-        for name, da in obj.data_vars.items():
-            name_s = str(name)
-            if da.ndim > 0 and (
-                src_hp_npoints is None
-                or any(int(s) == src_hp_npoints for s in da.shape)
-            ):
-                out_vars[name_s] = da.where(da != mv)
-            else:
-                out_vars[name_s] = da
-        return obj.assign(out_vars)
-    if is_xarray_mode and is_dataarray(obj):
-        return obj.where(obj != mv)
-    if _is_dask_array(obj):
+    if is_xarray_mode and is_dataarray(primary):
+        saved_attrs = dict(primary.attrs) if keep_attrs else {}
+        saved_name = primary.name
+        merged = primary.where(primary.notnull(), fallback)
+        merged.attrs = saved_attrs
+        merged.name = saved_name
+        return merged
+    if is_xarray_mode and is_dataset(primary):
+        for name in list(primary.data_vars):
+            if name in fallback.data_vars:
+                da = primary[name]
+                fb_da = fallback[name]
+                if da.dims == fb_da.dims and da.shape == fb_da.shape:
+                    saved_var_attrs = dict(da.attrs) if keep_attrs else {}
+                    merged_da = da.where(da.notnull(), fb_da)
+                    merged_da.attrs = saved_var_attrs
+                    primary[name] = merged_da
+        return primary
+    if _is_dask_array(primary):
         import dask.array as lazy_mod
 
-        dt = np.float32 if np.dtype(obj.dtype) == np.float32 else np.float64
-        arr_f = obj.astype(dt) if np.dtype(obj.dtype) != dt else obj
-        return lazy_mod.where(arr_f == mv, np.nan, arr_f)
-    arr = np.asarray(obj)
-    dt = np.float32 if arr.dtype == np.float32 else np.float64
-    arr_f = np.asarray(arr, dtype=dt)
-    return np.where(arr_f == mv, np.nan, arr_f)
+        return lazy_mod.where(lazy_mod.isnan(primary), fallback, primary)
+    return np.where(np.isnan(primary), fallback, primary)
 
 
 def _dispatch_healpix_route(
@@ -664,6 +694,54 @@ def _dispatch_healpix_route(
     )
     if normalized != "masked":
         hp_method = "bilinear" if normalized == "linear" else method
+        has_masked_or_higher_order = (
+            missing_value is not None
+            or policy is not None
+            or horiz_pass_kwargs.get("source_mask") is not None
+            or horiz_pass_kwargs.get("target_mask") is not None
+            or int(horiz_pass_kwargs.get("fallback_radius", 0)) > 0
+            or bool(horiz_pass_kwargs.get("shape_preserving", False))
+            or int(horiz_pass_kwargs.get("average_radius", 1)) != 1
+            or normalized not in _HEALPIX_FAST_METHODS
+        )
+        if not src_is_hp and has_masked_or_higher_order:
+            if is_xarray_mode:
+                return horizontal_interpolate(
+                    obj_or_values,
+                    source_grid=source_grid,
+                    target_grid=target_grid,
+                    method=hp_method,
+                    polar_mode=polar_mode,
+                    missing_value=missing_value,
+                    missing_policy=policy,
+                    variables=variables,
+                    chunk_size=chunk_size,
+                    chunks=chunks,
+                    keep_attrs=keep_attrs,
+                    skip_non_horizontal=skip_non_horizontal,
+                    num_threads=num_threads,
+                    _prepared_geom=_prepared_geom,
+                    **horiz_pass_kwargs,
+                )
+            return horizontal_interpolate(
+                obj_or_values,
+                source_grid=parse_grid(source_grid),
+                target_grid=target_grid,
+                method=hp_method,
+                polar_mode=polar_mode,
+                axis=axis,
+                chunk_size=chunk_size,
+                missing_value=missing_value,
+                missing_policy=policy,
+                num_threads=num_threads,
+                _prepared_geom=_prepared_geom,
+                **horiz_pass_kwargs,
+            )
+        if src_is_hp and missing_value is not None:
+            raise FullposNotImplementedError(
+                "missing_value is not supported for HEALPix sources with "
+                f"method={method!r}; use method='masked' instead"
+            )
         with use_prepared_geom(_prepared_geom):
             if is_xarray_mode:
                 return healpix_interpolate(
@@ -733,13 +811,27 @@ def _dispatch_healpix_route(
         )
 
     kw = dict(horiz_pass_kwargs)
-    fb_rad = kw.pop("fallback_radius", 0)
-    if int(fb_rad) < 0:
+    fb_rad = int(kw.pop("fallback_radius", 0))
+    if fb_rad < 0:
         raise ValueError(f"fallback_radius must be non-negative, got {fb_rad!r}")
-    kw.pop("average_radius", None)
-    kw.pop("shape_preserving", None)
+    avg_rad = kw.pop("average_radius", None)
+    shape_pres = kw.pop("shape_preserving", None)
     tgt_mask = kw.pop("target_mask", None)
     src_mask = kw.pop("source_mask", None)
+    unsupported_hp_masked = [
+        name
+        for name, active in (
+            ("average_radius", avg_rad is not None and int(avg_rad) != 1),
+            ("shape_preserving", bool(shape_pres)),
+        )
+        if active
+    ]
+    unsupported_hp_masked.extend(sorted(kw))
+    if unsupported_hp_masked:
+        raise FullposNotImplementedError(
+            f"HEALPix-source masked regridding does not support "
+            f"{', '.join(unsupported_hp_masked)}"
+        )
 
     src_npoints: int | None = None
     if source_grid is not None:
@@ -775,84 +867,44 @@ def _dispatch_healpix_route(
         skip_non_horizontal=skip_non_horizontal,
         **knn_kw,
     )
+    if fb_rad > 0:
+        fb_k = 4 * (fb_rad + 1) ** 2
+        if src_npoints is not None:
+            fb_k = min(src_npoints, fb_k)
+        if fb_k > 4:
+            fb_out = knn_interpolate(
+                eff_input,
+                source_grid=source_grid,
+                target_grid=target_grid,
+                src_mask=src_mask,
+                missing_policy="renormalize",
+                axis=axis,
+                chunk_size=chunk_size,
+                chunks=chunks,
+                num_threads=num_threads,
+                keep_attrs=keep_attrs,
+                variables=variables,
+                skip_non_horizontal=skip_non_horizontal,
+                pick="n_closest",
+                k=fb_k,
+                weighting="inverse_distance",
+            )
+            out = _merge_fallback_output(
+                out, fb_out, is_xarray_mode=is_xarray_mode, keep_attrs=keep_attrs
+            )
     if tgt_mask is not None:
-        from .horizontal import _extract_target_mask_array
-
-        tgt_parsed = parse_grid(target_grid)
-        t_shape = _grid_horiz_shape(tgt_parsed)
-        t_mask = _extract_target_mask_array(tgt_mask, t_shape, target_grid=tgt_parsed)
-        if t_mask is not None:
-            if is_xarray_mode and is_dataarray(out):
-                t_hdims, _ = _target_horiz_coords(tgt_parsed)
-                xr = import_xarray()
-                out = out.where(xr.DataArray(t_mask, dims=t_hdims))
-            elif is_xarray_mode and is_dataset(out):
-                t_hdims, _ = _target_horiz_coords(tgt_parsed)
-                xr = import_xarray()
-                t_mask_da = xr.DataArray(t_mask, dims=t_hdims)
-                selected_set = (
-                    None if variables is None else {str(v) for v in variables}
-                )
-                ds_source_grid = (
-                    _infer_dataset_source_grid_fallback(obj_or_values)
-                    if (
-                        selected_set is None
-                        and skip_non_horizontal
-                        and source_grid is None
-                        and is_dataset(obj_or_values)
-                    )
-                    else None
-                )
-                for _name in list(out.data_vars):
-                    da = out[_name]
-                    if (
-                        selected_set is None
-                        and skip_non_horizontal
-                        and is_dataset(obj_or_values)
-                        and _name in obj_or_values.data_vars
-                    ):
-                        src_da = obj_or_values[_name]
-                        eff_src = _effective_dataset_var_source_grid(
-                            src_da, source_grid, ds_source_grid
-                        )
-                        if eff_src is None:
-                            try:
-                                eff_src = infer_source_grid(src_da)
-                            except ValueError:
-                                eff_src = None
-                        if eff_src is not None:
-                            if not _has_horizontal_dims_for_grid(
-                                src_da, parse_grid(eff_src)
-                            ):
-                                continue
-                        elif not (
-                            ("latitude" in src_da.coords or "lat" in src_da.coords)
-                            and ("longitude" in src_da.coords or "lon" in src_da.coords)
-                        ):
-                            continue
-                    if all(d in da.dims for d in t_hdims) and (
-                        tuple(int(da.sizes[d]) for d in t_hdims) == t_shape
-                    ):
-                        out[_name] = da.where(t_mask_da)
-            else:
-                in_ndim = (
-                    eff_input.ndim
-                    if hasattr(eff_input, "ndim")
-                    else np.asarray(eff_input).ndim
-                )
-                src_axis = _normalize_horizontal_axes(in_ndim, 1, axis)[0]
-                b_shape = (
-                    (1,) * src_axis
-                    + t_shape
-                    + (1,) * (int(out.ndim) - src_axis - len(t_shape))
-                )
-                t_mask_b = t_mask.reshape(b_shape)
-                if _is_dask_array(out):
-                    import dask.array as lazy_mod
-
-                    out = lazy_mod.where(t_mask_b, out, np.nan)
-                else:
-                    out = np.where(t_mask_b, out, np.nan)
+        out = _apply_target_mask_to_output(
+            out,
+            target_mask=tgt_mask,
+            target_grid=target_grid,
+            input_obj=eff_input,
+            source_grid=source_grid,
+            axis=axis,
+            is_xarray_mode=is_xarray_mode,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            keep_attrs=keep_attrs,
+        )
     if keep_attrs and is_xarray_mode and is_xarray(out):
         out.attrs["fullpos_regrid_method"] = "masked"
     return out
