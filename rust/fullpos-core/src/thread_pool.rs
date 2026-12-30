@@ -218,7 +218,9 @@ impl Drop for PoolLease {
                     }
                 }
             }
-            cvar.notify_all();
+            if !guard.pending_sizes.is_empty() {
+                cvar.notify_all();
+            }
         }
         drop(to_drop);
         drop(pool);
@@ -352,8 +354,8 @@ fn build_and_register_pool(
 
 fn lease_pool(num_threads: usize) -> std::result::Result<PoolLease, rayon::ThreadPoolBuildError> {
     let pid = std::process::id();
-    let budget = host_cpu_budget();
     let (lock, cvar) = pool_cache();
+    let mut budget_cache: Option<usize> = None;
 
     loop {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -374,6 +376,16 @@ fn lease_pool(num_threads: usize) -> std::result::Result<PoolLease, rayon::Threa
         }
 
         // 2. Build a new pool if within both the host CPU budget and `thread_pool_cache_size`.
+        let budget = match budget_cache {
+            Some(b) => b,
+            None => {
+                // Query the OS CPU budget outside the cache mutex before re-checking Step 1.
+                drop(guard);
+                let b = host_cpu_budget();
+                budget_cache = Some(b);
+                continue;
+            }
+        };
         let active_entries = guard
             .entries
             .iter()

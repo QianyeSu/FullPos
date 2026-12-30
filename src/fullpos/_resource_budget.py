@@ -8,7 +8,7 @@ import numbers
 import os
 import sys
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, fields
 from typing import Any, Literal
@@ -1707,12 +1707,62 @@ def _block_auto_threads_enabled() -> bool:
 
 
 def _pool_max_workers(pool: Any) -> int | None:
-    max_workers = getattr(pool, "_max_workers", None)
-    if isinstance(max_workers, int) and not isinstance(max_workers, bool):
-        return max_workers
-    processes = getattr(pool, "_processes", None)
-    if isinstance(processes, int) and not isinstance(processes, bool):
-        return processes
+    for candidate in (
+        pool,
+        getattr(pool, "pool", None),
+        getattr(pool, "_pool", None),
+    ):
+        if candidate is None:
+            continue
+        max_workers = getattr(candidate, "_max_workers", None)
+        if isinstance(max_workers, int) and not isinstance(max_workers, bool):
+            return max_workers
+        processes = getattr(candidate, "_processes", None)
+        if isinstance(processes, int) and not isinstance(processes, bool):
+            return processes
+    return None
+
+
+def _thread_container_contains(container: Any, curr: threading.Thread) -> bool:
+    if not isinstance(container, Collection) or isinstance(
+        container, (str, bytes, Mapping)
+    ):
+        return False
+    try:
+        return curr in container
+    except Exception:
+        return False
+
+
+def _pool_has_concurrent_thread(pool: Any, curr: threading.Thread) -> bool | None:
+    if pool is None:
+        return None
+    inner = getattr(pool, "pool", None)
+    inner_priv = getattr(pool, "_pool", None)
+    containers = (
+        getattr(pool, "_threads", None),
+        inner_priv,
+        getattr(inner, "_threads", None) if inner is not None else None,
+        getattr(inner, "_pool", None) if inner is not None else None,
+        getattr(inner_priv, "_threads", None) if inner_priv is not None else None,
+        getattr(inner_priv, "_pool", None) if inner_priv is not None else None,
+    )
+    matched = any(
+        _thread_container_contains(container, curr) for container in containers
+    )
+    if not matched:
+        for candidate in (pool, inner, inner_priv):
+            prefix = getattr(candidate, "_thread_name_prefix", None)
+            if (
+                isinstance(prefix, str)
+                and prefix
+                and curr.name.startswith(f"{prefix}_")
+            ):
+                matched = True
+                break
+    if matched:
+        mw = _pool_max_workers(pool)
+        return True if mw is None else mw > 1
     return None
 
 
@@ -1745,12 +1795,11 @@ def _is_concurrent_worker_thread() -> bool:
 
     dask_threaded = sys.modules.get("dask.threaded")
     if dask_threaded is not None:
-        default_pool = getattr(dask_threaded, "default_pool", None)
-        if default_pool is not None:
-            pool_threads = getattr(default_pool, "_threads", None)
-            if pool_threads is not None and curr in pool_threads:
-                mw = _pool_max_workers(default_pool)
-                return True if mw is None else mw > 1
+        matched = _pool_has_concurrent_thread(
+            getattr(dask_threaded, "default_pool", None), curr
+        )
+        if matched is not None:
+            return matched
 
         pools_lock = getattr(dask_threaded, "pools_lock", None)
         pools = getattr(dask_threaded, "pools", None)
@@ -1764,10 +1813,9 @@ def _is_concurrent_worker_thread() -> bool:
             except Exception:
                 pool_list = []
             for pool in pool_list:
-                pool_threads = getattr(pool, "_threads", None)
-                if pool_threads is not None and curr in pool_threads:
-                    mw = _pool_max_workers(pool)
-                    return True if mw is None else mw > 1
+                matched = _pool_has_concurrent_thread(pool, curr)
+                if matched is not None:
+                    return matched
 
     dask_mod = sys.modules.get("dask")
     if dask_mod is not None:
@@ -1776,12 +1824,9 @@ def _is_concurrent_worker_thread() -> bool:
             sched = dask_config.get("scheduler", None)
             if sched in ("synchronous", "single-threaded"):
                 return False
-            custom_pool = dask_config.get("pool", None)
-            if custom_pool is not None:
-                pool_threads = getattr(custom_pool, "_threads", None)
-                if pool_threads is not None and curr in pool_threads:
-                    mw = _pool_max_workers(custom_pool)
-                    return True if mw is None else mw > 1
+            matched = _pool_has_concurrent_thread(dask_config.get("pool", None), curr)
+            if matched is not None:
+                return matched
 
     return curr.name.startswith("ThreadPoolExecutor-")
 

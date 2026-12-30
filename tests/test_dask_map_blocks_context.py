@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
+import multiprocessing.pool
 import pathlib
 import pickle
 import subprocess
 import sys
 import threading
+import types
 from typing import Any
+from unittest.mock import MagicMock
 
 import cloudpickle
 import dask
@@ -22,6 +26,7 @@ from fullpos._resource_budget import (
     DaskRuntimeContext,
     PlannerPolicy,
     ResourceBudget,
+    _pool_has_concurrent_thread,
     active_num_threads,
     active_rayon_threads,
     capture_dask_runtime_context,
@@ -727,3 +732,84 @@ def test_dask_synchronous_vs_threads_parity_regrid_vertical_physics(
     np.testing.assert_allclose(
         phys_thr, phys_sync, rtol=1e-11, atol=1e-12, equal_nan=True
     )
+
+
+def test_dask_custom_threadpool_auto_scoping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
+    monkeypatch.delenv("SKYBORN_NUM_THREADS", raising=False)
+    monkeypatch.delenv("FULLPOS_DASK_AUTO_THREADS", raising=False)
+
+    default_rayon = active_rayon_threads()
+    lock = threading.Lock()
+    observed: list[tuple[int | None, int]] = []
+
+    def _probe_block(block: np.ndarray) -> np.ndarray:
+        with lock:
+            observed.append((active_num_threads(), active_rayon_threads()))
+        return block + 1.0
+
+    meta = np.empty((0, 0), dtype=np.float64)
+    x = da.from_array(np.zeros((8, 4), dtype=np.float64), chunks=(2, 4))
+    y = map_blocks_with_context(_probe_block, x, dtype=np.float64, meta=meta)
+
+    pool_cases: tuple[tuple[Any, int, bool], ...] = (
+        (multiprocessing.pool.ThreadPool, 4, True),
+        (multiprocessing.pool.ThreadPool, 1, False),
+        (concurrent.futures.ThreadPoolExecutor, 2, True),
+        (concurrent.futures.ThreadPoolExecutor, 1, False),
+    )
+    for pool_cls, n_workers, expect_scoped in pool_cases:
+        observed.clear()
+        pool = pool_cls(n_workers)
+        try:
+            with dask.config.set(pool=pool):
+                out = y.compute(scheduler="threads")
+        finally:
+            if hasattr(pool, "close"):
+                pool.close()
+                pool.join()
+            else:
+                pool.shutdown()
+
+        np.testing.assert_allclose(out, np.ones((8, 4), dtype=np.float64))
+        assert len(observed) == 4
+        if expect_scoped and default_rayon > 1:
+            for obs_num, obs_rayon in observed:
+                assert obs_num == 1
+                assert obs_rayon == 1
+        elif not expect_scoped:
+            for obs_num, obs_rayon in observed:
+                assert obs_num is None
+                assert obs_rayon == default_rayon
+
+    assert active_num_threads() is None
+    assert active_rayon_threads() == default_rayon
+
+
+def test_pool_thread_membership_guards_non_iterable_and_wrapped_pools() -> None:
+    curr = threading.current_thread()
+    assert _pool_has_concurrent_thread(None, curr) is None
+    assert (
+        _pool_has_concurrent_thread(
+            types.SimpleNamespace(_threads=123, _pool="not-a-thread-list"),
+            curr,
+        )
+        is None
+    )
+    assert _pool_has_concurrent_thread(MagicMock(), curr) is None
+
+    for n_workers, expected in ((2, True), (1, False)):
+        tp = multiprocessing.pool.ThreadPool(n_workers)
+        try:
+            pool_threads = getattr(tp, "_pool", ())
+            wrapper = types.SimpleNamespace(pool=tp, _max_workers=len(pool_threads))
+
+            def _check_wrapped(w: Any = wrapper) -> bool | None:
+                return _pool_has_concurrent_thread(w, threading.current_thread())
+
+            assert tp.apply(_check_wrapped) is expected
+        finally:
+            tp.close()
+            tp.join()
