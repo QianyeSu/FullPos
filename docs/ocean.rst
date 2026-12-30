@@ -158,4 +158,3 @@ Streaming, ``ResourceBudget`` & ``.fp`` Accessor Support (``#99``, ``#101``)
 :class:`~fullpos.StreamingOceanVerticalAccumulator`, active
 :class:`~fullpos.ResourceBudget` / :class:`~fullpos.OperatorCostProfile` slabbing,
 lazy Dask chunking, and the ``.fp`` xarray accessor.
-

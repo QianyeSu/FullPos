@@ -63,6 +63,8 @@ dev = [
     "build",
     "maturin>=1.0,<2.0",
     "ruff==0.17.6",
+    "mypy",
+    "pre-commit",
 ]
 docs = [
     "sphinx>=7",
@@ -80,6 +82,8 @@ exclude = [
     "README.md",
     "VALIDATION.md",
     "CHANGELOG.md",
+    ".pre-commit-config.yaml",
+    ".git-blame-ignore-revs",
     "rust/target/**",
     "target/**",
     ".native-build/**",

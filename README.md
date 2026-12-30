@@ -399,17 +399,27 @@ with gribx.GribWriter("t_o480_stream.grib2", packing="ccsds") as writer:
 pip install maturin
 maturin develop --release
 
-# Optional extras
+# Optional extras (dev includes pytest, ruff, mypy, and pre-commit)
 pip install -e ".[io]"   --no-build-isolation
 pip install -e ".[dev]"  --no-build-isolation
 pip install -e ".[docs]" --no-build-isolation
+
+# Install local git hooks (pre-commit + pre-push) and verify on all files
+pre-commit install
+pre-commit run --all-files
 ```
 
-Run the Rust workspace test suite and Python tests:
+Run the Rust workspace tests, Python tests, and local lint/format/typing/guardrail checks:
 
 ```bash
 RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py
-PYTHONDONTWRITEBYTECODE=1 python -B -m pytest --noconftest -p no:cacheprovider -q tests/
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest --noconftest -p no:cacheprovider -q tests/
+cargo fmt --all -- --check
+ruff check --no-cache src/fullpos tests tools docs/conf.py
+ruff format --check --no-cache src/fullpos tests tools docs/conf.py
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir=/dev/null src/fullpos tools
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir=/dev/null src/fullpos tools
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py
 ```
 
 > [!NOTE]
