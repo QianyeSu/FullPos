@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from .._grid_utils import _leading_coords
-from .._resource_budget import resource_budget, scoped_threads
+from .._resource_budget import (
+    active_num_threads,
+    map_blocks_with_context,
+    resource_budget,
+    scoped_threads,
+)
 from .._xarray_compat import import_xarray, is_dask_xarray
 from ..grids import GaussianGrid
 from ..metadata import (
@@ -149,8 +154,6 @@ def regrid_data_array(
     budget_ctx: Any = resource_budget(max_mem=max_mem) if max_mem is not None else nullcontext()
     with budget_ctx, scoped_threads(num_threads):
         if is_dask_xarray(transposed):
-            import dask.array as da_mod
-
             if chunks:
                 valid = {k: v for k, v in chunks.items() if k in transposed.dims}
                 if valid:
@@ -164,15 +167,18 @@ def regrid_data_array(
                 d_in = d_in.rechunk(rechunk_spec)
             work_dtype = np.float32 if np.dtype(d_in.dtype) == np.float32 else np.float64
             out_chunks = d_in.chunks[:horiz_start] + tuple((int(s),) for s in tgt_horiz_shape)
-            stacked: Any = da_mod.map_blocks(
+            eff_threads = active_num_threads(num_threads)
+            stacked: Any = map_blocks_with_context(
                 _lazy_spectral_regrid_block,
                 d_in,
+                context_num_threads=eff_threads,
+                context_max_mem=max_mem,
                 source_grid=source_grid,
                 target_grid=target_grid,
                 ntrunc=ntrunc,
                 chunk_size=chunk_size,
                 missing_policy=missing_policy,
-                num_threads=num_threads,
+                num_threads=eff_threads,
                 horiz_ndim=len(horizontal_dims),
                 tgt_horiz_shape=tgt_horiz_shape,
                 flip_lat=flip_lat,

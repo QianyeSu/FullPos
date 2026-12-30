@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from ._resource_budget import map_blocks_with_context
 from .errors import FullposArgumentError, FullposTypeError
 
 
@@ -85,4 +86,4 @@ def coerce_lazy_bool_mask(mask: Any, *, name: str = "mask") -> Any:
     validate_lazy_bool_mask_dtype(mask, name=name)
     if np.dtype(mask.dtype) == np.bool_:
         return mask
-    return mask.map_blocks(partial(coerce_bool_mask, name=name), dtype=bool)
+    return map_blocks_with_context(partial(coerce_bool_mask, name=name), mask, dtype=bool)

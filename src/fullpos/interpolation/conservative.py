@@ -31,6 +31,7 @@ from .._resource_budget import (
     can_monolithic_auto_slab,
     get_active_resource_budget,
     has_explicit_slab_override,
+    map_blocks_with_context,
     resolve_slab_chunk_size,
     scoped_threads,
 )
@@ -443,10 +444,11 @@ def _run_horiz_lazy_array(
                 run_block=run_block,
             )
 
-    out = da.map_blocks(
+    out = map_blocks_with_context(
         _wrapped_block,
         moved,
         *aligned_aux,
+        context_num_threads=num_threads,
         dtype=out_dtype,
         chunks=out_chunks,
         drop_axis=drop_axis,

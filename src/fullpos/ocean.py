@@ -45,7 +45,12 @@ import numpy as np
 if TYPE_CHECKING:
     import xarray as xr
 
-from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
+from ._resource_budget import (
+    OperatorCostProfile,
+    map_blocks_with_context,
+    resolve_slab_chunk_size,
+    scoped_threads,
+)
 from ._xarray_compat import (
     import_xarray,
     is_dask_array,
@@ -1136,9 +1141,22 @@ def ocean_potential_density(
             )
 
         if p_dask is not None:
-            out = dask_da.map_blocks(_density_block, t_dask, s_dask, p_dask, dtype=out_dtype)
+            out = map_blocks_with_context(
+                _density_block,
+                t_dask,
+                s_dask,
+                p_dask,
+                context_num_threads=num_threads,
+                dtype=out_dtype,
+            )
         else:
-            out = dask_da.map_blocks(_density_block, t_dask, s_dask, dtype=out_dtype)
+            out = map_blocks_with_context(
+                _density_block,
+                t_dask,
+                s_dask,
+                context_num_threads=num_threads,
+                dtype=out_dtype,
+            )
     else:
         t_arr = np.asarray(temperature.values if is_dataarray(temperature) else temperature)
         s_arr = np.asarray(salinity.values if is_dataarray(salinity) else salinity)
@@ -1312,12 +1330,23 @@ def ocean_sigma_to_depth(
             )
 
         if z_dask is not None:
-            out = dask_da.map_blocks(
-                _sigma_block, b_dask, z_dask, new_axis=ax, chunks=out_chunks, dtype=out_dtype
+            out = map_blocks_with_context(
+                _sigma_block,
+                b_dask,
+                z_dask,
+                context_num_threads=num_threads,
+                new_axis=ax,
+                chunks=out_chunks,
+                dtype=out_dtype,
             )
         else:
-            out = dask_da.map_blocks(
-                _sigma_block, b_dask, new_axis=ax, chunks=out_chunks, dtype=out_dtype
+            out = map_blocks_with_context(
+                _sigma_block,
+                b_dask,
+                context_num_threads=num_threads,
+                new_axis=ax,
+                chunks=out_chunks,
+                dtype=out_dtype,
             )
     else:
         b_np = np.asarray(bathy_in.values if is_dataarray(bathy_in) else bathy_in)
@@ -1719,7 +1748,7 @@ def _infer_positive_down_delayed(c_arr: Any, lazy_mod: Any) -> Any:
         return _is_positive_down_minmax(float(finite_mins.min()), float(finite_maxs.max()))
 
     out_chunks = tuple((1,) * len(c) for c in c_arr.chunks) + ((2,),)
-    pairs_d = lazy_mod.map_blocks(
+    pairs_d = map_blocks_with_context(
         _blk_minmax,
         c_arr,
         chunks=out_chunks,
@@ -3553,10 +3582,11 @@ def _interpolate_chunked(
             num_threads=num_threads,
         )
 
-    return dask_da.map_blocks(
+    return map_blocks_with_context(
         _block_interp,
         base_dask,
         *dask_arrays,
+        context_num_threads=num_threads,
         chunks=out_chunks,
         dtype=out_dtype,
         meta=np.empty((), dtype=out_dtype),

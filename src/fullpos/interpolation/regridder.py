@@ -36,6 +36,8 @@ from .._mask_validation import coerce_bool_mask, coerce_lazy_bool_mask
 from .._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
+    active_num_threads,
+    map_blocks_with_context,
     resolve_slab_chunk_size,
     scoped_threads,
 )
@@ -1540,12 +1542,14 @@ class Regridder:
         )
         eff_regridder = self if static_mask is None else self._clone_with_src_mask(static_mask)
         map_inputs = (moved, mask_da) if mask_da is not None else (moved,)
-        out = da.map_blocks(
+        eff_threads = active_num_threads(num_threads)
+        out = map_blocks_with_context(
             _lazy_regrid_block,
             *map_inputs,
+            context_num_threads=eff_threads,
             regridder=eff_regridder,
             chunk_size=chunk_size,
-            num_threads=num_threads,
+            num_threads=eff_threads,
             static_dask_mask=mask_is_static_dask,
             dtype=work_dtype,
             chunks=out_chunks,
@@ -2486,15 +2490,17 @@ class Regridder:
             grid=self.source_grid,
         )
         map_inputs = (uv, mask_da) if mask_da is not None else (uv,)
-        out = da.map_blocks(
+        eff_threads = active_num_threads(num_threads)
+        out = map_blocks_with_context(
             _lazy_regrid_vector_block,
             *map_inputs,
+            context_num_threads=eff_threads,
             regridder=self,
             rotate_from_grid=rotate_from_grid,
             rotate_to_grid=rotate_to_grid,
             src_mask=static_mask,
             chunk_size=chunk_size,
-            num_threads=num_threads,
+            num_threads=eff_threads,
             static_dask_mask=mask_is_static_dask,
             dtype=work_dtype,
             chunks=out_chunks,

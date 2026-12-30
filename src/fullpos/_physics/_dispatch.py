@@ -16,8 +16,10 @@ from .._resource_budget import (
     OperatorCostProfile,
     PlannerPolicy,
     ResourceBudget,
+    active_num_threads,
     coerce_planner_policy,
     get_active_resource_budget,
+    map_blocks_with_context,
     resolve_slab_chunk_size,
     resource_budget,
     scoped_threads,
@@ -1576,6 +1578,8 @@ def run_pointwise_slabbed(
                 rebuilt[orig_idx] = np.asarray(blocks[pos])
             return rebuilt
 
+        eff_threads = active_num_threads(num_threads)
+
         def _run_slab_block(blocks: tuple[np.ndarray, ...]) -> Any:
             rebuilt = _reconstruct_block(blocks)
             with (
@@ -1589,7 +1593,7 @@ def run_pointwise_slabbed(
                     kernel=kernel,
                     operator=operator,
                     slab_chunk_arg=slab_chunk_arg,
-                    num_threads=num_threads,
+                    num_threads=eff_threads,
                     cost_profile=cost_profile,
                     budget=budget,
                     policy=eff_policy,
@@ -1617,9 +1621,12 @@ def run_pointwise_slabbed(
                 )
                 return _pack_boxed_tuple(packed_tuple, ndim)
 
-            packed = lazy_da.map_blocks(
+            packed = map_blocks_with_context(
                 _pack_block,
                 *bcast,
+                context_num_threads=eff_threads,
+                context_budget=budget,
+                context_policy=eff_policy,
                 dtype=object,
                 chunks=pack_chunks,
                 meta=np.empty((1,) * ndim, dtype=object),
@@ -1631,9 +1638,12 @@ def run_pointwise_slabbed(
                     return _unpack_boxed_slot(pack_blk, _idx)
 
                 lazy_results.append(
-                    lazy_da.map_blocks(
+                    map_blocks_with_context(
                         _unpack_slot,
                         packed,
+                        context_num_threads=eff_threads,
+                        context_budget=budget,
+                        context_policy=eff_policy,
                         dtype=meta_dt,
                         chunks=base_chunks,
                         meta=np.empty((0,) * ndim, dtype=meta_dt),
@@ -1641,9 +1651,12 @@ def run_pointwise_slabbed(
                 )
             raw_res: Any = tuple(lazy_results)
         else:
-            raw_res = lazy_da.map_blocks(
+            raw_res = map_blocks_with_context(
                 _block_single,
                 *bcast,
+                context_num_threads=eff_threads,
+                context_budget=budget,
+                context_policy=eff_policy,
                 dtype=single_dt,
                 chunks=base_chunks,
                 meta=np.empty((0,) * ndim, dtype=single_dt),

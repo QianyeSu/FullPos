@@ -36,6 +36,7 @@ from ._grid_utils import (
 from ._resource_budget import (
     OperatorCostProfile,
     ResourceBudget,
+    map_blocks_with_context,
     resolve_slab_chunk_size,
     scoped_threads,
 )
@@ -1320,9 +1321,10 @@ def _crop_array_with_budget(
                 mask_outside=mask_outside,
             )
 
-        out_d = dask_da.map_blocks(
+        out_d = map_blocks_with_context(
             _blk_crop,
             d_ready,
+            context_budget=budget,
             dtype=out_dtype,
             chunks=out_chunks,
             drop_axis=drop_axis,
@@ -2197,9 +2199,10 @@ def _shift_array_with_budget(
             )
             return out_b
 
-        out_d = dask_da.map_blocks(
+        out_d = map_blocks_with_context(
             _blk_shift,
             d_ready,
+            context_budget=budget,
             dtype=out_dtype,
             chunks=d_ready.chunks,
         )

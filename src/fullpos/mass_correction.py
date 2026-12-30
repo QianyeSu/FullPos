@@ -17,7 +17,12 @@ from ._grid_utils import (
     _native_pl,
 )
 from ._physics._dispatch import _extract_eager_array, _has_lazy_storage, _resolve_work_dtype
-from ._resource_budget import _validate_chunk_size_arg, resolve_slab_chunk_size, scoped_threads
+from ._resource_budget import (
+    _validate_chunk_size_arg,
+    map_blocks_with_context,
+    resolve_slab_chunk_size,
+    scoped_threads,
+)
 from ._spectral_common import _default_fit_ntrunc, _nspec2_from_ntrunc
 from ._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from .grids import GaussianGrid, RegularLatLonGrid, parse_grid
@@ -599,9 +604,10 @@ def _run_horiz_batch_op(
             return box
 
         pack_chunks = tuple((1,) * len(dc) for dc in target_chunks_full)
-        packed = lazy_da.map_blocks(
+        packed = map_blocks_with_context(
             _pack_horiz,
             *lazy_inputs,
+            context_num_threads=num_threads,
             dtype=object,
             chunks=pack_chunks,
             meta=np.empty((1,) * len(target_chunks_full), dtype=object),
@@ -609,17 +615,19 @@ def _run_horiz_batch_op(
         res_map = {}
         drop_horiz = list(range(n_lead, len(target_chunks_full)))
         for k in horiz_outputs:
-            res_map[k] = lazy_da.map_blocks(
+            res_map[k] = map_blocks_with_context(
                 lambda blk, _k=k: blk.item()[_k],
                 packed,
+                context_num_threads=num_threads,
                 dtype=work_dtype,
                 chunks=target_chunks_full,
                 meta=np.empty((0,) * len(target_chunks_full), dtype=work_dtype),
             )
         for k in scalar_outputs:
-            res_map[k] = lazy_da.map_blocks(
+            res_map[k] = map_blocks_with_context(
                 lambda blk, _k=k: blk.item()[_k],
                 packed,
+                context_num_threads=num_threads,
                 dtype=np.float64,
                 drop_axis=drop_horiz,
                 chunks=lead_chunks,

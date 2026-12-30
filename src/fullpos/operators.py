@@ -31,7 +31,13 @@ import numpy as np
 
 from ._grid_utils import _chunk_slices
 from ._mask_validation import coerce_bool_mask
-from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
+from ._resource_budget import (
+    OperatorCostProfile,
+    active_num_threads,
+    map_blocks_with_context,
+    resolve_slab_chunk_size,
+    scoped_threads,
+)
 from ._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from .interpolation._grid_utils import (
     _align_labeled_mask,
@@ -813,6 +819,8 @@ def _run_nabla_operator(
             m_shaped = merged_mask.reshape(leading_shape + eff_shape)
             d_mask = dask_da.from_array(m_shaped, chunks=d_inputs[0].chunks)
 
+        eff_threads = active_num_threads(num_threads)
+
         def _lazy_block(*blocks: np.ndarray) -> np.ndarray:
             if d_mask is not None:
                 arr_blocks = tuple(np.asarray(b) for b in blocks[:-1])
@@ -839,24 +847,26 @@ def _run_nabla_operator(
                 poles_missing_values=poles_missing_values,
                 radius=radius,
                 eff_chunk_size=eff_chunk_size,
-                num_threads=num_threads,
+                num_threads=eff_threads,
             )
             return res_tuple[0] if n_outputs == 1 else np.stack(res_tuple, axis=0)
 
         map_args = (*d_inputs, d_mask) if d_mask is not None else tuple(d_inputs)
         if n_outputs == 1:
-            mapped = dask_da.map_blocks(
+            mapped = map_blocks_with_context(
                 _lazy_block,
                 *map_args,
+                context_num_threads=eff_threads,
                 chunks=d_inputs[0].chunks,
                 dtype=work_dtype,
                 meta=np.empty((), dtype=work_dtype),
             )
             out_raws: tuple[Any, ...] = (mapped,)
         else:
-            stacked = dask_da.map_blocks(
+            stacked = map_blocks_with_context(
                 _lazy_block,
                 *map_args,
+                context_num_threads=eff_threads,
                 new_axis=0,
                 chunks=((n_outputs,), *d_inputs[0].chunks),
                 dtype=work_dtype,
