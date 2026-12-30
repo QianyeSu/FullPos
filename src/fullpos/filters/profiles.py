@@ -6,7 +6,6 @@ from .._spectral_common import _infer_ntrunc_from_nspec2
 from ..errors import FullposBackendError
 from ..native import add_native_runtime_dir
 
-
 _NATIVE_CESARO_PROFILE_FN = None
 
 
@@ -66,7 +65,9 @@ def gaussian_filter_profile(
     cutoff = ntrunc if cutoff is None else _validate_cutoff(cutoff, ntrunc)
     exp = float(exponent)
     if not np.isfinite(exp) or exp < 0.0:
-        raise ValueError(f"gaussian filter exponent must be finite and >= 0.0, got {exponent!r}")
+        raise ValueError(
+            f"gaussian filter exponent must be finite and >= 0.0, got {exponent!r}"
+        )
     scale = min(ntrunc, cutoff)
     if scale <= 0:
         return np.ones(ntrunc + 1, dtype=np.float64)
@@ -110,7 +111,9 @@ def fpfilter_profile(
     """Build a 1D FULLPOS-style profile indexed by total wave number."""
     normalized = _normalize_kind(kind)
     if normalized == "gaussian":
-        return gaussian_filter_profile(ntrunc, cutoff=cutoff, exponent=gaussian_exponent)
+        return gaussian_filter_profile(
+            ntrunc, cutoff=cutoff, exponent=gaussian_exponent
+        )
     if cutoff is None:
         raise ValueError("cutoff is required for low-pass spectral filters")
     return low_pass_filter_profile(

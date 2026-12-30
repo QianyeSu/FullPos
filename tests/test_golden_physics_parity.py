@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -27,7 +26,9 @@ def _has_native_backend() -> bool:
 
 
 def test_openifs_cy49r1_physics_golden_fixture_valid() -> None:
-    assert PHYSICS_FIXTURE_PATH.is_file(), f"Missing Golden fixture: {PHYSICS_FIXTURE_PATH}"
+    assert PHYSICS_FIXTURE_PATH.is_file(), (
+        f"Missing Golden fixture: {PHYSICS_FIXTURE_PATH}"
+    )
     assert PHYSICS_FIXTURE_PATH.stat().st_size <= MAX_GOLDEN_FIXTURE_BYTES
     payload = load_golden_fixture(PHYSICS_FIXTURE_PATH)
     prov = payload["provenance"]
@@ -37,7 +38,7 @@ def test_openifs_cy49r1_physics_golden_fixture_valid() -> None:
     assert prov["routine_or_api"] == "SATUR,CUADJTQ,VEXCS,VUPDZ0,SPPCFL,VOSKIN"
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_physics_cases() -> dict[str, Any]:
     return load_golden_fixture(PHYSICS_FIXTURE_PATH)["cases"]
 
@@ -62,8 +63,12 @@ def test_golden_satur_parity(dtype: type[np.floating[Any]]) -> None:
     t = _arr(case["temperature_k"], dt)
     for flag_name in ("convection", "cloud"):
         for linear_mixed, lin_label in ((False, "nonlinear"), (True, "linear")):
-            got = fp_phys.diagnose_satur(p, t, flag=flag_name, linear_mixed=linear_mixed)
-            exp = np.asarray(case["golden"][f"{flag_name}_{lin_label}"], dtype=np.float64)
+            got = fp_phys.diagnose_satur(
+                p, t, flag=flag_name, linear_mixed=linear_mixed
+            )
+            exp = np.asarray(
+                case["golden"][f"{flag_name}_{lin_label}"], dtype=np.float64
+            )
             np.testing.assert_allclose(got, exp, rtol=rtol, atol=atol)
 
 
@@ -93,29 +98,51 @@ def test_golden_cuadjtq_parity(dtype: type[np.floating[Any]]) -> None:
         (5, "moist"),
     )
     for kcall, mode_name in mode_map:
-        t_adj, q_adj = fp_phys.diagnose_cuadjtq(p, t, q, mode=mode_name, linear_mixed=False)
+        t_adj, q_adj = fp_phys.diagnose_cuadjtq(
+            p, t, q, mode=mode_name, linear_mixed=False
+        )
         exp = case["golden_nonlinear"][f"kcall_{kcall}"]
-        np.testing.assert_allclose(t_adj, np.asarray(exp["t"], dtype=np.float64), rtol=rtol, atol=atol_t)
-        np.testing.assert_allclose(q_adj, np.asarray(exp["q"], dtype=np.float64), rtol=rtol, atol=atol_q)
+        np.testing.assert_allclose(
+            t_adj, np.asarray(exp["t"], dtype=np.float64), rtol=rtol, atol=atol_t
+        )
+        np.testing.assert_allclose(
+            q_adj, np.asarray(exp["q"], dtype=np.float64), rtol=rtol, atol=atol_q
+        )
 
-    t_adj6, q_adj6 = fp_phys.diagnose_cuadjtq(p, t, q, mode="updraft_water", linear_mixed=False)
+    t_adj6, q_adj6 = fp_phys.diagnose_cuadjtq(
+        p, t, q, mode="updraft_water", linear_mixed=False
+    )
     exp6 = case["golden_nonlinear"]["kcall_6_water_false"]
-    np.testing.assert_allclose(t_adj6, np.asarray(exp6["t"], dtype=np.float64), rtol=rtol, atol=atol_t)
-    np.testing.assert_allclose(q_adj6, np.asarray(exp6["q"], dtype=np.float64), rtol=rtol, atol=atol_q)
+    np.testing.assert_allclose(
+        t_adj6, np.asarray(exp6["t"], dtype=np.float64), rtol=rtol, atol=atol_t
+    )
+    np.testing.assert_allclose(
+        q_adj6, np.asarray(exp6["q"], dtype=np.float64), rtol=rtol, atol=atol_q
+    )
 
-    for kcall, mode_name in ((0, "env_init"), (1, "updraft"), (2, "downdraft"), (4, "moist_masked")):
-        t_lin, q_lin = fp_phys.diagnose_cuadjtq(p, t, q, mode=mode_name, linear_mixed=True)
+    for kcall, mode_name in (
+        (0, "env_init"),
+        (1, "updraft"),
+        (2, "downdraft"),
+        (4, "moist_masked"),
+    ):
+        t_lin, q_lin = fp_phys.diagnose_cuadjtq(
+            p, t, q, mode=mode_name, linear_mixed=True
+        )
         exp_lin = case["golden_linear"][f"kcall_{kcall}"]
-        np.testing.assert_allclose(t_lin, np.asarray(exp_lin["t"], dtype=np.float64), rtol=rtol, atol=atol_t)
-        np.testing.assert_allclose(q_lin, np.asarray(exp_lin["q"], dtype=np.float64), rtol=rtol, atol=atol_q)
+        np.testing.assert_allclose(
+            t_lin, np.asarray(exp_lin["t"], dtype=np.float64), rtol=rtol, atol=atol_t
+        )
+        np.testing.assert_allclose(
+            q_lin, np.asarray(exp_lin["q"], dtype=np.float64), rtol=rtol, atol=atol_q
+        )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_vexcs_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_native_backend():
         pytest.skip("compiled fullpos._fullpos_rs extension not available")
-    from fullpos import ThermodynamicConstants
-    from fullpos import physics as fp_phys
+    from fullpos import ThermodynamicConstants, physics as fp_phys
 
     tc = ThermodynamicConstants()
     sc = fp_phys.SurfaceLayerConstants()
@@ -173,7 +200,10 @@ def test_golden_vexcs_parity(dtype: type[np.floating[Any]]) -> None:
             ("kc", "pkc"),
         ):
             np.testing.assert_allclose(
-                res[py_key], np.asarray(exp[fort_key], dtype=np.float64), rtol=rtol, atol=atol
+                res[py_key],
+                np.asarray(exp[fort_key], dtype=np.float64),
+                rtol=rtol,
+                atol=atol,
             )
 
         u_64 = u.astype(np.float64)
@@ -189,8 +219,12 @@ def test_golden_vexcs_parity(dtype: type[np.floating[Any]]) -> None:
         vc_64 = vcurr.astype(np.float64)
         pbl_h = float(case["pbl_height_m"])
 
-        w_star_exp = np.where((buom_64 > 0.0) & (pbl_h > 0.0), np.cbrt(buom_64 * pbl_h), 0.0)
-        zdu2 = np.maximum(sc.repdu2, (u_64 - uc_64) ** 2 + (v_64 - vc_64) ** 2 + w_star_exp ** 2)
+        w_star_exp = np.where(
+            (buom_64 > 0.0) & (pbl_h > 0.0), np.cbrt(buom_64 * pbl_h), 0.0
+        )
+        zdu2 = np.maximum(
+            sc.repdu2, (u_64 - uc_64) ** 2 + (v_64 - vc_64) ** 2 + w_star_exp**2
+        )
         zuabs = np.sqrt(zdu2)
         rho_64 = ps_64 / (t_64 * tc.rd * (1.0 + tc.retv * q_64))
         cd_exp = np.asarray(exp["pcfm"], dtype=np.float64) / (zuabs * rho_64)
@@ -200,7 +234,11 @@ def test_golden_vexcs_parity(dtype: type[np.floating[Any]]) -> None:
 
         zeta_gold = np.asarray(exp["pzdl"], dtype=np.float64)
         znlev_orig = geom_64 / tc.g + z0m_64
-        obukhov_exp = np.where(zeta_gold == 0.0, np.inf, znlev_orig / np.where(zeta_gold == 0.0, 1.0, zeta_gold))
+        obukhov_exp = np.where(
+            zeta_gold == 0.0,
+            np.inf,
+            znlev_orig / np.where(zeta_gold == 0.0, 1.0, zeta_gold),
+        )
 
         zl = znlev_orig / np.where(zeta_gold == 0.0, 1.0, zeta_gold)
         zeta_eff = np.where(
@@ -211,7 +249,11 @@ def test_golden_vexcs_parity(dtype: type[np.floating[Any]]) -> None:
         z_neg = np.minimum(zeta_eff, 0.0)
         sq = np.sqrt(1.0 - sc.rcdhalf * z_neg)
         x_u = np.sqrt(sq)
-        psi_m_unst = np.log(((1.0 + x_u) ** 2) * (1.0 + sq) * 0.125) - 2.0 * np.arctan(x_u) + 0.5 * np.pi
+        psi_m_unst = (
+            np.log(((1.0 + x_u) ** 2) * (1.0 + sq) * 0.125)
+            - 2.0 * np.arctan(x_u)
+            + 0.5 * np.pi
+        )
         psi_h_unst = 2.0 * np.log(0.5 * (1.0 + sq))
 
         z_pos = np.maximum(zeta_eff, 0.0)
@@ -229,7 +271,9 @@ def test_golden_vexcs_parity(dtype: type[np.floating[Any]]) -> None:
         np.testing.assert_allclose(res["cd"], cd_exp, rtol=rtol, atol=atol)
         np.testing.assert_allclose(res["ch"], ch_exp, rtol=rtol, atol=atol)
         np.testing.assert_allclose(res["cq"], cq_exp, rtol=rtol, atol=atol)
-        np.testing.assert_allclose(res["obukhov_length"], obukhov_exp, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(
+            res["obukhov_length"], obukhov_exp, rtol=rtol, atol=atol
+        )
         np.testing.assert_allclose(res["psi_m"], psi_m_exp, rtol=rtol, atol=atol)
         np.testing.assert_allclose(res["psi_h"], psi_h_exp, rtol=rtol, atol=atol)
 
@@ -238,8 +282,7 @@ def test_golden_vexcs_parity(dtype: type[np.floating[Any]]) -> None:
 def test_golden_vupdz0_and_sea_roughness_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_native_backend():
         pytest.skip("compiled fullpos._fullpos_rs extension not available")
-    from fullpos import ThermodynamicConstants
-    from fullpos import physics as fp_phys
+    from fullpos import ThermodynamicConstants, physics as fp_phys
 
     tc = ThermodynamicConstants()
     sc = fp_phys.SurfaceLayerConstants()
@@ -275,7 +318,12 @@ def test_golden_vupdz0_and_sea_roughness_parity(dtype: type[np.floating[Any]]) -
         )
         np.testing.assert_allclose(
             res["w_star"],
-            np.cbrt(np.maximum(np.asarray(diff_gold["pbuomti"][idx_slice], dtype=np.float64), 0.0) * 1000.0),
+            np.cbrt(
+                np.maximum(
+                    np.asarray(diff_gold["pbuomti"][idx_slice], dtype=np.float64), 0.0
+                )
+                * 1000.0
+            ),
             rtol=rtol,
             atol=atol,
         )
@@ -312,30 +360,41 @@ def test_golden_vupdz0_and_sea_roughness_parity(dtype: type[np.floating[Any]]) -
         rho_exp = ps_sl / (t_sl * tc.rd * (1.0 + tc.retv * q_sl))
         w_star_gold = np.cbrt(np.maximum(buoy_gold, 0.0) * sc.pbl_height_m)
         ust2_exp = np.hypot(ewss_sl, nsss_sl) / rho_exp + np.where(
-            buoy_gold > 0.0, sc.zcdfc * (w_star_gold ** 2), 0.0
+            buoy_gold > 0.0, sc.zcdfc * (w_star_gold**2), 0.0
         )
         u_star_exp = np.maximum(np.sqrt(ust2_exp), sc.repust)
         obukhov_exp = np.where(
             buoy_gold == 0.0,
             np.inf,
-            -(u_star_exp ** 3) / (sc.kappa * np.where(buoy_gold == 0.0, 1.0, buoy_gold)),
+            -(u_star_exp**3) / (sc.kappa * np.where(buoy_gold == 0.0, 1.0, buoy_gold)),
         )
         np.testing.assert_allclose(res["rho"], rho_exp, rtol=rtol, atol=atol)
         np.testing.assert_allclose(res["u_star"], u_star_exp, rtol=rtol, atol=atol)
-        np.testing.assert_allclose(res["obukhov_length"], obukhov_exp, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(
+            res["obukhov_length"], obukhov_exp, rtol=rtol, atol=atol
+        )
 
         u_star = np.ascontiguousarray(res["u_star"], dtype=dt)
         z0m_s, z0h_s, z0q_s = fp_phys.diagnose_sea_roughness(
             u_star, charnock=char_val, sea_state_heat=True, charnock_hq=char_hq
         )
         np.testing.assert_allclose(
-            z0m_s, np.asarray(sea_gold["pz0mti"][idx_slice], dtype=np.float64), rtol=rtol, atol=atol
+            z0m_s,
+            np.asarray(sea_gold["pz0mti"][idx_slice], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
         )
         np.testing.assert_allclose(
-            z0h_s, np.asarray(sea_gold["pz0hti"][idx_slice], dtype=np.float64), rtol=rtol, atol=atol
+            z0h_s,
+            np.asarray(sea_gold["pz0hti"][idx_slice], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
         )
         np.testing.assert_allclose(
-            z0q_s, np.asarray(sea_gold["pz0qti"][idx_slice], dtype=np.float64), rtol=rtol, atol=atol
+            z0q_s,
+            np.asarray(sea_gold["pz0qti"][idx_slice], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
         )
 
 
@@ -384,7 +443,10 @@ def test_golden_sppcfl_parity(dtype: type[np.floating[Any]]) -> None:
         ("q2m", "pq2"),
     ):
         np.testing.assert_allclose(
-            res[py_key], np.asarray(exp[fort_key], dtype=np.float64), rtol=rtol, atol=atol
+            res[py_key],
+            np.asarray(exp[fort_key], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
         )
 
 
@@ -407,8 +469,6 @@ def test_golden_voskin_parity(dtype: type[np.floating[Any]]) -> None:
     tc = fp_phys.ThermodynamicConstants()
     sc = fp_phys.SurfaceLayerConstants()
     retv_exact = (tc.rv - tc.rd) / tc.rd
-    ssr_f64 = np.asarray(case["ssr"], dtype=np.float64)
-    slr_f64 = np.asarray(case["slr"], dtype=np.float64)
     sshf_f64 = np.asarray(case["sshf"], dtype=np.float64)
     slhf_f64 = np.asarray(case["slhf"], dtype=np.float64)
     ewss_f64 = np.asarray(case["ewss"], dtype=np.float64)
@@ -418,8 +478,6 @@ def test_golden_voskin_parity(dtype: type[np.floating[Any]]) -> None:
     t_prev_f64 = np.asarray(case["t_skin_prev"], dtype=np.float64)
     sst_f64 = np.asarray(case["sst"], dtype=np.float64)
     if is_f32:
-        ssr_in = _arr(case["ssr"], dt).astype(np.float64)
-        slr_in = _arr(case["slr"], dt).astype(np.float64)
         sshf_in = _arr(case["sshf"], dt).astype(np.float64)
         slhf_in = _arr(case["slhf"], dt).astype(np.float64)
         ewss_in = _arr(case["ewss"], dt).astype(np.float64)
@@ -428,16 +486,28 @@ def test_golden_voskin_parity(dtype: type[np.floating[Any]]) -> None:
         v_in = _arr(case["v"], dt).astype(np.float64)
         t_prev_in = _arr(case["t_skin_prev"], dt).astype(np.float64)
     else:
-        ssr_in, slr_in, sshf_in, slhf_in = ssr_f64, slr_f64, sshf_f64, slhf_f64
-        ewss_in, nsss_in, u_in, v_in, t_prev_in = ewss_f64, nsss_f64, u_f64, v_f64, t_prev_f64
+        sshf_in, slhf_in = sshf_f64, slhf_f64
+        ewss_in, nsss_in, u_in, v_in, t_prev_in = (
+            ewss_f64,
+            nsss_f64,
+            u_f64,
+            v_f64,
+            t_prev_f64,
+        )
     zrowq = slhf_in / tc.lv
     zrowt = sshf_in / tc.cp_dry
     zbuo = tc.g * (-retv_exact * zrowq - zrowt / t_prev_in) / sc.ocean_rho_a
-    zwst2 = np.where((zbuo < 0.0) | (sc.pbl_height_m <= 0.0), 0.0, np.cbrt(np.maximum(zbuo * sc.pbl_height_m, 0.0)) ** 2)
-    zdu2 = np.maximum(sc.repdu2, u_in ** 2 + v_in ** 2)
+    zwst2 = np.where(
+        (zbuo < 0.0) | (sc.pbl_height_m <= 0.0),
+        0.0,
+        np.cbrt(np.maximum(zbuo * sc.pbl_height_m, 0.0)) ** 2,
+    )
+    zdu2 = np.maximum(sc.repdu2, u_in**2 + v_in**2)
     zust2 = (np.hypot(ewss_in, nsss_in) / sc.ocean_rho_a) * ((zdu2 + zwst2) / zdu2)
     u_star_air_exp = np.maximum(np.sqrt(zust2), sc.repust)
-    delta_cool_exp = np.asarray(case["golden"]["cool_skin_only"], dtype=np.float64) - sst_f64
+    delta_cool_exp = (
+        np.asarray(case["golden"]["cool_skin_only"], dtype=np.float64) - sst_f64
+    )
 
     for warm_layer, cool_skin, langmuir, label in (
         (True, True, False, "warm_and_cool_no_langmuir"),
@@ -469,9 +539,15 @@ def test_golden_voskin_parity(dtype: type[np.floating[Any]]) -> None:
             else gold_t_skin - sst_f64 - delta_cool_exp
         )
         np.testing.assert_allclose(res["t_skin"], gold_t_skin, rtol=rtol, atol=atol)
-        np.testing.assert_allclose(res["delta_cool"], delta_cool_exp, rtol=delta_rtol, atol=delta_atol)
-        np.testing.assert_allclose(res["delta_warm"], delta_warm_exp, rtol=delta_rtol, atol=delta_atol)
-        np.testing.assert_allclose(res["u_star_air"], u_star_air_exp, rtol=ustar_rtol, atol=ustar_atol)
+        np.testing.assert_allclose(
+            res["delta_cool"], delta_cool_exp, rtol=delta_rtol, atol=delta_atol
+        )
+        np.testing.assert_allclose(
+            res["delta_warm"], delta_warm_exp, rtol=delta_rtol, atol=delta_atol
+        )
+        np.testing.assert_allclose(
+            res["u_star_air"], u_star_air_exp, rtol=ustar_rtol, atol=ustar_atol
+        )
         np.testing.assert_allclose(
             res["t_skin"],
             _arr(case["sst"], dt) + res["delta_warm"] + res["delta_cool"],
@@ -515,7 +591,12 @@ def test_voskin_default_config_matches_rust_domain_default() -> None:
     for key in ("t_skin", "delta_cool", "delta_warm", "u_star_air"):
         np.testing.assert_array_equal(res_default[key], res_rust_default[key])
     # Confirm defaults are not the legacy 3600s / langmuir=False mismatch.
-    assert not np.allclose(res_default["delta_warm"], np.asarray(case["golden"]["warm_and_cool_no_langmuir"], dtype=np.float64) - _arr(case["sst"], dt) - res_default["delta_cool"])
+    assert not np.allclose(
+        res_default["delta_warm"],
+        np.asarray(case["golden"]["warm_and_cool_no_langmuir"], dtype=np.float64)
+        - _arr(case["sst"], dt)
+        - res_default["delta_cool"],
+    )
 
 
 def test_golden_physics_xarray_chunked_parity() -> None:
@@ -538,7 +619,11 @@ def test_golden_physics_xarray_chunked_parity() -> None:
     )
     got_mono = fp_phys.diagnose_satur(p_da, t_da, flag="cloud", linear_mixed=False)
     got_chunked = fp_phys.diagnose_satur(
-        p_da.chunk({"y": 1}), t_da.chunk({"y": 1}), flag="cloud", linear_mixed=False, chunks={"y": 1}
+        p_da.chunk({"y": 1}),
+        t_da.chunk({"y": 1}),
+        flag="cloud",
+        linear_mixed=False,
+        chunks={"y": 1},
     )
     exp = np.asarray(case["golden"]["cloud_nonlinear"], dtype=np.float64).reshape(3, 4)
     np.testing.assert_allclose(got_mono.values, exp, rtol=1e-11, atol=1e-12)

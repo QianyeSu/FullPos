@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import math
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
@@ -46,7 +46,9 @@ if TYPE_CHECKING:
         VisibilityThresholds as VisibilityThresholds,
     )
 
-CloudFogConstantsLike = Union["CloudFogConstants", "VisibilityThresholds", Mapping[str, float], None]
+CloudFogConstantsLike = Union[
+    "CloudFogConstants", "VisibilityThresholds", Mapping[str, float], None
+]
 IcingConstantsLike = Union["IcingConstants", Mapping[str, float], None]
 VisibilityThresholdsLike = Union["VisibilityThresholds", Mapping[str, float], None]
 
@@ -148,30 +150,81 @@ _CLOUD_FOG_ATTRS: dict[str, dict[str, str]] = {
     "lcc": {"units": "1", "long_name": "Low cloud cover"},
     "cbase_m": {"units": "m", "long_name": "Cloud base height above ground"},
     "ceiling_m": {"units": "m", "long_name": "Aviation cloud ceiling height (5 octas)"},
-    "zero_deg_level_m": {"units": "m", "long_name": "0 C dry-bulb freezing level height"},
-    "minus10_deg_level_m": {"units": "m", "long_name": "-10 C dry-bulb temperature level height"},
-    "twetb_0c_level_m": {"units": "m", "long_name": "0 C wet-bulb temperature level height"},
-    "twetb_1c_level_m": {"units": "m", "long_name": "1 C wet-bulb temperature level height"},
-    "precip_type": {"units": "1", "long_name": "WMO code table 4.201 precipitation type"},
-    "freezing_rain_flux": {"units": "kg m-2 s-1", "long_name": "Freezing rain / drizzle surface flux"},
+    "zero_deg_level_m": {
+        "units": "m",
+        "long_name": "0 C dry-bulb freezing level height",
+    },
+    "minus10_deg_level_m": {
+        "units": "m",
+        "long_name": "-10 C dry-bulb temperature level height",
+    },
+    "twetb_0c_level_m": {
+        "units": "m",
+        "long_name": "0 C wet-bulb temperature level height",
+    },
+    "twetb_1c_level_m": {
+        "units": "m",
+        "long_name": "1 C wet-bulb temperature level height",
+    },
+    "precip_type": {
+        "units": "1",
+        "long_name": "WMO code table 4.201 precipitation type",
+    },
+    "freezing_rain_flux": {
+        "units": "kg m-2 s-1",
+        "long_name": "Freezing rain / drizzle surface flux",
+    },
     "vis_all": {"units": "m", "long_name": "Total meteorological visibility"},
-    "vis_aer": {"units": "m", "long_name": "Clear-plus-aerosol meteorological visibility"},
-    "vis_cld": {"units": "m", "long_name": "Cloud-plus-precipitation meteorological visibility"},
-    "ext_hydrometeor": {"units": "m-1", "long_name": "Hydrometeor optical extinction coefficient"},
-    "ext_rayleigh": {"units": "m-1", "long_name": "Clean-air Rayleigh extinction coefficient"},
+    "vis_aer": {
+        "units": "m",
+        "long_name": "Clear-plus-aerosol meteorological visibility",
+    },
+    "vis_cld": {
+        "units": "m",
+        "long_name": "Cloud-plus-precipitation meteorological visibility",
+    },
+    "ext_hydrometeor": {
+        "units": "m-1",
+        "long_name": "Hydrometeor optical extinction coefficient",
+    },
+    "ext_rayleigh": {
+        "units": "m-1",
+        "long_name": "Clean-air Rayleigh extinction coefficient",
+    },
     "vis_regime": {"units": "1", "long_name": "Visibility regime code"},
-    "vis_all_sfc": {"units": "m", "long_name": "Surface total meteorological visibility"},
-    "vis_cld_sfc": {"units": "m", "long_name": "Surface hydrometeor meteorological visibility"},
-    "ql_sfc": {"units": "kg kg-1", "long_name": "Lowest-level cloud liquid water content"},
+    "vis_all_sfc": {
+        "units": "m",
+        "long_name": "Surface total meteorological visibility",
+    },
+    "vis_cld_sfc": {
+        "units": "m",
+        "long_name": "Surface hydrometeor meteorological visibility",
+    },
+    "ql_sfc": {
+        "units": "kg kg-1",
+        "long_name": "Lowest-level cloud liquid water content",
+    },
     "cc_sfc": {"units": "1", "long_name": "Lowest-level cloud fraction"},
-    "fog_base_z_m": {"units": "m", "long_name": "Boundary-layer fog/stratus base height"},
+    "fog_base_z_m": {
+        "units": "m",
+        "long_name": "Boundary-layer fog/stratus base height",
+    },
     "fog_top_z_m": {"units": "m", "long_name": "Boundary-layer fog/stratus top height"},
     "fog_depth_m": {"units": "m", "long_name": "Boundary-layer fog/stratus thickness"},
-    "fog_lwp_kg_m2": {"units": "kg m-2", "long_name": "Boundary-layer fog liquid water path"},
+    "fog_lwp_kg_m2": {
+        "units": "kg m-2",
+        "long_name": "Boundary-layer fog liquid water path",
+    },
     "rh_sfc": {"units": "1", "long_name": "Surface relative humidity"},
     "t_td_sfc_k": {"units": "K", "long_name": "Surface dewpoint depression"},
-    "t_sfc_minus_sst_k": {"units": "K", "long_name": "Air-sea surface temperature contrast"},
-    "sea_fog_regime": {"units": "1", "long_name": "Coupled 4-layer marine sea-fog regime code"},
+    "t_sfc_minus_sst_k": {
+        "units": "K",
+        "long_name": "Air-sea surface temperature contrast",
+    },
+    "sea_fog_regime": {
+        "units": "1",
+        "long_name": "Coupled 4-layer marine sea-fog regime code",
+    },
     "icing_index": {"units": "%", "long_name": "Aviation icing index"},
 }
 
@@ -231,7 +284,9 @@ def coerce_icing_constants(
     icing_constants: IcingConstantsLike,
 ) -> IcingConstants | None:
     """Normalize ``icing_constants`` to a validated :class:`IcingConstants` or ``None``."""
-    return _coerce_domain_constants(icing_constants, "IcingConstants", "icing_constants")
+    return _coerce_domain_constants(
+        icing_constants, "IcingConstants", "icing_constants"
+    )
 
 
 def coerce_visibility_thresholds(
@@ -256,7 +311,9 @@ def coerce_cloud_fog_constants(
     )
 
 
-def _normalize_enum(value: str | int, name: str, aliases: Mapping[str, str], desc: str) -> str:
+def _normalize_enum(
+    value: str | int, name: str, aliases: Mapping[str, str], desc: str
+) -> str:
     if isinstance(value, bool):
         raise TypeError(f"{name} must be {desc}, got bool")
     if isinstance(value, (int, np.integer)):
@@ -280,7 +337,9 @@ def _format_cf_history(
     return _append_domain_history(hist, "moist_constants", moist_consts)
 
 
-def _apply_cf_attrs(result: dict[str, Any], *, keep_attrs: bool = True) -> dict[str, Any]:
+def _apply_cf_attrs(
+    result: dict[str, Any], *, keep_attrs: bool = True
+) -> dict[str, Any]:
     return _apply_dict_field_attrs(result, _CLOUD_FOG_ATTRS, keep_attrs=keep_attrs)
 
 
@@ -311,7 +370,10 @@ def _wrap_cc_from_phalf_template(
                     p_half, None, allow_height_dims=True, allow_single_dim=True
                 )
             except ValueError as exc:
-                if p_half.ndim == len(cc_shape) and int(p_half.sizes[p_half.dims[v_axis]]) == nlev + 1:
+                if (
+                    p_half.ndim == len(cc_shape)
+                    and int(p_half.sizes[p_half.dims[v_axis]]) == nlev + 1
+                ):
                     ph_vdim = str(p_half.dims[v_axis])
                 else:
                     raise ValueError(
@@ -331,7 +393,9 @@ def _wrap_cc_from_phalf_template(
                 f"cc spatial shape {cc_spatial_shape!r}"
             )
         eff_sp_dims = ph_spatial_dims
-        cc_coords = {str(k): v for k, v in p_half.coords.items() if ph_vdim not in v.dims}
+        cc_coords = {
+            str(k): v for k, v in p_half.coords.items() if ph_vdim not in v.dims
+        }
     else:
         eff_sp_dims = tuple(f"dim_{i}" for i in range(len(cc_spatial_shape)))
         cc_coords = {}
@@ -341,7 +405,9 @@ def _wrap_cc_from_phalf_template(
         else ("level" if ph_vdim != "level" else "full_level")
     )
     sp_iter = iter(eff_sp_dims)
-    cc_dims = tuple(cc_vdim if i == v_axis else next(sp_iter) for i in range(len(cc_shape)))
+    cc_dims = tuple(
+        cc_vdim if i == v_axis else next(sp_iter) for i in range(len(cc_shape))
+    )
     xr_mod = import_xarray()
     return (
         xr_mod.DataArray(
@@ -384,7 +450,9 @@ class _CfStreamAccAdapter:
 
     def finalize(self, consume: bool = False) -> dict[str, np.ndarray]:
         raw_dict = self._rs.finalize(consume=consume)
-        return {k: np.asarray(v).reshape(self._spatial_shape) for k, v in raw_dict.items()}
+        return {
+            k: np.asarray(v).reshape(self._spatial_shape) for k, v in raw_dict.items()
+        }
 
 
 def diagnose_cloud_cover(
@@ -409,7 +477,9 @@ def diagnose_cloud_cover(
 ) -> dict[str, Any]:
     """Diagnose CY49R1 ``CLDPP`` total, high, mid, and low cloud cover with O(ncol) top-down streaming."""
     if is_dataset(cc) or is_dataset(p_half):
-        raise TypeError("diagnose_cloud_cover expects arrays or xarray.DataArray, not Dataset")
+        raise TypeError(
+            "diagnose_cloud_cover expects arrays or xarray.DataArray, not Dataset"
+        )
 
     eff_scheme = _normalize_enum(
         scheme,
@@ -423,7 +493,11 @@ def diagnose_cloud_cover(
         _DECORR_ALIASES,
         "'constant', 'linear_lat', or 'cosine_sq_lat'",
     )
-    if eff_scheme == "generalized_exponential" and eff_dmode != "constant" and lat_rad is None:
+    if (
+        eff_scheme == "generalized_exponential"
+        and eff_dmode != "constant"
+        and lat_rad is None
+    ):
         raise ValueError(
             "lat_rad is required when scheme='generalized_exponential' and "
             "decorr_lat_mode is 'linear_lat' or 'cosine_sq_lat'"
@@ -457,7 +531,11 @@ def diagnose_cloud_cover(
     nlev = int(cc_shape[v_axis])
     if nlev <= 0:
         raise ValueError("vertical dimension must be non-empty")
-    if eff_scheme == "generalized_exponential" and nlev > 1 and (p_mid is None or t is None):
+    if (
+        eff_scheme == "generalized_exponential"
+        and nlev > 1
+        and (p_mid is None or t is None)
+    ):
         raise ValueError(
             "p_mid and t are required when scheme='generalized_exponential' and nlev > 1"
         )
@@ -472,13 +550,22 @@ def diagnose_cloud_cover(
         spatial_dims=spatial_dims,
         half_level_dim=half_level_dim,
     )
-    aligned_pm = None if p_mid is None else _align_3d_input(cc, p_mid, cc_shape, "p_mid")
+    aligned_pm = (
+        None if p_mid is None else _align_3d_input(cc, p_mid, cc_shape, "p_mid")
+    )
     aligned_t = None if t is None else _align_3d_input(cc, t, cc_shape, "t")
     aligned_lat = _align_surface_input(
-        cc, lat_rad, vdim=vdim, spatial_dims=spatial_dims, spatial_shape=spatial_shape, name="lat_rad"
+        cc,
+        lat_rad,
+        vdim=vdim,
+        spatial_dims=spatial_dims,
+        spatial_shape=spatial_shape,
+        name="lat_rad",
     )
 
-    work_dtype = _resolve_work_dtype((cc, aligned_ph, aligned_pm, aligned_t, aligned_lat))
+    work_dtype = _resolve_work_dtype(
+        (cc, aligned_ph, aligned_pm, aligned_t, aligned_lat)
+    )
     resolved_constants = coerce_constants(constants)
     resolved_cf = coerce_cloud_fog_constants(cloud_fog_constants)
     acc_cls = load_native_fn("StreamingCloudCoverAccumulator")
@@ -489,7 +576,9 @@ def diagnose_cloud_cover(
         p_sfc_obj = aligned_ph.isel({ph_vdim: nlev}, drop=True)
     else:
         ph_arr = _extract_eager_array(aligned_ph)
-        p_sfc_obj = ph_arr[tuple(nlev if ax == v_axis else slice(None) for ax in range(ph_arr.ndim))]
+        p_sfc_obj = ph_arr[
+            tuple(nlev if ax == v_axis else slice(None) for ax in range(ph_arr.ndim))
+        ]
 
     ph_dims = (
         tuple(str(d) for d in aligned_ph.dims)
@@ -498,13 +587,19 @@ def diagnose_cloud_cover(
     )
     cc_dims = tuple(str(d) for d in cc.dims) if is_da else ()
 
-    def _make_accumulator(block: Any, selection: dict[str, slice]) -> _CfStreamAccAdapter:
+    def _make_accumulator(
+        block: Any, selection: dict[str, slice]
+    ) -> _CfStreamAccAdapter:
         blk_shape = tuple(int(s) for s in block.shape)
         blk_v_axis = block.dims.index(vdim) if (is_da and vdim is not None) else v_axis
         blk_spatial = blk_shape[:blk_v_axis] + blk_shape[blk_v_axis + 1 :]
         blk_ncol = math.prod(blk_spatial)
-        ps_1d = _extract_surface_1d(p_sfc_obj, selection, spatial_dims, blk_spatial, work_dtype)
-        lat_1d = _extract_surface_1d(aligned_lat, selection, spatial_dims, blk_spatial, work_dtype)
+        ps_1d = _extract_surface_1d(
+            p_sfc_obj, selection, spatial_dims, blk_spatial, work_dtype
+        )
+        lat_1d = _extract_surface_1d(
+            aligned_lat, selection, spatial_dims, blk_spatial, work_dtype
+        )
         rs_acc = acc_cls(
             int(blk_shape[blk_v_axis]),
             blk_ncol,
@@ -525,7 +620,9 @@ def diagnose_cloud_cover(
         k_stop: int,
         selection: dict[str, slice],
     ) -> bool:
-        blk_v_axis = v_chunk.dims.index(vdim) if (is_da and vdim is not None) else v_axis
+        blk_v_axis = (
+            v_chunk.dims.index(vdim) if (is_da and vdim is not None) else v_axis
+        )
         cc_2d = _chunk_to_2d(_extract_eager_array(v_chunk), blk_v_axis, work_dtype)
         k_slc = slice(k_start, k_stop)
         ph_blk = _slice_3d_block(
@@ -542,7 +639,12 @@ def diagnose_cloud_cover(
         pm_2d = None
         if aligned_pm is not None:
             pm_blk = _slice_3d_block(
-                aligned_pm, selection, dims=cc_dims, vdim=vdim, v_axis=v_axis, k_slice=k_slc
+                aligned_pm,
+                selection,
+                dims=cc_dims,
+                vdim=vdim,
+                v_axis=v_axis,
+                k_slice=k_slc,
             )
             pm_2d = _chunk_to_2d(
                 pm_blk, blk_v_axis if is_dataarray(aligned_pm) else v_axis, work_dtype
@@ -550,12 +652,19 @@ def diagnose_cloud_cover(
         t_2d = None
         if aligned_t is not None:
             t_blk = _slice_3d_block(
-                aligned_t, selection, dims=cc_dims, vdim=vdim, v_axis=v_axis, k_slice=k_slc
+                aligned_t,
+                selection,
+                dims=cc_dims,
+                vdim=vdim,
+                v_axis=v_axis,
+                k_slice=k_slc,
             )
             t_2d = _chunk_to_2d(
                 t_blk, blk_v_axis if is_dataarray(aligned_t) else v_axis, work_dtype
             )
-        return bool(acc._rs.feed_chunk(ph_2d, cc_2d, k_start, k_stop, p_mid=pm_2d, t=t_2d))
+        return bool(
+            acc._rs.feed_chunk(ph_2d, cc_2d, k_start, k_stop, p_mid=pm_2d, t=t_2d)
+        )
 
     res = run_column_streamed(
         cc,
@@ -607,7 +716,9 @@ def diagnose_cloud_base_and_levels(
 ) -> dict[str, Any]:
     """Diagnose CY49R1 ``DIAG_CLOUDS`` cloud base, ceiling, freezing, and 0/1 C wet-bulb heights."""
     if is_dataset(p):
-        raise TypeError("diagnose_cloud_base_and_levels expects an array or xarray.DataArray, not Dataset")
+        raise TypeError(
+            "diagnose_cloud_base_and_levels expects an array or xarray.DataArray, not Dataset"
+        )
 
     p, _pc_p = convert_to_si(p, "pressure", name="p")
     t, _pc_t = convert_to_si(t, "temperature", name="t")
@@ -617,11 +728,22 @@ def diagnose_cloud_base_and_levels(
     cc, _pc_cc = convert_to_si(cc, "dimensionless", name="cc")
     geom, _pc_g = convert_to_si(geom, "geopotential", name="geom")
     cbase_conv_m, _pc_cb = convert_to_si(cbase_conv_m, "height", name="cbase_conv_m")
-    pint_ctx = merge_pint_context(_pc_p, _pc_t, _pc_q, _pc_ql, _pc_qi, _pc_cc, _pc_g, _pc_cb)
+    pint_ctx = merge_pint_context(
+        _pc_p, _pc_t, _pc_q, _pc_ql, _pc_qi, _pc_cc, _pc_g, _pc_cb
+    )
 
     p, is_da, p_shape = _coerce_eager_primary_shape(p)
-    extra_3d_specs = [("t", t), ("q", q), ("ql", ql), ("qi", qi), ("cc", cc), ("geom", geom)]
-    aligned_3d = [_align_3d_input(p, item, p_shape, name) for name, item in extra_3d_specs]
+    extra_3d_specs = [
+        ("t", t),
+        ("q", q),
+        ("ql", ql),
+        ("qi", qi),
+        ("cc", cc),
+        ("geom", geom),
+    ]
+    aligned_3d = [
+        _align_3d_input(p, item, p_shape, name) for name, item in extra_3d_specs
+    ]
     vdim, v_axis, spatial_dims, spatial_shape = _resolve_vertical_layout(
         p, p_shape, is_da=is_da, vertical_dim=vertical_dim, axis=axis
     )
@@ -639,12 +761,16 @@ def diagnose_cloud_base_and_levels(
     acc_cls = load_native_fn("StreamingCloudBaseLevelsAccumulator")
     prim_dims = tuple(str(d) for d in p.dims) if is_da else ()
 
-    def _make_accumulator(block: Any, selection: dict[str, slice]) -> _CfStreamAccAdapter:
+    def _make_accumulator(
+        block: Any, selection: dict[str, slice]
+    ) -> _CfStreamAccAdapter:
         blk_shape = tuple(int(s) for s in block.shape)
         blk_v_axis = block.dims.index(vdim) if (is_da and vdim is not None) else v_axis
         blk_spatial = blk_shape[:blk_v_axis] + blk_shape[blk_v_axis + 1 :]
         blk_ncol = math.prod(blk_spatial)
-        conv_1d = _extract_surface_1d(aligned_conv, selection, spatial_dims, blk_spatial, work_dtype)
+        conv_1d = _extract_surface_1d(
+            aligned_conv, selection, spatial_dims, blk_spatial, work_dtype
+        )
         rs_acc = acc_cls(
             int(blk_shape[blk_v_axis]),
             blk_ncol,
@@ -662,12 +788,21 @@ def diagnose_cloud_base_and_levels(
         k_stop: int,
         selection: dict[str, slice],
     ) -> bool:
-        blk_v_axis = v_chunk.dims.index(vdim) if (is_da and vdim is not None) else v_axis
+        blk_v_axis = (
+            v_chunk.dims.index(vdim) if (is_da and vdim is not None) else v_axis
+        )
         p_2d = _chunk_to_2d(_extract_eager_array(v_chunk), blk_v_axis, work_dtype)
         k_slc = slice(k_start, k_stop)
         ex_2d = [
             _chunk_to_2d(
-                _slice_3d_block(it, selection, dims=prim_dims, vdim=vdim, v_axis=v_axis, k_slice=k_slc),
+                _slice_3d_block(
+                    it,
+                    selection,
+                    dims=prim_dims,
+                    vdim=vdim,
+                    v_axis=v_axis,
+                    k_slice=k_slc,
+                ),
                 blk_v_axis if is_dataarray(it) else v_axis,
                 work_dtype,
             )
@@ -687,7 +822,9 @@ def diagnose_cloud_base_and_levels(
         n_fields=7,
         n_output_fields=len(_CLOUD_BASE_FIELDS),
         operator="diagnose_cloud_base_and_levels",
-        history_op=_format_cf_history("fullpos diagnose_cloud_base_and_levels", resolved_cf),
+        history_op=_format_cf_history(
+            "fullpos diagnose_cloud_base_and_levels", resolved_cf
+        ),
         constants=resolved_constants,
         num_threads=num_threads,
         keep_attrs=keep_attrs,
@@ -719,10 +856,14 @@ def diagnose_precip_type(
     resolved_constants = coerce_constants(constants)
     resolved_cf = coerce_cloud_fog_constants(cloud_fog_constants)
     native_fn = load_native_fn("physics_diagnose_precip_type")
-    prim, extras = _prepare_pointwise_inputs(fplcl, (fplcn, fplsl, fplsn, rainfrac_toprfz, t2m))
+    prim, extras = _prepare_pointwise_inputs(
+        fplcl, (fplcn, fplsl, fplsn, rainfrac_toprfz, t2m)
+    )
 
     def _kernel(*args: Any) -> tuple[Any, Any]:
-        res = native_fn(*args, constants=resolved_constants, cloud_fog_constants=resolved_cf)
+        res = native_fn(
+            *args, constants=resolved_constants, cloud_fog_constants=resolved_cf
+        )
         return tuple(res[k] for k in _PRECIP_TYPE_FIELDS)
 
     outputs = run_pointwise_slabbed(
@@ -750,7 +891,9 @@ def diagnose_precip_type(
         input_names=("fplcl", "fplcn", "fplsl", "fplsn", "rainfrac_toprfz", "t2m"),
         output_units=tuple(_CLOUD_FOG_ATTRS[k]["units"] for k in _PRECIP_TYPE_FIELDS),
     )
-    return _apply_cf_attrs(dict(zip(_PRECIP_TYPE_FIELDS, outputs)), keep_attrs=keep_attrs)
+    return _apply_cf_attrs(
+        dict(zip(_PRECIP_TYPE_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs
+    )
 
 
 def diagnose_visibility(
@@ -771,7 +914,9 @@ def diagnose_visibility(
     budget: ResourceBudget | None = None,
 ) -> dict[str, Any]:
     """Diagnose CY49R1 ``RADVIS`` meteorological visibility with optional aerosol extinction ``aer_ext``."""
-    eff_alg = _normalize_enum(algorithm, "algorithm", _VIS_ALG_ALIASES, "'obs_fit' or 'ifs_rad'")
+    eff_alg = _normalize_enum(
+        algorithm, "algorithm", _VIS_ALG_ALIASES, "'obs_fit' or 'ifs_rad'"
+    )
     resolved_constants = coerce_constants(constants)
     resolved_cf = coerce_cloud_fog_constants(cloud_fog_constants)
     native_fn = load_native_fn("physics_diagnose_visibility")
@@ -816,7 +961,9 @@ def diagnose_visibility(
         input_names=("p", "t", "ql", "qi", "qr", "qs", "aer_ext"),
         output_units=tuple(_CLOUD_FOG_ATTRS[k]["units"] for k in _VISIBILITY_FIELDS),
     )
-    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs)), keep_attrs=keep_attrs)
+    return _apply_cf_attrs(
+        dict(zip(_VISIBILITY_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs
+    )
 
 
 def diagnose_visibility_with_aerosol_model(
@@ -839,7 +986,9 @@ def diagnose_visibility_with_aerosol_model(
     budget: ResourceBudget | None = None,
 ) -> dict[str, Any]:
     """Diagnose CY49R1 ``RADVIS`` visibility computing surface aerosol extinction via ``aerosol_model``."""
-    eff_alg = _normalize_enum(algorithm, "algorithm", _VIS_ALG_ALIASES, "'obs_fit' or 'ifs_rad'")
+    eff_alg = _normalize_enum(
+        algorithm, "algorithm", _VIS_ALG_ALIASES, "'obs_fit' or 'ifs_rad'"
+    )
     resolved_constants = coerce_constants(constants)
     resolved_cf = coerce_cloud_fog_constants(cloud_fog_constants)
     native_fn = load_native_fn("physics_diagnose_visibility_with_aerosol_model")
@@ -861,7 +1010,8 @@ def diagnose_visibility_with_aerosol_model(
         kernel=_kernel,
         operator="diagnose_visibility_with_aerosol_model",
         history_op=_format_cf_history(
-            f"fullpos diagnose_visibility_with_aerosol_model(algorithm={eff_alg})", resolved_cf
+            f"fullpos diagnose_visibility_with_aerosol_model(algorithm={eff_alg})",
+            resolved_cf,
         ),
         constants=resolved_constants,
         chunks=chunks,
@@ -884,7 +1034,9 @@ def diagnose_visibility_with_aerosol_model(
         input_names=("p", "t", "ql", "qi", "qr", "qs", "rh", "aer_mass_conc"),
         output_units=tuple(_CLOUD_FOG_ATTRS[k]["units"] for k in _VISIBILITY_FIELDS),
     )
-    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs)), keep_attrs=keep_attrs)
+    return _apply_cf_attrs(
+        dict(zip(_VISIBILITY_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs
+    )
 
 
 def diagnose_sea_fog(
@@ -918,11 +1070,15 @@ def diagnose_sea_fog(
 ) -> dict[str, Any]:
     """Diagnose coupled 4-layer marine sea-fog regimes and boundary-layer LWP/depth."""
     if is_dataset(t):
-        raise TypeError("diagnose_sea_fog expects an array or xarray.DataArray, not Dataset")
+        raise TypeError(
+            "diagnose_sea_fog expects an array or xarray.DataArray, not Dataset"
+        )
     if p_half is not None and dp is not None:
         raise ValueError("specify at most one of p_half or dp")
 
-    eff_alg = _normalize_enum(algorithm, "algorithm", _VIS_ALG_ALIASES, "'obs_fit' or 'ifs_rad'")
+    eff_alg = _normalize_enum(
+        algorithm, "algorithm", _VIS_ALG_ALIASES, "'obs_fit' or 'ifs_rad'"
+    )
     t, _pc_t = convert_to_si(t, "temperature", name="t")
     q, _pc_q = convert_to_si(q, "specific_humidity", name="q")
     p, _pc_p = convert_to_si(p, "pressure", name="p")
@@ -937,7 +1093,19 @@ def diagnose_sea_fog(
     sst, _pc_sst = convert_to_si(sst, "temperature", name="sst")
     eis, _pc_eis = convert_to_si(eis, "temperature_difference", name="eis")
     pint_ctx = merge_pint_context(
-        _pc_t, _pc_q, _pc_p, _pc_g, _pc_ql, _pc_qi, _pc_qr, _pc_qs, _pc_cc, _pc_ph, _pc_dp, _pc_sst, _pc_eis
+        _pc_t,
+        _pc_q,
+        _pc_p,
+        _pc_g,
+        _pc_ql,
+        _pc_qi,
+        _pc_qr,
+        _pc_qs,
+        _pc_cc,
+        _pc_ph,
+        _pc_dp,
+        _pc_sst,
+        _pc_eis,
     )
     t, is_da, t_shape = _coerce_eager_primary_shape(t)
     extra_3d_specs = [
@@ -950,7 +1118,9 @@ def diagnose_sea_fog(
         ("qs", qs),
         ("cc", cc),
     ]
-    aligned_3d = [_align_3d_input(t, item, t_shape, name) for name, item in extra_3d_specs]
+    aligned_3d = [
+        _align_3d_input(t, item, t_shape, name) for name, item in extra_3d_specs
+    ]
     vdim, v_axis, spatial_dims, spatial_shape = _resolve_vertical_layout(
         t, t_shape, is_da=is_da, vertical_dim=vertical_dim, axis=axis
     )
@@ -972,7 +1142,12 @@ def diagnose_sea_fog(
         )
 
     aligned_sst = _align_surface_input(
-        t, sst, vdim=vdim, spatial_dims=spatial_dims, spatial_shape=spatial_shape, name="sst"
+        t,
+        sst,
+        vdim=vdim,
+        spatial_dims=spatial_dims,
+        spatial_shape=spatial_shape,
+        name="sst",
     )
     aligned_aer = _align_surface_input(
         t,
@@ -983,7 +1158,12 @@ def diagnose_sea_fog(
         name="aer_ext_sfc",
     )
     aligned_eis = _align_surface_input(
-        t, eis, vdim=vdim, spatial_dims=spatial_dims, spatial_shape=spatial_shape, name="eis"
+        t,
+        eis,
+        vdim=vdim,
+        spatial_dims=spatial_dims,
+        spatial_shape=spatial_shape,
+        name="eis",
     )
 
     work_dtype = _resolve_work_dtype(
@@ -1001,7 +1181,9 @@ def diagnose_sea_fog(
         else prim_dims
     )
 
-    def _make_accumulator(block: Any, selection: dict[str, slice]) -> _CfStreamAccAdapter:
+    def _make_accumulator(
+        block: Any, selection: dict[str, slice]
+    ) -> _CfStreamAccAdapter:
         blk_shape = tuple(int(s) for s in block.shape)
         blk_v_axis = block.dims.index(vdim) if (is_da and vdim is not None) else v_axis
         blk_spatial = blk_shape[:blk_v_axis] + blk_shape[blk_v_axis + 1 :]
@@ -1010,11 +1192,15 @@ def diagnose_sea_fog(
             int(blk_shape[blk_v_axis]),
             blk_ncol,
             algorithm=eff_alg,
-            sst=_extract_surface_1d(aligned_sst, selection, spatial_dims, blk_spatial, work_dtype),
+            sst=_extract_surface_1d(
+                aligned_sst, selection, spatial_dims, blk_spatial, work_dtype
+            ),
             aer_ext_sfc=_extract_surface_1d(
                 aligned_aer, selection, spatial_dims, blk_spatial, work_dtype
             ),
-            eis=_extract_surface_1d(aligned_eis, selection, spatial_dims, blk_spatial, work_dtype),
+            eis=_extract_surface_1d(
+                aligned_eis, selection, spatial_dims, blk_spatial, work_dtype
+            ),
             constants=resolved_constants,
             moist_constants=resolved_moist,
             cloud_fog_constants=resolved_cf,
@@ -1031,12 +1217,21 @@ def diagnose_sea_fog(
         k_stop: int,
         selection: dict[str, slice],
     ) -> bool:
-        blk_v_axis = v_chunk.dims.index(vdim) if (is_da and vdim is not None) else v_axis
+        blk_v_axis = (
+            v_chunk.dims.index(vdim) if (is_da and vdim is not None) else v_axis
+        )
         t_2d = _chunk_to_2d(_extract_eager_array(v_chunk), blk_v_axis, work_dtype)
         k_slc = slice(k_start, k_stop)
         ex_2d = [
             _chunk_to_2d(
-                _slice_3d_block(it, selection, dims=prim_dims, vdim=vdim, v_axis=v_axis, k_slice=k_slc),
+                _slice_3d_block(
+                    it,
+                    selection,
+                    dims=prim_dims,
+                    vdim=vdim,
+                    v_axis=v_axis,
+                    k_slice=k_slc,
+                ),
                 blk_v_axis if is_dataarray(it) else v_axis,
                 work_dtype,
             )
@@ -1045,7 +1240,12 @@ def diagnose_sea_fog(
         dp_2d: np.ndarray | None = None
         if aligned_dp is not None:
             dp_blk = _slice_3d_block(
-                aligned_dp, selection, dims=prim_dims, vdim=vdim, v_axis=v_axis, k_slice=k_slc
+                aligned_dp,
+                selection,
+                dims=prim_dims,
+                vdim=vdim,
+                v_axis=v_axis,
+                k_slice=k_slc,
             )
             dp_2d = _chunk_to_2d(
                 dp_blk, blk_v_axis if is_dataarray(aligned_dp) else v_axis, work_dtype
@@ -1054,7 +1254,9 @@ def diagnose_sea_fog(
             ph_slc = slice(k_start, k_stop + 1)
             if is_dataarray(aligned_ph):
                 assert ph_vdim is not None
-                sub_ph = slice_aligned(aligned_ph, selection) if selection else aligned_ph
+                sub_ph = (
+                    slice_aligned(aligned_ph, selection) if selection else aligned_ph
+                )
                 ph_arr = _extract_eager_array(sub_ph.isel({ph_vdim: ph_slc}))
                 ph_2d = _chunk_to_2d(ph_arr, blk_v_axis, work_dtype)
             else:
@@ -1102,13 +1304,17 @@ def diagnose_sea_fog(
         n_output_fields=len(_SEA_FOG_FIELDS),
         operator="diagnose_sea_fog",
         history_op=_format_cf_history(
-            f"fullpos diagnose_sea_fog(algorithm={eff_alg})", resolved_cf, resolved_moist
+            f"fullpos diagnose_sea_fog(algorithm={eff_alg})",
+            resolved_cf,
+            resolved_moist,
         ),
         constants=resolved_constants,
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
-        extra_arrays=[a for a in (*aligned_3d, aligned_dp, aligned_ph) if a is not None],
+        extra_arrays=[
+            a for a in (*aligned_3d, aligned_dp, aligned_ph) if a is not None
+        ],
         drop_vertical_dim=True,
         pint_context=pint_ctx,
         output_units={k: _CLOUD_FOG_ATTRS[k]["units"] for k in _SEA_FOG_FIELDS},
@@ -1495,10 +1701,12 @@ class _CloudsFogDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``CLDPP`` cloud cover from variables in this ``Dataset``."""
-        ph_da, cc_da = self._resolve_ds((
-            (p_half, ("p_half", "paph", "p_half_levels"), "p_half"),
-            (cc, ("cc", "cl", "cloud_fraction"), "cc"),
-        ))
+        ph_da, cc_da = self._resolve_ds(
+            (
+                (p_half, ("p_half", "paph", "p_half_levels"), "p_half"),
+                (cc, ("cc", "cl", "cloud_fraction"), "cc"),
+            )
+        )
         return self._call_physics(
             "diagnose_cloud_cover",
             ph_da,
@@ -1544,15 +1752,17 @@ class _CloudsFogDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose ``DIAG_CLOUDS`` cloud base and levels from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p, ("p", "pressure", "pres"), "p"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-            (ql, ("ql", "clwc"), "ql"),
-            (qi, ("qi", "ciwc"), "qi"),
-            (cc, ("cc", "cl", "cloud_fraction"), "cc"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p, ("p", "pressure", "pres"), "p"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+                (ql, ("ql", "clwc"), "ql"),
+                (qi, ("qi", "ciwc"), "qi"),
+                (cc, ("cc", "cl", "cloud_fraction"), "cc"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+            )
+        )
         return self._call_physics(
             "diagnose_cloud_base_and_levels",
             *req,
@@ -1587,14 +1797,16 @@ class _CloudsFogDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose WMO 4.201 precipitation type from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (fplcl, ("fplcl",), "fplcl"),
-            (fplcn, ("fplcn",), "fplcn"),
-            (fplsl, ("fplsl",), "fplsl"),
-            (fplsn, ("fplsn",), "fplsn"),
-            (rainfrac_toprfz, ("rainfrac_toprfz",), "rainfrac_toprfz"),
-            (t2m, ("t2m", "t_sfc", "t"), "t2m"),
-        ))
+        req = self._resolve_ds(
+            (
+                (fplcl, ("fplcl",), "fplcl"),
+                (fplcn, ("fplcn",), "fplcn"),
+                (fplsl, ("fplsl",), "fplsl"),
+                (fplsn, ("fplsn",), "fplsn"),
+                (rainfrac_toprfz, ("rainfrac_toprfz",), "rainfrac_toprfz"),
+                (t2m, ("t2m", "t_sfc", "t"), "t2m"),
+            )
+        )
         return self._call_physics(
             "diagnose_precip_type",
             *req,
@@ -1627,14 +1839,16 @@ class _CloudsFogDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``RADVIS`` visibility from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p, ("p", "pressure", "pres", "sp"), "p"),
-            (t, ("t", "temperature", "t2m"), "t"),
-            (ql, ("ql", "clwc"), "ql"),
-            (qi, ("qi", "ciwc"), "qi"),
-            (qr, ("qr", "crwc"), "qr"),
-            (qs, ("qs", "cswc"), "qs"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p, ("p", "pressure", "pres", "sp"), "p"),
+                (t, ("t", "temperature", "t2m"), "t"),
+                (ql, ("ql", "clwc"), "ql"),
+                (qi, ("qi", "ciwc"), "qi"),
+                (qr, ("qr", "crwc"), "qr"),
+                (qs, ("qs", "cswc"), "qs"),
+            )
+        )
         return self._call_physics(
             "diagnose_visibility",
             *req,
@@ -1671,16 +1885,22 @@ class _CloudsFogDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose ``RADVIS`` visibility with an aerosol model from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p, ("p", "pressure", "pres", "sp"), "p"),
-            (t, ("t", "temperature", "t2m"), "t"),
-            (ql, ("ql", "clwc"), "ql"),
-            (qi, ("qi", "ciwc"), "qi"),
-            (qr, ("qr", "crwc"), "qr"),
-            (qs, ("qs", "cswc"), "qs"),
-            (rh, ("rh", "r", "relative_humidity"), "rh"),
-            (aer_mass_conc, ("aer_mass_conc", "aerosol_mass_conc"), "aer_mass_conc"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p, ("p", "pressure", "pres", "sp"), "p"),
+                (t, ("t", "temperature", "t2m"), "t"),
+                (ql, ("ql", "clwc"), "ql"),
+                (qi, ("qi", "ciwc"), "qi"),
+                (qr, ("qr", "crwc"), "qr"),
+                (qs, ("qs", "cswc"), "qs"),
+                (rh, ("rh", "r", "relative_humidity"), "rh"),
+                (
+                    aer_mass_conc,
+                    ("aer_mass_conc", "aerosol_mass_conc"),
+                    "aer_mass_conc",
+                ),
+            )
+        )
         return self._call_physics(
             "diagnose_visibility_with_aerosol_model",
             *req,
@@ -1727,17 +1947,19 @@ class _CloudsFogDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose coupled 4-layer marine sea-fog from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-            (ql, ("ql", "clwc"), "ql"),
-            (qi, ("qi", "ciwc"), "qi"),
-            (qr, ("qr", "crwc"), "qr"),
-            (qs, ("qs", "cswc"), "qs"),
-            (cc, ("cc", "cl", "cloud_fraction"), "cc"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+                (ql, ("ql", "clwc"), "ql"),
+                (qi, ("qi", "ciwc"), "qi"),
+                (qr, ("qr", "crwc"), "qr"),
+                (qs, ("qs", "cswc"), "qs"),
+                (cc, ("cc", "cl", "cloud_fraction"), "cc"),
+            )
+        )
         return self._call_physics(
             "diagnose_sea_fog",
             *req,
@@ -1775,10 +1997,16 @@ class _CloudsFogDatasetMixin:
         keep_attrs: bool = True,
     ) -> Any:
         """Diagnose OpenIFS CY50R1 ``FPICING`` aviation icing index from variables in this ``Dataset``."""
-        t_da, rh_da = self._resolve_ds((
-            (temperature, ("t", "temperature", "temp"), "temperature"),
-            (relative_humidity, ("rh", "r", "relative_humidity", "hur"), "relative_humidity"),
-        ))
+        t_da, rh_da = self._resolve_ds(
+            (
+                (temperature, ("t", "temperature", "temp"), "temperature"),
+                (
+                    relative_humidity,
+                    ("rh", "r", "relative_humidity", "hur"),
+                    "relative_humidity",
+                ),
+            )
+        )
         return self._call_physics(
             "diagnose_icing",
             t_da,

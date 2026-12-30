@@ -88,7 +88,9 @@ def test_mass_correction_parallel_and_chunked_parity() -> None:
     orog = rng.uniform(0.0, 15_000.0, size=(nlat, nlon))
     targets = np.array([101_000.0, 101_100.0, 101_200.0], dtype=np.float64)
 
-    mc_prop64 = fp.diagnose_gpmasscor(lnsp, grid=grid, mass_target=targets, mode="proportional")
+    mc_prop64 = fp.diagnose_gpmasscor(
+        lnsp, grid=grid, mass_target=targets, mode="proportional"
+    )
     mc_prop32 = fp.diagnose_gpmasscor(
         lnsp.astype(np.float32), grid=grid, mass_target=targets, mode="proportional"
     )
@@ -135,17 +137,17 @@ def test_ocean_edges_slabbed_f32_parity() -> None:
     # Exceed 1_048_576 elements to exercise the slabbed f32 path
     dz = rng.uniform(5.0, 100.0, size=(12, 320, 320)).astype(np.float32)
     e_slab = _edges_from_thickness(dz, axis=0, positive_down=True)
-    e_ref = _edges_from_thickness(dz.astype(np.float64), axis=0, positive_down=True).astype(
-        np.float32
-    )
+    e_ref = _edges_from_thickness(
+        dz.astype(np.float64), axis=0, positive_down=True
+    ).astype(np.float32)
     assert e_slab.dtype == np.float32
     np.testing.assert_array_equal(e_slab, e_ref)
 
     centers = np.cumsum(dz, axis=0) - 0.5 * dz
     c_slab = _edges_from_centers(centers, axis=0, positive_down=True)
-    c_ref = _edges_from_centers(centers.astype(np.float64), axis=0, positive_down=True).astype(
-        np.float32
-    )
+    c_ref = _edges_from_centers(
+        centers.astype(np.float64), axis=0, positive_down=True
+    ).astype(np.float32)
     assert c_slab.dtype == np.float32
     np.testing.assert_array_equal(c_slab, c_ref)
 
@@ -175,31 +177,67 @@ def test_sim_refl_clear_air_and_chunk_thread_parity() -> None:
     )
     assert np.all(np.isnan(clear_both["simr"][0, 0, :3]))
     assert np.all(np.isnan(clear_both["sredb"][0, 0, :3]))
+    np.testing.assert_allclose(clear_both["simr"][1:], 0.0, rtol=0.0, atol=0.0)
     np.testing.assert_allclose(
-        clear_both["simr"][1:], 0.0, rtol=0.0, atol=0.0
-    )
-    np.testing.assert_allclose(
-        clear_both["sredb"][1:], clear_dbz_only[1:], rtol=1e-12, atol=1e-12, equal_nan=True
+        clear_both["sredb"][1:],
+        clear_dbz_only[1:],
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
     )
 
     # Mixed wet/icy/graupel f64 vs f32, units="mm/h" vs "both", chunk_size & num_threads parity
     ql = rng.uniform(0.0, 2e-4, size=shape)
-    qr = np.where(rng.uniform(size=shape) > 0.6, rng.uniform(1e-6, 5e-4, size=shape), 0.0)
-    qi = np.where(rng.uniform(size=shape) > 0.6, rng.uniform(1e-6, 2e-4, size=shape), 0.0)
-    qs = np.where(rng.uniform(size=shape) > 0.6, rng.uniform(1e-6, 3e-4, size=shape), 0.0)
-    qg = np.where(rng.uniform(size=shape) > 0.7, rng.uniform(1e-6, 3e-4, size=shape), 0.0)
+    qr = np.where(
+        rng.uniform(size=shape) > 0.6, rng.uniform(1e-6, 5e-4, size=shape), 0.0
+    )
+    qi = np.where(
+        rng.uniform(size=shape) > 0.6, rng.uniform(1e-6, 2e-4, size=shape), 0.0
+    )
+    qs = np.where(
+        rng.uniform(size=shape) > 0.6, rng.uniform(1e-6, 3e-4, size=shape), 0.0
+    )
+    qg = np.where(
+        rng.uniform(size=shape) > 0.7, rng.uniform(1e-6, 3e-4, size=shape), 0.0
+    )
 
     ref_auto = fp.diagnose_simulated_reflectivity(
-        temp, pres, specific_humidity=q, cloud_liquid=ql, rain=qr, cloud_ice=qi, snow=qs, graupel=qg,
-        units="both", chunk_size="auto", num_threads=1,
+        temp,
+        pres,
+        specific_humidity=q,
+        cloud_liquid=ql,
+        rain=qr,
+        cloud_ice=qi,
+        snow=qs,
+        graupel=qg,
+        units="both",
+        chunk_size="auto",
+        num_threads=1,
     )
     ref_chunk = fp.diagnose_simulated_reflectivity(
-        temp, pres, specific_humidity=q, cloud_liquid=ql, rain=qr, cloud_ice=qi, snow=qs, graupel=qg,
-        units="both", chunk_size=3, num_threads=2,
+        temp,
+        pres,
+        specific_humidity=q,
+        cloud_liquid=ql,
+        rain=qr,
+        cloud_ice=qi,
+        snow=qs,
+        graupel=qg,
+        units="both",
+        chunk_size=3,
+        num_threads=2,
     )
     mmh_only = fp.diagnose_simulated_reflectivity(
-        temp, pres, specific_humidity=q, cloud_liquid=ql, rain=qr, cloud_ice=qi, snow=qs, graupel=qg,
-        units="mm/h", chunk_size=None,
+        temp,
+        pres,
+        specific_humidity=q,
+        cloud_liquid=ql,
+        rain=qr,
+        cloud_ice=qi,
+        snow=qs,
+        graupel=qg,
+        units="mm/h",
+        chunk_size=None,
     )
     ref_32 = fp.diagnose_simulated_reflectivity(
         temp.astype(np.float32),
@@ -214,8 +252,12 @@ def test_sim_refl_clear_air_and_chunk_thread_parity() -> None:
         chunk_size="auto",
         num_threads=2,
     )
-    np.testing.assert_allclose(ref_auto["simr"], ref_chunk["simr"], rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(ref_auto["sredb"], ref_chunk["sredb"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        ref_auto["simr"], ref_chunk["simr"], rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        ref_auto["sredb"], ref_chunk["sredb"], rtol=1e-12, atol=1e-12
+    )
     np.testing.assert_allclose(mmh_only, ref_auto["simr"], rtol=1e-12, atol=1e-12)
     assert ref_32["simr"].dtype == np.float32
     assert ref_32["sredb"].dtype == np.float32
@@ -227,13 +269,28 @@ def test_sim_refl_clear_air_and_chunk_thread_parity() -> None:
     ).astype(np.float32)
     orog = rng.uniform(0.0, 1_500.0, size=(shape[1], shape[2])).astype(np.float32)
     mx_auto = fp.diagnose_sim_ref_max(
-        ref_32["sredb"], geopotential=geop, orography=orog, axis=0, chunk_size="auto", num_threads=1
+        ref_32["sredb"],
+        geopotential=geop,
+        orography=orog,
+        axis=0,
+        chunk_size="auto",
+        num_threads=1,
     )
     mx_none = fp.diagnose_sim_ref_max(
-        ref_32["sredb"], geopotential=geop, orography=orog, axis=0, chunk_size=None, num_threads=2
+        ref_32["sredb"],
+        geopotential=geop,
+        orography=orog,
+        axis=0,
+        chunk_size=None,
+        num_threads=2,
     )
     mx_int = fp.diagnose_sim_ref_max(
-        ref_32["sredb"], geopotential=geop, orography=orog, axis=0, chunk_size=4, num_threads=2
+        ref_32["sredb"],
+        geopotential=geop,
+        orography=orog,
+        axis=0,
+        chunk_size=4,
+        num_threads=2,
     )
     assert mx_auto.dtype == np.float32
     np.testing.assert_array_equal(mx_auto, mx_none)

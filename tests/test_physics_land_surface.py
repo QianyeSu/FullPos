@@ -81,7 +81,11 @@ def test_land_surface_constants_lifecycle_and_validation() -> None:
 
     custom = lc.replace(kappa=0.41, rclu=75.0, urban_wall_albedo=0.35)
     assert not custom.is_default
-    assert custom.overrides() == {"kappa": 0.41, "rclu": 75.0, "urban_wall_albedo": 0.35}
+    assert custom.overrides() == {
+        "kappa": 0.41,
+        "rclu": 75.0,
+        "urban_wall_albedo": 0.35,
+    }
     assert LandSurfaceConstants.from_mapping(custom.to_dict()) == custom
     assert pickle.loads(pickle.dumps(custom)) == custom
     assert "kappa=0.41" in repr(custom)
@@ -179,7 +183,9 @@ def test_golden_cy50r1_vlamsk() -> None:
             leskti8=spec["leskti8"],
             axis=0,
         )
-        np.testing.assert_allclose(out, np.asarray(spec["lamsk"]), rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(
+            out, np.asarray(spec["lamsk"]), rtol=1e-11, atol=1e-12
+        )
 
     out_cust = diagnose_skin_conductivity(
         tskm1m,
@@ -229,7 +235,9 @@ def test_golden_cy50r1_surfseb_ctl() -> None:
             axis=0,
         )
         for key in ("js", "jq", "ssk", "tsk", "ssh", "slh", "str", "g0", "sl", "ql"):
-            np.testing.assert_allclose(res[key], np.asarray(spec[key]), rtol=1e-11, atol=1e-12)
+            np.testing.assert_allclose(
+                res[key], np.asarray(spec[key]), rtol=1e-11, atol=1e-12
+            )
 
 
 def test_golden_cy50r1_vsurf() -> None:
@@ -308,9 +316,23 @@ def test_golden_cy50r1_vsurf() -> None:
                 weths_in=np.asarray(seed["weths"], dtype=np.float64),
                 axis=0,
             )
-        for key in ("qs", "dqs_dt", "qsam", "cpts", "wetb", "wetl", "wetlu", "weth", "weths"):
+        for key in (
+            "qs",
+            "dqs_dt",
+            "qsam",
+            "cpts",
+            "wetb",
+            "wetl",
+            "wetlu",
+            "weth",
+            "weths",
+        ):
             np.testing.assert_allclose(
-                res[key], np.asarray(spec[key]), rtol=1e-11, atol=1e-12, err_msg=f"{label}:{key}"
+                res[key],
+                np.asarray(spec[key]),
+                rtol=1e-11,
+                atol=1e-12,
+                err_msg=f"{label}:{key}",
             )
 
 
@@ -337,7 +359,9 @@ def test_golden_cy50r1_vevap() -> None:
             dt=case["dt"],
         )
         for key in ("cpts", "csat", "cair", "cptsu", "csatu", "cairu", "csnw"):
-            np.testing.assert_allclose(res[key], np.asarray(spec[key]), rtol=1e-11, atol=1e-12)
+            np.testing.assert_allclose(
+                res[key], np.asarray(spec[key]), rtol=1e-11, atol=1e-12
+            )
 
 
 def test_golden_cy50r1_canalb_and_sppgust_alignment() -> None:
@@ -351,7 +375,9 @@ def test_golden_cy50r1_canalb_and_sppgust_alignment() -> None:
     canalb_case = _golden()["canalb"]
     mu0 = np.asarray(canalb_case["mu0"], dtype=np.float64)
     alb = diagnose_urban_canyon_albedo(mu0)
-    np.testing.assert_allclose(alb, np.asarray(canalb_case["golden"]["canalb"]), rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        alb, np.asarray(canalb_case["golden"]["canalb"]), rtol=1e-11, atol=1e-12
+    )
     alb_cust = diagnose_urban_canyon_albedo(
         mu0, land_constants=LandSurfaceConstants(urban_wall_albedo=0.35)
     )
@@ -364,7 +390,9 @@ def test_golden_cy50r1_canalb_and_sppgust_alignment() -> None:
     u10m = np.asarray(gust_case["u10m"], dtype=np.float64)
     v10m = np.asarray(gust_case["v10m"], dtype=np.float64)
     gust = diagnose_surface_gust(z0m, buom, ustar, u10m, v10m)
-    np.testing.assert_allclose(gust, np.asarray(gust_case["golden"]["gust"]), rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        gust, np.asarray(gust_case["golden"]["gust"]), rtol=1e-11, atol=1e-12
+    )
 
     # Cross-check exact alignment with fullpos-vertical::weather::diagnose_wind_gust
     # (for regimes inside diagnose_wind_gust's zeta in [-1000, 1000] clamp)
@@ -404,7 +432,10 @@ def test_f32_nan_zero_length_noncontiguous_xarray_dask_and_errors() -> None:
     alb32 = diagnose_urban_canyon_albedo(c_alb)
     assert alb32.dtype == np.float32
     np.testing.assert_allclose(
-        alb32, np.asarray(cases["canalb"]["golden"]["canalb"], dtype=np.float32), rtol=1e-5, atol=1e-6
+        alb32,
+        np.asarray(cases["canalb"]["golden"]["canalb"], dtype=np.float32),
+        rtol=1e-5,
+        atol=1e-6,
     )
 
     # Zero-length and NaN propagation
@@ -414,7 +445,9 @@ def test_f32_nan_zero_length_noncontiguous_xarray_dask_and_errors() -> None:
     assert diagnose_surface_kinematic_fluxes(*([empty] * 13))["kmfl"].shape == (0,)
     assert diagnose_surface_evap_partition(*([empty] * 13))["csat"].shape == (0,)
 
-    nan_alb = diagnose_urban_canyon_albedo(np.array([0.0, 0.5, np.nan, -0.01, -0.5, -0.95]))
+    nan_alb = diagnose_urban_canyon_albedo(
+        np.array([0.0, 0.5, np.nan, -0.01, -0.5, -0.95])
+    )
     assert np.isfinite(nan_alb[0]) and np.isfinite(nan_alb[1])
     assert np.all(np.isnan(nan_alb[2:]))
 
@@ -450,7 +483,9 @@ def test_f32_nan_zero_length_noncontiguous_xarray_dask_and_errors() -> None:
         xr.DataArray(np.asarray(flx_case["t"], dtype=np.float64), dims=("col",)),
         xr.DataArray(np.asarray(flx_case["q"], dtype=np.float64), dims=("col",)),
         xr.DataArray(np.asarray(flx_case["ps"], dtype=np.float64), dims=("col",)),
-        xr.DataArray(np.asarray(flx_case["cptgz_lev"], dtype=np.float64), dims=("col",)),
+        xr.DataArray(
+            np.asarray(flx_case["cptgz_lev"], dtype=np.float64), dims=("col",)
+        ),
         xr.DataArray(np.asarray(flx_case["cpts"], dtype=np.float64), dims=("col",)),
         xr.DataArray(np.asarray(flx_case["qs"], dtype=np.float64), dims=("col",)),
         xr.DataArray(np.asarray(flx_case["cfm"], dtype=np.float64), dims=("col",)),
@@ -485,7 +520,9 @@ def test_f32_nan_zero_length_noncontiguous_xarray_dask_and_errors() -> None:
     assert comp.dims == ("lat", "lon")
     assert comp.attrs["units"] == "1"
     assert "diagnose_urban_canyon_albedo" in comp.attrs["history"]
-    np.testing.assert_allclose(comp.values, diagnose_urban_canyon_albedo(mu0_2d), rtol=1e-14)
+    np.testing.assert_allclose(
+        comp.values, diagnose_urban_canyon_albedo(mu0_2d), rtol=1e-14
+    )
 
     # Xarray + Dask for column-tiled operators (vlamsk, surfseb_ctl, vsurf)
     vl = cases["vlamsk"]
@@ -494,16 +531,24 @@ def test_f32_nan_zero_length_noncontiguous_xarray_dask_and_errors() -> None:
         dims=("tile", "col"),
         coords={"tile": np.arange(1, 11), "col": np.arange(4)},
     )
-    tsrf_da = xr.DataArray(np.asarray(vl["tsrf"], dtype=np.float64), dims=("tile", "col"))
+    tsrf_da = xr.DataArray(
+        np.asarray(vl["tsrf"], dtype=np.float64), dims=("tile", "col")
+    )
     da_lamsk = diagnose_skin_conductivity(
         tskm1m_da,
         tsrf_da,
-        snm_top=xr.DataArray(np.asarray(vl["snm_top"], dtype=np.float64), dims=("col",)),
-        rsn_top=xr.DataArray(np.asarray(vl["rsn_top"], dtype=np.float64), dims=("col",)),
+        snm_top=xr.DataArray(
+            np.asarray(vl["snm_top"], dtype=np.float64), dims=("col",)
+        ),
+        rsn_top=xr.DataArray(
+            np.asarray(vl["rsn_top"], dtype=np.float64), dims=("col",)
+        ),
         ldsice=xr.DataArray(np.asarray(vl["ldsice"], dtype=bool), dims=("col",)),
         ktvl=xr.DataArray(np.asarray(vl["ktvl"], dtype=np.uint8), dims=("col",)),
         ktvh=xr.DataArray(np.asarray(vl["ktvh"], dtype=np.uint8), dims=("col",)),
-        wsa_top=xr.DataArray(np.asarray(vl["wsa_top"], dtype=np.float64), dims=("col",)),
+        wsa_top=xr.DataArray(
+            np.asarray(vl["wsa_top"], dtype=np.float64), dims=("col",)
+        ),
         ksoty=xr.DataArray(np.asarray(vl["ksoty"], dtype=np.uint8), dims=("col",)),
         lsicoup=True,
         leskti5=True,

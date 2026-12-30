@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -187,7 +186,9 @@ def _prepare_surface_pressure(
     arr = np.asarray(ps, dtype=np.float64)
     if not other_shape:
         if arr.size != 1:
-            raise ValueError(f"{name} must be a scalar or size-1 array for 1D column input, got shape {arr.shape}")
+            raise ValueError(
+                f"{name} must be a scalar or size-1 array for 1D column input, got shape {arr.shape}"
+            )
         return np.ascontiguousarray(arr.reshape((1,)), dtype=np.float64)
     if arr.shape != other_shape:
         raise ValueError(
@@ -212,9 +213,13 @@ def _prepare_half_pressures(
         if raw.ndim == 1:
             n_if = int(raw.shape[0])
             if n_if < 2:
-                raise ValueError(f"{name} must contain at least 2 half-level interfaces, got {n_if}")
+                raise ValueError(
+                    f"{name} must contain at least 2 half-level interfaces, got {n_if}"
+                )
             if expected_n is not None and n_if != expected_n:
-                raise ValueError(f"{name} length {n_if} must equal nlev + 1 ({expected_n})")
+                raise ValueError(
+                    f"{name} length {n_if} must equal nlev + 1 ({expected_n})"
+                )
             return raw, int(n_if - 1)
         if raw.ndim != len(other_shape) + 1:
             raise ValueError(
@@ -227,19 +232,31 @@ def _prepare_half_pressures(
             )
         n_if = int(raw.shape[norm_axis])
         if n_if < 2:
-            raise ValueError(f"{name} must contain at least 2 half-level interfaces along axis {norm_axis}")
+            raise ValueError(
+                f"{name} must contain at least 2 half-level interfaces along axis {norm_axis}"
+            )
         if expected_n is not None and n_if != expected_n:
-            raise ValueError(f"{name} axis {norm_axis} size {n_if} must equal nlev + 1 ({expected_n})")
+            raise ValueError(
+                f"{name} axis {norm_axis} size {n_if} must equal nlev + 1 ({expected_n})"
+            )
         return raw, int(n_if - 1)
     arr = p_norm if is_dataarray(p_norm) else np.asarray(p_norm)
     p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
     if arr.ndim == 1:
         arr_1d = np.asarray(arr)
         if arr_1d.size < 2:
-            raise ValueError(f"{name} must contain at least 2 half-level interfaces, got {arr_1d.size}")
+            raise ValueError(
+                f"{name} must contain at least 2 half-level interfaces, got {arr_1d.size}"
+            )
         if expected_n is not None and arr_1d.size != expected_n:
-            raise ValueError(f"{name} length {arr_1d.size} must equal nlev + 1 ({expected_n})")
-        out = arr_1d if (arr_1d.dtype == p_dtype and arr_1d.flags.c_contiguous) else np.ascontiguousarray(arr_1d, dtype=p_dtype)
+            raise ValueError(
+                f"{name} length {arr_1d.size} must equal nlev + 1 ({expected_n})"
+            )
+        out = (
+            arr_1d
+            if (arr_1d.dtype == p_dtype and arr_1d.flags.c_contiguous)
+            else np.ascontiguousarray(arr_1d, dtype=p_dtype)
+        )
         return out, int(out.size - 1)
     if arr.ndim != len(other_shape) + 1:
         raise ValueError(
@@ -252,9 +269,13 @@ def _prepare_half_pressures(
         )
     n_if = arr.shape[norm_axis]
     if n_if < 2:
-        raise ValueError(f"{name} must contain at least 2 half-level interfaces along axis {norm_axis}")
+        raise ValueError(
+            f"{name} must contain at least 2 half-level interfaces along axis {norm_axis}"
+        )
     if expected_n is not None and n_if != expected_n:
-        raise ValueError(f"{name} axis {norm_axis} size {n_if} must equal nlev + 1 ({expected_n})")
+        raise ValueError(
+            f"{name} axis {norm_axis} size {n_if} must equal nlev + 1 ({expected_n})"
+        )
     view_3d, _, _, _ = view_nd_strided_3d(np.asarray(arr), norm_axis, p_dtype)
     return view_3d, int(n_if - 1)
 
@@ -270,7 +291,9 @@ def _check_half_levels_1d(values: np.ndarray, label: str, kind: str) -> bool:
     if not (np.isfinite(first) and np.isfinite(last)) or first < 0.0 or last < 0.0:
         raise ValueError(f"{label}: {kind} must be finite and non-negative")
     if last == first:
-        raise ValueError(f"{label}: {kind} must be strictly monotonic (endpoints equal: {first})")
+        raise ValueError(
+            f"{label}: {kind} must be strictly monotonic (endpoints equal: {first})"
+        )
     descending = last < first
     d = np.diff(v)
     bad = ~np.isfinite(v[1:]) | ((d >= 0.0) if descending else (d <= 0.0))
@@ -335,7 +358,9 @@ class _HalfPressureChunkValidator:
             k_loc = int(np.argmax(bad_val.any(axis=1)))
             k = ks + k_loc
             if k in (0, self._n_if - 1):
-                raise ValueError(f"{self._label}: {self._kind} must be finite and non-negative")
+                raise ValueError(
+                    f"{self._label}: {self._kind} must be finite and non-negative"
+                )
             raise ValueError(
                 f"{self._label}: {self._kind} must be strictly monotonic (failed at index {k})"
             )
@@ -396,7 +421,9 @@ def _stream_conservative_block(
 
     if src_mode == "hybrid":
         assert ak_src is not None and bk_src is not None and ps_s_flat is not None
-        _check_hybrid_over_ps_range(ak_src, bk_src, ps_s_flat, "source hybrid", "ps_src")
+        _check_hybrid_over_ps_range(
+            ak_src, bk_src, ps_s_flat, "source hybrid", "ps_src"
+        )
     elif p_src_1d:
         _check_half_levels_1d(np.asarray(p_s_in), "p_half_src", "half-level pressures")
 
@@ -405,7 +432,11 @@ def _stream_conservative_block(
         eff_ps_t = ps_s_flat if ps_t_flat is None else ps_t_flat
         assert eff_ps_t is not None
         _check_hybrid_over_ps_range(
-            ak_tgt, bk_tgt, eff_ps_t, "target hybrid", "ps_src" if ps_t_flat is None else "ps_tgt"
+            ak_tgt,
+            bk_tgt,
+            eff_ps_t,
+            "target hybrid",
+            "ps_src" if ps_t_flat is None else "ps_tgt",
         )
         if src_mode == "hybrid":
             assert ak_src is not None and bk_src is not None and ps_s_flat is not None
@@ -422,7 +453,9 @@ def _stream_conservative_block(
                 input_itemsize=out_dtype.itemsize,
             )
         else:
-            src_1d = np.ascontiguousarray(p_s_in, dtype=np.float64) if p_src_1d else None
+            src_1d = (
+                np.ascontiguousarray(p_s_in, dtype=np.float64) if p_src_1d else None
+            )
             acc = StreamingConservativeRemapAccumulator.pressures_to_hybrid(
                 ncol,
                 nlev,
@@ -457,7 +490,9 @@ def _stream_conservative_block(
                 input_itemsize=out_dtype.itemsize,
             )
         else:
-            src_1d = np.ascontiguousarray(p_s_in, dtype=np.float64) if p_src_1d else None
+            src_1d = (
+                np.ascontiguousarray(p_s_in, dtype=np.float64) if p_src_1d else None
+            )
             acc = StreamingConservativeRemapAccumulator.pressures(
                 ncol,
                 nlev,
@@ -470,7 +505,9 @@ def _stream_conservative_block(
             )
 
     p_checker = (
-        _HalfPressureChunkValidator(nlev) if (src_mode == "pressures" and not p_src_1d) else None
+        _HalfPressureChunkValidator(nlev)
+        if (src_mode == "pressures" and not p_src_1d)
+        else None
     )
     for ks, ke in iter_vertical_ranges(acc, nlev=nlev, direction="top_down", plan=plan):
         val_chunk, p_src_chunk = chunk_reader(ks, ke)
@@ -523,7 +560,8 @@ def _resolve_remap_stream_plan(
         should_stream = True
     else:
         should_stream = bool(
-            (v_chunk_explicit is not None and v_chunk_explicit < nlev) or (planned_k < nlev)
+            (v_chunk_explicit is not None and v_chunk_explicit < nlev)
+            or (planned_k < nlev)
         )
         if not should_stream and per_worker_budget is not None:
             est = estimate_vertical_interp_memory(
@@ -534,10 +572,16 @@ def _resolve_remap_stream_plan(
                 itemsize=itemsize,
                 n_input_fields=n_fields,
             )
-            threshold = max(1, int(per_worker_budget * float(eff_policy.high_watermark_ratio)))
+            threshold = max(
+                1, int(per_worker_budget * float(eff_policy.high_watermark_ratio))
+            )
             if est["peak_bytes"] > threshold:
                 should_stream = True
-    eff_v = v_chunk_explicit if v_chunk_explicit is not None else (planned_k if planned_k < nlev else None)
+    eff_v = (
+        v_chunk_explicit
+        if v_chunk_explicit is not None
+        else (planned_k if planned_k < nlev else None)
+    )
     return VerticalStreamPlan(
         should_stream=should_stream,
         v_chunk_levels=eff_v,
@@ -556,10 +600,11 @@ def _array_vertical_chunks(chunks: Any, *, axis: int, ndim: int) -> Any:
     """
     if not isinstance(chunks, Mapping):
         return chunks
-    norm = axis % ndim
     out: dict[str, Any] = {}
     for key, size in chunks.items():
-        is_axis = isinstance(key, int) and not isinstance(key, bool) and -ndim <= key < ndim
+        is_axis = (
+            isinstance(key, int) and not isinstance(key, bool) and -ndim <= key < ndim
+        )
         out[str(key % ndim) if is_axis else str(key)] = size
     return out
 
@@ -590,7 +635,10 @@ def _remap_array(
 
     if surface_pressure is not None:
         surface_pressure = normalize_surface_pressure_to_pa(
-            surface_pressure, allow_lnsp=True, update_attrs=True, name="surface_pressure"
+            surface_pressure,
+            allow_lnsp=True,
+            update_attrs=True,
+            name="surface_pressure",
         )
     if target_surface_pressure is not None:
         target_surface_pressure = normalize_surface_pressure_to_pa(
@@ -608,7 +656,9 @@ def _remap_array(
             target_half_pressures, dim_name="target_half_pressures"
         )
     if target_levels is not None:
-        target_levels = normalize_pressure_input(target_levels, dim_name="target_levels")
+        target_levels = normalize_pressure_input(
+            target_levels, dim_name="target_levels"
+        )
 
     def _rewrap_pint(result: Any) -> Any:
         if val_pint_reg is not None and val_pint_units is not None:
@@ -625,14 +675,17 @@ def _remap_array(
     arr: Any = values if is_dask_array(values) else np.asarray(values)
     if arr.ndim == 0:
         raise ValueError("values must be at least 1D")
-    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    work_dtype = (
+        np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    )
     if is_lazy:
         norm_axis = axis + arr.ndim if axis < 0 else axis
         if norm_axis < 0 or norm_axis >= arr.ndim:
-            raise ValueError(f"axis {axis} is out of bounds for array of dimension {arr.ndim}")
+            raise ValueError(
+                f"axis {axis} is out of bounds for array of dimension {arr.ndim}"
+            )
         outer_shape: tuple[Any, ...] = tuple(
-            s if _is_unknown_size(s) else int(s)
-            for s in arr.shape[:norm_axis]
+            s if _is_unknown_size(s) else int(s) for s in arr.shape[:norm_axis]
         )
         if _is_unknown_size(arr.shape[norm_axis]):
             raise FullposDimensionError(
@@ -641,8 +694,7 @@ def _remap_array(
             )
         nlev = int(arr.shape[norm_axis])
         inner_shape: tuple[Any, ...] = tuple(
-            s if _is_unknown_size(s) else int(s)
-            for s in arr.shape[norm_axis + 1 :]
+            s if _is_unknown_size(s) else int(s) for s in arr.shape[norm_axis + 1 :]
         )
         ncol = (
             0
@@ -651,19 +703,26 @@ def _remap_array(
         )
         vals_3d: Any = None
     else:
-        vals_3d, outer_shape, inner_shape, norm_axis = view_nd_strided_3d(arr, axis, work_dtype)
+        vals_3d, outer_shape, inner_shape, norm_axis = view_nd_strided_3d(
+            arr, axis, work_dtype
+        )
         n_outer, nlev, n_inner = vals_3d.shape
         ncol = n_outer * n_inner
     other_shape = outer_shape + inner_shape
 
     use_src_hybrid = hybrid_coefficients is not None
     if use_src_hybrid and source_half_pressures is not None:
-        raise ValueError("specify either source_half_pressures or hybrid_coefficients, not both")
+        raise ValueError(
+            "specify either source_half_pressures or hybrid_coefficients, not both"
+        )
     if not use_src_hybrid and source_half_pressures is None:
-        raise ValueError("either source_half_pressures or hybrid_coefficients must be provided")
+        raise ValueError(
+            "either source_half_pressures or hybrid_coefficients must be provided"
+        )
 
     tgt_specs = sum(
-        x is not None for x in (target_half_pressures, target_hybrid_coefficients, target_levels)
+        x is not None
+        for x in (target_half_pressures, target_hybrid_coefficients, target_levels)
     )
     if tgt_specs != 1:
         raise ValueError(
@@ -680,13 +739,17 @@ def _remap_array(
     p_src_is_1d = False
     if use_src_hybrid:
         if surface_pressure is None:
-            raise ValueError("surface_pressure is required when hybrid_coefficients is provided")
+            raise ValueError(
+                "surface_pressure is required when hybrid_coefficients is provided"
+            )
         ak_src, bk_src = _parse_hybrid_coeffs(hybrid_coefficients)
         if ak_src.size != nlev + 1:
             raise ValueError(
                 f"source hybrid coefficients length {ak_src.size} must equal nlev + 1 ({nlev + 1})"
             )
-        ps_src = _prepare_surface_pressure(surface_pressure, other_shape, ncol, "surface_pressure")
+        ps_src = _prepare_surface_pressure(
+            surface_pressure, other_shape, ncol, "surface_pressure"
+        )
         src_mode = "hybrid"
         n_fields = 1
     else:
@@ -714,16 +777,25 @@ def _remap_array(
                 None
                 if target_surface_pressure is None
                 else _prepare_surface_pressure(
-                    target_surface_pressure, other_shape, ncol, "target_surface_pressure"
+                    target_surface_pressure,
+                    other_shape,
+                    ncol,
+                    "target_surface_pressure",
                 )
             )
         else:
-            ps_for_tgt = target_surface_pressure if target_surface_pressure is not None else surface_pressure
+            ps_for_tgt = (
+                target_surface_pressure
+                if target_surface_pressure is not None
+                else surface_pressure
+            )
             if ps_for_tgt is None:
                 raise ValueError(
                     "target_surface_pressure (or surface_pressure) is required when target_hybrid_coefficients is provided"
                 )
-            ps_tgt = _prepare_surface_pressure(ps_for_tgt, other_shape, ncol, "target_surface_pressure")
+            ps_tgt = _prepare_surface_pressure(
+                ps_for_tgt, other_shape, ncol, "target_surface_pressure"
+            )
         nout = int(ak_tgt.size - 1)
     else:
         tgt_mode = "pressures"
@@ -798,15 +870,21 @@ def _remap_array(
                 p_t_in=p_tgt,
                 chunk_reader=lambda ks, ke: (
                     vals_3d[:, ks:ke, :],
-                    None if (p_src is None or p_src_is_1d) else p_src[:, ks : ke + 1, :],
+                    None
+                    if (p_src is None or p_src_is_1d)
+                    else p_src[:, ks : ke + 1, :],
                 ),
                 plan=plan,
             )
         )
 
     fn = load_native_fn(_REMAP_KERNELS[(src_mode, tgt_mode)])
-    src_args: tuple[Any, ...] = (ak_src, bk_src, ps_src) if src_mode == "hybrid" else (p_src,)
-    tgt_args: tuple[Any, ...] = (ak_tgt, bk_tgt, ps_tgt) if tgt_mode == "hybrid" else (p_tgt,)
+    src_args: tuple[Any, ...] = (
+        (ak_src, bk_src, ps_src) if src_mode == "hybrid" else (p_src,)
+    )
+    tgt_args: tuple[Any, ...] = (
+        (ak_tgt, bk_tgt, ps_tgt) if tgt_mode == "hybrid" else (p_tgt,)
+    )
     out_3d = fn(
         vals_3d,
         *src_args,
@@ -815,7 +893,9 @@ def _remap_array(
         out_of_bounds,
         positive_definite,
     )
-    return _rewrap_pint(_reshape_from_strided_3d(out_3d, outer_shape, inner_shape, nout))
+    return _rewrap_pint(
+        _reshape_from_strided_3d(out_3d, outer_shape, inner_shape, nout)
+    )
 
 
 def _normalize_da_surface_pressure(
@@ -848,24 +928,25 @@ def _normalize_da_surface_pressure(
     ps = _normalize_surface_pressure(ps)
 
     if "time" in reference.dims and "time" not in ps.dims:
-        raise ValueError("surface_pressure must include a time dimension when values has time")
+        raise ValueError(
+            "surface_pressure must include a time dimension when values has time"
+        )
     if "time" in reference.dims and "time" in ps.dims:
         same_time = (
-            (
-                "time" not in ps.coords
-                and "time" not in reference.coords
-                and _dim_size_equal(ps.sizes["time"], reference.sizes["time"])
-            )
-            or (
-                "time" in ps.coords
-                and "time" in reference.coords
-                and _dim_size_equal(ps.sizes["time"], reference.sizes["time"])
-                and (
-                    ps.coords["time"].values is reference.coords["time"].values
-                    or np.array_equal(ps.coords["time"].values, reference.coords["time"].values)
+            "time" not in ps.coords
+            and "time" not in reference.coords
+            and _dim_size_equal(ps.sizes["time"], reference.sizes["time"])
+        ) or (
+            "time" in ps.coords
+            and "time" in reference.coords
+            and _dim_size_equal(ps.sizes["time"], reference.sizes["time"])
+            and (
+                ps.coords["time"].values is reference.coords["time"].values
+                or np.array_equal(
+                    ps.coords["time"].values, reference.coords["time"].values
                 )
-                and ("time" not in ps.indexes or ps.indexes["time"].is_unique)
             )
+            and ("time" not in ps.indexes or ps.indexes["time"].is_unique)
         )
         if not same_time:
             try:
@@ -906,9 +987,13 @@ def _align_da_half_pressures(
             if p_half.ndim == 1:
                 n_if = int(p_half.shape[0])
                 if n_if < 2:
-                    raise ValueError(f"{name} must contain at least 2 half-level interfaces")
+                    raise ValueError(
+                        f"{name} must contain at least 2 half-level interfaces"
+                    )
                 if expected_n is not None and n_if != expected_n:
-                    raise ValueError(f"{name} length {n_if} must equal nlev + 1 ({expected_n})")
+                    raise ValueError(
+                        f"{name} length {n_if} must equal nlev + 1 ({expected_n})"
+                    )
                 return True, p_half, None, int(n_if - 1)
             if p_half.ndim != reference.ndim:
                 raise ValueError(
@@ -918,26 +1003,36 @@ def _align_da_half_pressures(
             p_other = tuple(s for i, s in enumerate(p_half.shape) if i != v_axis)
             ref_other = tuple(s for i, s in enumerate(reference.shape) if i != v_axis)
             if len(p_other) != len(ref_other) or not all(
-                _dim_size_equal(a, b) for a, b in zip(p_other, ref_other)
+                _dim_size_equal(a, b) for a, b in zip(p_other, ref_other, strict=False)
             ):
                 raise ValueError(
                     f"{name} non-vertical shape {p_other} must match values non-vertical shape {ref_other}"
                 )
             n_if = int(p_half.shape[v_axis])
             if n_if < 2:
-                raise ValueError(f"{name} must contain at least 2 half-level interfaces")
+                raise ValueError(
+                    f"{name} must contain at least 2 half-level interfaces"
+                )
             if expected_n is not None and n_if != expected_n:
-                raise ValueError(f"{name} vertical size {n_if} must equal nlev + 1 ({expected_n})")
+                raise ValueError(
+                    f"{name} vertical size {n_if} must equal nlev + 1 ({expected_n})"
+                )
             p_vdim = f"__fullpos_{name}_half__"
             p_dims = tuple(p_vdim if d == vertical_dim else d for d in reference.dims)
             return False, xr_mod.DataArray(p_half, dims=p_dims), p_vdim, int(n_if - 1)
         arr = np.asarray(p_half)
-        p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        p_dtype = (
+            np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        )
         if arr.ndim == 1:
             if arr.size < 2:
-                raise ValueError(f"{name} must contain at least 2 half-level interfaces")
+                raise ValueError(
+                    f"{name} must contain at least 2 half-level interfaces"
+                )
             if expected_n is not None and arr.size != expected_n:
-                raise ValueError(f"{name} length {arr.size} must equal nlev + 1 ({expected_n})")
+                raise ValueError(
+                    f"{name} length {arr.size} must equal nlev + 1 ({expected_n})"
+                )
             out = (
                 arr
                 if (arr.dtype == p_dtype and arr.flags.c_contiguous)
@@ -959,26 +1054,38 @@ def _align_da_half_pressures(
         if n_if < 2:
             raise ValueError(f"{name} must contain at least 2 half-level interfaces")
         if expected_n is not None and n_if != expected_n:
-            raise ValueError(f"{name} vertical size {n_if} must equal nlev + 1 ({expected_n})")
+            raise ValueError(
+                f"{name} vertical size {n_if} must equal nlev + 1 ({expected_n})"
+            )
         p_vdim = f"__fullpos_{name}_half__"
         p_dims = tuple(p_vdim if d == vertical_dim else d for d in reference.dims)
         return False, xr_mod.DataArray(arr, dims=p_dims), p_vdim, int(n_if - 1)
 
     if p_half.ndim == 1:
         if has_lazy_input(p_half):
-            p_da = pressure_to_pa_da(p_half, dim_name=str(p_half.dims[0]), update_attrs=True)
+            p_da = pressure_to_pa_da(
+                p_half, dim_name=str(p_half.dims[0]), update_attrs=True
+            )
             n_if = int(p_da.shape[0])
             if n_if < 2:
-                raise ValueError(f"{name} must contain at least 2 half-level interfaces")
+                raise ValueError(
+                    f"{name} must contain at least 2 half-level interfaces"
+                )
             if expected_n is not None and n_if != expected_n:
-                raise ValueError(f"{name} length {n_if} must equal nlev + 1 ({expected_n})")
+                raise ValueError(
+                    f"{name} length {n_if} must equal nlev + 1 ({expected_n})"
+                )
             return True, p_da, None, int(n_if - 1)
         arr = pressure_to_pa_obj(p_half, dim_name=str(p_half.dims[0]))
-        p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        p_dtype = (
+            np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        )
         if arr.size < 2:
             raise ValueError(f"{name} must contain at least 2 half-level interfaces")
         if expected_n is not None and arr.size != expected_n:
-            raise ValueError(f"{name} length {arr.size} must equal nlev + 1 ({expected_n})")
+            raise ValueError(
+                f"{name} length {arr.size} must equal nlev + 1 ({expected_n})"
+            )
         out = (
             arr
             if (arr.dtype == p_dtype and arr.flags.c_contiguous)
@@ -1002,7 +1109,9 @@ def _align_da_half_pressures(
     if n_if < 2:
         raise ValueError(f"{name} must contain at least 2 half-level interfaces")
     if expected_n is not None and n_if != expected_n:
-        raise ValueError(f"{name} half-level dimension {p_vdim!r} has size {n_if}, expected {expected_n}")
+        raise ValueError(
+            f"{name} half-level dimension {p_vdim!r} has size {n_if}, expected {expected_n}"
+        )
     desired_dims = tuple(p_vdim if d == vertical_dim else d for d in reference.dims)
     aligned = p_half if p_half.dims == desired_dims else p_half.transpose(*desired_dims)
     aligned = pressure_to_pa_da(aligned, dim_name=p_vdim, update_attrs=True)
@@ -1020,8 +1129,12 @@ def _resolve_da_half_pressure_input(
         return p_obj
     assert p_vdim is not None
     p_blk = slice_aligned(p_obj, selection)
-    dt = dtype_override if dtype_override is not None else (
-        np.dtype(np.float32) if p_blk.dtype == np.float32 else np.dtype(np.float64)
+    dt = (
+        dtype_override
+        if dtype_override is not None
+        else (
+            np.dtype(np.float32) if p_blk.dtype == np.float32 else np.dtype(np.float64)
+        )
     )
     return view_da_strided_3d(p_blk, p_vdim, dt)[0]
 
@@ -1058,7 +1171,9 @@ def _remap_dataarray(
     if isinstance(chunks, dict):
         unknown = set(chunks) - set(obj.dims)
         if unknown:
-            raise ValueError(f"chunks contains dimensions not present in object: {sorted(unknown)}")
+            raise ValueError(
+                f"chunks contains dimensions not present in object: {sorted(unknown)}"
+            )
     if is_pint_dataarray(obj):
         raw_qty = obj.data
         unwrapped = _remap_dataarray(
@@ -1093,7 +1208,9 @@ def _remap_dataarray(
         if reg is not None:
             return unwrapped.copy(data=reg.Quantity(unwrapped.data, raw_qty.units))
         return unwrapped
-    out_dtype = np.dtype(np.float32) if obj.dtype == np.float32 else np.dtype(np.float64)
+    out_dtype = (
+        np.dtype(np.float32) if obj.dtype == np.float32 else np.dtype(np.float64)
+    )
     out_dims = tuple(target_dim if d == vertical_dim else str(d) for d in obj.dims)
     out_shape = tuple(nout if d == vertical_dim else obj.sizes[d] for d in obj.dims)
     v_axis = obj.dims.index(vertical_dim)
@@ -1139,14 +1256,24 @@ def _remap_dataarray(
             n_fields=1 if (src_mode == "hybrid" or p_src_1d) else 2,
             n_output_fields=1,
             nout=nout,
-            extra_arrays=(p_src_obj,) if (src_mode == "pressures" and not p_src_1d) else (),
+            extra_arrays=(p_src_obj,)
+            if (src_mode == "pressures" and not p_src_1d)
+            else (),
             operator_name="conservative_remap",
         )
-        selections = list(leading_chunk_selections(obj, vertical_dim=vertical_dim, chunks=plan.lead_chunks))
+        selections = list(
+            leading_chunk_selections(
+                obj, vertical_dim=vertical_dim, chunks=plan.lead_chunks
+            )
+        )
         single_chunk = len(selections) == 1
         out_values = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
 
-        fn = None if plan.should_stream else load_native_fn(_REMAP_KERNELS[(src_mode, tgt_mode)])
+        fn = (
+            None
+            if plan.should_stream
+            else load_native_fn(_REMAP_KERNELS[(src_mode, tgt_mode)])
+        )
     nlev = int(obj.sizes[vertical_dim])
     for selection in selections:
         block = obj.isel(selection) if selection else obj
@@ -1169,7 +1296,11 @@ def _remap_dataarray(
             if src_mode == "pressures" and not p_src_1d:
                 assert p_src_vdim is not None
                 p_s_blk = slice_aligned(p_src_obj, selection)
-                p_s_dtype = np.dtype(np.float32) if p_s_blk.dtype == np.float32 else np.dtype(np.float64)
+                p_s_dtype = (
+                    np.dtype(np.float32)
+                    if p_s_blk.dtype == np.float32
+                    else np.dtype(np.float64)
+                )
             p_t_in = (
                 _resolve_da_half_pressure_input(
                     p_tgt_1d, p_tgt_obj, p_tgt_vdim, selection, np.dtype(np.float64)
@@ -1185,11 +1316,15 @@ def _remap_dataarray(
                 ps_b=p_s_blk,
                 ps_dt=p_s_dtype,
             ) -> tuple[np.ndarray, np.ndarray | None]:
-                sub_v = extract_chunk_strided(blk.isel({vertical_dim: slice(ks, ke)}), vertical_dim, out_dtype)
+                sub_v = extract_chunk_strided(
+                    blk.isel({vertical_dim: slice(ks, ke)}), vertical_dim, out_dtype
+                )
                 if ps_b is None:
                     return sub_v, None
                 assert p_src_vdim is not None
-                sub_p = extract_chunk_strided(ps_b.isel({p_src_vdim: slice(ks, ke + 1)}), p_src_vdim, ps_dt)
+                sub_p = extract_chunk_strided(
+                    ps_b.isel({p_src_vdim: slice(ks, ke + 1)}), p_src_vdim, ps_dt
+                )
                 return sub_v, sub_p
 
             unflat = _stream_conservative_block(
@@ -1218,7 +1353,9 @@ def _remap_dataarray(
             )
         else:
             assert fn is not None
-            vals_3d, outer_shape, inner_shape = view_da_strided_3d(block, vertical_dim, out_dtype)
+            vals_3d, outer_shape, inner_shape = view_da_strided_3d(
+                block, vertical_dim, out_dtype
+            )
             if src_mode == "hybrid":
                 assert ak_src is not None and bk_src is not None and ps_src is not None
                 src_args: tuple[Any, ...] = (
@@ -1227,7 +1364,11 @@ def _remap_dataarray(
                     flatten_surface_columns(slice_aligned(ps_src, selection)),
                 )
             else:
-                src_args = (_resolve_da_half_pressure_input(p_src_1d, p_src_obj, p_src_vdim, selection),)
+                src_args = (
+                    _resolve_da_half_pressure_input(
+                        p_src_1d, p_src_obj, p_src_vdim, selection
+                    ),
+                )
             if tgt_mode == "hybrid":
                 assert ak_tgt is not None and bk_tgt is not None
                 ps_t_flat = (
@@ -1237,7 +1378,11 @@ def _remap_dataarray(
                 )
                 tgt_args: tuple[Any, ...] = (ak_tgt, bk_tgt, ps_t_flat)
             else:
-                tgt_args = (_resolve_da_half_pressure_input(p_tgt_1d, p_tgt_obj, p_tgt_vdim, selection),)
+                tgt_args = (
+                    _resolve_da_half_pressure_input(
+                        p_tgt_1d, p_tgt_obj, p_tgt_vdim, selection
+                    ),
+                )
             native = fn(
                 vals_3d,
                 *src_args,
@@ -1252,7 +1397,9 @@ def _remap_dataarray(
             out_values = unflat
         else:
             assert out_values is not None
-            out_values[output_selection(selection, obj, hybrid_dim=vertical_dim, nlevels=nout)] = unflat
+            out_values[
+                output_selection(selection, obj, hybrid_dim=vertical_dim, nlevels=nout)
+            ] = unflat
 
     assert out_values is not None
     coords = build_vertical_coords(obj, out_dims, target_dim, target_coord_values)
@@ -1269,7 +1416,9 @@ def _remap_dataarray(
             f"out_of_bounds={out_of_bounds} positive_definite={bool(positive_definite)} "
             f"target_dim={target_dim} nout={nout}",
         )
-    return xr_mod.DataArray(out_values, dims=out_dims, coords=coords, attrs=attrs, name=obj.name)
+    return xr_mod.DataArray(
+        out_values, dims=out_dims, coords=coords, attrs=attrs, name=obj.name
+    )
 
 
 def _remap_field(
@@ -1301,19 +1450,27 @@ def _remap_field(
     )
 
     nlev = reference.sizes[vdim]
-    has_cf_hybrid = is_ds and _dataset_has_hybrid_coeffs(values) and _find_hybrid_dim(reference) == vdim
+    has_cf_hybrid = (
+        is_ds
+        and _dataset_has_hybrid_coeffs(values)
+        and _find_hybrid_dim(reference) == vdim
+    )
     use_src_hybrid = hybrid_coefficients is not None or (
-        source_half_pressures is None and ("GRIB_pv" in reference.attrs or has_cf_hybrid)
+        source_half_pressures is None
+        and ("GRIB_pv" in reference.attrs or has_cf_hybrid)
     )
     if source_half_pressures is not None and hybrid_coefficients is not None:
-        raise ValueError("specify either source_half_pressures or hybrid_coefficients, not both")
+        raise ValueError(
+            "specify either source_half_pressures or hybrid_coefficients, not both"
+        )
     if not use_src_hybrid and source_half_pressures is None:
         raise ValueError(
             "either source_half_pressures, hybrid_coefficients, GRIB_pv, or CF formula_terms metadata must be provided"
         )
 
     tgt_specs = sum(
-        x is not None for x in (target_half_pressures, target_hybrid_coefficients, target_levels)
+        x is not None
+        for x in (target_half_pressures, target_hybrid_coefficients, target_levels)
     )
     if tgt_specs != 1:
         raise ValueError(
@@ -1327,7 +1484,9 @@ def _remap_field(
                 str(target_levels.dims[0]) if target_levels.ndim == 1 else None,
             )
             if is_dataarray(target_levels)
-            else pressure_array_in_pa(target_levels, dim_name="target_levels", ravel=True)
+            else pressure_array_in_pa(
+                target_levels, dim_name="target_levels", ravel=True
+            )
         )
         target_half_pressures = pressure_half_levels_from_centers(levels_arr)
     else:
@@ -1364,11 +1523,18 @@ def _remap_field(
             raise ValueError(
                 "surface_pressure is required for hybrid vertical remapping"
             )
-        ps_src = _normalize_da_surface_pressure(surface_pressure, reference, vdim, xr_mod)
+        ps_src = _normalize_da_surface_pressure(
+            surface_pressure, reference, vdim, xr_mod
+        )
     else:
         src_mode = "pressures"
         p_src_1d, p_src_obj, p_src_vdim, _ = _align_da_half_pressures(
-            source_half_pressures, reference, vdim, nlev + 1, "source_half_pressures", xr_mod
+            source_half_pressures,
+            reference,
+            vdim,
+            nlev + 1,
+            "source_half_pressures",
+            xr_mod,
         )
 
     ak_tgt: np.ndarray | None = None
@@ -1386,17 +1552,26 @@ def _remap_field(
         out_vdim = target_dim or "model_level"
         target_coord_values = np.arange(1, nout + 1, dtype=np.int32)
         if target_surface_pressure is not None:
-            ps_tgt = _normalize_da_surface_pressure(target_surface_pressure, reference, vdim, xr_mod)
+            ps_tgt = _normalize_da_surface_pressure(
+                target_surface_pressure, reference, vdim, xr_mod
+            )
         elif src_mode != "hybrid":
             if surface_pressure is None:
                 raise ValueError(
                     "target_surface_pressure (or surface_pressure) is required when target_hybrid_coefficients is provided"
                 )
-            ps_tgt = _normalize_da_surface_pressure(surface_pressure, reference, vdim, xr_mod)
+            ps_tgt = _normalize_da_surface_pressure(
+                surface_pressure, reference, vdim, xr_mod
+            )
     else:
         tgt_mode = "pressures"
         p_tgt_1d, p_tgt_obj, p_tgt_vdim, nout = _align_da_half_pressures(
-            target_half_pressures, reference, vdim, None, "target_half_pressures", xr_mod
+            target_half_pressures,
+            reference,
+            vdim,
+            None,
+            "target_half_pressures",
+            xr_mod,
         )
         out_vdim = target_dim or "pressure"
         if levels_arr is not None:
@@ -1448,7 +1623,9 @@ def _remap_field(
         )
         da_ps_tgt = (
             _normalize_da_surface_pressure(
-                target_surface_pressure if target_surface_pressure is not None else surface_pressure,
+                target_surface_pressure
+                if target_surface_pressure is not None
+                else surface_pressure,
                 da,
                 vdim,
                 xr_mod,
@@ -1459,7 +1636,12 @@ def _remap_field(
         da_p_src_obj = p_src_obj
         if not p_src_1d and src_mode == "pressures" and da.dims != reference.dims:
             _, da_p_src_obj, _, _ = _align_da_half_pressures(
-                source_half_pressures, da, vdim, nlev + 1, "source_half_pressures", xr_mod
+                source_half_pressures,
+                da,
+                vdim,
+                nlev + 1,
+                "source_half_pressures",
+                xr_mod,
             )
         da_p_tgt_obj = p_tgt_obj
         if not p_tgt_1d and tgt_mode == "pressures" and da.dims != reference.dims:
@@ -1501,7 +1683,9 @@ def _remap_field(
         if cname in out_ds.coords or vdim in coord.dims:
             continue
         if all(d in out_ds.dims for d in coord.dims):
-            out_ds = out_ds.assign_coords({cname: (coord.dims, coord.data, dict(coord.attrs))})
+            out_ds = out_ds.assign_coords(
+                {cname: (coord.dims, coord.data, dict(coord.attrs))}
+            )
     if keep_attrs:
         out_ds.attrs = append_history(
             out_ds.attrs,

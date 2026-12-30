@@ -24,7 +24,9 @@ from fullpos._vertical.streaming import StreamingPrecipitationTypeAccumulator
 
 
 def _exact_l6_hybrid() -> tuple[np.ndarray, np.ndarray]:
-    ak = np.array([0.0, 20_000.0, 30_000.0, 70_000.0, 80_000.0, 90_000.0, 0.0], dtype=np.float64)
+    ak = np.array(
+        [0.0, 20_000.0, 30_000.0, 70_000.0, 80_000.0, 90_000.0, 0.0], dtype=np.float64
+    )
     bk = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
     return ak, bk
 
@@ -49,8 +51,16 @@ def _make_4d_hybrid_dataset(
 
     k = np.linspace(0.0, 1.0, nlev, dtype=np.float64)[None, :, None, None]
     t = np.broadcast_to(215.0 + 75.0 * k, (nt, nlev, nlat, nlon)).astype(dtype).copy()
-    q = np.broadcast_to(0.001 + 0.012 * (k**2), (nt, nlev, nlat, nlon)).astype(dtype).copy()
-    u = np.broadcast_to(8.0 + 12.0 * (1.0 - k), (nt, nlev, nlat, nlon)).astype(dtype).copy()
+    q = (
+        np.broadcast_to(0.001 + 0.012 * (k**2), (nt, nlev, nlat, nlon))
+        .astype(dtype)
+        .copy()
+    )
+    u = (
+        np.broadcast_to(8.0 + 12.0 * (1.0 - k), (nt, nlev, nlat, nlon))
+        .astype(dtype)
+        .copy()
+    )
     v = np.broadcast_to(-2.0 + 6.0 * k, (nt, nlev, nlat, nlon)).astype(dtype).copy()
     sp = np.full((nt, nlat, nlon), 100_000.0, dtype=dtype)
     lat = np.linspace(60.0, -60.0, nlat)
@@ -65,10 +75,30 @@ def _make_4d_hybrid_dataset(
     attrs = {"GRIB_pv": pv}
     ds = xr.Dataset(
         {
-            "t": xr.DataArray(t, dims=("time", "level", "latitude", "longitude"), coords=coords, attrs=attrs),
-            "q": xr.DataArray(q, dims=("time", "level", "latitude", "longitude"), coords=coords, attrs=attrs),
-            "u": xr.DataArray(u, dims=("time", "level", "latitude", "longitude"), coords=coords, attrs=attrs),
-            "v": xr.DataArray(v, dims=("time", "level", "latitude", "longitude"), coords=coords, attrs=attrs),
+            "t": xr.DataArray(
+                t,
+                dims=("time", "level", "latitude", "longitude"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "q": xr.DataArray(
+                q,
+                dims=("time", "level", "latitude", "longitude"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "u": xr.DataArray(
+                u,
+                dims=("time", "level", "latitude", "longitude"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "v": xr.DataArray(
+                v,
+                dims=("time", "level", "latitude", "longitude"),
+                coords=coords,
+                attrs=attrs,
+            ),
             "sp": xr.DataArray(
                 sp,
                 dims=("time", "latitude", "longitude"),
@@ -119,7 +149,9 @@ def test_tropopause_streaming_preserves_nan_inside_window() -> None:
         ],
         dtype=np.float64,
     )
-    t_da = xr.DataArray(t_vals, dims=("col", "level"), coords={"col": [0, 1], "level": np.arange(1, 7)})
+    t_da = xr.DataArray(
+        t_vals, dims=("col", "level"), coords={"col": [0, 1], "level": np.arange(1, 7)}
+    )
     sp_da = xr.DataArray(ps, dims=("col",), coords={"col": [0, 1]})
     for method in ("troplev", "wmo", "troplev_wmo"):
         mono = fp.diagnose_tropopause(
@@ -174,7 +206,11 @@ def test_conservative_remap_streaming_rejects_bad_half_pressures() -> None:
         q, source_half_pressures=p_good, target_half_pressures=tgt_p, auto_stream=False
     )
     got = vcons.vertical_conservative_remap(
-        q, source_half_pressures=p_good, target_half_pressures=tgt_p, chunks={"level": 1}, auto_stream=True
+        q,
+        source_half_pressures=p_good,
+        target_half_pressures=tgt_p,
+        chunks={"level": 1},
+        auto_stream=True,
     )
     np.testing.assert_allclose(got.values, ref.values, rtol=1e-11, atol=1e-12)
 
@@ -189,19 +225,36 @@ def test_weather_cloud_base_height_and_mixed_da_numpy_chunks() -> None:
     ak, bk = _exact_l6_hybrid()
     cc_np = np.zeros((nt, nlev, ny, nx), dtype=np.float64)
     cc_np[:, 3:5, :, :] = 0.8
-    t_np = np.broadcast_to(np.linspace(220.0, 290.0, nlev)[None, :, None, None], cc_np.shape).copy()
+    t_np = np.broadcast_to(
+        np.linspace(220.0, 290.0, nlev)[None, :, None, None], cc_np.shape
+    ).copy()
     q_np = np.full(cc_np.shape, 0.006, dtype=np.float64)
-    h_np = np.broadcast_to(np.linspace(12_000.0, 200.0, nlev)[None, :, None, None], cc_np.shape).copy()
+    h_np = np.broadcast_to(
+        np.linspace(12_000.0, 200.0, nlev)[None, :, None, None], cc_np.shape
+    ).copy()
     sp_np = np.full((nt, ny, nx), 100_000.0, dtype=np.float64)
 
-    coords = {"time": np.arange(nt), "level": np.arange(1, nlev + 1), "y": np.arange(ny), "x": np.arange(nx)}
+    coords = {
+        "time": np.arange(nt),
+        "level": np.arange(1, nlev + 1),
+        "y": np.arange(ny),
+        "x": np.arange(nx),
+    }
     cc_da = xr.DataArray(cc_np, dims=("time", "level", "y", "x"), coords=coords)
 
     # 1. Explicit height DataArray / ndarray resolution even when vdim='level' (not 'height')
     h_da = xr.DataArray(h_np, dims=("time", "level", "y", "x"), coords=coords)
-    cb_da = fp.diagnose_cloud_base(cc_da, height=h_da, chunks={"time": 2}, auto_stream=False)
+    cb_da = fp.diagnose_cloud_base(
+        cc_da, height=h_da, chunks={"time": 2}, auto_stream=False
+    )
     cb_np = fp.diagnose_cloud_base(cc_np, height=h_np, axis=1)
-    np.testing.assert_allclose(cb_da["cloud_base"].values, cb_np["cloud_base"], rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        cb_da["cloud_base"].values,
+        cb_np["cloud_base"],
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
 
     # 2. Mixed DataArray primary + NumPy 3D/4D auxiliary under leading chunks (streaming + non-streaming)
     for auto_stream in (False, True):
@@ -236,9 +289,17 @@ def test_weather_cloud_base_height_and_mixed_da_numpy_chunks() -> None:
     # 3. 2D ("time", "level") DataArray + 1D vertical NumPy height of same length (nlev == nt == 4)
     cc_2d = xr.DataArray(cc_np[:4, :4, 0, 0], dims=("time", "level"))
     h_1d = np.array([10_000.0, 5_000.0, 2_000.0, 200.0], dtype=np.float64)
-    cb_2d = fp.diagnose_cloud_base(cc_2d, height=h_1d, chunks={"time": 2}, auto_stream=False)
+    cb_2d = fp.diagnose_cloud_base(
+        cc_2d, height=h_1d, chunks={"time": 2}, auto_stream=False
+    )
     cb_2d_ref = fp.diagnose_cloud_base(cc_2d.values, height=h_1d, axis=1)
-    np.testing.assert_allclose(cb_2d["cloud_base"].values, cb_2d_ref["cloud_base"], rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        cb_2d["cloud_base"].values,
+        cb_2d_ref["cloud_base"],
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
 
     # 4. Mixed DataArray + NumPy aux in freezing_level & wind_gust streaming
     t_da = xr.DataArray(t_np, dims=("time", "level", "y", "x"), coords=coords)
@@ -260,7 +321,13 @@ def test_weather_cloud_base_height_and_mixed_da_numpy_chunks() -> None:
         axis=1,
         auto_stream=False,
     )
-    np.testing.assert_allclose(fz_mixed["height"].values, fz_ref["height"], rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        fz_mixed["height"].values,
+        fz_ref["height"],
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
 
     # 5. Mixed DataArray u + NumPy 3D v in diagnose_wind_gust streaming
     u_da = xr.DataArray(t_np - 240.0, dims=("time", "level", "y", "x"), coords=coords)
@@ -328,7 +395,9 @@ def test_thermodynamics_numpy_strict_shape_validation() -> None:
         )
 
     with pytest.raises(ValueError, match="surface_pressure shape"):
-        fp.pressure_pp2dint(t, levels=[50_000.0], surface_pressure=sp_bad, hybrid_coefficients=(ak, bk))
+        fp.pressure_pp2dint(
+            t, levels=[50_000.0], surface_pressure=sp_bad, hybrid_coefficients=(ak, bk)
+        )
 
     with pytest.raises(ValueError, match="target_pressures shape"):
         fp.pressure_pp2dint(
@@ -354,7 +423,9 @@ def test_thermodynamics_numpy_strict_shape_validation() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _install_chunk_spy(monkeypatch: pytest.MonkeyPatch, module: Any, attr: str = "leading_chunk_selections") -> list[int]:
+def _install_chunk_spy(
+    monkeypatch: pytest.MonkeyPatch, module: Any, attr: str = "leading_chunk_selections"
+) -> list[int]:
     counts: list[int] = []
     orig = getattr(module, attr)
 
@@ -375,13 +446,23 @@ def test_stream_dispatch_and_column_integral_chunks_validation() -> None:
     null_hyb: dict[str, Any] = {"time": None, "level": -1}
     sd.validate_hybrid_data_array(da, chunks=null_hyb)
 
-    bad_plans: tuple[Any, ...] = (True, -5, {"time": True}, {"time": -2}, {"unknown": 2})
+    bad_plans: tuple[Any, ...] = (
+        True,
+        -5,
+        {"time": True},
+        {"time": -2},
+        {"unknown": 2},
+    )
     for bad in bad_plans:
         with pytest.raises(ValueError):
-            ci._resolve_vertical_streaming_plan(da, vdim="level", chunks=bad, auto_stream=None)
+            ci._resolve_vertical_streaming_plan(
+                da, vdim="level", chunks=bad, auto_stream=None
+            )
 
     p_1d = np.linspace(10_000.0, 100_000.0, 6, dtype=np.float64)
-    ci_ref = ci.column_integral(da, vertical_dim="level", pressure=p_1d, auto_stream=False)
+    ci_ref = ci.column_integral(
+        da, vertical_dim="level", pressure=p_1d, auto_stream=False
+    )
     ci_chunks: Any = {"time": None, "level": 2}
     ci_null = ci.column_integral(
         da, vertical_dim="level", pressure=p_1d, chunks=ci_chunks, auto_stream=True
@@ -400,14 +481,20 @@ def test_int_and_null_chunks_dispatched_across_vertical_modules(
     p_ref = vpres.interpolate_to_pressure(ds, levels=levels, auto_stream=False)
     p_c2 = vpres.interpolate_to_pressure(ds, levels=levels, chunks=2, auto_stream=False)  # type: ignore[arg-type]
     assert p_counts[-1] == 2, f"expected 2 chunks for time=4, chunks=2; got {p_counts}"
-    np.testing.assert_allclose(p_c2["t"].values, p_ref["t"].values, rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        p_c2["t"].values, p_ref["t"].values, rtol=1e-11, atol=1e-12
+    )
 
     # 2. interpolate_to_model_levels(chunks=2): APACHE (lescale=True) AND _stream_dispatch fallback
     tgt_ak = ak.copy()
     tgt_ak[3] = 65_000.0
     m_counts = _install_chunk_spy(monkeypatch, vml, "leading_chunk_selections")
     m_ref = vml.interpolate_to_model_levels(
-        ds, target_hybrid_coefficients=(tgt_ak, bk), lescale=True, target_surface_pressure=ds["sp"], auto_stream=False
+        ds,
+        target_hybrid_coefficients=(tgt_ak, bk),
+        lescale=True,
+        target_surface_pressure=ds["sp"],
+        auto_stream=False,
     )
     m_c2 = vml.interpolate_to_model_levels(
         ds,
@@ -418,21 +505,32 @@ def test_int_and_null_chunks_dispatched_across_vertical_modules(
         auto_stream=False,
     )
     assert m_counts[-1] == 2, f"expected 2 chunks for time=4, chunks=2; got {m_counts}"
-    np.testing.assert_allclose(m_c2["t"].values, m_ref["t"].values, rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        m_c2["t"].values, m_ref["t"].values, rtol=1e-11, atol=1e-12
+    )
 
     sd_counts = _install_chunk_spy(monkeypatch, sd, "leading_chunk_selections")
     m_gen_ref = vml.interpolate_to_model_levels(
         ds, target_hybrid_coefficients=(tgt_ak, bk), auto_stream=False
     )
     m_gen_c2 = vml.interpolate_to_model_levels(
-        ds, target_hybrid_coefficients=(tgt_ak, bk), chunks=2, auto_stream=False  # type: ignore[arg-type]
+        ds,
+        target_hybrid_coefficients=(tgt_ak, bk),
+        chunks=2,
+        auto_stream=False,  # type: ignore[arg-type]
     )
-    assert sd_counts[-1] == 2, f"expected 2 chunks in _stream_dispatch for chunks=2; got {sd_counts}"
-    np.testing.assert_allclose(m_gen_c2["t"].values, m_gen_ref["t"].values, rtol=1e-11, atol=1e-12)
+    assert sd_counts[-1] == 2, (
+        f"expected 2 chunks in _stream_dispatch for chunks=2; got {sd_counts}"
+    )
+    np.testing.assert_allclose(
+        m_gen_c2["t"].values, m_gen_ref["t"].values, rtol=1e-11, atol=1e-12
+    )
 
     # 3. diagnose_potential_vorticity(chunks=2) + ECTRANS validation + potential_vorticity wrapper
     pv_counts = _install_chunk_spy(monkeypatch, vdiag, "leading_chunk_selections")
-    corio = xr.DataArray(np.full((4,), 1e-4), dims=("latitude",), coords={"latitude": ds["latitude"]})
+    corio = xr.DataArray(
+        np.full((4,), 1e-4), dims=("latitude",), coords={"latitude": ds["latitude"]}
+    )
     pv_ref = fp.diagnose_potential_vorticity(
         u=ds["u"],
         v=ds["v"],
@@ -457,14 +555,22 @@ def test_int_and_null_chunks_dispatched_across_vertical_modules(
         auto_stream=False,
     )
     assert pv_counts[-1] == 2, f"expected 2 chunks in PV diagnostics; got {pv_counts}"
-    np.testing.assert_allclose(pv_c2.potential_vorticity.values, pv_ref.potential_vorticity.values, rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        pv_c2.potential_vorticity.values,
+        pv_ref.potential_vorticity.values,
+        rtol=1e-11,
+        atol=1e-12,
+    )
 
     # Non-ECTRANS spectral validation errors
     bad_spec_chunks: tuple[Any, ...] = (True, -5, {"time": -2}, {"time": True})
     for bad_spec in bad_spec_chunks:
         with pytest.raises(ValueError):
             vdiag._validate_spectral_chunks(
-                ds["t"], hybrid_dim="level", horizontal_dims=("latitude", "longitude"), chunks=bad_spec
+                ds["t"],
+                hybrid_dim="level",
+                horizontal_dims=("latitude", "longitude"),
+                chunks=bad_spec,
             )
     vdiag._validate_spectral_chunks(
         ds["t"], hybrid_dim="level", horizontal_dims=("latitude", "longitude"), chunks=2
@@ -488,7 +594,9 @@ def test_int_and_null_chunks_dispatched_across_vertical_modules(
         chunks=pv_chunks_int,
         auto_stream=False,
     )
-    assert pv_counts[-1] == 2, f"expected _diagnose_pv_from_dataset to forward int chunks=2; got {pv_counts}"
+    assert pv_counts[-1] == 2, (
+        f"expected _diagnose_pv_from_dataset to forward int chunks=2; got {pv_counts}"
+    )
 
     pv_null_chunks: Any = {"time": None}
     pv_auto = fp.diagnose_potential_vorticity(
@@ -503,27 +611,49 @@ def test_int_and_null_chunks_dispatched_across_vertical_modules(
         chunks=pv_null_chunks,
         auto_stream=False,
     )
-    np.testing.assert_allclose(pv_auto.potential_vorticity.values, pv_ref.potential_vorticity.values, rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        pv_auto.potential_vorticity.values,
+        pv_ref.potential_vorticity.values,
+        rtol=1e-11,
+        atol=1e-12,
+    )
 
     # 4. thermodynamics: pressure_pp2dint, diagnose_tropopause, diagnose_vertical_velocity, ctvtot, gpept
     th_counts = _install_chunk_spy(monkeypatch, vthermo, "leading_chunk_selections")
-    pp2_ref = fp.pressure_pp2dint(ds["t"], levels=levels, surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk))
+    pp2_ref = fp.pressure_pp2dint(
+        ds["t"], levels=levels, surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk)
+    )
     pp2_c2 = fp.pressure_pp2dint(
-        ds["t"], levels=levels, surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), chunks=2
+        ds["t"],
+        levels=levels,
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        chunks=2,
     )
     assert th_counts[-1] == 2
     np.testing.assert_allclose(pp2_c2.values, pp2_ref.values, rtol=1e-11, atol=1e-12)
 
     tr_ref = fp.diagnose_tropopause(
-        ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), auto_stream=False
+        ds["t"],
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        auto_stream=False,
     )
     tr_c2 = fp.diagnose_tropopause(
-        ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), chunks=2, auto_stream=False
+        ds["t"],
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        chunks=2,
+        auto_stream=False,
     )
     assert th_counts[-1] == 2
-    np.testing.assert_allclose(tr_c2["pressure"].values, tr_ref["pressure"].values, rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        tr_c2["pressure"].values, tr_ref["pressure"].values, rtol=1e-11, atol=1e-12
+    )
 
-    omega_da = xr.DataArray(np.full_like(ds["t"].values, -0.05), dims=ds["t"].dims, coords=ds["t"].coords)
+    omega_da = xr.DataArray(
+        np.full_like(ds["t"].values, -0.05), dims=ds["t"].dims, coords=ds["t"].coords
+    )
     w_ref = vthermo.diagnose_vertical_velocity(
         omega_da,
         temperature=ds["t"],
@@ -548,12 +678,16 @@ def test_int_and_null_chunks_dispatched_across_vertical_modules(
     np.testing.assert_allclose(ctv_c2.values, ctv_ref.values, rtol=1e-11, atol=1e-12)
 
     ept_ref = fp.gpept(ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk))
-    ept_c2 = fp.gpept(ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), chunks=2)  # type: ignore[arg-type]
+    ept_c2 = fp.gpept(
+        ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), chunks=2
+    )  # type: ignore[arg-type]
     assert th_counts[-1] == 2
     np.testing.assert_allclose(ept_c2.values, ept_ref.values, rtol=1e-11, atol=1e-12)
 
     z3d = xr.DataArray(
-        np.broadcast_to(np.linspace(150_000.0, 2_000.0, 6)[None, :, None, None], ds["t"].shape).copy(),
+        np.broadcast_to(
+            np.linspace(150_000.0, 2_000.0, 6)[None, :, None, None], ds["t"].shape
+        ).copy(),
         dims=ds["t"].dims,
         coords=ds["t"].coords,
     )
@@ -565,8 +699,12 @@ def test_int_and_null_chunks_dispatched_across_vertical_modules(
         temperature=ds["t"],
         specific_humidity=ds["q"],
         geopotential=z3d,
-        storm_u=xr.DataArray(np.full((4, 4, 8), 2.0), dims=("time", "latitude", "longitude")),
-        storm_v=xr.DataArray(np.full((4, 4, 8), 1.0), dims=("time", "latitude", "longitude")),
+        storm_u=xr.DataArray(
+            np.full((4, 4, 8), 2.0), dims=("time", "latitude", "longitude")
+        ),
+        storm_v=xr.DataArray(
+            np.full((4, 4, 8), 1.0), dims=("time", "latitude", "longitude")
+        ),
         surface_pressure=ds["sp"],
         hybrid_coefficients=(ak, bk),
         auto_stream=False,
@@ -578,15 +716,21 @@ def test_int_and_null_chunks_dispatched_across_vertical_modules(
         temperature=ds["t"],
         specific_humidity=ds["q"],
         geopotential=z3d,
-        storm_u=xr.DataArray(np.full((4, 4, 8), 2.0), dims=("time", "latitude", "longitude")),
-        storm_v=xr.DataArray(np.full((4, 4, 8), 1.0), dims=("time", "latitude", "longitude")),
+        storm_u=xr.DataArray(
+            np.full((4, 4, 8), 2.0), dims=("time", "latitude", "longitude")
+        ),
+        storm_v=xr.DataArray(
+            np.full((4, 4, 8), 1.0), dims=("time", "latitude", "longitude")
+        ),
         surface_pressure=ds["sp"],
         hybrid_coefficients=(ak, bk),
         chunks=2,
         auto_stream=False,
     )
     assert th_counts[-1] == 2
-    np.testing.assert_allclose(srh_c2["srh"].values, srh_ref["srh"].values, rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        srh_c2["srh"].values, srh_ref["srh"].values, rtol=1e-11, atol=1e-12
+    )
 
     # 5. sl3d & remap_927 chunks validation and int chunking
     sl_counts = _install_chunk_spy(monkeypatch, vsl3d, "_leading_chunk_selections")
@@ -623,7 +767,9 @@ def test_int_and_null_chunks_dispatched_across_vertical_modules(
         chunks=2,
     )
     assert sl_counts[-1] == 2
-    np.testing.assert_allclose(sl_c2.values, sl_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        sl_c2.values, sl_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
     sl_null = fp.interpolate_3d_points(
         ds["t"],
         lat=q_lat,
@@ -633,7 +779,9 @@ def test_int_and_null_chunks_dispatched_across_vertical_modules(
         hybrid_coefficients=(ak, bk),
         chunks={"time": None},
     )
-    np.testing.assert_allclose(sl_null.values, sl_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        sl_null.values, sl_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # remap_927 validation (chunks=True/-5/{"time": None}/chunks=2)
     rm_counts = _install_chunk_spy(monkeypatch, vremap, "leading_chunk_selections")
@@ -647,12 +795,20 @@ def test_int_and_null_chunks_dispatched_across_vertical_modules(
     rm_ref = fp.remap_model_levels_3d(ds, target_hybrid_coefficients=(ak, bk))
     rm_c2 = fp.remap_model_levels_3d(ds, target_hybrid_coefficients=(ak, bk), chunks=2)
     assert rm_counts[-1] == 2
-    np.testing.assert_allclose(rm_c2["t"].values, rm_ref["t"].values, rtol=1e-11, atol=1e-12)
-    rm_null = fp.remap_model_levels_3d(ds, target_hybrid_coefficients=(ak, bk), chunks={"time": None})
-    np.testing.assert_allclose(rm_null["t"].values, rm_ref["t"].values, rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        rm_c2["t"].values, rm_ref["t"].values, rtol=1e-11, atol=1e-12
+    )
+    rm_null = fp.remap_model_levels_3d(
+        ds, target_hybrid_coefficients=(ak, bk), chunks={"time": None}
+    )
+    np.testing.assert_allclose(
+        rm_null["t"].values, rm_ref["t"].values, rtol=1e-11, atol=1e-12
+    )
 
 
-def test_vertical_velocity_div_none_horizontal_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vertical_velocity_div_none_horizontal_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     ak, bk = _exact_l6_hybrid()
     nt, nlev, nlat, nlon = 2, 6, 4, 8
     from fullpos.grids import regular_latlon_grid
@@ -664,7 +820,12 @@ def test_vertical_velocity_div_none_horizontal_chunks(monkeypatch: pytest.Monkey
     u = xr.DataArray(
         rng.normal(5.0, 2.0, size=(nt, nlev, nlat, nlon)),
         dims=("time", "level", "lat", "lon"),
-        coords={"time": np.arange(nt), "level": np.arange(1, nlev + 1), "lat": lats, "lon": lons},
+        coords={
+            "time": np.arange(nt),
+            "level": np.arange(1, nlev + 1),
+            "lat": lats,
+            "lon": lons,
+        },
     )
     v = xr.DataArray(
         rng.normal(0.0, 2.0, size=(nt, nlev, nlat, nlon)),
@@ -697,8 +858,12 @@ def test_vertical_velocity_div_none_horizontal_chunks(monkeypatch: pytest.Monkey
         chunks={"lat": 2, "level": 2},
         auto_stream=True,
     )
-    assert vv_counts[-1] == 1, f"streaming with div=None must keep complete horizontal grid; got {vv_counts}"
-    np.testing.assert_allclose(stream_out.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    assert vv_counts[-1] == 1, (
+        f"streaming with div=None must keep complete horizontal grid; got {vv_counts}"
+    )
+    np.testing.assert_allclose(
+        stream_out.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # Non-streaming with horizontal chunks={'lat': 2} actually splits into 2 chunks cleanly
     eager_h = fp.vertical_velocity(
@@ -710,8 +875,12 @@ def test_vertical_velocity_div_none_horizontal_chunks(monkeypatch: pytest.Monkey
         chunks={"lat": 2},
         auto_stream=False,
     )
-    assert vv_counts[-1] == 2, f"non-streaming horizontal chunks={{'lat': 2}} should yield 2 chunks; got {vv_counts}"
-    np.testing.assert_allclose(eager_h.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    assert vv_counts[-1] == 2, (
+        f"non-streaming horizontal chunks={{'lat': 2}} should yield 2 chunks; got {vv_counts}"
+    )
+    np.testing.assert_allclose(
+        eager_h.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # Non-streaming with int chunks=1 splits time into 2 chunks
     eager_int = fp.vertical_velocity(
@@ -723,8 +892,12 @@ def test_vertical_velocity_div_none_horizontal_chunks(monkeypatch: pytest.Monkey
         chunks=1,
         auto_stream=False,
     )
-    assert vv_counts[-1] == 2, f"non-streaming int chunks=1 should yield 2 time chunks; got {vv_counts}"
-    np.testing.assert_allclose(eager_int.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    assert vv_counts[-1] == 2, (
+        f"non-streaming int chunks=1 should yield 2 time chunks; got {vv_counts}"
+    )
+    np.testing.assert_allclose(
+        eager_int.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -155,38 +155,104 @@ _ACRANEB2_OUTPUT_SPECS: tuple[tuple[str, str, str], ...] = tuple(
 )
 
 _FIELD_ATTRS: dict[str, dict[str, str]] = {
-    "visibility": {"units": "m", "long_name": "Stoelinga-Warner hydrometeor visibility"},
-    "precip_type_xfu": {"units": "1", "long_name": "DPRECIPS_XFU temporal precipitation type"},
+    "visibility": {
+        "units": "m",
+        "long_name": "Stoelinga-Warner hydrometeor visibility",
+    },
+    "precip_type_xfu": {
+        "units": "1",
+        "long_name": "DPRECIPS_XFU temporal precipitation type",
+    },
     "bsfsi": {"units": "1", "long_name": "Solar backscatter fraction for cloud ice"},
     "bsfsl": {"units": "1", "long_name": "Solar backscatter fraction for cloud liquid"},
     "bsfti": {"units": "1", "long_name": "Thermal backscatter fraction for cloud ice"},
-    "bsftl": {"units": "1", "long_name": "Thermal backscatter fraction for cloud liquid"},
-    "eoasi": {"units": "Pa-1", "long_name": "Solar absorption coefficient for cloud ice"},
-    "eoasl": {"units": "Pa-1", "long_name": "Solar absorption coefficient for cloud liquid"},
-    "eoati": {"units": "Pa-1", "long_name": "Thermal absorption coefficient for cloud ice"},
-    "eoatl": {"units": "Pa-1", "long_name": "Thermal absorption coefficient for cloud liquid"},
-    "eodsi": {"units": "Pa-1", "long_name": "Solar scattering coefficient for cloud ice"},
-    "eodsl": {"units": "Pa-1", "long_name": "Solar scattering coefficient for cloud liquid"},
-    "eodti": {"units": "Pa-1", "long_name": "Thermal scattering coefficient for cloud ice"},
-    "eodtl": {"units": "Pa-1", "long_name": "Thermal scattering coefficient for cloud liquid"},
-    "eos_i_dir": {"units": "Pa-1", "long_name": "Unscaled solar extinction coefficient for cloud ice"},
-    "eos_l_dir": {"units": "Pa-1", "long_name": "Unscaled solar extinction coefficient for cloud liquid"},
-    "usai": {"units": "1", "long_name": "Solar upscatter numerator coefficient for cloud ice"},
-    "usal": {"units": "1", "long_name": "Solar upscatter numerator coefficient for cloud liquid"},
-    "usbi": {"units": "1", "long_name": "Solar upscatter denominator coefficient for cloud ice"},
-    "usbl": {"units": "1", "long_name": "Solar upscatter denominator coefficient for cloud liquid"},
+    "bsftl": {
+        "units": "1",
+        "long_name": "Thermal backscatter fraction for cloud liquid",
+    },
+    "eoasi": {
+        "units": "Pa-1",
+        "long_name": "Solar absorption coefficient for cloud ice",
+    },
+    "eoasl": {
+        "units": "Pa-1",
+        "long_name": "Solar absorption coefficient for cloud liquid",
+    },
+    "eoati": {
+        "units": "Pa-1",
+        "long_name": "Thermal absorption coefficient for cloud ice",
+    },
+    "eoatl": {
+        "units": "Pa-1",
+        "long_name": "Thermal absorption coefficient for cloud liquid",
+    },
+    "eodsi": {
+        "units": "Pa-1",
+        "long_name": "Solar scattering coefficient for cloud ice",
+    },
+    "eodsl": {
+        "units": "Pa-1",
+        "long_name": "Solar scattering coefficient for cloud liquid",
+    },
+    "eodti": {
+        "units": "Pa-1",
+        "long_name": "Thermal scattering coefficient for cloud ice",
+    },
+    "eodtl": {
+        "units": "Pa-1",
+        "long_name": "Thermal scattering coefficient for cloud liquid",
+    },
+    "eos_i_dir": {
+        "units": "Pa-1",
+        "long_name": "Unscaled solar extinction coefficient for cloud ice",
+    },
+    "eos_l_dir": {
+        "units": "Pa-1",
+        "long_name": "Unscaled solar extinction coefficient for cloud liquid",
+    },
+    "usai": {
+        "units": "1",
+        "long_name": "Solar upscatter numerator coefficient for cloud ice",
+    },
+    "usal": {
+        "units": "1",
+        "long_name": "Solar upscatter numerator coefficient for cloud liquid",
+    },
+    "usbi": {
+        "units": "1",
+        "long_name": "Solar upscatter denominator coefficient for cloud ice",
+    },
+    "usbl": {
+        "units": "1",
+        "long_name": "Solar upscatter denominator coefficient for cloud liquid",
+    },
     "kncldy": {"units": "1", "long_name": "Number of cloudy McICA subcolumns"},
 }
 
 _MCICA_GEN_ATTRS: dict[str, dict[str, str]] = {
-    "pliqwcin_s": {"units": "g m-3", "long_name": "McICA subcolumn cloud liquid water content"},
-    "picewcin_s": {"units": "g m-3", "long_name": "McICA subcolumn cloud ice water content"},
+    "pliqwcin_s": {
+        "units": "g m-3",
+        "long_name": "McICA subcolumn cloud liquid water content",
+    },
+    "picewcin_s": {
+        "units": "g m-3",
+        "long_name": "McICA subcolumn cloud ice water content",
+    },
     "psnowcin_s": {"units": "g m-3", "long_name": "McICA subcolumn snow water content"},
 }
 _MCICA_CLD_ATTRS: dict[str, dict[str, str]] = {
-    "pliqwcin_s": {"units": "kg kg-1", "long_name": "McICA subcolumn cloud liquid water mixing ratio"},
-    "picewcin_s": {"units": "kg kg-1", "long_name": "McICA subcolumn cloud ice water mixing ratio"},
-    "psnowcin_s": {"units": "kg kg-1", "long_name": "McICA subcolumn snow mixing ratio"},
+    "pliqwcin_s": {
+        "units": "kg kg-1",
+        "long_name": "McICA subcolumn cloud liquid water mixing ratio",
+    },
+    "picewcin_s": {
+        "units": "kg kg-1",
+        "long_name": "McICA subcolumn cloud ice water mixing ratio",
+    },
+    "psnowcin_s": {
+        "units": "kg kg-1",
+        "long_name": "McICA subcolumn snow mixing ratio",
+    },
 }
 
 
@@ -299,7 +365,14 @@ def diagnose_hydrometeor_visibility(
         budget=resolved_budget,
         extra_attrs=_FIELD_ATTRS["visibility"],
         output_names=("visibility",),
-        input_units=("density", "mixing_ratio", "mixing_ratio", "mixing_ratio", "mixing_ratio", None),
+        input_units=(
+            "density",
+            "mixing_ratio",
+            "mixing_ratio",
+            "mixing_ratio",
+            "mixing_ratio",
+            None,
+        ),
         input_names=("rho", "qr", "qi", "qs", "qg", "beta_cloud_km"),
         output_units=("m",),
     )
@@ -660,7 +733,11 @@ def _run_mcica_op(
     resolved_tc = coerce_constants(thermo_constants) if use_thermo else None
     resolved_budget = _resolve_budget_and_policy(budget, policy, max_mem, clamp_low_ram)
 
-    xcw_arr = None if xcw is None else np.ascontiguousarray(_extract_eager_array(xcw), dtype=np.float64)
+    xcw_arr = (
+        None
+        if xcw is None
+        else np.ascontiguousarray(_extract_eager_array(xcw), dtype=np.float64)
+    )
     if n_sub > 0 and not ldpph and xcw_arr is None and resolved_mc is not None:
         def_mc = load_native_fn("McicaConstants")()
         if (
@@ -732,10 +809,16 @@ def _run_mcica_op(
         blk_v_axis: int,
         blk_spatial: tuple[int, ...],
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        full_args = [_chunk_to_2d(np.asarray(arr), blk_v_axis, work_dtype) for arr in blk_full]
+        full_args = [
+            _chunk_to_2d(np.asarray(arr), blk_v_axis, work_dtype) for arr in blk_full
+        ]
         lat_1d = _extract_sfc_flat(blk_sfc[0], work_dtype, blk_spatial)
         lon_1d = _extract_sfc_flat(blk_sfc[1], work_dtype, blk_spatial)
-        budget_ctx = resource_budget(resolved_budget) if resolved_budget is not None else nullcontext()
+        budget_ctx = (
+            resource_budget(resolved_budget)
+            if resolved_budget is not None
+            else nullcontext()
+        )
         with budget_ctx, scoped_threads(num_threads):
             if use_thermo:
                 # diagnose_mcica_clouds order: pnua, pliq, pice, psnow, rlc_cf, rlc_cw, lat, lon, sigma, pt, pap
@@ -841,7 +924,9 @@ def _run_mcica_op(
                 k: wrap_pint_output(
                     v,
                     pint_ctx,
-                    _FIELD_ATTRS[k]["units"] if k in _FIELD_ATTRS else sub_attrs[k]["units"],
+                    _FIELD_ATTRS[k]["units"]
+                    if k in _FIELD_ATTRS
+                    else sub_attrs[k]["units"],
                 )
                 for k, v in stitched.items()
             }
@@ -863,7 +948,9 @@ def _run_mcica_op(
             k: wrap_pint_output(
                 v,
                 pint_ctx,
-                _FIELD_ATTRS[k]["units"] if k in _FIELD_ATTRS else sub_attrs[k]["units"],
+                _FIELD_ATTRS[k]["units"]
+                if k in _FIELD_ATTRS
+                else sub_attrs[k]["units"],
             )
             for k, v in wrapped.items()
         }

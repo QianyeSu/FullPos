@@ -109,7 +109,9 @@ def test_pep562_lazy_import_keeps_zarr_icechunk_dask_unloaded() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = """
 import sys
 import fullpos
@@ -142,7 +144,9 @@ assert not blocked_after, f"unexpected eager imports after resolving zarr_io sym
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
-def test_missing_zarr_raises_actionable_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_zarr_raises_actionable_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from fullpos.interpolation import zarr_io
 
     real_import = builtins.__import__
@@ -198,7 +202,9 @@ def test_apply_chunked_numpy_and_dataarray_bit_exact_parity(dtype: np.dtype) -> 
         },
         name="t",
     )
-    da_nt = da_nt.assign_coords(crs=xr.Variable((), np.int32(0), {"grid_mapping_name": "latitude_longitude"}))
+    da_nt = da_nt.assign_coords(
+        crs=xr.Variable((), np.int32(0), {"grid_mapping_name": "latitude_longitude"})
+    )
     rg_oct = Regridder("O4", "F4", method="conservative")
     ref_da = rg_oct.apply(da_nt)
     out_da = rg_oct.apply_chunked(da_nt, batch_size=3)
@@ -249,7 +255,11 @@ def test_apply_chunked_and_stream_regrid_dataset_vectors_cf_fpw_and_policies(
             np.testing.assert_array_equal(chunked[vname].values, eager_mmap_v.values)
             np.testing.assert_array_equal(streamed[vname].values, eager_mmap_v.values)
             np.testing.assert_allclose(
-                chunked[vname].values, eager_v.values, rtol=1e-13, atol=1e-13, equal_nan=True
+                chunked[vname].values,
+                eager_v.values,
+                rtol=1e-13,
+                atol=1e-13,
+                equal_nan=True,
             )
 
         eager_mmap_u, eager_mmap_v = rg_mmap.apply_vector(ds["u"], ds["v"])
@@ -268,7 +278,9 @@ def test_apply_chunked_and_stream_regrid_dataset_vectors_cf_fpw_and_policies(
         # Non-horizontal variables retained & CF grid_mapping stripped
         assert "global_mean" in chunked.data_vars
         assert "static_meta" in chunked.data_vars
-        np.testing.assert_array_equal(chunked["global_mean"].values, ds["global_mean"].values)
+        np.testing.assert_array_equal(
+            chunked["global_mean"].values, ds["global_mean"].values
+        )
         assert "crs" not in chunked.coords
         assert "grid_mapping" not in chunked.attrs
         for vname in ("t", "u", "v", "t2m", "orog"):
@@ -329,11 +341,17 @@ def test_stream_regrid_in_memory_vertical_fn_parity() -> None:
         vertical_fn=_vfn,
     )
     eager = _vfn(rg.apply_chunked(ds, batch_size=5, vector_pairs=[("u", "v")]))
-    np.testing.assert_allclose(streamed["t_col"].values, eager["t_col"].values, rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(streamed["ke"].values, eager["ke"].values, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        streamed["t_col"].values, eager["t_col"].values, rtol=1e-13, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        streamed["ke"].values, eager["ke"].values, rtol=1e-13, atol=1e-13
+    )
 
 
-def test_duck_typed_icechunk_session_store_and_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_duck_typed_icechunk_session_store_and_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from fullpos.interpolation import zarr_io
 
     ds = _sample_f4_dataset(nt=4, nl=2, dtype=np.float32)
@@ -433,7 +451,9 @@ def test_duck_typed_icechunk_session_store_and_commit(monkeypatch: pytest.Monkey
     monkeypatch.setattr(zarr_io, "_has_dask_array", lambda: False)
     monkeypatch.setattr(xr.Dataset, "to_zarr", _fake_to_zarr)
     monkeypatch.setattr(xr, "open_zarr", _fake_open_zarr)
-    monkeypatch.setattr(xr, "open_dataset", lambda store, **kw: _fake_open_zarr(store, **kw))
+    monkeypatch.setattr(
+        xr, "open_dataset", lambda store, **kw: _fake_open_zarr(store, **kw)
+    )
 
     sess = _DuckSessionNoZarr()
     out_mock = stream_regrid(
@@ -500,7 +520,9 @@ def test_zarr_end_to_end_streaming_roundtrip_and_cf_hygiene(tmp_path: Path) -> N
         to_zarr_kw["consolidated"] = False
     ds.chunk({"time": 2, "level": 3, "latitude": 8, "longitude": 16}).to_zarr(
         src_store, **to_zarr_kw
-    ) if importlib.util.find_spec("dask") is not None else ds.to_zarr(src_store, **to_zarr_kw)
+    ) if importlib.util.find_spec("dask") is not None else ds.to_zarr(
+        src_store, **to_zarr_kw
+    )
 
     rg = Regridder("F4", "LL30.0", method="conservative")
     wpath = tmp_path / "f4_ll30_cons.fpw"
@@ -542,7 +564,9 @@ def test_zarr_end_to_end_streaming_roundtrip_and_cf_hygiene(tmp_path: Path) -> N
 
         # overwrite=False protects existing store; overwrite=True replaces cleanly
         with pytest.raises(FileExistsError, match="overwrite=True"):
-            regrid_zarr(src_store, dst_store, regridder=rg_mmap, batch_size=2, overwrite=False)
+            regrid_zarr(
+                src_store, dst_store, regridder=rg_mmap, batch_size=2, overwrite=False
+            )
 
         out_over = regrid_zarr(
             src_store,
@@ -606,9 +630,18 @@ def test_zarr_regression_nodask_static_vec_vfn_resize_nonhoriz_and_mixed_empty(
 
     # Add a static 2D vector pair (no outer dims) and mixed 0-length outer variable
     rng = np.random.default_rng(77)
-    ds["u_static"] = (("latitude", "longitude"), rng.normal(size=(8, 16)).astype(np.float32))
-    ds["v_static"] = (("latitude", "longitude"), rng.normal(size=(8, 16)).astype(np.float32))
-    ds["empty_ens"] = (("ens", "latitude", "longitude"), np.empty((0, 8, 16), dtype=np.float32))
+    ds["u_static"] = (
+        ("latitude", "longitude"),
+        rng.normal(size=(8, 16)).astype(np.float32),
+    )
+    ds["v_static"] = (
+        ("latitude", "longitude"),
+        rng.normal(size=(8, 16)).astype(np.float32),
+    )
+    ds["empty_ens"] = (
+        ("ens", "latitude", "longitude"),
+        np.empty((0, 8, 16), dtype=np.float32),
+    )
     ds = ds.assign_coords(ens=np.arange(0, dtype=np.int64))
 
     src_store = tmp_path / "src_reg.zarr"
@@ -620,16 +653,33 @@ def test_zarr_regression_nodask_static_vec_vfn_resize_nonhoriz_and_mixed_empty(
 
     # 1. stream_regrid(..., output_store=None) from both in-memory Dataset and Zarr store
     #    MUST retain non-horizontal variables (global_mean, static_meta)
-    inmem_out = stream_regrid(ds[["t", "u", "v", "t2m", "orog", "global_mean", "static_meta"]], regridder=rg, batch_size=2, vector_pairs=[("u", "v")])
+    inmem_out = stream_regrid(
+        ds[["t", "u", "v", "t2m", "orog", "global_mean", "static_meta"]],
+        regridder=rg,
+        batch_size=2,
+        vector_pairs=[("u", "v")],
+    )
     assert "global_mean" in inmem_out.data_vars
     assert "static_meta" in inmem_out.data_vars
-    np.testing.assert_array_equal(inmem_out["global_mean"].values, ds["global_mean"].values)
+    np.testing.assert_array_equal(
+        inmem_out["global_mean"].values, ds["global_mean"].values
+    )
 
-    from_store_out = stream_regrid(src_store, regridder=rg, batch_size=2, variables=None, vector_pairs=[("u", "v"), ("u_static", "v_static")])
+    from_store_out = stream_regrid(
+        src_store,
+        regridder=rg,
+        batch_size=2,
+        variables=None,
+        vector_pairs=[("u", "v"), ("u_static", "v_static")],
+    )
     assert "global_mean" in from_store_out.data_vars
     assert "static_meta" in from_store_out.data_vars
-    np.testing.assert_array_equal(from_store_out["global_mean"].values, ds["global_mean"].values)
-    np.testing.assert_array_equal(from_store_out["static_meta"].values, ds["static_meta"].values)
+    np.testing.assert_array_equal(
+        from_store_out["global_mean"].values, ds["global_mean"].values
+    )
+    np.testing.assert_array_equal(
+        from_store_out["static_meta"].values, ds["static_meta"].values
+    )
 
     # 2. No-Dask Zarr v3 fallback + static 2D vector_pairs + mixed empty+non-empty outer dims
     dst_nodask = tmp_path / "dst_nodask.zarr"
@@ -653,7 +703,9 @@ def test_zarr_regression_nodask_static_vec_vfn_resize_nonhoriz_and_mixed_empty(
     np.testing.assert_array_equal(out_nodask["v_static"].values, ref_vs.values)
     assert out_nodask["empty_ens"].shape == (0, 6, 12)
     assert "global_mean" in out_nodask.data_vars
-    np.testing.assert_array_equal(out_nodask["global_mean"].values, ds["global_mean"].values)
+    np.testing.assert_array_equal(
+        out_nodask["global_mean"].values, ds["global_mean"].values
+    )
 
     # 3. vertical_fn resizing vertical dim (3 -> 5 levels) with chunks={"time": 2}
     new_levels = np.array([1000.0, 925.0, 850.0, 700.0, 500.0], dtype=np.float64)
@@ -672,13 +724,18 @@ def test_zarr_regression_nodask_static_vec_vfn_resize_nonhoriz_and_mixed_empty(
     )
     assert out_vfn_resize["t"].shape == (6, 5, 6, 12)
     ref_vfn = ref_t.interp(level=new_levels)
-    np.testing.assert_allclose(out_vfn_resize["t"].values, ref_vfn.values, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        out_vfn_resize["t"].values, ref_vfn.values, rtol=1e-6, atol=1e-6
+    )
 
     # 4. Unconsolidated Zarr v3 source -> consolidated=True Zarr v2 output with no-Dask fallback
     #    including exact 0.0 float and 0-containing integer variables (must NOT become NaN)
     ds_zero = xr.Dataset(
         {
-            "precip": (("time", "latitude", "longitude"), np.zeros((4, 8, 16), dtype=np.float64)),
+            "precip": (
+                ("time", "latitude", "longitude"),
+                np.zeros((4, 8, 16), dtype=np.float64),
+            ),
             "zero_flag": (("time",), np.array([0, 1, 0, 2], dtype=np.int32)),
         },
         coords={
@@ -700,9 +757,13 @@ def test_zarr_regression_nodask_static_vec_vfn_resize_nonhoriz_and_mixed_empty(
         )
     assert out_v2_zero["precip"].dtype == np.float64
     assert int(np.isnan(out_v2_zero["precip"].values).sum()) == 0
-    np.testing.assert_array_equal(out_v2_zero["precip"].values, np.zeros((4, 6, 12), dtype=np.float64))
+    np.testing.assert_array_equal(
+        out_v2_zero["precip"].values, np.zeros((4, 6, 12), dtype=np.float64)
+    )
     assert out_v2_zero["zero_flag"].dtype == np.int32
-    np.testing.assert_array_equal(out_v2_zero["zero_flag"].values, np.array([0, 1, 0, 2], dtype=np.int32))
+    np.testing.assert_array_equal(
+        out_v2_zero["zero_flag"].values, np.array([0, 1, 0, 2], dtype=np.int32)
+    )
 
     if zarr_major >= 3:
         dst_v2_cons = tmp_path / "dst_v2_cons.zarr"
@@ -727,12 +788,16 @@ def test_icechunk_repository_end_to_end_optional(tmp_path: Path) -> None:
     pytest.importorskip("zarr")
 
     ds = _sample_f4_dataset(nt=4, nl=2, dtype=np.float32)
-    repo_src = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "ic_src")))
+    repo_src = icechunk.Repository.create(
+        icechunk.local_filesystem_storage(str(tmp_path / "ic_src"))
+    )
     ws_src = repo_src.writable_session("main")
     ds.to_zarr(ws_src.store, mode="w", consolidated=False)
     ws_src.commit("seed source")
 
-    repo_dst = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "ic_dst")))
+    repo_dst = icechunk.Repository.create(
+        icechunk.local_filesystem_storage(str(tmp_path / "ic_dst"))
+    )
     out_ds = regrid_zarr(
         repo_src,
         repo_dst,
@@ -865,19 +930,32 @@ def test_vertical_fn_protection_post_vfn_chunks_transposed_mask_and_chunk_valida
     rng = np.random.default_rng(123)
     ds_trans = xr.Dataset(
         {
-            "t": (("time", "level", "longitude", "latitude"), rng.normal(280.0, 5.0, size=(nt, nl, nx, ny))),
-            "u": (("time", "level", "longitude", "latitude"), rng.normal(3.0, 1.0, size=(nt, nl, nx, ny))),
-            "v": (("time", "level", "longitude", "latitude"), rng.normal(-2.0, 1.0, size=(nt, nl, nx, ny))),
+            "t": (
+                ("time", "level", "longitude", "latitude"),
+                rng.normal(280.0, 5.0, size=(nt, nl, nx, ny)),
+            ),
+            "u": (
+                ("time", "level", "longitude", "latitude"),
+                rng.normal(3.0, 1.0, size=(nt, nl, nx, ny)),
+            ),
+            "v": (
+                ("time", "level", "longitude", "latitude"),
+                rng.normal(-2.0, 1.0, size=(nt, nl, nx, ny)),
+            ),
         },
         coords=ds_4d.coords,
     )
     mask_2d_lonlat = np.ones((nx, ny), dtype=bool)
     mask_2d_lonlat[2:5, 1:4] = False
-    mask_4d_lonlat = np.broadcast_to(mask_2d_lonlat[None, None, :, :], (nt, nl, nx, ny)).copy()
+    mask_4d_lonlat = np.broadcast_to(
+        mask_2d_lonlat[None, None, :, :], (nt, nl, nx, ny)
+    ).copy()
     mask_4d_lonlat[0, :, 0, 0] = False
 
     ref_reg = Regridder("F4", "LL30.0", method="bilinear")
-    ref_t_2d = ref_reg._clone_with_src_mask(mask_2d_lonlat.T).regrid_data_array(ds_trans["t"])
+    ref_t_2d = ref_reg._clone_with_src_mask(mask_2d_lonlat.T).regrid_data_array(
+        ds_trans["t"]
+    )
     out_t_2d = stream_regrid(
         ds_trans,
         regridder=ref_reg,
@@ -885,11 +963,17 @@ def test_vertical_fn_protection_post_vfn_chunks_transposed_mask_and_chunk_valida
         batch_size=2,
         vector_pairs=[("u", "v")],
     )
-    np.testing.assert_allclose(out_t_2d["t"].values, ref_t_2d.values, rtol=1e-13, atol=1e-13, equal_nan=True)
+    np.testing.assert_allclose(
+        out_t_2d["t"].values, ref_t_2d.values, rtol=1e-13, atol=1e-13, equal_nan=True
+    )
 
-    mask_4d_da = xr.DataArray(mask_4d_lonlat, dims=("time", "level", "longitude", "latitude"))
+    mask_4d_da = xr.DataArray(
+        mask_4d_lonlat, dims=("time", "level", "longitude", "latitude")
+    )
     ref_t_4d = ref_reg._clone_with_src_mask(mask_4d_da).regrid_data_array(ds_trans["t"])
-    ref_u_4d, ref_v_4d = ref_reg.apply_vector(ds_trans["u"], ds_trans["v"], src_mask=mask_4d_da)
+    ref_u_4d, ref_v_4d = ref_reg.apply_vector(
+        ds_trans["u"], ds_trans["v"], src_mask=mask_4d_da
+    )
     out_4d = stream_regrid(
         ds_trans,
         regridder=ref_reg,
@@ -897,9 +981,15 @@ def test_vertical_fn_protection_post_vfn_chunks_transposed_mask_and_chunk_valida
         batch_size=2,
         vector_pairs=[("u", "v")],
     )
-    np.testing.assert_allclose(out_4d["t"].values, ref_t_4d.values, rtol=1e-13, atol=1e-13, equal_nan=True)
-    np.testing.assert_allclose(out_4d["u"].values, ref_u_4d.values, rtol=1e-13, atol=1e-13, equal_nan=True)
-    np.testing.assert_allclose(out_4d["v"].values, ref_v_4d.values, rtol=1e-13, atol=1e-13, equal_nan=True)
+    np.testing.assert_allclose(
+        out_4d["t"].values, ref_t_4d.values, rtol=1e-13, atol=1e-13, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        out_4d["u"].values, ref_u_4d.values, rtol=1e-13, atol=1e-13, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        out_4d["v"].values, ref_v_4d.values, rtol=1e-13, atol=1e-13, equal_nan=True
+    )
 
     # 3. _resolve_outer_chunk_sizes validation (reject list, invalid str, bool, non-positive)
     with pytest.raises(TypeError, match="unsupported chunks"):
@@ -909,7 +999,9 @@ def test_vertical_fn_protection_post_vfn_chunks_transposed_mask_and_chunk_valida
     with pytest.raises(ValueError, match="bool"):
         zarr_io._resolve_outer_chunk_sizes(("time", "level"), (4, 4), chunks=True)
     with pytest.raises(ValueError, match="positive"):
-        zarr_io._resolve_outer_chunk_sizes(("time", "level"), (4, 4), chunks=-1, batch_size=2)
+        zarr_io._resolve_outer_chunk_sizes(
+            ("time", "level"), (4, 4), chunks=-1, batch_size=2
+        )
 
 
 def test_regrid_zarr_batches_static_vector_dask_graph(tmp_path: Path) -> None:
@@ -954,8 +1046,16 @@ def test_regrid_zarr_batches_static_vector_dask_graph(tmp_path: Path) -> None:
     assert calls[0] == 1
 
     u_ref, v_ref = rg.apply_vector(
-        xr.DataArray(base_uv + 1.5, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}),
-        xr.DataArray(base_uv * -0.5, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}),
+        xr.DataArray(
+            base_uv + 1.5,
+            dims=("latitude", "longitude"),
+            coords={"latitude": lats, "longitude": lons},
+        ),
+        xr.DataArray(
+            base_uv * -0.5,
+            dims=("latitude", "longitude"),
+            coords={"latitude": lats, "longitude": lons},
+        ),
     )
     np.testing.assert_allclose(out["u"].values, u_ref.values, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(out["v"].values, v_ref.values, rtol=1e-12, atol=1e-12)
@@ -970,7 +1070,9 @@ def test_write_zarr_region_chunk_batches_dask_variables(
     zarr = pytest.importorskip("zarr")
     import fullpos.interpolation.zarr_io as zarr_io
 
-    store_path = tmp_path / f"region_batched_{'fallback' if use_fallback else 'direct'}.zarr"
+    store_path = (
+        tmp_path / f"region_batched_{'fallback' if use_fallback else 'direct'}.zarr"
+    )
     tpl = xr.Dataset(
         {
             "a": (("time", "y", "x"), np.zeros((2, 3, 4), dtype=np.float64)),
@@ -999,7 +1101,10 @@ def test_write_zarr_region_chunk_batches_dask_variables(
             "b": (("time", "y", "x"), base_da * 2.0),
             "c": (("time", "y", "x"), base_da - 3.0),
             "d": (("time", "y", "x"), d_np),
-            "empty_var": (("time", "empty_dim", "x"), da.zeros((2, 0, 4), chunks=(2, 0, 4))),
+            "empty_var": (
+                ("time", "empty_dim", "x"),
+                da.zeros((2, 0, 4), chunks=(2, 0, 4)),
+            ),
         }
     )
 
@@ -1015,13 +1120,21 @@ def test_write_zarr_region_chunk_batches_dask_variables(
     assert calls[0] == 1
 
     reopened = xr.open_zarr(store_path)
-    np.testing.assert_allclose(reopened["a"].values, base_np + 1.0, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(reopened["b"].values, base_np * 2.0, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(reopened["c"].values, base_np - 3.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        reopened["a"].values, base_np + 1.0, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        reopened["b"].values, base_np * 2.0, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        reopened["c"].values, base_np - 3.0, rtol=1e-12, atol=1e-12
+    )
     np.testing.assert_allclose(reopened["d"].values, d_np, rtol=1e-12, atol=1e-12)
 
 
-def test_materialize_dataarray_values_handles_unknown_dask_chunks(tmp_path: Path) -> None:
+def test_materialize_dataarray_values_handles_unknown_dask_chunks(
+    tmp_path: Path,
+) -> None:
     dask = pytest.importorskip("dask")
     da = pytest.importorskip("dask.array")
     zarr = pytest.importorskip("zarr")
@@ -1084,5 +1197,3 @@ def test_materialize_dataarray_values_handles_unknown_dask_chunks(tmp_path: Path
     np.testing.assert_allclose(
         xr.open_zarr(store_path)["a"].values, expected_a, rtol=0.0, atol=0.0
     )
-
-

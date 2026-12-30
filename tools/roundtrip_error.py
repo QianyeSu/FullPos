@@ -48,11 +48,15 @@ def main() -> None:
         **metrics,
     }
     if args.by_level:
-        report["by_level"] = _by_level_metrics(field, original, restored, args.level_dim)
+        report["by_level"] = _by_level_metrics(
+            field, original, restored, args.level_dim
+        )
     _print_report(report, as_json=args.json)
 
 
-def _open_field(path: Path, short_name: str, type_of_level: str, time_index: int) -> xr.DataArray:
+def _open_field(
+    path: Path, short_name: str, type_of_level: str, time_index: int
+) -> xr.DataArray:
     ds = xr.open_dataset(
         path,
         engine="gribx",
@@ -66,9 +70,13 @@ def _open_field(path: Path, short_name: str, type_of_level: str, time_index: int
     return obj
 
 
-def _error_metrics(original: np.ndarray, restored: np.ndarray) -> dict[str, float | int | bool]:
+def _error_metrics(
+    original: np.ndarray, restored: np.ndarray
+) -> dict[str, float | int | bool]:
     if original.shape != restored.shape:
-        raise ValueError(f"roundtrip shape mismatch: {original.shape} != {restored.shape}")
+        raise ValueError(
+            f"roundtrip shape mismatch: {original.shape} != {restored.shape}"
+        )
     mask = np.isfinite(original) & np.isfinite(restored)
     diff = restored[mask] - original[mask]
     if diff.size == 0:
@@ -101,7 +109,7 @@ def _by_level_metrics(
     coord = field.coords.get(level_dim)
     rows = []
     for index, (source_level, restored_level) in enumerate(
-        zip(original_by_level, restored_by_level)
+        zip(original_by_level, restored_by_level, strict=False)
     ):
         metrics = _error_metrics(
             np.asarray(source_level, dtype=np.float64),
@@ -122,8 +130,12 @@ def _parse_chunk_size(value: str) -> int | None:
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run O/N Gaussian roundtrip error analysis.")
-    parser.add_argument("--path", type=Path, required=True, help="Path to model-level GRIB input")
+    parser = argparse.ArgumentParser(
+        description="Run O/N Gaussian roundtrip error analysis."
+    )
+    parser.add_argument(
+        "--path", type=Path, required=True, help="Path to model-level GRIB input"
+    )
     parser.add_argument("--short-name", default="t")
     parser.add_argument("--type-of-level", default="hybrid")
     parser.add_argument("--time-index", type=int, default=0)

@@ -65,7 +65,6 @@ from .column_integral import (
     _resolve_col_batch_size,
 )
 from .config import (
-    ApacheConfig,
     ApacheConfigLike,
     coerce_apache_config,
     resolve_config_fields,
@@ -78,7 +77,15 @@ from .constants import (
 )
 
 _RG = 9.80665
-_OROGRAPHY_NAME_CANDIDATES = ("z", "orog", "orography", "fis", "phis", "PHIS", "geopotential_surface")
+_OROGRAPHY_NAME_CANDIDATES = (
+    "z",
+    "orog",
+    "orography",
+    "fis",
+    "phis",
+    "PHIS",
+    "geopotential_surface",
+)
 _SURFACE_PRESSURE_CANDIDATES = ("sp", "lnsp", "ps", "PS", "surface_pressure")
 _STALE_TARGET_ATTRS = frozenset(
     {
@@ -105,7 +112,9 @@ def _get_vertical_native():
 
 def _resolve_work_dtype(*arrays: Any, extra: Sequence[Any] = ()) -> np.dtype[Any]:
     """Use float32 only when every active input array is float32; otherwise float64."""
-    use_f32 = all(arr.dtype == np.float32 for arr in (*arrays, *extra) if arr is not None)
+    use_f32 = all(
+        arr.dtype == np.float32 for arr in (*arrays, *extra) if arr is not None
+    )
     return np.dtype(np.float32 if use_f32 else np.float64)
 
 
@@ -157,7 +166,9 @@ def _extract_hybrid_ab(
         raise ValueError(
             f"hybrid coefficients must have length {expected} (nlev + 1), got {ak.size} A and {bk.size} B values"
         )
-    return np.ascontiguousarray(ak, dtype=np.float64), np.ascontiguousarray(bk, dtype=np.float64)
+    return np.ascontiguousarray(ak, dtype=np.float64), np.ascontiguousarray(
+        bk, dtype=np.float64
+    )
 
 
 def _slice_cols_1d(arr: np.ndarray | None, c0: int, c1: int) -> np.ndarray | None:
@@ -208,7 +219,14 @@ def _apache_remap_batched(
     chunks: Any = None,
     explicit_batch: int | None = None,
     compute_sp_method: str | None = None,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, list[np.ndarray], np.ndarray | None]:
+) -> tuple[
+    np.ndarray,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    list[np.ndarray],
+    np.ndarray | None,
+]:
     n_outer, nlev_in, n_inner = t_3d.shape
     ncol = n_outer * n_inner
     tgt_3d = kw_targets.get("target_pressures")
@@ -270,9 +288,15 @@ def _apache_remap_batched(
         return t_out, u_out, v_out, q_out, tr_outs, ps_tgt_1d
 
     t_buf = np.empty((n_outer, nout, n_inner), dtype=t_3d.dtype)
-    u_buf = None if u_3d is None else np.empty((n_outer, nout, n_inner), dtype=t_3d.dtype)
-    v_buf = None if v_3d is None else np.empty((n_outer, nout, n_inner), dtype=t_3d.dtype)
-    q_buf = None if q_3d is None else np.empty((n_outer, nout, n_inner), dtype=t_3d.dtype)
+    u_buf = (
+        None if u_3d is None else np.empty((n_outer, nout, n_inner), dtype=t_3d.dtype)
+    )
+    v_buf = (
+        None if v_3d is None else np.empty((n_outer, nout, n_inner), dtype=t_3d.dtype)
+    )
+    q_buf = (
+        None if q_3d is None else np.empty((n_outer, nout, n_inner), dtype=t_3d.dtype)
+    )
     tr_bufs = [np.empty((n_outer, nout, n_inner), dtype=t_3d.dtype) for _ in tr_3ds]
     ps_tgt_buf: np.ndarray | None = (
         np.empty(ncol, dtype=np.float64)
@@ -280,7 +304,9 @@ def _apache_remap_batched(
         else target_ps_1d
     )
 
-    for o0, o1, i0, i1, c0, c1 in _iter_strided_col_windows(n_outer, n_inner, batch_cols):
+    for o0, o1, i0, i1, c0, c1 in _iter_strided_col_windows(
+        n_outer, n_inner, batch_cols
+    ):
         t_s = np.ascontiguousarray(t_3d[o0:o1, :, i0:i1])
         u_s = None if u_3d is None else np.ascontiguousarray(u_3d[o0:o1, :, i0:i1])
         v_s = None if v_3d is None else np.ascontiguousarray(v_3d[o0:o1, :, i0:i1])
@@ -341,7 +367,7 @@ def _apache_remap_batched(
             v_buf[o0:o1, :, i0:i1] = vb
         if q_buf is not None and qb is not None:
             q_buf[o0:o1, :, i0:i1] = qb
-        for dst, src in zip(tr_bufs, trbs):
+        for dst, src in zip(tr_bufs, trbs, strict=False):
             dst[o0:o1, :, i0:i1] = src
 
     return t_buf, u_buf, v_buf, q_buf, tr_bufs, ps_tgt_buf
@@ -402,12 +428,21 @@ def apache_pressure_interpolate(
 
         resolved_levels = targets if levels is None else levels
         if resolved_levels is None:
-            raise ValueError("levels (or targets) is required when calling apache_pressure_interpolate on a Dataset")
-        if lescale is not None and enable_lescale is not None and bool(lescale) != bool(enable_lescale):
+            raise ValueError(
+                "levels (or targets) is required when calling apache_pressure_interpolate on a Dataset"
+            )
+        if (
+            lescale is not None
+            and enable_lescale is not None
+            and bool(lescale) != bool(enable_lescale)
+        ):
             raise ValueError("conflicting values passed for lescale and enable_lescale")
         explicit_ds_lescale = lescale if lescale is not None else enable_lescale
         if cfg is not None:
-            if explicit_ds_lescale is not None and bool(explicit_ds_lescale) != cfg.enable_lescale:
+            if (
+                explicit_ds_lescale is not None
+                and bool(explicit_ds_lescale) != cfg.enable_lescale
+            ):
                 raise ValueError(
                     f"conflicting values passed for config.enable_lescale ({cfg.enable_lescale!r}) and lescale ({explicit_ds_lescale!r})"
                 )
@@ -415,12 +450,16 @@ def apache_pressure_interpolate(
                 raise ValueError(
                     f"conflicting values passed for config.use_ctstar ({cfg.use_ctstar!r}) and use_ctstar ({use_ctstar!r})"
                 )
-            ds_vals = resolve_config_fields(cfg, (("pdpblc", float(pdpblc), 0.0, "pdpblc"),))
+            ds_vals = resolve_config_fields(
+                cfg, (("pdpblc", float(pdpblc), 0.0, "pdpblc"),)
+            )
             resolved_lescale = cfg.enable_lescale
             eff_ds_pdpblc = float(ds_vals["pdpblc"])
             eff_ds_use_ctstar: bool | None = cfg.use_ctstar
         else:
-            resolved_lescale = bool(explicit_ds_lescale) if explicit_ds_lescale is not None else False
+            resolved_lescale = (
+                bool(explicit_ds_lescale) if explicit_ds_lescale is not None else False
+            )
             eff_ds_pdpblc = float(pdpblc)
             eff_ds_use_ctstar = None if use_ctstar is None else bool(use_ctstar)
         with _budget_ctx(max_mem), scoped_threads(num_threads):
@@ -429,9 +468,13 @@ def apache_pressure_interpolate(
                 levels=resolved_levels,
                 variables=variables,
                 chunks=chunks,
-                surface_pressure=surface_pressure if surface_pressure is not None else ps,
+                surface_pressure=surface_pressure
+                if surface_pressure is not None
+                else ps,
                 target_surface_pressure=(
-                    target_surface_pressure if target_surface_pressure is not None else target_ps
+                    target_surface_pressure
+                    if target_surface_pressure is not None
+                    else target_ps
                 ),
                 hybrid_coefficients=(
                     hybrid_coefficients
@@ -449,7 +492,9 @@ def apache_pressure_interpolate(
             )
 
     if ak is None or bk is None or ps is None:
-        raise ValueError("ak, bk, and ps are required for array apache_pressure_interpolate")
+        raise ValueError(
+            "ak, bk, and ps are required for array apache_pressure_interpolate"
+        )
     if (u is None) != (v is None):
         raise ValueError("u and v must either both be provided or both be None")
     if (target_ak is None) != (target_bk is None):
@@ -460,7 +505,11 @@ def apache_pressure_interpolate(
         explicit_lescale: bool | None = target_ps
     else:
         eff_target_ps = target_ps
-        if lescale is not None and enable_lescale is not None and bool(lescale) != bool(enable_lescale):
+        if (
+            lescale is not None
+            and enable_lescale is not None
+            and bool(lescale) != bool(enable_lescale)
+        ):
             raise ValueError("conflicting values passed for lescale and enable_lescale")
         explicit_lescale = (
             bool(lescale)
@@ -468,7 +517,10 @@ def apache_pressure_interpolate(
             else (bool(enable_lescale) if enable_lescale is not None else None)
         )
     if cfg is not None:
-        if explicit_lescale is not None and bool(explicit_lescale) != cfg.enable_lescale:
+        if (
+            explicit_lescale is not None
+            and bool(explicit_lescale) != cfg.enable_lescale
+        ):
             raise ValueError(
                 f"conflicting values passed for config.enable_lescale ({cfg.enable_lescale!r}) and lescale ({explicit_lescale!r})"
             )
@@ -476,7 +528,9 @@ def apache_pressure_interpolate(
             raise ValueError(
                 f"conflicting values passed for config.use_ctstar ({cfg.use_ctstar!r}) and use_ctstar ({use_ctstar!r})"
             )
-        arr_vals = resolve_config_fields(cfg, (("pdpblc", float(pdpblc), 0.0, "pdpblc"),))
+        arr_vals = resolve_config_fields(
+            cfg, (("pdpblc", float(pdpblc), 0.0, "pdpblc"),)
+        )
         eff_lescale = cfg.enable_lescale
         eff_pdpblc = float(arr_vals["pdpblc"])
         eff_use_ctstar: bool | None = cfg.use_ctstar
@@ -491,7 +545,9 @@ def apache_pressure_interpolate(
     eff_target_ps_si = (
         None
         if eff_target_ps is None
-        else normalize_surface_pressure_to_pa(eff_target_ps, allow_lnsp=True, update_attrs=True)
+        else normalize_surface_pressure_to_pa(
+            eff_target_ps, allow_lnsp=True, update_attrs=True
+        )
     )
     oro_qty = "geopotential" if orography_is_geopotential else "height"
     source_orography_si = (
@@ -504,8 +560,12 @@ def apache_pressure_interpolate(
         if target_orography is None
         else convert_to_si(target_orography, oro_qty, name="target_orography")[0]
     )
-    pts1_si = None if pts1 is None else convert_to_si(pts1, "temperature", name="pts1")[0]
-    pts2_si = None if pts2 is None else convert_to_si(pts2, "temperature", name="pts2")[0]
+    pts1_si = (
+        None if pts1 is None else convert_to_si(pts1, "temperature", name="pts1")[0]
+    )
+    pts2_si = (
+        None if pts2 is None else convert_to_si(pts2, "temperature", name="pts2")[0]
+    )
     targets_si = (
         None
         if targets is None
@@ -533,14 +593,20 @@ def apache_pressure_interpolate(
     )
 
     with _budget_ctx(max_mem), scoped_threads(num_threads):
-        t_3d, outer_shape, inner_shape, norm_axis = view_nd_strided_3d(t_arr, axis, work_dtype)
+        t_3d, outer_shape, inner_shape, norm_axis = view_nd_strided_3d(
+            t_arr, axis, work_dtype
+        )
         expected_shape = t_arr.shape
         for name, arr in (("u", u_arr), ("v", v_arr), ("q", q_arr)):
             if arr is not None and arr.shape != expected_shape:
-                raise ValueError(f"{name} shape {arr.shape} must match t shape {expected_shape}")
+                raise ValueError(
+                    f"{name} shape {arr.shape} must match t shape {expected_shape}"
+                )
         for idx, arr in enumerate(tr_arrs):
             if arr.shape != expected_shape:
-                raise ValueError(f"tracers[{idx}] shape {arr.shape} must match t shape {expected_shape}")
+                raise ValueError(
+                    f"tracers[{idx}] shape {arr.shape} must match t shape {expected_shape}"
+                )
 
         ncol = _math_prod(outer_shape) * _math_prod(inner_shape)
         nlev_in = t_arr.shape[norm_axis]
@@ -590,7 +656,9 @@ def apache_pressure_interpolate(
                 bk,
                 np.asarray(ps_si, dtype=np.float64),
                 np.asarray(targets_si, dtype=np.float64),
-                None if eff_target_ps_si is None else np.asarray(eff_target_ps_si, dtype=np.float64),
+                None
+                if eff_target_ps_si is None
+                else np.asarray(eff_target_ps_si, dtype=np.float64),
                 eff_lescale,
                 constants=tc,
             )
@@ -608,7 +676,9 @@ def apache_pressure_interpolate(
             arr = np.ascontiguousarray(arr_like, dtype=np.float64)
             if arr.ndim == 1:
                 if arr.size != ncol:
-                    raise ValueError(f"{label} length {arr.size} must equal ncol ({ncol})")
+                    raise ValueError(
+                        f"{label} length {arr.size} must equal ncol ({ncol})"
+                    )
             elif arr.shape != expected_surf_shape:
                 raise ValueError(
                     f"{label} shape {arr.shape} must match non-vertical shape {expected_surf_shape}"
@@ -626,7 +696,9 @@ def apache_pressure_interpolate(
         kw_targets: dict[str, Any] = {}
         if target_ak is not None:
             if targets_si is not None:
-                raise ValueError("specify either targets or (target_ak, target_bk), not both")
+                raise ValueError(
+                    "specify either targets or (target_ak, target_bk), not both"
+                )
             tak_arr = np.ascontiguousarray(target_ak, dtype=np.float64).reshape(-1)
             tbk_arr = np.ascontiguousarray(target_bk, dtype=np.float64).reshape(-1)
             kw_targets["target_ak"] = tak_arr
@@ -720,10 +792,16 @@ def _surface_array_for_columns(
         ) -> tuple[np.ndarray, np.dtype]:
             order = (*present_lead, *h_dims_sel)
             da_t = da if da.dims == order else da.transpose(*order)
-            arr_val = np.exp(np.asarray(da_t.values)) if is_lnsp else np.asarray(da_t.values)
+            arr_val = (
+                np.exp(np.asarray(da_t.values)) if is_lnsp else np.asarray(da_t.values)
+            )
             if apply_regrid:
-                h_ax = tuple(range(arr_val.ndim - len(regridder.source_shape), arr_val.ndim))
-                arr_val = regridder.regrid_values(arr_val, axis=h_ax, chunk_size=chunk_size)
+                h_ax = tuple(
+                    range(arr_val.ndim - len(regridder.source_shape), arr_val.ndim)
+                )
+                arr_val = regridder.regrid_values(
+                    arr_val, axis=h_ax, chunk_size=chunk_size
+                )
             return (
                 _broadcast_surface_leading(
                     arr_val,
@@ -738,7 +816,9 @@ def _surface_array_for_columns(
 
         non_h = tuple(d for d in leading_without_v_dims if d in da.dims)
         if regridder is not None:
-            src_h_dims, _ = _resolve_da_hdims_and_leading(da, regridder.source_grid, h_dims)
+            src_h_dims, _ = _resolve_da_hdims_and_leading(
+                da, regridder.source_grid, h_dims
+            )
             if src_h_dims is not None:
                 return _extract_and_broadcast(src_h_dims, non_h, apply_regrid=True)
             tgt_h_dims = regridder.target_dims
@@ -756,8 +836,10 @@ def _surface_array_for_columns(
     if regridder is not None:
         src_h = regridder.source_shape
         tgt_h = regridder.target_shape
-        if arr.ndim >= len(src_h) and arr.shape[-len(src_h) :] == src_h and (
-            src_h != tgt_h or arr.shape != expected_tgt_shape
+        if (
+            arr.ndim >= len(src_h)
+            and arr.shape[-len(src_h) :] == src_h
+            and (src_h != tgt_h or arr.shape != expected_tgt_shape)
         ):
             # Could also be tgt_h == src_h: only skip regrid if target_orography explicitly on target
             h_ax = tuple(range(arr.ndim - len(src_h), arr.ndim))
@@ -810,7 +892,9 @@ def _broadcast_surface_leading(
     return np.ascontiguousarray(bcast, dtype=np.float64)
 
 
-def _detect_dataset_var(ds, candidates: tuple[str, ...], *, require_hybrid_dim: str | None = None) -> str | None:
+def _detect_dataset_var(
+    ds, candidates: tuple[str, ...], *, require_hybrid_dim: str | None = None
+) -> str | None:
     for name in candidates:
         if name in ds.data_vars:
             da = ds[name]
@@ -829,7 +913,9 @@ def _detect_dataset_var(ds, candidates: tuple[str, ...], *, require_hybrid_dim: 
     return None
 
 
-def _make_coord_variable(xr_mod, name: str, dims: tuple[str, ...], values: np.ndarray, attrs: dict[str, Any]):
+def _make_coord_variable(
+    xr_mod, name: str, dims: tuple[str, ...], values: np.ndarray, attrs: dict[str, Any]
+):
     if len(dims) == 1 and dims[0] == name:
         return xr_mod.IndexVariable(dims, values, attrs)
     return xr_mod.Variable(dims, values, attrs)
@@ -857,7 +943,17 @@ def _resolve_target_vertical_spec(
     bk_src: np.ndarray,
     target_hybrid_coefficients: Any,
     target_pressure_levels: Any,
-) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, int, str, np.ndarray, dict[str, Any], np.ndarray | None, str]:
+) -> tuple[
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    int,
+    str,
+    np.ndarray,
+    dict[str, Any],
+    np.ndarray | None,
+    str,
+]:
     """Resolve target vertical coordinates, hybrid coefficients, and metadata."""
     if target_pressure_levels is not None:
         tgt_p = pressure_array_in_pa(target_pressure_levels, ravel=True)
@@ -879,7 +975,9 @@ def _resolve_target_vertical_spec(
     else:
         ak_tgt, bk_tgt = _coefficients_from_source(target_hybrid_coefficients)
     if ak_tgt.size != bk_tgt.size or ak_tgt.size < 2:
-        raise ValueError("target_hybrid_coefficients must contain matching A/B arrays of length >= 2")
+        raise ValueError(
+            "target_hybrid_coefficients must contain matching A/B arrays of length >= 2"
+        )
     nout = ak_tgt.size - 1
     return (
         ak_tgt,
@@ -907,9 +1005,17 @@ def _regrid_fields_to_target(
     vector_3d: bool,
     rotate_from_grid: bool,
     rotate_to_grid: bool,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, list[np.ndarray]]:
+) -> tuple[
+    np.ndarray,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    list[np.ndarray],
+]:
     """Horizontally regrid core `(t, u, v, q)` and passive tracers using ``_regrid_to_target``."""
-    t_h = _regrid_to_target(t_in, regridder=regridder, h_axes=h_axes, chunk_size=chunk_size)
+    t_h = _regrid_to_target(
+        t_in, regridder=regridder, h_axes=h_axes, chunk_size=chunk_size
+    )
     if u_in is not None and v_in is not None:
         if regridder is not None and vector_3d:
             u_h, v_h = regridder.apply_vector(
@@ -921,12 +1027,25 @@ def _regrid_fields_to_target(
                 chunk_size=chunk_size,
             )
         else:
-            u_h = _regrid_to_target(u_in, regridder=regridder, h_axes=h_axes, chunk_size=chunk_size)
-            v_h = _regrid_to_target(v_in, regridder=regridder, h_axes=h_axes, chunk_size=chunk_size)
+            u_h = _regrid_to_target(
+                u_in, regridder=regridder, h_axes=h_axes, chunk_size=chunk_size
+            )
+            v_h = _regrid_to_target(
+                v_in, regridder=regridder, h_axes=h_axes, chunk_size=chunk_size
+            )
     else:
         u_h, v_h = None, None
-    q_h = None if q_in is None else _regrid_to_target(q_in, regridder=regridder, h_axes=h_axes, chunk_size=chunk_size)
-    tr_hs = [_regrid_to_target(tr, regridder=regridder, h_axes=h_axes, chunk_size=chunk_size) for tr in tr_ins]
+    q_h = (
+        None
+        if q_in is None
+        else _regrid_to_target(
+            q_in, regridder=regridder, h_axes=h_axes, chunk_size=chunk_size
+        )
+    )
+    tr_hs = [
+        _regrid_to_target(tr, regridder=regridder, h_axes=h_axes, chunk_size=chunk_size)
+        for tr in tr_ins
+    ]
     return t_h, u_h, v_h, q_h, tr_hs
 
 
@@ -943,7 +1062,9 @@ def _build_3d_shared_coords(
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Construct shared IndexVariable/Variable coords for fast zero-merge Dataset assembly."""
     coords: dict[str, Any] = {}
-    referenced_gm = _referenced_grid_mapping_names(ds) if regridder is not None else set()
+    referenced_gm = (
+        _referenced_grid_mapping_names(ds) if regridder is not None else set()
+    )
     skip_dims = set(h_dims_in) | {
         d for d in ds.dims if d not in leading_without_v and d not in h_dims_in
     }
@@ -961,13 +1082,17 @@ def _build_3d_shared_coords(
     for name, coord in ds.coords.items():
         if any(d in skip_dims for d in coord.dims):
             continue
-        if regridder is not None and coord.ndim == 0 and is_grid_mapping_coord(
-            name, coord, referenced_names=referenced_gm
+        if (
+            regridder is not None
+            and coord.ndim == 0
+            and is_grid_mapping_coord(name, coord, referenced_names=referenced_gm)
         ):
             continue
         if not set(coord.dims).issubset(set(leading_without_v)):
             continue
-        coords[name] = _make_coord_variable(xr_mod, str(name), tuple(coord.dims), coord.values, dict(coord.attrs))
+        coords[name] = _make_coord_variable(
+            xr_mod, str(name), tuple(coord.dims), coord.values, dict(coord.attrs)
+        )
 
     coords[v_out_dim] = xr_mod.IndexVariable((v_out_dim,), v_out_vals, v_out_attrs)
 
@@ -979,7 +1104,9 @@ def _build_3d_shared_coords(
                 carr = np.asarray(cval[1])
                 cattrs = dict(cval[2]) if len(cval) > 2 else {}
                 dims_tuple = (cdims,) if isinstance(cdims, str) else tuple(cdims)
-                coords[cname] = _make_coord_variable(xr_mod, str(cname), dims_tuple, carr, cattrs)
+                coords[cname] = _make_coord_variable(
+                    xr_mod, str(cname), dims_tuple, carr, cattrs
+                )
             else:
                 carr = np.asarray(cval)
                 dims_tuple = (cname,) if carr.ndim == 1 else tgt_h_dims
@@ -990,8 +1117,18 @@ def _build_3d_shared_coords(
     else:
         tgt_h_dims = h_dims_in
         for cname, coord in ds.coords.items():
-            if cname not in coords and set(coord.dims).issubset(set(h_dims_in)) and coord.dims:
-                coords[cname] = _make_coord_variable(xr_mod, str(cname), tuple(coord.dims), coord.values, dict(coord.attrs))
+            if (
+                cname not in coords
+                and set(coord.dims).issubset(set(h_dims_in))
+                and coord.dims
+            ):
+                coords[cname] = _make_coord_variable(
+                    xr_mod,
+                    str(cname),
+                    tuple(coord.dims),
+                    coord.values,
+                    dict(coord.attrs),
+                )
 
     return coords, tgt_h_dims
 
@@ -1111,10 +1248,15 @@ def _slice_lead_block(
     if is_dataarray(obj):
         return slice_aligned(obj, dict(selection))
     arr = np.asarray(obj)
-    if arr.ndim == len(lead_dims) + h_ndim and lead_dims and all(
-        arr.shape[i] == lead_shape[i] for i in range(len(lead_dims))
+    if (
+        arr.ndim == len(lead_dims) + h_ndim
+        and lead_dims
+        and all(arr.shape[i] == lead_shape[i] for i in range(len(lead_dims)))
     ):
-        idx = tuple(selection.get(d, slice(None)) for d in lead_dims) + (slice(None),) * h_ndim
+        idx = (
+            tuple(selection.get(d, slice(None)) for d in lead_dims)
+            + (slice(None),) * h_ndim
+        )
         return arr[idx]
     return obj
 
@@ -1128,12 +1270,18 @@ def _resolve_dataset_surface_pressure(
 ) -> tuple[Any, str | None]:
     resolved_sp_var: str | None = sp_var
     if surface_pressure is not None:
-        sp_in = values[surface_pressure] if isinstance(surface_pressure, str) else surface_pressure
+        sp_in = (
+            values[surface_pressure]
+            if isinstance(surface_pressure, str)
+            else surface_pressure
+        )
         if resolved_sp_var is None:
             if isinstance(surface_pressure, str):
                 resolved_sp_var = surface_pressure
             else:
-                found_sp = _find_surface_pressure_in_dataset(values, vertical_dim=hybrid_dim)
+                found_sp = _find_surface_pressure_in_dataset(
+                    values, vertical_dim=hybrid_dim
+                )
                 sp_name = getattr(found_sp, "name", None)
                 resolved_sp_var = (
                     sp_name
@@ -1265,7 +1413,9 @@ def remap_model_levels_3d(
                     native=native,
                     constants=tc,
                 )
-        raise TypeError("remap_model_levels_3d requires an xarray.Dataset or Mapping[str, np.ndarray]")
+        raise TypeError(
+            "remap_model_levels_3d requires an xarray.Dataset or Mapping[str, np.ndarray]"
+        )
 
     with _budget_ctx(max_mem), scoped_threads(num_threads):
         xr = import_xarray()
@@ -1294,29 +1444,43 @@ def remap_model_levels_3d(
                 sample_hdim = hdim
                 break
         if sample_hdim is None:
-            raise ValueError("input Dataset does not contain any variable with a hybrid/model-level dimension")
+            raise ValueError(
+                "input Dataset does not contain any variable with a hybrid/model-level dimension"
+            )
 
         t_name = temperature_var or _detect_dataset_var(
             values, ("t", "T", "ta", "temperature"), require_hybrid_dim=sample_hdim
         )
         if t_name is None or t_name not in values.data_vars:
-            raise ValueError("temperature variable ('t') is required in Dataset for 927 APACHE remapping")
+            raise ValueError(
+                "temperature variable ('t') is required in Dataset for 927 APACHE remapping"
+            )
 
         t_da, _ = convert_to_si(values[t_name], "temperature", name=t_name)
         hybrid_dim = _find_hybrid_dim(t_da)
         assert hybrid_dim is not None
 
-        u_name = u_var or _detect_dataset_var(values, ("u", "U", "ua"), require_hybrid_dim=hybrid_dim)
-        v_name = v_var or _detect_dataset_var(values, ("v", "V", "va"), require_hybrid_dim=hybrid_dim)
+        u_name = u_var or _detect_dataset_var(
+            values, ("u", "U", "ua"), require_hybrid_dim=hybrid_dim
+        )
+        v_name = v_var or _detect_dataset_var(
+            values, ("v", "V", "va"), require_hybrid_dim=hybrid_dim
+        )
         if (u_name is None) != (v_name is None):
-            raise ValueError("both u and v variables must be present when remapping wind fields")
-        q_name = q_var or _detect_dataset_var(values, ("q", "Q", "hus"), require_hybrid_dim=hybrid_dim)
+            raise ValueError(
+                "both u and v variables must be present when remapping wind fields"
+            )
+        q_name = q_var or _detect_dataset_var(
+            values, ("q", "Q", "hus"), require_hybrid_dim=hybrid_dim
+        )
 
         # Resolve horizontal dimensions and leading dimension layout.
         if active_regridder is not None:
             from ..interpolation.regridder import _extract_da_horiz_dims
 
-            h_dims_in, leading_list = _extract_da_horiz_dims(t_da, active_regridder.source_grid)
+            h_dims_in, leading_list = _extract_da_horiz_dims(
+                t_da, active_regridder.source_grid
+            )
             h_dims_in = tuple(h_dims_in)
             leading_dims = tuple(leading_list)
             tgt_h_shape = active_regridder.target_shape
@@ -1328,12 +1492,13 @@ def remap_model_levels_3d(
             elif "values" in t_da.dims:
                 h_dims_in = ("values",)
             elif t_da.ndim >= 2:
-                h_dims_in = (
-                    tuple(str(d) for d in t_da.dims if d != hybrid_dim and d != "time")
-                    or (str(t_da.dims[-1]),)
-                )
+                h_dims_in = tuple(
+                    str(d) for d in t_da.dims if d != hybrid_dim and d != "time"
+                ) or (str(t_da.dims[-1]),)
             else:
-                raise ValueError(f"cannot determine horizontal dimensions from {t_da.dims}")
+                raise ValueError(
+                    f"cannot determine horizontal dimensions from {t_da.dims}"
+                )
             leading_dims = tuple(str(d) for d in t_da.dims if d not in h_dims_in)
             tgt_h_shape = tuple(t_da.sizes[d] for d in h_dims_in)
 
@@ -1344,12 +1509,6 @@ def remap_model_levels_3d(
         leading_without_v_shape = tuple(t_da.sizes[d] for d in leading_without_v_dims)
         h_shape_in = tuple(t_da.sizes[d] for d in h_dims_in)
         nlev_in = t_da.sizes[hybrid_dim]
-        n_outer = int(np.prod(leading_shape[:v_axis_in_order], dtype=np.int64)) if v_axis_in_order > 0 else 1
-        n_inner_base = (
-            int(np.prod(leading_shape[v_axis_in_order + 1 :], dtype=np.int64))
-            if v_axis_in_order + 1 < len(leading_shape)
-            else 1
-        )
 
         # Resolve passive tracers to remap alongside core variables.
         core_names = {t_name}
@@ -1377,9 +1536,13 @@ def remap_model_levels_3d(
         include_uv = (
             u_name is not None
             and v_name is not None
-            and (selected_set is None or u_name in selected_set or v_name in selected_set)
+            and (
+                selected_set is None or u_name in selected_set or v_name in selected_set
+            )
         )
-        include_q = q_name is not None and (selected_set is None or q_name in selected_set)
+        include_q = q_name is not None and (
+            selected_set is None or q_name in selected_set
+        )
         q_da = (
             convert_to_si(values[q_name], "specific_humidity", name=q_name)[0]
             if include_q and q_name is not None
@@ -1387,7 +1550,9 @@ def remap_model_levels_3d(
         )
 
         # Extract hybrid A/B coefficients.
-        ak_src, bk_src = _extract_hybrid_ab(t_da, hybrid_coefficients, nlev_in, dataset=values)
+        ak_src, bk_src = _extract_hybrid_ab(
+            t_da, hybrid_coefficients, nlev_in, dataset=values
+        )
         (
             ak_tgt,
             bk_tgt,
@@ -1410,7 +1575,9 @@ def remap_model_levels_3d(
             sp_var=sp_var,
         )
 
-        resolved_oro_var = orography_var or _detect_dataset_var(values, _OROGRAPHY_NAME_CANDIDATES)
+        resolved_oro_var = orography_var or _detect_dataset_var(
+            values, _OROGRAPHY_NAME_CANDIDATES
+        )
         if source_orography is not None:
             oro1_in = (
                 values[source_orography]
@@ -1445,7 +1612,9 @@ def remap_model_levels_3d(
             extra=[values[tr] for tr in tracer_names],
         )
 
-        exclude_dims = tuple(str(d) for d in t_da.dims if str(d) not in leading_without_v_dims)
+        exclude_dims = tuple(
+            str(d) for d in t_da.dims if str(d) not in leading_without_v_dims
+        )
         explicit_chunks_map = resolve_leading_chunks_arg(
             chunks,
             t_da.dims,
@@ -1469,7 +1638,11 @@ def remap_model_levels_3d(
             else None
         )
         selections = (
-            list(leading_chunk_selections(t_da, vertical_dim=hybrid_dim, chunks=lead_chunks))
+            list(
+                leading_chunk_selections(
+                    t_da, vertical_dim=hybrid_dim, chunks=lead_chunks
+                )
+            )
             if lead_chunks
             else [{}]
         )
@@ -1519,12 +1692,18 @@ def remap_model_levels_3d(
         def _prep_3d_arr(da, ref_shape: tuple[int, ...]) -> np.ndarray:
             da_t = da if da.dims == target_order else da.transpose(*target_order)
             if da_t.shape != ref_shape:
-                raise ValueError(f"variable {da.name!r} shape {da_t.shape} must match {t_name!r}")
+                raise ValueError(
+                    f"variable {da.name!r} shape {da_t.shape} must match {t_name!r}"
+                )
             return np.asarray(da_t.values)
 
         for selection in selections:
             t_da_blk = t_da.isel(selection) if selection else t_da
-            t_blk_ref = t_da_blk if t_da_blk.dims == target_order else t_da_blk.transpose(*target_order)
+            t_blk_ref = (
+                t_da_blk
+                if t_da_blk.dims == target_order
+                else t_da_blk.transpose(*target_order)
+            )
             blk_lead_shape = tuple(t_da_blk.sizes[d] for d in leading_without_v_dims)
             blk_lshape_all = tuple(t_da_blk.sizes[d] for d in leading_dims)
             blk_n_outer = (
@@ -1546,14 +1725,20 @@ def remap_model_levels_3d(
                 regridder_arg: Any,
                 allow_lnsp: bool,
                 field_name: str,
+                _selection: dict[str, slice] = selection,
+                _blk_lead_shape: tuple[int, ...] = blk_lead_shape,
             ) -> tuple[np.ndarray, np.dtype[Any]]:
                 blk = _slice_lead_block(
-                    raw_obj, selection, leading_without_v_dims, leading_without_v_shape, len(h_shape)
+                    raw_obj,
+                    _selection,
+                    leading_without_v_dims,
+                    leading_without_v_shape,
+                    len(h_shape),
                 )
                 return _surface_array_for_columns(
                     blk,
                     leading_without_v_dims=leading_without_v_dims,
-                    leading_without_v_shape=blk_lead_shape,
+                    leading_without_v_shape=_blk_lead_shape,
                     h_dims=h_dims,
                     h_shape=h_shape,
                     regridder=regridder_arg,
@@ -1588,7 +1773,9 @@ def remap_model_levels_3d(
             )
             if target_orography_si is not None:
                 tgt_h_dims_oro = (
-                    active_regridder.target_dims if active_regridder is not None else h_dims_in
+                    active_regridder.target_dims
+                    if active_regridder is not None
+                    else h_dims_in
                 )
                 oro2_h = _scale_orography_to_geopotential(
                     _prep_surface_blk(
@@ -1607,22 +1794,33 @@ def remap_model_levels_3d(
 
             t_in = np.asarray(t_blk_ref.values)
             u_in = (
-                _prep_3d_arr(values[u_name].isel(selection) if selection else values[u_name], t_blk_ref.shape)
+                _prep_3d_arr(
+                    values[u_name].isel(selection) if selection else values[u_name],
+                    t_blk_ref.shape,
+                )
                 if include_uv and u_name is not None
                 else None
             )
             v_in = (
-                _prep_3d_arr(values[v_name].isel(selection) if selection else values[v_name], t_blk_ref.shape)
+                _prep_3d_arr(
+                    values[v_name].isel(selection) if selection else values[v_name],
+                    t_blk_ref.shape,
+                )
                 if include_uv and v_name is not None
                 else None
             )
             q_in = (
-                _prep_3d_arr(q_da.isel(selection) if selection else q_da, t_blk_ref.shape)
+                _prep_3d_arr(
+                    q_da.isel(selection) if selection else q_da, t_blk_ref.shape
+                )
                 if include_q and q_da is not None
                 else None
             )
             tr_ins = [
-                _prep_3d_arr(values[tr].isel(selection) if selection else values[tr], t_blk_ref.shape)
+                _prep_3d_arr(
+                    values[tr].isel(selection) if selection else values[tr],
+                    t_blk_ref.shape,
+                )
                 for tr in tracer_names
             ]
 
@@ -1644,13 +1842,17 @@ def remap_model_levels_3d(
             n_inner = blk_n_inner_base * int(np.prod(tgt_h_shape, dtype=np.int64))
             strided_in_shape = (blk_n_outer, nlev_in, n_inner)
 
-            def _as_strided_in(arr: np.ndarray) -> np.ndarray:
+            def _as_strided_in(
+                arr: np.ndarray,
+                *,
+                _strided_in_shape: tuple[int, int, int] = strided_in_shape,
+            ) -> np.ndarray:
                 c = (
                     arr
                     if (arr.dtype == work_dtype and arr.flags.c_contiguous)
                     else np.ascontiguousarray(arr, dtype=work_dtype)
                 )
-                return c.reshape(strided_in_shape)
+                return c.reshape(_strided_in_shape)
 
             t_3d = _as_strided_in(t_h)
             u_3d = None if u_h is None else _as_strided_in(u_h)
@@ -1668,7 +1870,9 @@ def remap_model_levels_3d(
                     tps_raw = target_surface_pressure
                     tps_regridder = None
                     tps_h_dims = (
-                        active_regridder.target_dims if active_regridder is not None else h_dims_in
+                        active_regridder.target_dims
+                        if active_regridder is not None
+                        else h_dims_in
                     )
                     tps_h_shape = tgt_h_shape
                 if is_dataarray(tps_raw):
@@ -1685,30 +1889,34 @@ def remap_model_levels_3d(
             else:
                 ps_tgt_blk = None
 
-            t_out_b, u_out_b, v_out_b, q_out_b, tr_outs_b, ps_tgt_1d_b = _apache_remap_batched(
-                t_3d=t_3d,
-                ak_src=ak_src,
-                bk_src=bk_src,
-                ps_1d=ps_h.reshape(-1),
-                u_3d=u_3d,
-                v_3d=v_3d,
-                q_3d=q_3d,
-                tr_3ds=tr_3ds,
-                target_ps_1d=tps_1d,
-                oro1_1d=None if oro1_h is None else oro1_h.reshape(-1),
-                oro2_1d=None if oro2_h is None else oro2_h.reshape(-1),
-                pts1_1d=None,
-                pts2_1d=None,
-                enable_lescale=bool(lescale),
-                pdpblc=float(pdpblc),
-                use_ctstar=(oro1_h is not None or oro2_h is not None),
-                constants=tc,
-                kw_targets=tgt_kwargs,
-                nout=nout,
-                native=native,
-                op_name="remap_model_levels_3d",
-                explicit_batch=chunk_size,
-                compute_sp_method=sp_correction_method if ps_tgt_blk is None else None,
+            t_out_b, u_out_b, v_out_b, q_out_b, tr_outs_b, ps_tgt_1d_b = (
+                _apache_remap_batched(
+                    t_3d=t_3d,
+                    ak_src=ak_src,
+                    bk_src=bk_src,
+                    ps_1d=ps_h.reshape(-1),
+                    u_3d=u_3d,
+                    v_3d=v_3d,
+                    q_3d=q_3d,
+                    tr_3ds=tr_3ds,
+                    target_ps_1d=tps_1d,
+                    oro1_1d=None if oro1_h is None else oro1_h.reshape(-1),
+                    oro2_1d=None if oro2_h is None else oro2_h.reshape(-1),
+                    pts1_1d=None,
+                    pts2_1d=None,
+                    enable_lescale=bool(lescale),
+                    pdpblc=float(pdpblc),
+                    use_ctstar=(oro1_h is not None or oro2_h is not None),
+                    constants=tc,
+                    kw_targets=tgt_kwargs,
+                    nout=nout,
+                    native=native,
+                    op_name="remap_model_levels_3d",
+                    explicit_batch=chunk_size,
+                    compute_sp_method=sp_correction_method
+                    if ps_tgt_blk is None
+                    else None,
+                )
             )
             if ps_tgt_blk is None:
                 assert ps_tgt_1d_b is not None
@@ -1730,13 +1938,21 @@ def remap_model_levels_3d(
             else:
                 assert t_out_full is not None
                 idx_3d = (
-                    *tuple(selection.get(d, slice(None)) for d in leading_dims[:v_axis_in_order]),
+                    *tuple(
+                        selection.get(d, slice(None))
+                        for d in leading_dims[:v_axis_in_order]
+                    ),
                     slice(None),
-                    *tuple(selection.get(d, slice(None)) for d in leading_dims[v_axis_in_order + 1 :]),
+                    *tuple(
+                        selection.get(d, slice(None))
+                        for d in leading_dims[v_axis_in_order + 1 :]
+                    ),
                     *(slice(None),) * len(tgt_h_shape),
                 )
                 idx_2d = (
-                    *tuple(selection.get(d, slice(None)) for d in leading_without_v_dims),
+                    *tuple(
+                        selection.get(d, slice(None)) for d in leading_without_v_dims
+                    ),
                     *(slice(None),) * len(tgt_h_shape),
                 )
                 t_out_full[idx_3d] = t_out_b.reshape(blk_out_3d_shape)
@@ -1746,7 +1962,7 @@ def remap_model_levels_3d(
                     v_out_full[idx_3d] = v_out_b.reshape(blk_out_3d_shape)
                 if q_out_full is not None and q_out_b is not None:
                     q_out_full[idx_3d] = q_out_b.reshape(blk_out_3d_shape)
-                for dst, src in zip(tr_out_fulls, tr_outs_b):
+                for dst, src in zip(tr_out_fulls, tr_outs_b, strict=False):
                     dst[idx_3d] = src.reshape(blk_out_3d_shape)
                 if ps_tgt_full is None:
                     ps_tgt_full = np.empty(out_2d_shape, dtype=ps_tgt_blk.dtype)
@@ -1791,8 +2007,12 @@ def remap_model_levels_3d(
         *tgt_h_shape,
     )
     out_2d_dims = (*leading_without_v_dims, *tgt_h_dims)
-    src_grid_meta = active_regridder.source_grid if active_regridder is not None else None
-    tgt_grid_meta = active_regridder.target_grid if active_regridder is not None else None
+    src_grid_meta = (
+        active_regridder.source_grid if active_regridder is not None else None
+    )
+    tgt_grid_meta = (
+        active_regridder.target_grid if active_regridder is not None else None
+    )
     hist_msg = format_history_with_constants(
         (
             f"fullpos remap_model_levels_3d target={target_kind} "
@@ -1818,13 +2038,29 @@ def remap_model_levels_3d(
     out_3d_items: list[tuple[str, np.ndarray, dict[str, Any]]] = [
         (t_name, t_out, t_da.attrs),
     ]
-    if include_uv and u_name is not None and v_name is not None and u_out is not None and v_out is not None:
-        out_3d_items.extend([(u_name, u_out, values[u_name].attrs), (v_name, v_out, values[v_name].attrs)])
+    if (
+        include_uv
+        and u_name is not None
+        and v_name is not None
+        and u_out is not None
+        and v_out is not None
+    ):
+        out_3d_items.extend(
+            [
+                (u_name, u_out, values[u_name].attrs),
+                (v_name, v_out, values[v_name].attrs),
+            ]
+        )
     if include_q and q_name is not None and q_out is not None and q_da is not None:
         out_3d_items.append((q_name, q_out, q_da.attrs))
-    out_3d_items.extend((tr_name, tr_arr, values[tr_name].attrs) for tr_name, tr_arr in zip(tracer_names, tr_outs))
+    out_3d_items.extend(
+        (tr_name, tr_arr, values[tr_name].attrs)
+        for tr_name, tr_arr in zip(tracer_names, tr_outs, strict=False)
+    )
     data_vars: dict[str, Any] = {
-        name: xr.Variable(out_3d_dims, arr.reshape(out_3d_shape), _var_attrs(orig_attrs, pv=grib_pv))
+        name: xr.Variable(
+            out_3d_dims, arr.reshape(out_3d_shape), _var_attrs(orig_attrs, pv=grib_pv)
+        )
         for name, arr, orig_attrs in out_3d_items
     }
 
@@ -1834,9 +2070,17 @@ def remap_model_levels_3d(
         if (resolved_sp_var == "lnsp" or resolved_sp_var is None)
         else resolved_sp_var
     )
-    if resolved_sp_var is not None and (selected_set is None or resolved_sp_var in selected_set or out_sp_name in selected_set):
-        sp_out_arr = ps_tgt.astype(sp_dtype, copy=False) if sp_dtype == np.float32 else ps_tgt
-        sp_orig_attrs = sp_in.attrs if is_dataarray(sp_in) else values[resolved_sp_var].attrs
+    if resolved_sp_var is not None and (
+        selected_set is None
+        or resolved_sp_var in selected_set
+        or out_sp_name in selected_set
+    ):
+        sp_out_arr = (
+            ps_tgt.astype(sp_dtype, copy=False) if sp_dtype == np.float32 else ps_tgt
+        )
+        sp_orig_attrs = (
+            sp_in.attrs if is_dataarray(sp_in) else values[resolved_sp_var].attrs
+        )
         sp_attrs = _var_attrs(sp_orig_attrs, pv=None)
         if keep_attrs and resolved_sp_var == "lnsp":
             sp_attrs["GRIB_shortName"] = "sp"
@@ -1844,8 +2088,10 @@ def remap_model_levels_3d(
             sp_attrs["units"] = "Pa"
         data_vars[out_sp_name] = xr.Variable(out_2d_dims, sp_out_arr, sp_attrs)
 
-    if resolved_oro_var is not None and oro2_h is not None and (
-        selected_set is None or resolved_oro_var in selected_set
+    if (
+        resolved_oro_var is not None
+        and oro2_h is not None
+        and (selected_set is None or resolved_oro_var in selected_set)
     ):
         oro_out_vals = oro2_h if orography_is_geopotential else (oro2_h / g_val)
         oro_orig_dtype = values[resolved_oro_var].dtype
@@ -1854,7 +2100,11 @@ def remap_model_levels_3d(
         oro_orig_attrs = (
             target_orography_si.attrs
             if is_dataarray(target_orography_si)
-            else (oro1_in.attrs if is_dataarray(oro1_in) else values[resolved_oro_var].attrs)
+            else (
+                oro1_in.attrs
+                if is_dataarray(oro1_in)
+                else values[resolved_oro_var].attrs
+            )
         )
         data_vars[resolved_oro_var] = xr.Variable(
             out_2d_dims,
@@ -1892,7 +2142,9 @@ def _prepare_mapping_surface(
             h_axes=tuple(range(arr.ndim - h_ndim, arr.ndim)),
             chunk_size=chunk_size,
         )
-    return np.ascontiguousarray(np.broadcast_to(arr, lead_2d_shape), dtype=np.float64), orig_dtype
+    return np.ascontiguousarray(
+        np.broadcast_to(arr, lead_2d_shape), dtype=np.float64
+    ), orig_dtype
 
 
 def _remap_mapping_3d(
@@ -1954,7 +2206,9 @@ def _remap_mapping_3d(
         from ..regridder import Regridder
 
         if source_grid is None:
-            raise ValueError("source_grid is required when target_grid is set with Mapping inputs")
+            raise ValueError(
+                "source_grid is required when target_grid is set with Mapping inputs"
+            )
         active_regridder = Regridder(
             source_grid=source_grid,
             target_grid=target_grid,
@@ -1964,13 +2218,21 @@ def _remap_mapping_3d(
             missing_policy=missing_policy,
         )
 
-    h_ndim = len(active_regridder.source_shape) if active_regridder is not None else (
-        2 if isinstance(axis, tuple) else 1
+    h_ndim = (
+        len(active_regridder.source_shape)
+        if active_regridder is not None
+        else (2 if isinstance(axis, tuple) else 1)
     )
-    v_ax = (0 if t_in.ndim == h_ndim + 1 else 1) if vertical_axis is None else vertical_axis
+    v_ax = (
+        (0 if t_in.ndim == h_ndim + 1 else 1)
+        if vertical_axis is None
+        else vertical_axis
+    )
     norm_v_ax = v_ax + t_in.ndim if v_ax < 0 else v_ax
     if norm_v_ax < 0 or norm_v_ax >= t_in.ndim:
-        raise ValueError(f"vertical_axis {vertical_axis} out of bounds for shape {t_in.shape}")
+        raise ValueError(
+            f"vertical_axis {vertical_axis} out of bounds for shape {t_in.shape}"
+        )
     h_axes = (
         tuple(range(t_in.ndim - h_ndim, t_in.ndim))
         if axis is None
@@ -1982,7 +2244,9 @@ def _remap_mapping_3d(
             f"vertical_axis {norm_v_ax} cannot overlap horizontal axes {norm_h_axes}"
         )
 
-    ak_src, bk_src = _extract_hybrid_ab(None, hybrid_coefficients, t_in.shape[norm_v_ax])
+    ak_src, bk_src = _extract_hybrid_ab(
+        None, hybrid_coefficients, t_in.shape[norm_v_ax]
+    )
     ak_tgt, bk_tgt, tgt_p, nout, *_ = _resolve_target_vertical_spec(
         ak_src, bk_src, target_hybrid_coefficients, target_pressure_levels
     )
@@ -2015,23 +2279,41 @@ def _remap_mapping_3d(
     q_3d = None if q_h is None else view_nd_strided_3d(q_h, post_v_ax, work_dtype)[0]
     tr_3ds = [view_nd_strided_3d(tr, post_v_ax, work_dtype)[0] for tr in tr_hs]
 
-    sp_raw = surface_pressure if surface_pressure is not None else values.get("sp", values.get("ps"))
+    sp_raw = (
+        surface_pressure
+        if surface_pressure is not None
+        else values.get("sp", values.get("ps"))
+    )
     if sp_raw is None:
         raise ValueError("surface_pressure ('sp'/'ps') is required")
     lead_2d_shape = (*outer_shape, *inner_shape)
     ps_h, sp_dtype = _prepare_mapping_surface(
-        sp_raw, lead_2d_shape=lead_2d_shape, regridder=active_regridder, h_ndim=h_ndim, chunk_size=chunk_size
+        sp_raw,
+        lead_2d_shape=lead_2d_shape,
+        regridder=active_regridder,
+        h_ndim=h_ndim,
+        chunk_size=chunk_size,
     )
 
-    oro1_raw = source_orography if source_orography is not None else values.get("z", values.get("orog"))
+    oro1_raw = (
+        source_orography
+        if source_orography is not None
+        else values.get("z", values.get("orog"))
+    )
     if oro1_raw is None and target_orography is not None:
-        raise ValueError("source_orography is required when target_orography is provided")
+        raise ValueError(
+            "source_orography is required when target_orography is provided"
+        )
     oro1_h = (
         None
         if oro1_raw is None
         else _scale_orography_to_geopotential(
             _prepare_mapping_surface(
-                oro1_raw, lead_2d_shape=lead_2d_shape, regridder=active_regridder, h_ndim=h_ndim, chunk_size=chunk_size
+                oro1_raw,
+                lead_2d_shape=lead_2d_shape,
+                regridder=active_regridder,
+                h_ndim=h_ndim,
+                chunk_size=chunk_size,
             )[0],
             orography_is_geopotential=orography_is_geopotential,
             g_val=g_val,
@@ -2049,7 +2331,10 @@ def _remap_mapping_3d(
     ps_tgt = (
         None
         if target_surface_pressure is None
-        else np.ascontiguousarray(np.broadcast_to(np.asarray(target_surface_pressure), lead_2d_shape), dtype=np.float64)
+        else np.ascontiguousarray(
+            np.broadcast_to(np.asarray(target_surface_pressure), lead_2d_shape),
+            dtype=np.float64,
+        )
     )
     tps_1d = None if ps_tgt is None else ps_tgt.reshape(-1)
 
@@ -2095,10 +2380,12 @@ def _remap_mapping_3d(
         out["v"] = v_out.reshape(out_shape)
     if q_out is not None:
         out["q"] = q_out.reshape(out_shape)
-    for k, tr in zip(tracer_keys, tr_outs):
+    for k, tr in zip(tracer_keys, tr_outs, strict=False):
         out[k] = tr.reshape(out_shape)
     sp_key = "sp" if "sp" in values else ("ps" if "ps" in values else "sp")
-    out[sp_key] = ps_tgt.astype(sp_dtype, copy=False) if sp_dtype == np.float32 else ps_tgt
+    out[sp_key] = (
+        ps_tgt.astype(sp_dtype, copy=False) if sp_dtype == np.float32 else ps_tgt
+    )
     return out
 
 

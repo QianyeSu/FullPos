@@ -61,7 +61,9 @@ def main() -> None:
     _print_report(report, as_json=args.json)
 
 
-def _open_field(path: Path, short_name: str, type_of_level: str, time_index: int) -> xr.DataArray:
+def _open_field(
+    path: Path, short_name: str, type_of_level: str, time_index: int
+) -> xr.DataArray:
     ds = xr.open_dataset(
         path,
         engine="gribx",
@@ -85,8 +87,12 @@ def _parse_chunk_size(value: str) -> int | None:
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Benchmark native spectral regridding chunks.")
-    parser.add_argument("--path", type=Path, required=True, help="Path to model-level GRIB input")
+    parser = argparse.ArgumentParser(
+        description="Benchmark native spectral regridding chunks."
+    )
+    parser.add_argument(
+        "--path", type=Path, required=True, help="Path to model-level GRIB input"
+    )
     parser.add_argument("--short-name", default="t")
     parser.add_argument("--type-of-level", default="hybrid")
     parser.add_argument("--time-index", type=int, default=0)

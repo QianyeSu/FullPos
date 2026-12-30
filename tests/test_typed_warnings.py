@@ -12,17 +12,17 @@ import numpy as np
 import pytest
 
 import fullpos as fp
+import fullpos.grids as grids_mod
+import fullpos.interpolation.conservative as conservative_mod
+import fullpos.interpolation.regridder as regridder_mod
+import fullpos.spectral as spectral_mod
+import fullpos.xarray_accessor as accessor_mod
 from fullpos.errors import (
     FullposBackendError,
     FullposFallbackWarning,
     FullposOptionWarning,
     FullposWarning,
 )
-import fullpos.grids as grids_mod
-import fullpos.interpolation.conservative as conservative_mod
-import fullpos.interpolation.regridder as regridder_mod
-import fullpos.spectral as spectral_mod
-import fullpos.xarray_accessor as accessor_mod
 
 
 def test_warning_hierarchy_and_lazy_exports() -> None:
@@ -54,7 +54,9 @@ def test_warning_hierarchy_and_lazy_exports() -> None:
         "assert 'numpy' not in sys.modules\n"
         "assert 'fullpos._fullpos_rs' not in sys.modules\n"
     )
-    proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code], capture_output=True, text=True
+    )
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
@@ -65,7 +67,9 @@ def test_warnings_can_be_silenced_or_promoted_with_filterwarnings(
         return (x, chunk_size)
 
     monkeypatch.setattr(accessor_mod, "_get_fn", lambda _m, _a: _dummy_target)
-    monkeypatch.setattr(accessor_mod, "_get_fn_params", lambda _m, _a, _fn: {"x", "chunk_size"})
+    monkeypatch.setattr(
+        accessor_mod, "_get_fn_params", lambda _m, _a, _fn: {"x", "chunk_size"}
+    )
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("ignore", FullposOptionWarning)
@@ -98,15 +102,21 @@ def test_warnings_can_be_silenced_or_promoted_with_filterwarnings(
             )
 
 
-def test_call_op_warns_on_unsupported_auto_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_call_op_warns_on_unsupported_auto_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def _target(x: Any, *, chunk_size: Any = "auto") -> tuple[Any, Any]:
         return (x, chunk_size)
 
     monkeypatch.setattr(accessor_mod, "_get_fn", lambda _m, _a: _target)
-    monkeypatch.setattr(accessor_mod, "_get_fn_params", lambda _m, _a, _fn: {"x", "chunk_size"})
+    monkeypatch.setattr(
+        accessor_mod, "_get_fn_params", lambda _m, _a, _fn: {"x", "chunk_size"}
+    )
 
     with pytest.warns(FullposOptionWarning, match="auto_stream") as record:
-        out = accessor_mod._call_op(".dummy", "dummy_target", "payload", auto_stream=True)
+        out = accessor_mod._call_op(
+            ".dummy", "dummy_target", "payload", auto_stream=True
+        )
 
     assert out == ("payload", "auto")
     assert len(record) == 1
@@ -120,7 +130,9 @@ def test_call_op_warns_on_ignored_integer_chunks_and_unsupported_type(
         return (x, chunk_size)
 
     monkeypatch.setattr(accessor_mod, "_get_fn", lambda _m, _a: _target)
-    monkeypatch.setattr(accessor_mod, "_get_fn_params", lambda _m, _a, _fn: {"x", "chunk_size"})
+    monkeypatch.setattr(
+        accessor_mod, "_get_fn_params", lambda _m, _a, _fn: {"x", "chunk_size"}
+    )
 
     # Integer chunks when chunk_size is already explicit (not "auto")
     with pytest.warns(FullposOptionWarning, match="chunk_size") as rec_int:
@@ -171,7 +183,11 @@ def test_fp_spectral_regrid_eager_chunks_emits_option_warning(
     da = xr.DataArray(
         np.ones((2, 8, 16), dtype=np.float64),
         dims=("level", "lat", "lon"),
-        coords={"level": [0, 1], "lat": np.linspace(80, -80, 8), "lon": np.linspace(0, 337.5, 16)},
+        coords={
+            "level": [0, 1],
+            "lat": np.linspace(80, -80, 8),
+            "lon": np.linspace(0, 337.5, 16),
+        },
         name="t",
     )
 
@@ -318,8 +334,12 @@ def test_regridder_spectral_probe_fallbacks_emit_warning(
     assert rec_miss[0].filename == __file__
 
     # Case 2: Native symbol returns None
-    monkeypatch.setattr(spectral_mod, "_import_native_backend", lambda: types.SimpleNamespace())
-    monkeypatch.setattr(spectral_mod, "_resolve_spectral_native_fn", lambda _ec, _name: None)
+    monkeypatch.setattr(
+        spectral_mod, "_import_native_backend", lambda: types.SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        spectral_mod, "_resolve_spectral_native_fn", lambda _ec, _name: None
+    )
     with pytest.warns(FullposFallbackWarning, match="unavailable") as rec_none:
         prof2 = rg.operator_cost_profile(itemsize=8, n_active_fields=2)
     assert prof2.fixed_table_bytes == prof.fixed_table_bytes
@@ -329,7 +349,9 @@ def test_regridder_spectral_probe_fallbacks_emit_warning(
     def _probe_boom(_pl: Any, _ntrunc: int) -> int:
         raise RuntimeError("plan probe overflow")
 
-    monkeypatch.setattr(spectral_mod, "_resolve_spectral_native_fn", lambda _ec, _name: _probe_boom)
+    monkeypatch.setattr(
+        spectral_mod, "_resolve_spectral_native_fn", lambda _ec, _name: _probe_boom
+    )
     with pytest.warns(FullposFallbackWarning) as rec_err:
         prof3 = rg.operator_cost_profile(itemsize=8, n_active_fields=2)
     assert prof3.fixed_table_bytes == prof.fixed_table_bytes
@@ -381,7 +403,10 @@ def test_conservative_probe_fallbacks_emit_warning(
         (KeyError, "horizontal_plan_footprint_bytes"),
         (FullposBackendError, "native backend absent"),
     ):
-        def _missing_native(_name: str, _cls: type[Exception] = exc_cls, _msg: str = exc_msg) -> Any:
+
+        def _missing_native(
+            _name: str, _cls: type[Exception] = exc_cls, _msg: str = exc_msg
+        ) -> Any:
             raise _cls(_msg)
 
         monkeypatch.setattr(conservative_mod, "_load_native_fn", _missing_native)

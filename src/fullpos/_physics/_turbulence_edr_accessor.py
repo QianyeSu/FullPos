@@ -2,17 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from .._resource_budget import PlannerPolicy, ResourceBudget
-from .._vertical.constants import ThermodynamicConstantsLike
-
 if TYPE_CHECKING:
-    from .turbulence_edr import (
-        MultiLayerEdrConstantsLike,
-        UpperLevelEdrConstantsLike,
-    )
+    pass
 
 
 class _TurbulenceEdrDataArrayMixin:
@@ -93,7 +87,11 @@ class _TurbulenceEdrDatasetMixin:
             grad_specs = (
                 (kwargs.pop("t", None), ("t", "temperature", "temp"), "t"),
                 (kwargs.pop("p", None), ("p", "pressure", "pres"), "p"),
-                (kwargs.pop("geom", None), ("geom", "geopotential", "z", "phi"), "geom"),
+                (
+                    kwargs.pop("geom", None),
+                    ("geom", "geopotential", "z", "phi"),
+                    "geom",
+                ),
                 (kwargs.pop("dudx", None), ("dudx", "pudx"), "dudx"),
                 (kwargs.pop("dvdx", None), ("dvdx", "pvdx"), "dvdx"),
                 (kwargs.pop("vor", None), ("vor", "vo", "pvor"), "vor"),
@@ -102,13 +100,21 @@ class _TurbulenceEdrDatasetMixin:
             for name, val in zip(
                 ("t", "p", "geom", "dudx", "dvdx", "vor", "div"),
                 self._resolve_ds(grad_specs),
+                strict=False,
             ):
                 kwargs[name] = val
 
         opt_names: list[str] = []
         if any(
             kwargs.get(k) is not None
-            for k in ("k_type", "k_launch", "k_heat_top", "k_heat_bot", "tend_t", "paph")
+            for k in (
+                "k_type",
+                "k_launch",
+                "k_heat_top",
+                "k_heat_bot",
+                "tend_t",
+                "paph",
+            )
         ) or all(k in self._obj.data_vars for k in ("k_type", "tend_t", "paph")):
             opt_names.extend(["k_type", "tend_t", "paph"])
         if compute_ellrod:
@@ -143,7 +149,9 @@ class _TurbulenceEdrDatasetMixin:
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Diagnose OpenIFS CY50R1 ``SUEDRD`` multi-layer CAT EDR from variables in this ``Dataset``."""
-        (p_da,) = self._resolve_ds(((pressure, ("pressure", "p", "pres", "pap"), "pressure"),))
+        (p_da,) = self._resolve_ds(
+            ((pressure, ("pressure", "p", "pres", "pap"), "pressure"),)
+        )
         explicit = [dfr, edr, tke, invritw, vvsq, wnd, dut]
         names = ("dfr", "edr", "tke", "invritw", "vvsq", "wnd", "dut")
         if all(v is None for v in explicit):
@@ -154,7 +162,7 @@ class _TurbulenceEdrDatasetMixin:
         else:
             resolved = {
                 name: self._resolve_opt_ds(val, name)
-                for name, val in zip(names, explicit)
+                for name, val in zip(names, explicit, strict=False)
             }
         return self._call_physics(
             "diagnose_multilayer_edr",

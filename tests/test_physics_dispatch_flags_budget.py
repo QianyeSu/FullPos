@@ -16,7 +16,9 @@ import fullpos.physics as fp_physics
 from fullpos._resource_budget import resolve_slab_chunk_size
 
 
-def _field(values: np.ndarray, dims: tuple[str, ...] = ("lev", "lat", "lon")) -> xr.DataArray:
+def _field(
+    values: np.ndarray, dims: tuple[str, ...] = ("lev", "lat", "lon")
+) -> xr.DataArray:
     return xr.DataArray(values, dims=dims)
 
 
@@ -32,10 +34,14 @@ def _refractivity_inputs() -> tuple[xr.DataArray, ...]:
 
 def test_resolve_slab_chunk_size_respects_tight_max_mem_without_operator() -> None:
     with fullpos.resource_budget(max_mem=2_000_000):
-        np.testing.assert_equal(resolve_slab_chunk_size(16, 250_000, 8, n_active_fields=1), 1)
+        np.testing.assert_equal(
+            resolve_slab_chunk_size(16, 250_000, 8, n_active_fields=1), 1
+        )
 
 
-def test_auto_stream_false_uses_single_vertical_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_auto_stream_false_uses_single_vertical_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seen: list[int] = []
     orig = disp._resolve_column_ranges
 
@@ -46,9 +52,13 @@ def test_auto_stream_false_uses_single_vertical_chunk(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(disp, "_resolve_column_ranges", spy)
     t, q, p, geom = _refractivity_inputs()
-    ref = pbl.diagnose_refractivity_ducting(t, q, p, geom, vertical_dim="lev", auto_stream=False)
+    ref = pbl.diagnose_refractivity_ducting(
+        t, q, p, geom, vertical_dim="lev", auto_stream=False
+    )
     with fullpos.resource_budget(max_mem=4096):
-        pbl.diagnose_refractivity_ducting(t, q, p, geom, vertical_dim="lev", auto_stream=False)
+        pbl.diagnose_refractivity_ducting(
+            t, q, p, geom, vertical_dim="lev", auto_stream=False
+        )
     pbl.diagnose_refractivity_ducting(
         t, q, p, geom, vertical_dim="lev", chunks={"lev": 4}, auto_stream=False
     )
@@ -61,7 +71,13 @@ def test_return_refractivity_rejects_forced_streaming() -> None:
     t, q, p, geom = _refractivity_inputs()
     with pytest.raises(ValueError, match="return_refractivity"):
         pbl.diagnose_refractivity_ducting(
-            t, q, p, geom, vertical_dim="lev", return_refractivity=True, auto_stream=True
+            t,
+            q,
+            p,
+            geom,
+            vertical_dim="lev",
+            return_refractivity=True,
+            auto_stream=True,
         )
     ref = pbl.diagnose_refractivity_ducting(
         t, q, p, geom, vertical_dim="lev", return_refractivity=True, auto_stream=False
@@ -74,11 +90,17 @@ def test_return_refractivity_rejects_forced_streaming() -> None:
     np.testing.assert_equal(sorted(out_f), sorted(ref_f))
     for key in ref_f:
         np.testing.assert_allclose(
-            np.asarray(out_f[key]), np.asarray(ref_f[key]), rtol=1e-11, atol=1e-12, equal_nan=True
+            np.asarray(out_f[key]),
+            np.asarray(ref_f[key]),
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
 
-def test_explicit_budget_matches_context_budget_slab_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_explicit_budget_matches_context_budget_slab_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     recorded: list[Any] = []
     orig = pbl.resolve_leading_slab_chunks
 
@@ -106,15 +128,23 @@ def test_cloud_cover_dataarray_with_numpy_p_half_horizontal_chunks() -> None:
     nlev, ny, nx = 6, 4, 4
     rng = np.random.default_rng(1)
     cc = _field(rng.random((nlev, ny, nx)))
-    p_half = np.linspace(0.0, 101325.0, nlev + 1)[:, None, None] * np.ones((nlev + 1, ny, nx))
-    ref = fp_physics.diagnose_cloud_cover(p_half, cc, vertical_dim="lev", auto_stream=False)
+    p_half = np.linspace(0.0, 101325.0, nlev + 1)[:, None, None] * np.ones(
+        (nlev + 1, ny, nx)
+    )
+    ref = fp_physics.diagnose_cloud_cover(
+        p_half, cc, vertical_dim="lev", auto_stream=False
+    )
     got = fp_physics.diagnose_cloud_cover(
         p_half, cc, vertical_dim="lev", chunks={"lat": 2}, auto_stream=False
     )
     assert set(ref) == set(got)
     for key in ref:
         np.testing.assert_allclose(
-            np.asarray(got[key]), np.asarray(ref[key]), rtol=1e-11, atol=1e-12, equal_nan=True
+            np.asarray(got[key]),
+            np.asarray(ref[key]),
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
 
@@ -128,7 +158,9 @@ def test_sea_fog_dataarray_with_numpy_p_half_horizontal_chunks() -> None:
     geom = _field(np.linspace(2000.0, 10.0, nlev)[:, None, None] * np.ones(shp))
     ql, qi, qr, qs = (_field(1e-5 * rng.random(shp)) for _ in range(4))
     cc = _field(rng.random(shp))
-    p_half = np.linspace(78000.0, 102000.0, nlev + 1)[:, None, None] * np.ones((nlev + 1, ny, nx))
+    p_half = np.linspace(78000.0, 102000.0, nlev + 1)[:, None, None] * np.ones(
+        (nlev + 1, ny, nx)
+    )
     args = (t, q, p, geom, ql, qi, qr, qs, cc)
     ref = fp_physics.diagnose_sea_fog(*args, p_half=p_half, vertical_dim="lev")
     got = fp_physics.diagnose_sea_fog(
@@ -137,7 +169,11 @@ def test_sea_fog_dataarray_with_numpy_p_half_horizontal_chunks() -> None:
     assert set(ref) == set(got)
     for key in ref:
         np.testing.assert_allclose(
-            np.asarray(got[key]), np.asarray(ref[key]), rtol=1e-12, atol=1e-12, equal_nan=True
+            np.asarray(got[key]),
+            np.asarray(ref[key]),
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
         )
 
 
@@ -161,19 +197,37 @@ def test_aerosol_explicit_budget_matches_context_budget_slab_plan(
     q = _field(0.004 * one)
     species = {
         k: _field(1e-9 * one)
-        for k in ("ss1", "ss2", "ss3", "dd1", "dd2", "dd3", "om_phil", "om_phob", "bc_phil", "bc_phob", "su")
+        for k in (
+            "ss1",
+            "ss2",
+            "ss3",
+            "dd1",
+            "dd2",
+            "dd3",
+            "om_phil",
+            "om_phob",
+            "bc_phil",
+            "bc_phob",
+            "su",
+        )
     }
     budget = fullpos.ResourceBudget(max_mem=64 * 1024)
     out_b = fp_physics.diagnose_aerosol_optics_550nm(
         p, dp, t, q, vertical_dim="lev", budget=budget, **species
     )
     with fullpos.resource_budget(max_mem=64 * 1024):
-        out_c = fp_physics.diagnose_aerosol_optics_550nm(p, dp, t, q, vertical_dim="lev", **species)
+        out_c = fp_physics.diagnose_aerosol_optics_550nm(
+            p, dp, t, q, vertical_dim="lev", **species
+        )
     assert len(recorded) == 2 and recorded[0] == recorded[1] and recorded[0] is not None
     assert set(out_b) == set(out_c)
     for key in out_b:
         np.testing.assert_allclose(
-            np.asarray(out_b[key]), np.asarray(out_c[key]), rtol=1e-11, atol=1e-12, equal_nan=True
+            np.asarray(out_b[key]),
+            np.asarray(out_c[key]),
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
 
@@ -203,7 +257,11 @@ def test_run_column_streamed_numpy_horizontal_slabs_under_tight_budget() -> None
         return _SumMaxAcc(block.shape[1:])
 
     def feed_chunk(
-        acc: _SumMaxAcc, v_chunk: np.ndarray, k_start: int, k_stop: int, selection: dict[str, slice]
+        acc: _SumMaxAcc,
+        v_chunk: np.ndarray,
+        k_start: int,
+        k_stop: int,
+        selection: dict[str, slice],
     ) -> bool:
         return acc.update(v_chunk)
 
@@ -219,8 +277,12 @@ def test_run_column_streamed_numpy_horizontal_slabs_under_tight_budget() -> None
             drop_vertical_dim=True,
         )
     assert len(slab_shapes) > 1
-    np.testing.assert_allclose(out_no_vstream["sum"], expected_sum, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(out_no_vstream["max"], expected_max, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_no_vstream["sum"], expected_sum, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        out_no_vstream["max"], expected_max, rtol=1e-12, atol=1e-12
+    )
 
     # 2. allow_vertical_stream=True when one vertical level exceeds tight max_mem also splits horizontally
     slab_shapes.clear()

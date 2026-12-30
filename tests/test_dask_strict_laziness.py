@@ -104,7 +104,9 @@ def test_ocean_vertical_interpolate_positive_auto_and_coords_strictly_lazy() -> 
             assert counter.scheduler_starts == 1
             assert counter.producer_calls >= 3
 
-        np.testing.assert_allclose(res.values, eager.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            res.values, eager.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     # Also verify large multi-D source_depth (> 65536 elements) uses lazy map_blocks minmax path.
     large_z = np.broadcast_to(
@@ -117,7 +119,8 @@ def test_ocean_vertical_interpolate_positive_auto_and_coords_strictly_lazy() -> 
             dask_da.from_array(large_v, chunks=(4, 32, 65)), dims=("z", "y", "x")
         )
         z_lg = xr.DataArray(
-            counter_lg.make_dask_array(large_z, chunks=(4, 32, 65)), dims=("z", "y", "x")
+            counter_lg.make_dask_array(large_z, chunks=(4, 32, 65)),
+            dims=("z", "y", "x"),
         )
         out_lg = fp.ocean_vertical_interpolate(
             v_lg,
@@ -156,13 +159,16 @@ def test_ocean_conservative_and_nonstreaming_dask_aux_strictly_lazy() -> None:
     counter = _ComputeCounter()
     with counter:
         v_d = xr.DataArray(
-            counter.make_dask_array(vals_np, chunks=(1, 4, 3, 4)), dims=("time", "z", "y", "x")
+            counter.make_dask_array(vals_np, chunks=(1, 4, 3, 4)),
+            dims=("time", "z", "y", "x"),
         )
         sth_d = xr.DataArray(
-            counter.make_dask_array(src_th_np, chunks=(1, 4, 3, 4)), dims=("time", "z", "y", "x")
+            counter.make_dask_array(src_th_np, chunks=(1, 4, 3, 4)),
+            dims=("time", "z", "y", "x"),
         )
         dth_d = xr.DataArray(
-            counter.make_dask_array(dst_th_3d, chunks=(1, 2, 3, 4)), dims=("time", "z", "y", "x")
+            counter.make_dask_array(dst_th_3d, chunks=(1, 2, 3, 4)),
+            dims=("time", "z", "y", "x"),
         )
         lazy_cons = fp.ocean_vertical_interpolate(
             v_d,
@@ -176,7 +182,11 @@ def test_ocean_conservative_and_nonstreaming_dask_aux_strictly_lazy() -> None:
         assert counter.producer_calls == 0
 
     np.testing.assert_allclose(
-        lazy_cons.compute().values, eager_cons.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        lazy_cons.compute().values,
+        eager_cons.values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
     )
 
     # 2. Conservative streaming with 1D Dask source_depth + 3D Dask target_depth
@@ -190,11 +200,15 @@ def test_ocean_conservative_and_nonstreaming_dask_aux_strictly_lazy() -> None:
     counter2 = _ComputeCounter()
     with counter2:
         v_d2 = xr.DataArray(
-            counter2.make_dask_array(vals_np, chunks=(1, 4, 3, 4)), dims=("time", "z", "y", "x")
+            counter2.make_dask_array(vals_np, chunks=(1, 4, 3, 4)),
+            dims=("time", "z", "y", "x"),
         )
-        sz_1d_d = xr.DataArray(counter2.make_dask_array(src_z_1d, chunks=(4,)), dims=("z",))
+        sz_1d_d = xr.DataArray(
+            counter2.make_dask_array(src_z_1d, chunks=(4,)), dims=("z",)
+        )
         dz_3d_d = xr.DataArray(
-            counter2.make_dask_array(dst_z_3d, chunks=(1, 2, 3, 4)), dims=("time", "z", "y", "x")
+            counter2.make_dask_array(dst_z_3d, chunks=(1, 2, 3, 4)),
+            dims=("time", "z", "y", "x"),
         )
         lazy_cons_z = fp.ocean_vertical_interpolate(
             v_d2,
@@ -208,7 +222,11 @@ def test_ocean_conservative_and_nonstreaming_dask_aux_strictly_lazy() -> None:
         assert counter2.producer_calls == 0
 
     np.testing.assert_allclose(
-        lazy_cons_z.compute().values, eager_cons_z.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        lazy_cons_z.compute().values,
+        eager_cons_z.values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
     )
 
     # 3. Non-streaming lazy path (auto_stream=False) with 1D Dask v_data and 1D Dask density levels
@@ -227,9 +245,12 @@ def test_ocean_conservative_and_nonstreaming_dask_aux_strictly_lazy() -> None:
     )
     counter3 = _ComputeCounter()
     with counter3:
-        v1d_d = xr.DataArray(counter3.make_dask_array(v_1d_np, chunks=(4,)), dims=("z",))
+        v1d_d = xr.DataArray(
+            counter3.make_dask_array(v_1d_np, chunks=(4,)), dims=("z",)
+        )
         dens_d = xr.DataArray(
-            counter3.make_dask_array(dens_np, chunks=(1, 4, 3, 4)), dims=("time", "z", "y", "x")
+            counter3.make_dask_array(dens_np, chunks=(1, 4, 3, 4)),
+            dims=("time", "z", "y", "x"),
         )
         lazy_iso = fp.ocean_vertical_interpolate(
             v1d_d,
@@ -243,7 +264,11 @@ def test_ocean_conservative_and_nonstreaming_dask_aux_strictly_lazy() -> None:
         assert counter3.producer_calls == 0
 
     np.testing.assert_allclose(
-        lazy_iso.compute().values, eager_iso.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        lazy_iso.compute().values,
+        eager_iso.values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
     )
 
 
@@ -265,15 +290,23 @@ def test_regridder_lazy_2d_and_1d_dask_src_mask_strictly_lazy() -> None:
     # 1. Regridder.regrid_values with 2D Dask src_mask
     counter = _ComputeCounter()
     with counter:
-        d_vals = counter.make_dask_array(vals_3d, chunks=(2, src_grid.nlat, src_grid.nlon))
-        d_mask_2d = counter.make_dask_array(mask_2d, chunks=(src_grid.nlat // 2, src_grid.nlon))
-        lazy_rg = fp.Regridder(src_grid, tgt_grid, method="bilinear", src_mask=d_mask_2d)
+        d_vals = counter.make_dask_array(
+            vals_3d, chunks=(2, src_grid.nlat, src_grid.nlon)
+        )
+        d_mask_2d = counter.make_dask_array(
+            mask_2d, chunks=(src_grid.nlat // 2, src_grid.nlon)
+        )
+        lazy_rg = fp.Regridder(
+            src_grid, tgt_grid, method="bilinear", src_mask=d_mask_2d
+        )
         lazy_out = lazy_rg.regrid_values(d_vals)
         assert is_dask_array(lazy_out)
         assert counter.scheduler_starts == 0
         assert counter.producer_calls == 0
 
-    np.testing.assert_allclose(lazy_out.compute(), eager_out, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        lazy_out.compute(), eager_out, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
     # 1 call for vals_3d producer + 1 call for static 2D mask producer (shared across both leading chunks)
     assert counter.producer_calls == 2
 
@@ -281,9 +314,13 @@ def test_regridder_lazy_2d_and_1d_dask_src_mask_strictly_lazy() -> None:
     eager_2d = eager_rg.regrid_values(vals_3d[0])
     counter_1d = _ComputeCounter()
     with counter_1d:
-        d_vals_2d = counter_1d.make_dask_array(vals_3d[0], chunks=(src_grid.nlat, src_grid.nlon))
+        d_vals_2d = counter_1d.make_dask_array(
+            vals_3d[0], chunks=(src_grid.nlat, src_grid.nlon)
+        )
         d_mask_1d = counter_1d.make_dask_array(mask_1d, chunks=(mask_1d.size // 2,))
-        lazy_rg_1d = fp.Regridder(src_grid, tgt_grid, method="bilinear", src_mask=d_mask_1d)
+        lazy_rg_1d = fp.Regridder(
+            src_grid, tgt_grid, method="bilinear", src_mask=d_mask_1d
+        )
         lazy_out_2d = lazy_rg_1d.regrid_values(d_vals_2d)
         assert is_dask_array(lazy_out_2d)
         assert counter_1d.scheduler_starts == 0
@@ -307,11 +344,15 @@ def test_regridder_lazy_2d_and_1d_dask_src_mask_strictly_lazy() -> None:
     counter_da = _ComputeCounter()
     with counter_da:
         d_da = xr.DataArray(
-            counter_da.make_dask_array(vals_3d, chunks=(2, src_grid.nlat, src_grid.nlon)),
+            counter_da.make_dask_array(
+                vals_3d, chunks=(2, src_grid.nlat, src_grid.nlon)
+            ),
             dims=("time", "latitude", "longitude"),
             coords=da_eager.coords,
         )
-        d_m = counter_da.make_dask_array(mask_2d, chunks=(src_grid.nlat // 2, src_grid.nlon))
+        d_m = counter_da.make_dask_array(
+            mask_2d, chunks=(src_grid.nlat // 2, src_grid.nlon)
+        )
         lazy_rg_da = fp.Regridder(src_grid, tgt_grid, method="bilinear", src_mask=d_m)
         lazy_da_out = lazy_rg_da.regrid_data_array(d_da)
         assert is_dask_xarray(lazy_da_out)
@@ -319,7 +360,11 @@ def test_regridder_lazy_2d_and_1d_dask_src_mask_strictly_lazy() -> None:
         assert counter_da.producer_calls == 0
 
     np.testing.assert_allclose(
-        lazy_da_out.compute().values, eager_da_out.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        lazy_da_out.compute().values,
+        eager_da_out.values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
     )
 
     # 4. Regridder.apply_vector with 2D Dask src_mask
@@ -330,7 +375,9 @@ def test_regridder_lazy_2d_and_1d_dask_src_mask_strictly_lazy() -> None:
     with counter_vec:
         du = counter_vec.make_dask_array(u_3d, chunks=(2, src_grid.nlat, src_grid.nlon))
         dv = counter_vec.make_dask_array(v_3d, chunks=(2, src_grid.nlat, src_grid.nlon))
-        dm = counter_vec.make_dask_array(mask_2d, chunks=(src_grid.nlat // 2, src_grid.nlon))
+        dm = counter_vec.make_dask_array(
+            mask_2d, chunks=(src_grid.nlat // 2, src_grid.nlon)
+        )
         lu, lv = eager_rg.apply_vector(du, dv, src_mask=dm)
         assert is_dask_array(lu) and is_dask_array(lv)
         assert counter_vec.scheduler_starts == 0
@@ -439,11 +486,15 @@ def test_masked_regrid_dask_target_mask_strictly_lazy() -> None:
             coords=da_eager.coords,
         )
         d_sm = xr.DataArray(
-            counter.make_dask_array(src_mask, chunks=(src_grid.nlat // 2, src_grid.nlon)),
+            counter.make_dask_array(
+                src_mask, chunks=(src_grid.nlat // 2, src_grid.nlon)
+            ),
             dims=("latitude", "longitude"),
         )
         d_tm = xr.DataArray(
-            counter.make_dask_array(tgt_mask.T, chunks=(tgt_grid.nlon, tgt_grid.nlat // 2)),
+            counter.make_dask_array(
+                tgt_mask.T, chunks=(tgt_grid.nlon, tgt_grid.nlat // 2)
+            ),
             dims=("longitude", "latitude"),
         )
         lazy_out = masked_regrid_data_array(
@@ -461,7 +512,9 @@ def test_masked_regrid_dask_target_mask_strictly_lazy() -> None:
         assert counter.scheduler_starts == 1
         assert counter.producer_calls == 3
 
-    np.testing.assert_allclose(res.values, eager_out.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        res.values, eager_out.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 2. Eager validation on invalid target_mask shape/dims still runs without computing Dask data
     counter_err = _ComputeCounter()
@@ -494,7 +547,9 @@ def test_masked_regrid_dask_target_mask_strictly_lazy() -> None:
     counter_red = _ComputeCounter()
     with counter_red:
         d_red = counter_red.make_dask_array(red_vals, chunks=(1, red_grid.size))
-        d_tm_raw = counter_red.make_dask_array(tgt_mask, chunks=(tgt_grid.nlat // 2, tgt_grid.nlon))
+        d_tm_raw = counter_red.make_dask_array(
+            tgt_mask, chunks=(tgt_grid.nlat // 2, tgt_grid.nlon)
+        )
         lazy_red = masked_regrid_values(
             d_red,
             source_grid=red_grid,

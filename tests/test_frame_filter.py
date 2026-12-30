@@ -39,7 +39,9 @@ def _has_native_backend() -> bool:
     return True
 
 
-def _reference_frame_mask_2d(arr: np.ndarray, frame: int, fill_value: float) -> np.ndarray:
+def _reference_frame_mask_2d(
+    arr: np.ndarray, frame: int, fill_value: float
+) -> np.ndarray:
     out = arr.copy()
     ny, nx = arr.shape[-2], arr.shape[-1]
     if 2 * frame < ny and 2 * frame < nx:
@@ -64,7 +66,9 @@ def test_pep562_lazy_import_stays_lightweight() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = """
 import sys
 import fullpos
@@ -115,7 +119,10 @@ def test_invalid_mode_and_unsupported_grids_rejected() -> None:
         )
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("frame", [1, 2, 4])
 def test_2d_mask_compact_expand_roundtrip_and_edge_cases(dtype, frame: int) -> None:
@@ -153,10 +160,15 @@ def test_2d_mask_compact_expand_roundtrip_and_edge_cases(dtype, frame: int) -> N
             np.testing.assert_array_equal(expanded, arr)
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("fill_value", [0.0, -0.0, -9999.0, np.inf])
-def test_custom_fill_value_and_boundary_nan_preservation(dtype, fill_value: float) -> None:
+def test_custom_fill_value_and_boundary_nan_preservation(
+    dtype, fill_value: float
+) -> None:
     arr = np.arange(5 * 6, dtype=dtype).reshape(5, 6)
     arr[0, 2] = np.nan
     arr[4, 5] = np.nan
@@ -172,11 +184,16 @@ def test_custom_fill_value_and_boundary_nan_preservation(dtype, fill_value: floa
     expected_fill = np.asarray(fill_value, dtype=dtype)
     assert np.array_equal(interior, np.full_like(interior, expected_fill))
     if np.isfinite(fill_value) and fill_value == 0.0:
-        assert np.array_equal(np.signbit(interior), np.full(interior.shape, np.signbit(expected_fill)))
+        assert np.array_equal(
+            np.signbit(interior), np.full(interior.shape, np.signbit(expected_fill))
+        )
     np.testing.assert_array_equal(masked, expanded)
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_noncontiguous_strided_and_explicit_axis_numpy() -> None:
     base = np.arange(3 * 6 * 8, dtype=np.float64).reshape(3, 6, 8)
     transposed = np.transpose(base, (1, 0, 2))  # shape (6, 3, 8), spatial axes=(0, 2)
@@ -192,11 +209,16 @@ def test_noncontiguous_strided_and_explicit_axis_numpy() -> None:
     np.testing.assert_array_equal(compact, frame_filter(base, 1, mode="compact"))
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("frame", [1, 2, 4])
 def test_reduced_gaussian_octahedral_and_classic_pl(frame: int) -> None:
     o8 = parse_grid("O8")
-    pl_n8 = np.array([16, 20, 24, 28, 32, 32, 32, 32, 32, 32, 32, 32, 28, 24, 20, 16], dtype=np.int64)
+    pl_n8 = np.array(
+        [16, 20, 24, 28, 32, 32, 32, 32, 32, 32, 32, 32, 28, 24, 20, 16], dtype=np.int64
+    )
     n8 = classic_reduced_grid_from_pl(8, pl_n8)
 
     for grid in (o8, n8):
@@ -205,8 +227,12 @@ def test_reduced_gaussian_octahedral_and_classic_pl(frame: int) -> None:
         vals = rng.normal(size=(2, grid.size)).astype(np.float64)
         vals[0, 0] = np.nan
 
-        masked, lat_m, lon_m = frame_filter(vals, frame, mode="mask", grid=grid, return_coords=True)
-        compact, lat_c, lon_c = frame_filter(vals, frame, mode="compact", grid=grid, return_coords=True)
+        masked, lat_m, lon_m = frame_filter(
+            vals, frame, mode="mask", grid=grid, return_coords=True
+        )
+        compact, lat_c, lon_c = frame_filter(
+            vals, frame, mode="compact", grid=grid, return_coords=True
+        )
         expanded = frame_expand(compact, frame, grid=grid)
         idx = frame_indices(grid, frame)
 
@@ -229,9 +255,13 @@ def test_reduced_gaussian_octahedral_and_classic_pl(frame: int) -> None:
                 kept_vals.append(ring)
             else:
                 np.testing.assert_array_equal(m_ring[:, :frame], ring[:, :frame])
-                np.testing.assert_array_equal(m_ring[:, nlon - frame :], ring[:, nlon - frame :])
+                np.testing.assert_array_equal(
+                    m_ring[:, nlon - frame :], ring[:, nlon - frame :]
+                )
                 assert np.isnan(m_ring[:, frame : nlon - frame]).all()
-                kept_vals.append(np.concatenate([ring[:, :frame], ring[:, nlon - frame :]], axis=-1))
+                kept_vals.append(
+                    np.concatenate([ring[:, :frame], ring[:, nlon - frame :]], axis=-1)
+                )
             off += nlon
         expected_compact = np.concatenate(kept_vals, axis=-1)
         np.testing.assert_array_equal(compact, expected_compact)
@@ -239,7 +269,10 @@ def test_reduced_gaussian_octahedral_and_classic_pl(frame: int) -> None:
         np.testing.assert_array_equal(lon_c, lon_m[idx["flat_index"]])
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_reduced_gaussian_edge_case_all_rings_in_frame() -> None:
     o4 = parse_grid("O4")  # nlat = 8
     vals = np.arange(o4.size, dtype=np.float32)
@@ -252,24 +285,45 @@ def test_reduced_gaussian_edge_case_all_rings_in_frame() -> None:
     np.testing.assert_array_equal(expanded, vals)
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_all_grid_families_ll_gaussian_projected_and_curvilinear() -> None:
     ll = regular_latlon_grid(resolution=30.0)
     f8 = parse_grid("F8")
     proj_grids = [
-        lambert_conformal_grid(nx=7, ny=6, dx=25_000.0, dy=25_000.0, lat1=35.0, lat2=55.0, lon0=10.0),
-        mercator_grid(nx=7, ny=6, dx=25_000.0, dy=25_000.0, lat_ts=20.0, lat0=20.0, lon0=10.0),
-        polar_stereographic_grid(nx=7, ny=6, dx=25_000.0, dy=25_000.0, north_pole=True, lat_ts=60.0, lon0=10.0),
-        rotated_latlon_grid(nx=7, ny=6, dlat=2.0, dlon=2.0, south_pole_lat=-35.0, south_pole_lon=15.0),
+        lambert_conformal_grid(
+            nx=7, ny=6, dx=25_000.0, dy=25_000.0, lat1=35.0, lat2=55.0, lon0=10.0
+        ),
+        mercator_grid(
+            nx=7, ny=6, dx=25_000.0, dy=25_000.0, lat_ts=20.0, lat0=20.0, lon0=10.0
+        ),
+        polar_stereographic_grid(
+            nx=7,
+            ny=6,
+            dx=25_000.0,
+            dy=25_000.0,
+            north_pole=True,
+            lat_ts=60.0,
+            lon0=10.0,
+        ),
+        rotated_latlon_grid(
+            nx=7, ny=6, dlat=2.0, dlon=2.0, south_pole_lat=-35.0, south_pole_lon=15.0
+        ),
     ]
-    lats_2d, lons_2d = np.meshgrid(np.linspace(10.0, 20.0, 6), np.linspace(100.0, 112.0, 7), indexing="ij")
+    lats_2d, lons_2d = np.meshgrid(
+        np.linspace(10.0, 20.0, 6), np.linspace(100.0, 112.0, 7), indexing="ij"
+    )
     curv = curvilinear_grid(lats_2d, lons_2d, periodic_x=False, name="orca_sub")
 
     for grid in (ll, f8, *proj_grids, curv):
         ny, nx = grid.shape if hasattr(grid, "shape") else (grid.nlat, grid.work_nlon)
         arr = np.arange(2 * ny * nx, dtype=np.float64).reshape(2, ny, nx)
         masked, lats_m, lons_m = frame_filter(arr, 2, grid=grid, return_coords=True)
-        compact, lats_c, lons_c = frame_filter(arr, 2, mode="compact", grid=grid, return_coords=True)
+        compact, lats_c, lons_c = frame_filter(
+            arr, 2, mode="compact", grid=grid, return_coords=True
+        )
         expanded = frame_expand(compact, 2, grid=grid)
         idx = frame_indices(grid, 2)
 
@@ -280,11 +334,18 @@ def test_all_grid_families_ll_gaussian_projected_and_curvilinear() -> None:
             np.testing.assert_array_equal(lats_c, lats_m[idx["row_index"]])
             np.testing.assert_array_equal(lons_c, lons_m[idx["col_index"]])
         else:
-            np.testing.assert_array_equal(lats_c, lats_m[idx["row_index"], idx["col_index"]])
-            np.testing.assert_array_equal(lons_c, lons_m[idx["row_index"], idx["col_index"]])
+            np.testing.assert_array_equal(
+                lats_c, lats_m[idx["row_index"], idx["col_index"]]
+            )
+            np.testing.assert_array_equal(
+                lons_c, lons_m[idx["row_index"], idx["col_index"]]
+            )
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_xarray_dataarray_dataset_cf_metadata_and_zero_arg_expand() -> None:
     lcc = lambert_conformal_grid(
         nx=8, ny=7, dx=25_000.0, dy=25_000.0, lat1=35.0, lat2=55.0, lon0=10.0
@@ -379,7 +440,10 @@ def test_xarray_dataarray_dataset_cf_metadata_and_zero_arg_expand() -> None:
     np.testing.assert_array_equal(expanded_ds["t"].values, masked_da.values)
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_xarray_non_trailing_dims_and_reduced_grib_roundtrip(tmp_path: Path) -> None:
     o8 = parse_grid("O8")
     assert o8.pl is not None
@@ -395,7 +459,11 @@ def test_xarray_non_trailing_dims_and_reduced_grib_roundtrip(tmp_path: Path) -> 
             "longitude": ("values", o8_lons),
         },
         name="t",
-        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **o8.to_grib_attrs()},
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            **o8.to_grib_attrs(),
+        },
     )
 
     masked_o8 = frame_filter(da_o8, frame=2, mode="mask")
@@ -404,7 +472,9 @@ def test_xarray_non_trailing_dims_and_reduced_grib_roundtrip(tmp_path: Path) -> 
     assert compact_o8.dims == ("time", "values")
     expanded_o8 = frame_expand(compact_o8)
     assert expanded_o8.dims == ("time", "values")
-    np.testing.assert_array_equal(expanded_o8.transpose("values", "time").values, masked_o8.values)
+    np.testing.assert_array_equal(
+        expanded_o8.transpose("values", "time").values, masked_o8.values
+    )
 
     # Optional gribx>=0.6.0 GRIB2 bitmap roundtrip check on masked F8/O8 DataArray
     gribx = pytest.importorskip("gribx")
@@ -445,7 +515,10 @@ def test_xarray_non_trailing_dims_and_reduced_grib_roundtrip(tmp_path: Path) -> 
     np.testing.assert_array_equal(rt_t.values[finite], masked_f8.values[finite])
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_frame_filter_subset_expand_shifted_coords_and_reduced_axis() -> None:
     # 1. Dataset subset expand with variables=[...] must not crash on unselected vars
     lcc = lambert_conformal_grid(
@@ -457,7 +530,12 @@ def test_frame_filter_subset_expand_shifted_coords_and_reduced_axis() -> None:
             "t": xr.DataArray(
                 np.arange(42, dtype=np.float64).reshape(6, 7),
                 dims=("y", "x"),
-                coords={"y": lcc.y_values(), "x": lcc.x_values(), "latitude": (("y", "x"), lats_2d), "longitude": (("y", "x"), lons_2d)},
+                coords={
+                    "y": lcc.y_values(),
+                    "x": lcc.x_values(),
+                    "latitude": (("y", "x"), lats_2d),
+                    "longitude": (("y", "x"), lons_2d),
+                },
             ),
             "u": xr.DataArray(
                 np.ones((6, 7), dtype=np.float64) * 5.0,
@@ -475,13 +553,21 @@ def test_frame_filter_subset_expand_shifted_coords_and_reduced_axis() -> None:
     # 2. Longitude-shifted [-180, 180) O16 and F16 DataArrays preserve shifted coords in compact & frame_indices
     o16 = parse_grid("O16")
     assert o16.pl is not None
-    o16_lats = np.repeat(gaussian_latitudes(o16.nlat), np.asarray(o16.pl, dtype=np.int64))
-    o16_lons = ((np.concatenate([regular_longitudes(int(n)) for n in o16.pl]) + 180.0) % 360.0) - 180.0
+    o16_lats = np.repeat(
+        gaussian_latitudes(o16.nlat), np.asarray(o16.pl, dtype=np.int64)
+    )
+    o16_lons = (
+        (np.concatenate([regular_longitudes(int(n)) for n in o16.pl]) + 180.0) % 360.0
+    ) - 180.0
     o16_vals = np.cos(np.deg2rad(o16_lats)) + 2.5 * np.sin(np.deg2rad(o16_lons))
     da_o16_shifted = xr.DataArray(
         o16_vals,
         dims=("ncells",),
-        coords={"ncells": np.arange(o16.size), "latitude": ("ncells", o16_lats), "longitude": ("ncells", o16_lons)},
+        coords={
+            "ncells": np.arange(o16.size),
+            "latitude": ("ncells", o16_lats),
+            "longitude": ("ncells", o16_lons),
+        },
         attrs=o16.to_grib_attrs(),
     )
     compact_o16 = frame_filter(da_o16_shifted, frame=2, mode="compact")
@@ -497,7 +583,10 @@ def test_frame_filter_subset_expand_shifted_coords_and_reduced_axis() -> None:
     f16 = parse_grid("F16")
     f16_lats = gaussian_latitudes(f16.nlat)
     f16_lons = ((regular_longitudes(f16.work_nlon) + 180.0) % 360.0) - 180.0
-    f16_vals = np.cos(np.deg2rad(f16_lats))[:, None] + 2.5 * np.sin(np.deg2rad(f16_lons))[None, :]
+    f16_vals = (
+        np.cos(np.deg2rad(f16_lats))[:, None]
+        + 2.5 * np.sin(np.deg2rad(f16_lons))[None, :]
+    )
     da_f16_shifted = xr.DataArray(
         f16_vals,
         dims=("latitude", "longitude"),

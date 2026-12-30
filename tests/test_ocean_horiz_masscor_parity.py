@@ -66,7 +66,9 @@ def test_dask_ocean_vertical_interp_f32_with_f64_aux_dtype_promotion() -> None:
     assert lazy_iso_ts.dtype == np.dtype(np.float64)
     got_iso_ts = lazy_iso_ts.compute()
     assert got_iso_ts.dtype == np.dtype(np.float64)
-    np.testing.assert_allclose(got_iso_ts, eager_iso_ts, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_iso_ts, eager_iso_ts, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 2. Isopycnal with f32 values + f64 precomputed density
     eager_iso_d = fp.ocean_vertical_interpolate(
@@ -87,7 +89,9 @@ def test_dask_ocean_vertical_interp_f32_with_f64_aux_dtype_promotion() -> None:
     assert lazy_iso_d.dtype == np.dtype(np.float64)
     got_iso_d = lazy_iso_d.compute()
     assert got_iso_d.dtype == np.dtype(np.float64)
-    np.testing.assert_allclose(got_iso_d, eager_iso_d, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_iso_d, eager_iso_d, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 3. Depth with f32 values + 3D f64 source_depth + 2D f64 bathymetry
     eager_dep = fp.ocean_vertical_interpolate(
@@ -110,7 +114,9 @@ def test_dask_ocean_vertical_interp_f32_with_f64_aux_dtype_promotion() -> None:
     assert lazy_dep.dtype == np.dtype(np.float64)
     got_dep = lazy_dep.compute()
     assert got_dep.dtype == np.dtype(np.float64)
-    np.testing.assert_allclose(got_dep, eager_dep, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_dep, eager_dep, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 4. Eager auto_stream=True with f32 values + f64 aux must also promote cleanly to float64.
     eager_stream_iso = fp.ocean_vertical_interpolate(
@@ -124,7 +130,9 @@ def test_dask_ocean_vertical_interp_f32_with_f64_aux_dtype_promotion() -> None:
         auto_stream=True,
     )
     assert eager_stream_iso.dtype == np.dtype(np.float64)
-    np.testing.assert_allclose(eager_stream_iso, eager_iso_ts, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        eager_stream_iso, eager_iso_ts, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     eager_stream_dep = fp.ocean_vertical_interpolate(
         vals_f32,
@@ -137,7 +145,9 @@ def test_dask_ocean_vertical_interp_f32_with_f64_aux_dtype_promotion() -> None:
         auto_stream=True,
     )
     assert eager_stream_dep.dtype == np.dtype(np.float64)
-    np.testing.assert_allclose(eager_stream_dep, eager_dep, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        eager_stream_dep, eager_dep, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 def test_ocean_streaming_rejects_bad_edges_and_nonmono_src() -> None:
@@ -258,8 +268,12 @@ def test_regridder_non_csr_vector_src_mask_spatial_and_per_field() -> None:
             src_mask=mask_3d[k],
         )
         uk_ref, vk_ref = rg_k.apply_vector(u[k], v[k], axis=(-2, -1))
-        np.testing.assert_allclose(u_3d[k], uk_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(v_3d[k], vk_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            u_3d[k], uk_ref, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            v_3d[k], vk_ref, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
 
 def test_horizontal_interpolate_projected_and_cubed_sphere_dispatch() -> None:
@@ -293,15 +307,23 @@ def test_horizontal_interpolate_projected_and_cubed_sphere_dispatch() -> None:
         ref_cs = regrid_values(
             field_cs, source_grid=cs, target_grid="F8", method=method, axis=(0, 1, 2)
         )
-        np.testing.assert_allclose(got_cs, ref_cs, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_cs, ref_cs, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     got_cs_cons = horizontal_interpolate(
-        field_cs, source_grid=cs, target_grid="F8", method="conservative", axis=(0, 1, 2)
+        field_cs,
+        source_grid=cs,
+        target_grid="F8",
+        method="conservative",
+        axis=(0, 1, 2),
     )
     ref_cs_cons = conservative_interpolate(
         field_cs, source_grid=cs, target_grid="F8", axis=(0, 1, 2)
     )
-    np.testing.assert_allclose(got_cs_cons, ref_cs_cons, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_cs_cons, ref_cs_cons, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 def test_mass_correction_empty_batch_returns_clean_empty_arrays() -> None:
@@ -318,7 +340,9 @@ def test_mass_correction_empty_batch_returns_clean_empty_arrays() -> None:
     div = spectral_flux_divergence(empty_rhs, empty_rhs, grid=g)
     assert div.shape == shape
 
-    mc = diagnose_gpmasscor(empty_rhs, grid=g, mass_target=np.empty((0,), dtype=np.float64))
+    mc = diagnose_gpmasscor(
+        empty_rhs, grid=g, mass_target=np.empty((0,), dtype=np.float64)
+    )
     assert mc["lnsp_corrected"].shape == shape
     assert mc["ps_corrected"].shape == shape
     assert mc["delta_ps"].shape == shape

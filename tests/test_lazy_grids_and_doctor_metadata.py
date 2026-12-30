@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from importlib.metadata import PackageNotFoundError
-from pathlib import Path
 import subprocess
 import sys
+from importlib.metadata import PackageNotFoundError
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -20,7 +20,10 @@ from fullpos.grids import (
     parse_grid,
 )
 from fullpos.interpolation.conservative import conservative_interpolate
-from fullpos.vertical import StreamingBudgetAccumulator, StreamingColumnIntegralAccumulator
+from fullpos.vertical import (
+    StreamingBudgetAccumulator,
+    StreamingColumnIntegralAccumulator,
+)
 
 
 def test_streaming_vertical_access_keeps_grids_unloaded(tmp_path: Path) -> None:
@@ -146,8 +149,14 @@ def test_conservative_sinkhorn_constant_preservation_and_global_conservation(
     )
     np.testing.assert_allclose(const_out, 3.25, rtol=1e-12, atol=1e-12)
 
-    smooth_in = (2.0 + np.cos(lats) * np.cos(lons) + 0.5 * np.sin(2.0 * lats)).reshape(src_shape)
-    out_a = conservative_interpolate(smooth_in, source_grid=src, target_grid=tgt, order=order)
-    out_b = conservative_interpolate(smooth_in, source_grid=src, target_grid=tgt, order=order)
+    smooth_in = (2.0 + np.cos(lats) * np.cos(lons) + 0.5 * np.sin(2.0 * lats)).reshape(
+        src_shape
+    )
+    out_a = conservative_interpolate(
+        smooth_in, source_grid=src, target_grid=tgt, order=order
+    )
+    out_b = conservative_interpolate(
+        smooth_in, source_grid=src, target_grid=tgt, order=order
+    )
     np.testing.assert_array_equal(out_a, out_b)
     assert np.all(np.isfinite(out_a))

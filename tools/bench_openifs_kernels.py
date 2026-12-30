@@ -4,14 +4,15 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
 import importlib.util
 import inspect
 import pathlib
 import shutil
 import subprocess
 import sys
-from typing import Any, Callable
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 sys.dont_write_bytecode = True
 
@@ -106,11 +107,15 @@ KERNEL_REGISTRY: tuple[KernelSpec, ...] = (
     KernelSpec("surface_energy_balance", "physics", "land_surface"),
     KernelSpec("eqsam4clim", "physics", "aerosol_deposition"),
     KernelSpec("aerosol_dry_dep", "physics", "aerosol_deposition"),
-    KernelSpec("ac_cloud_model", "physics", "cloud_optics", fortran_shim="ac_cloud_model"),
+    KernelSpec(
+        "ac_cloud_model", "physics", "cloud_optics", fortran_shim="ac_cloud_model"
+    ),
     KernelSpec("mcica_clouds", "physics", "mcica"),
     KernelSpec("hydrometeor_visibility", "physics", "meteofrance_diag"),
     KernelSpec("dprecips_xfu", "physics", "meteofrance_diag"),
-    KernelSpec("upper_level_edr", "physics", "turbulence_edr", fortran_shim="diag_turb"),
+    KernelSpec(
+        "upper_level_edr", "physics", "turbulence_edr", fortran_shim="diag_turb"
+    ),
 )
 
 KERNEL_BY_NAME: dict[str, KernelSpec] = {spec.name: spec for spec in KERNEL_REGISTRY}
@@ -272,8 +277,9 @@ def build_synthetic_inputs(
     grid_override: Any = None,
 ) -> dict[str, Any]:
     """Build deterministic atmospheric & oceanic inputs for all benchmark kernels."""
-    from fullpos.grids import parse_grid, regular_latlon_grid
     import numpy as np
+
+    from fullpos.grids import parse_grid, regular_latlon_grid
 
     dt = np.float32 if dtype_str == "float32" else np.float64
     rng = np.random.default_rng(42)
@@ -296,7 +302,7 @@ def build_synthetic_inputs(
     ak = (10000.0 * eta * (1.0 - eta) ** 1.5).astype(np.float64)
     ak[0] = 0.0
     ak[-1] = 0.0
-    bk = (eta ** 2).astype(np.float64)
+    bk = (eta**2).astype(np.float64)
     bk[0] = 0.0
     bk[-1] = 1.0
 
@@ -304,19 +310,26 @@ def build_synthetic_inputs(
     lon_rad_2d = np.ascontiguousarray(np.broadcast_to(lon_r, (nlat, nlon)), dtype=dt)
 
     sp = np.ascontiguousarray(
-        np.broadcast_to(101325.0 - 1500.0 * np.cos(2.0 * lat_r) + 200.0 * np.sin(lon_r), (nlat, nlon)),
+        np.broadcast_to(
+            101325.0 - 1500.0 * np.cos(2.0 * lat_r) + 200.0 * np.sin(lon_r),
+            (nlat, nlon),
+        ),
         dtype=dt,
     )
     lnsp = np.ascontiguousarray(np.log(sp.astype(np.float64)), dtype=dt)
     orog = np.ascontiguousarray(
-        np.broadcast_to(1500.0 * (np.cos(lat_r) ** 2) * np.cos(2.0 * lon_r), (nlat, nlon)),
+        np.broadcast_to(
+            1500.0 * (np.cos(lat_r) ** 2) * np.cos(2.0 * lon_r), (nlat, nlon)
+        ),
         dtype=dt,
     )
     prel = np.ascontiguousarray(
         np.broadcast_to(-1.0e-5 * np.sin(lon_r) * np.cos(lat_r), (nlat, nlon)),
         dtype=dt,
     )
-    prem = np.ascontiguousarray(np.broadcast_to(1.0e-5 * np.sin(2.0 * lat_r), (nlat, nlon)), dtype=dt)
+    prem = np.ascontiguousarray(
+        np.broadcast_to(1.0e-5 * np.sin(2.0 * lat_r), (nlat, nlon)), dtype=dt
+    )
 
     sigma_full = 0.5 * (eta[:-1] + eta[1:])
     pres_full = np.ascontiguousarray(
@@ -328,7 +341,9 @@ def build_synthetic_inputs(
         ak[None, None, :] + bk[None, None, :] * sp.astype(np.float64)[..., None],
         dtype=dt,
     )
-    pdelp = np.ascontiguousarray(np.maximum(np.diff(pres_half, axis=-1), dt(1.0)), dtype=dt)
+    pdelp = np.ascontiguousarray(
+        np.maximum(np.diff(pres_half, axis=-1), dt(1.0)), dtype=dt
+    )
 
     temp = np.ascontiguousarray(
         np.broadcast_to(
@@ -346,7 +361,10 @@ def build_synthetic_inputs(
     )
     v: np.ndarray[Any, Any] = np.ascontiguousarray(
         np.broadcast_to(
-            5.0 * np.cos(lat_r)[..., None] * np.sin(lon_r)[..., None] * sigma_full[None, None, :],
+            5.0
+            * np.cos(lat_r)[..., None]
+            * np.sin(lon_r)[..., None]
+            * sigma_full[None, None, :],
             (nlat, nlon, nlev),
         ),
         dtype=dt,
@@ -367,38 +385,52 @@ def build_synthetic_inputs(
     )
 
     ql = np.ascontiguousarray(
-        np.broadcast_to(1e-4 * np.exp(-((sigma_full - 0.7) ** 2) / 0.04), (nlat, nlon, nlev)),
+        np.broadcast_to(
+            1e-4 * np.exp(-((sigma_full - 0.7) ** 2) / 0.04), (nlat, nlon, nlev)
+        ),
         dtype=dt,
     )
     qi = np.ascontiguousarray(
-        np.broadcast_to(5e-5 * np.exp(-((sigma_full - 0.35) ** 2) / 0.04), (nlat, nlon, nlev)),
+        np.broadcast_to(
+            5e-5 * np.exp(-((sigma_full - 0.35) ** 2) / 0.04), (nlat, nlon, nlev)
+        ),
         dtype=dt,
     )
     qr = np.ascontiguousarray(
-        np.broadcast_to(2e-5 * np.exp(-((sigma_full - 0.8) ** 2) / 0.05), (nlat, nlon, nlev)),
+        np.broadcast_to(
+            2e-5 * np.exp(-((sigma_full - 0.8) ** 2) / 0.05), (nlat, nlon, nlev)
+        ),
         dtype=dt,
     )
     qs = np.ascontiguousarray(
-        np.broadcast_to(3e-5 * np.exp(-((sigma_full - 0.45) ** 2) / 0.05), (nlat, nlon, nlev)),
+        np.broadcast_to(
+            3e-5 * np.exp(-((sigma_full - 0.45) ** 2) / 0.05), (nlat, nlon, nlev)
+        ),
         dtype=dt,
     )
     qg = np.ascontiguousarray(
-        np.broadcast_to(1e-5 * np.exp(-((sigma_full - 0.6) ** 2) / 0.05), (nlat, nlon, nlev)),
+        np.broadcast_to(
+            1e-5 * np.exp(-((sigma_full - 0.6) ** 2) / 0.05), (nlat, nlon, nlev)
+        ),
         dtype=dt,
     )
     pneb = np.ascontiguousarray(
-        np.broadcast_to(0.4 * np.exp(-((sigma_full - 0.6) ** 2) / 0.08), (nlat, nlon, nlev)).clip(
-            0.0, 1.0
-        ),
+        np.broadcast_to(
+            0.4 * np.exp(-((sigma_full - 0.6) ** 2) / 0.08), (nlat, nlon, nlev)
+        ).clip(0.0, 1.0),
         dtype=dt,
     )
     pr = np.ascontiguousarray(dt(287.0) * (dt(1.0) + dt(0.608) * q), dtype=dt)
     geopot = np.ascontiguousarray(
-        287.0 * 250.0 * np.log(101325.0 / np.maximum(pres_full.astype(np.float64), 1.0)),
+        287.0
+        * 250.0
+        * np.log(101325.0 / np.maximum(pres_full.astype(np.float64), 1.0)),
         dtype=dt,
     )
     geopot_half = np.ascontiguousarray(
-        287.0 * 250.0 * np.log(101325.0 / np.maximum(pres_half.astype(np.float64), 1.0)),
+        287.0
+        * 250.0
+        * np.log(101325.0 / np.maximum(pres_half.astype(np.float64), 1.0)),
         dtype=dt,
     )
 
@@ -464,9 +496,10 @@ def build_synthetic_inputs(
 
 def load_grib_inputs(grib_path: pathlib.Path, dtype_str: str) -> dict[str, Any]:
     """Load GRIB2 fields read-only via gribx.GribIndex.from_bytes() with zero .idx sidecars."""
-    from fullpos.grids import GaussianGrid, parse_grid
     import gribx
     import numpy as np
+
+    from fullpos.grids import GaussianGrid, parse_grid
 
     raw = grib_path.read_bytes()
     idx = gribx.GribIndex.from_bytes(raw)
@@ -499,7 +532,9 @@ def load_grib_inputs(grib_path: pathlib.Path, dtype_str: str) -> dict[str, Any]:
     if first_vals is not None and first_vals.ndim == 2:
         nlat, nlon = first_vals.shape
 
-    inputs = build_synthetic_inputs(SMOKE_SHAPE[0], nlat, nlon, dtype_str, grid_override=grid)
+    inputs = build_synthetic_inputs(
+        SMOKE_SHAPE[0], nlat, nlon, dtype_str, grid_override=grid
+    )
     if first_vals is not None and first_vals.shape == (nlat, nlon):
         inputs["scalar_2d"] = first_vals.astype(inputs["dtype"])
     return inputs
@@ -507,33 +542,47 @@ def load_grib_inputs(grib_path: pathlib.Path, dtype_str: str) -> dict[str, Any]:
 
 def prepare_kernel_inputs(kernel: str, inputs: dict[str, Any]) -> dict[str, Any]:
     """Pre-compute per-kernel derived arrays and zero-copy DataArrays outside the timer."""
-    import fullpos as fp
-    from fullpos.grids import regular_latlon_grid
     import numpy as np
     import xarray as xr
 
+    import fullpos as fp
+    from fullpos.grids import regular_latlon_grid
+
     eff = KERNEL_ALIASES.get(kernel, kernel)
-    nlev, nlat, nlon, dt = inputs["nlev"], inputs["nlat"], inputs["nlon"], inputs["dtype"]
+    nlev, nlat, nlon, dt = (
+        inputs["nlev"],
+        inputs["nlat"],
+        inputs["nlon"],
+        inputs["dtype"],
+    )
     extras: dict[str, Any] = {}
 
     if eff == "gpcty":
         extras["primary_da"] = xr.DataArray(inputs["u"], dims=("lat", "lon", "hybrid"))
     elif eff == "mass_streamfunction":
         extras["v_lev_first"] = np.ascontiguousarray(np.moveaxis(inputs["v"], -1, 0))
-        extras["target_p"] = np.linspace(10000.0, 100000.0, min(10, nlev), dtype=np.float64)
+        extras["target_p"] = np.linspace(
+            10000.0, 100000.0, min(10, nlev), dtype=np.float64
+        )
     elif eff == "vertical_interp_pressure":
         extras["levels"] = np.linspace(10000.0, 95000.0, min(8, nlev), dtype=np.float64)
         extras["t_da"] = xr.DataArray(inputs["temp"], dims=("lat", "lon", "hybrid"))
         extras["sp_da"] = xr.DataArray(inputs["sp"], dims=("lat", "lon"))
     elif eff == "vertical_conservative_remap":
-        extras["tgt_edges"] = np.linspace(0.0, 101325.0, min(8, nlev) + 1, dtype=np.float64)
+        extras["tgt_edges"] = np.linspace(
+            0.0, 101325.0, min(8, nlev) + 1, dtype=np.float64
+        )
     elif eff == "vfe_verderfe":
         pin = np.linspace(0.0, 1.0, nlev + 1, dtype=dt)
-        extras["pin"] = np.ascontiguousarray(np.broadcast_to(pin, (nlat, nlon, nlev + 1)), dtype=dt)
+        extras["pin"] = np.ascontiguousarray(
+            np.broadcast_to(pin, (nlat, nlon, nlev + 1)), dtype=dt
+        )
         extras["rdelpf"] = (
             1.0
             / np.maximum(
-                np.diff(inputs["pres_full"], axis=-1, prepend=dt(0.0), append=dt(101325.0)),
+                np.diff(
+                    inputs["pres_full"], axis=-1, prepend=dt(0.0), append=dt(101325.0)
+                ),
                 dt(1.0),
             )
         ).astype(dt)
@@ -543,10 +592,14 @@ def prepare_kernel_inputs(kernel: str, inputs: dict[str, Any]) -> dict[str, Any]
         extras["tm"] = np.zeros((nlat, nlon, nlev), dtype=dt)
         extras["orogl"] = np.zeros((nlat, nlon), dtype=dt)
         extras["orogm"] = np.zeros((nlat, nlon), dtype=dt)
-        extras["primary_da"] = xr.DataArray(inputs["temp"], dims=("lat", "lon", "hybrid"))
+        extras["primary_da"] = xr.DataArray(
+            inputs["temp"], dims=("lat", "lon", "hybrid")
+        )
     elif eff == "weather_diag":
         extras["t_da"] = xr.DataArray(inputs["temp"], dims=("lat", "lon", "hybrid"))
-        extras["p_da"] = xr.DataArray(inputs["pres_full"], dims=("lat", "lon", "hybrid"))
+        extras["p_da"] = xr.DataArray(
+            inputs["pres_full"], dims=("lat", "lon", "hybrid")
+        )
     elif eff in ("regrid_bilinear", "conservative_interp"):
         extras["tgt_grid"] = regular_latlon_grid(
             lat_step=180.0 / max(4, nlat // 2),
@@ -558,11 +611,17 @@ def prepare_kernel_inputs(kernel: str, inputs: dict[str, Any]) -> dict[str, Any]
         extras["z0m"] = np.full((nlat, nlon), dt(0.05), dtype=dt)
         extras["z0h"] = np.full((nlat, nlon), dt(0.01), dtype=dt)
     elif eff == "sl3d_interp":
-        npts = min(100_000, nlat * nlon) if (nlat * nlon) >= 100_000 else min(256, nlat * nlon)
+        npts = (
+            min(100_000, nlat * nlon)
+            if (nlat * nlon) >= 100_000
+            else min(256, nlat * nlon)
+        )
         extras["qlat"] = np.linspace(-60.0, 60.0, npts, dtype=np.float64)
         extras["qlon"] = np.linspace(0.0, 350.0, npts, dtype=np.float64)
         extras["qlev"] = np.linspace(20000.0, 90000.0, npts, dtype=np.float64)
-        extras["temp_lev_first"] = np.ascontiguousarray(np.moveaxis(inputs["temp"], -1, 0))
+        extras["temp_lev_first"] = np.ascontiguousarray(
+            np.moveaxis(inputs["temp"], -1, 0)
+        )
     elif eff == "ocean_vertical":
         extras["src_z"] = np.linspace(5.0, 4000.0, nlev, dtype=np.float64)
         extras["tgt_z"] = np.linspace(10.0, 3500.0, min(8, nlev), dtype=np.float64)
@@ -582,9 +641,13 @@ def prepare_kernel_inputs(kernel: str, inputs: dict[str, Any]) -> dict[str, Any]
     elif eff == "aerosol_optics_550nm":
         aer_mmr = np.full((nlat, nlon, nlev), dt(1.0e-8), dtype=dt)
         extras["species"] = [aer_mmr] * 11
-        extras["primary_da"] = xr.DataArray(inputs["pres_full"], dims=("lat", "lon", "hybrid"))
+        extras["primary_da"] = xr.DataArray(
+            inputs["pres_full"], dims=("lat", "lon", "hybrid")
+        )
     elif eff == "cape_cin":
-        extras["primary_da"] = xr.DataArray(inputs["pres_full"], dims=("lat", "lon", "hybrid"))
+        extras["primary_da"] = xr.DataArray(
+            inputs["pres_full"], dims=("lat", "lon", "hybrid")
+        )
     elif eff == "lightning":
         extras["zeros_3d"] = np.zeros((nlat, nlon, nlev), dtype=dt)
         extras["zeros_h"] = np.zeros((nlat, nlon, nlev + 1), dtype=dt)
@@ -599,7 +662,9 @@ def prepare_kernel_inputs(kernel: str, inputs: dict[str, Any]) -> dict[str, Any]
         extras["f05"] = np.full((nlat, nlon), dt(0.5), dtype=dt)
         extras["f02"] = np.full((nlat, nlon), dt(0.2), dtype=dt)
         extras["f002"] = np.full((nlat, nlon), dt(0.02), dtype=dt)
-        extras["primary_da"] = xr.DataArray(inputs["pres_full"], dims=("lat", "lon", "hybrid"))
+        extras["primary_da"] = xr.DataArray(
+            inputs["pres_full"], dims=("lat", "lon", "hybrid")
+        )
     elif eff == "eddy_diffusivity":
         extras["cptgz"] = (dt(1004.0) * inputs["temp"] + inputs["geopot"]).astype(dt)
         extras["k_int"] = np.full((nlat, nlon), max(1, nlev - 2), dtype=np.int32)
@@ -615,11 +680,14 @@ def prepare_kernel_inputs(kernel: str, inputs: dict[str, Any]) -> dict[str, Any]
         extras["pbl_h"] = dt(40.0)
         extras["primary_da"] = xr.DataArray(inputs["u"], dims=("lat", "lon", "hybrid"))
     elif eff == "cloud_satadj":
-        extras["primary_da"] = xr.DataArray(inputs["pres_full"], dims=("lat", "lon", "hybrid"))
+        extras["primary_da"] = xr.DataArray(
+            inputs["pres_full"], dims=("lat", "lon", "hybrid")
+        )
     elif eff == "surface_energy_balance":
         ntiles = 8
         t_3d = np.ascontiguousarray(
-            np.broadcast_to(inputs["temp_sfc"][..., None], (nlat, nlon, ntiles)), dtype=dt
+            np.broadcast_to(inputs["temp_sfc"][..., None], (nlat, nlon, ntiles)),
+            dtype=dt,
         )
         ones_t = np.ones((nlat, nlon, ntiles), dtype=dt)
         extras["f290k_t"] = (dt(290000.0) * ones_t).astype(dt)
@@ -636,7 +704,9 @@ def prepare_kernel_inputs(kernel: str, inputs: dict[str, Any]) -> dict[str, Any]
         extras["ones_2d"] = np.ones((nlat, nlon), dtype=dt)
         extras["f290k_2d"] = np.full((nlat, nlon), dt(290000.0), dtype=dt)
         extras["f001_2d"] = np.full((nlat, nlon), dt(0.01), dtype=dt)
-        extras["primary_da"] = xr.DataArray(extras["f290k_t"], dims=("lat", "lon", "tile"))
+        extras["primary_da"] = xr.DataArray(
+            extras["f290k_t"], dims=("lat", "lon", "tile")
+        )
         extras["t_3d_da"] = xr.DataArray(extras["t_3d"], dims=("lat", "lon", "tile"))
     elif eff == "eqsam4clim":
         extras["rh"] = np.full((nlat, nlon, nlev), dt(0.75), dtype=dt)
@@ -651,12 +721,16 @@ def prepare_kernel_inputs(kernel: str, inputs: dict[str, Any]) -> dict[str, Any]
         extras["f03"] = np.full((nlat, nlon), dt(0.3), dtype=dt)
         extras["f12"] = np.full((nlat, nlon), dt(1.2), dtype=dt)
     elif eff == "ac_cloud_model":
-        extras["primary_da"] = xr.DataArray(inputs["pdelp"], dims=("lat", "lon", "hybrid"))
+        extras["primary_da"] = xr.DataArray(
+            inputs["pdelp"], dims=("lat", "lon", "hybrid")
+        )
     elif eff == "mcica_clouds":
         extras["pneb_h"] = (inputs["pneb"] * dt(0.5)).astype(dt)
         extras["ql_h"] = (inputs["ql"] * dt(0.5)).astype(dt)
         extras["f05_3d"] = np.full((nlat, nlon, nlev), dt(0.5), dtype=dt)
-        extras["primary_da"] = xr.DataArray(inputs["pneb"], dims=("lat", "lon", "hybrid"))
+        extras["primary_da"] = xr.DataArray(
+            inputs["pneb"], dims=("lat", "lon", "hybrid")
+        )
     elif eff == "hydrometeor_visibility":
         extras["rho"] = (inputs["pres_full"] / (dt(287.0) * inputs["temp"])).astype(dt)
     elif eff == "dprecips_xfu":
@@ -685,7 +759,17 @@ def _compile_omp_driver(build_dir: pathlib.Path) -> ctypes.CDLL | None:
     so_path = build_dir / "libopenifs_omp_driver.so"
     src.write_text(_OMP_DRIVER_C, encoding="utf-8")
     proc = subprocess.run(
-        [cc, "-O3", "-std=gnu99", "-fopenmp", "-fPIC", "-shared", str(src), "-o", str(so_path)],
+        [
+            cc,
+            "-O3",
+            "-std=gnu99",
+            "-fopenmp",
+            "-fPIC",
+            "-shared",
+            str(src),
+            "-o",
+            str(so_path),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -704,24 +788,75 @@ def _compile_omp_driver(build_dir: pathlib.Path) -> ctypes.CDLL | None:
     c_ip = ctypes.POINTER(ctypes.c_int)
 
     lib.bench_omp_sim_refl.argtypes = [
-        c_vp, c_vp, c_i, c_i, c_i, c_d, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp,
+        c_vp,
+        c_vp,
+        c_i,
+        c_i,
+        c_i,
+        c_d,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.bench_omp_sim_refl.restype = None
 
     lib.bench_omp_gpcty.argtypes = [
-        c_vp, c_i, c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
+        c_vp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.bench_omp_gpcty.restype = None
 
     lib.bench_omp_diag_turb.argtypes = [
-        c_vp, c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_i,
-        c_ip, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp,
+        c_vp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.bench_omp_diag_turb.restype = None
     return lib
@@ -742,7 +877,12 @@ def compile_openifs_bench_libs(
 
     builders = (
         ("sim_refl", "gen_openifs_cy50r1_core", "_compile_cy50r1_core_shared", True),
-        ("gpcty", "gen_openifs_cy49r1_hybrid_dynamics", "_compile_cy49r1_hybrid_dynamics_shared", False),
+        (
+            "gpcty",
+            "gen_openifs_cy49r1_hybrid_dynamics",
+            "_compile_cy49r1_hybrid_dynamics_shared",
+            False,
+        ),
         ("ac_cloud_model", "gen_openifs_cy50r1_cloud_precip", "_compile_shared", True),
         ("diag_turb", "gen_openifs_cy50r1_turbulence_edr", "_compile_shared", True),
     )
@@ -755,11 +895,21 @@ def compile_openifs_bench_libs(
             if not zero_init and shim_name == "gpcty":
                 import numpy as np
 
-                vals = np.array([9.80665, 287.0, 287.0 * (1.0 / 0.622 - 1.0), 1004.0], dtype=np.float64)
-                cdll.cy49r1_hd_init_constants_c(vals.ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
-            libs[shim_name] = CompiledFortranLib(shim_name=shim_name, lib=cdll, omp_driver=omp_driver)
+                vals = np.array(
+                    [9.80665, 287.0, 287.0 * (1.0 / 0.622 - 1.0), 1004.0],
+                    dtype=np.float64,
+                )
+                cdll.cy49r1_hd_init_constants_c(
+                    vals.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                )
+            libs[shim_name] = CompiledFortranLib(
+                shim_name=shim_name, lib=cdll, omp_driver=omp_driver
+            )
         except (FileNotFoundError, RuntimeError, OSError, ImportError) as exc:
-            print(f"[bench_openifs] info: skipping Fortran {shim_name}: {exc}", file=sys.stderr)
+            print(
+                f"[bench_openifs] info: skipping Fortran {shim_name}: {exc}",
+                file=sys.stderr,
+            )
 
     return libs
 
@@ -803,21 +953,27 @@ def _pack_nproma_2d(arr: Any, nproma: int, dtype: Any = None) -> Any:
     return np.ascontiguousarray(padded.reshape((nblocks, nproma)))
 
 
-def _unpack_nproma_3d(packed: Any, nlat: int, nlon: int, nlev: int, nproma: int, out_dt: Any) -> Any:
+def _unpack_nproma_3d(
+    packed: Any, nlat: int, nlon: int, nlev: int, nproma: int, out_dt: Any
+) -> Any:
     import numpy as np
 
     nblocks = packed.shape[0]
     ncol = nlat * nlon
     # (nblocks, nlev, nproma) -> (nlev, nblocks * nproma)
     flat = np.transpose(packed, (1, 0, 2)).reshape((nlev, nblocks * nproma))[:, :ncol]
-    return np.ascontiguousarray(np.moveaxis(flat.reshape((nlev, nlat, nlon)), 0, -1), dtype=out_dt)
+    return np.ascontiguousarray(
+        np.moveaxis(flat.reshape((nlev, nlat, nlon)), 0, -1), dtype=out_dt
+    )
 
 
 def _unpack_nproma_2d(packed: Any, nlat: int, nlon: int, out_dt: Any) -> Any:
     import numpy as np
 
     ncol = nlat * nlon
-    return np.ascontiguousarray(packed.reshape((-1,))[:ncol].reshape((nlat, nlon)), dtype=out_dt)
+    return np.ascontiguousarray(
+        packed.reshape((-1,))[:ncol].reshape((nlat, nlon)), dtype=out_dt
+    )
 
 
 def _c_sym_addr(cdll: ctypes.CDLL, name: str) -> int:
@@ -835,6 +991,7 @@ def run_openifs_fortran_kernel(
 ) -> tuple[Any, float, int] | None:
     """Run compiled OpenIFS Fortran kernel on NPROMA blocks and return (outputs, best_s, threads_used)."""
     import time
+
     import numpy as np
 
     spec = KERNEL_BY_NAME.get(KERNEL_ALIASES.get(kernel, kernel))
@@ -844,7 +1001,12 @@ def run_openifs_fortran_kernel(
     if bundle is None:
         return None
 
-    nlev, nlat, nlon, out_dt = inputs["nlev"], inputs["nlat"], inputs["nlon"], inputs["dtype"]
+    nlev, nlat, nlon, out_dt = (
+        inputs["nlev"],
+        inputs["nlat"],
+        inputs["nlon"],
+        inputs["dtype"],
+    )
     ncol = nlat * nlon
     nproma = DEFAULT_FORTRAN_NPROMA if ncol >= DEFAULT_FORTRAN_NPROMA else ncol
     nblocks = (ncol + nproma - 1) // nproma
@@ -877,28 +1039,56 @@ def run_openifs_fortran_kernel(
         def _invoke() -> None:
             if omp is not None and nblocks > 1:
                 omp.bench_omp_sim_refl(
-                    sym_prs0d, sym_simrx, nblocks, nproma, nlev, phsimr, eff_threads,
-                    pt.ctypes.data_as(c_dp), pr.ctypes.data_as(c_dp), presf.ctypes.data_as(c_dp),
-                    pq.ctypes.data_as(c_dp), pql.ctypes.data_as(c_dp), pqr.ctypes.data_as(c_dp),
-                    pqi.ctypes.data_as(c_dp), pqs.ctypes.data_as(c_dp), pqg.ctypes.data_as(c_dp),
-                    pgeo.ctypes.data_as(c_dp), porog.ctypes.data_as(c_dp),
-                    simr.ctypes.data_as(c_dp), sredb.ctypes.data_as(c_dp), simrx.ctypes.data_as(c_dp),
+                    sym_prs0d,
+                    sym_simrx,
+                    nblocks,
+                    nproma,
+                    nlev,
+                    phsimr,
+                    eff_threads,
+                    pt.ctypes.data_as(c_dp),
+                    pr.ctypes.data_as(c_dp),
+                    presf.ctypes.data_as(c_dp),
+                    pq.ctypes.data_as(c_dp),
+                    pql.ctypes.data_as(c_dp),
+                    pqr.ctypes.data_as(c_dp),
+                    pqi.ctypes.data_as(c_dp),
+                    pqs.ctypes.data_as(c_dp),
+                    pqg.ctypes.data_as(c_dp),
+                    pgeo.ctypes.data_as(c_dp),
+                    porog.ctypes.data_as(c_dp),
+                    simr.ctypes.data_as(c_dp),
+                    sredb.ctypes.data_as(c_dp),
+                    simrx.ctypes.data_as(c_dp),
                 )
             else:
                 for b in range(nblocks):
                     cdll.cy50r1_gpprs0d_c(
-                        nproma, nlev, 1, 1, 1,
-                        pt[b].ctypes.data_as(c_dp), pr[b].ctypes.data_as(c_dp),
-                        presf[b].ctypes.data_as(c_dp), pq[b].ctypes.data_as(c_dp),
-                        pql[b].ctypes.data_as(c_dp), pqr[b].ctypes.data_as(c_dp),
-                        pqi[b].ctypes.data_as(c_dp), pqs[b].ctypes.data_as(c_dp),
+                        nproma,
+                        nlev,
+                        1,
+                        1,
+                        1,
+                        pt[b].ctypes.data_as(c_dp),
+                        pr[b].ctypes.data_as(c_dp),
+                        presf[b].ctypes.data_as(c_dp),
+                        pq[b].ctypes.data_as(c_dp),
+                        pql[b].ctypes.data_as(c_dp),
+                        pqr[b].ctypes.data_as(c_dp),
+                        pqi[b].ctypes.data_as(c_dp),
+                        pqs[b].ctypes.data_as(c_dp),
                         pqg[b].ctypes.data_as(c_dp),
-                        simr[b].ctypes.data_as(c_dp), sredb[b].ctypes.data_as(c_dp),
+                        simr[b].ctypes.data_as(c_dp),
+                        sredb[b].ctypes.data_as(c_dp),
                     )
                     cdll.cy50r1_gppsimrx_c(
-                        nproma, nlev, phsimr,
-                        simr[b].ctypes.data_as(c_dp), pgeo[b].ctypes.data_as(c_dp),
-                        porog[b].ctypes.data_as(c_dp), simrx[b].ctypes.data_as(c_dp),
+                        nproma,
+                        nlev,
+                        phsimr,
+                        simr[b].ctypes.data_as(c_dp),
+                        pgeo[b].ctypes.data_as(c_dp),
+                        porog[b].ctypes.data_as(c_dp),
+                        simrx[b].ctypes.data_as(c_dp),
                     )
 
         best_dt = float("inf")
@@ -934,26 +1124,48 @@ def run_openifs_fortran_kernel(
         def _invoke() -> None:
             if omp is not None and nblocks > 1:
                 omp.bench_omp_gpcty(
-                    sym_gpcty, nblocks, nproma, nlev, eff_threads,
-                    vah.ctypes.data_as(c_dp), vbh.ctypes.data_as(c_dp),
-                    ps.ctypes.data_as(c_dp), pspl.ctypes.data_as(c_dp),
-                    pspm.ctypes.data_as(c_dp), pevt.ctypes.data_as(c_dp),
-                    pu.ctypes.data_as(c_dp), pv.ctypes.data_as(c_dp),
-                    pd.ctypes.data_as(c_dp), pdphy.ctypes.data_as(c_dp),
-                    presh.ctypes.data_as(c_dp), presf.ctypes.data_as(c_dp),
-                    pxyb.ctypes.data_as(c_dp), pcty.ctypes.data_as(c_dp),
+                    sym_gpcty,
+                    nblocks,
+                    nproma,
+                    nlev,
+                    eff_threads,
+                    vah.ctypes.data_as(c_dp),
+                    vbh.ctypes.data_as(c_dp),
+                    ps.ctypes.data_as(c_dp),
+                    pspl.ctypes.data_as(c_dp),
+                    pspm.ctypes.data_as(c_dp),
+                    pevt.ctypes.data_as(c_dp),
+                    pu.ctypes.data_as(c_dp),
+                    pv.ctypes.data_as(c_dp),
+                    pd.ctypes.data_as(c_dp),
+                    pdphy.ctypes.data_as(c_dp),
+                    presh.ctypes.data_as(c_dp),
+                    presf.ctypes.data_as(c_dp),
+                    pxyb.ctypes.data_as(c_dp),
+                    pcty.ctypes.data_as(c_dp),
                 )
             else:
                 for b in range(nblocks):
                     cdll.cy49r1_hd_gpcty_c(
-                        nproma, nlev, 0, 0, 0,
-                        vah.ctypes.data_as(c_dp), vbh.ctypes.data_as(c_dp),
-                        ps[b].ctypes.data_as(c_dp), pspl[b].ctypes.data_as(c_dp),
-                        pspm[b].ctypes.data_as(c_dp), pevt[b].ctypes.data_as(c_dp),
-                        pu[b].ctypes.data_as(c_dp), pv[b].ctypes.data_as(c_dp),
-                        pd[b].ctypes.data_as(c_dp), pdphy[b].ctypes.data_as(c_dp),
-                        presh[b].ctypes.data_as(c_dp), presf[b].ctypes.data_as(c_dp),
-                        pxyb[b].ctypes.data_as(c_dp), pcty[b].ctypes.data_as(c_dp),
+                        nproma,
+                        nlev,
+                        0,
+                        0,
+                        0,
+                        vah.ctypes.data_as(c_dp),
+                        vbh.ctypes.data_as(c_dp),
+                        ps[b].ctypes.data_as(c_dp),
+                        pspl[b].ctypes.data_as(c_dp),
+                        pspm[b].ctypes.data_as(c_dp),
+                        pevt[b].ctypes.data_as(c_dp),
+                        pu[b].ctypes.data_as(c_dp),
+                        pv[b].ctypes.data_as(c_dp),
+                        pd[b].ctypes.data_as(c_dp),
+                        pdphy[b].ctypes.data_as(c_dp),
+                        presh[b].ctypes.data_as(c_dp),
+                        presf[b].ctypes.data_as(c_dp),
+                        pxyb[b].ctypes.data_as(c_dp),
+                        pcty[b].ctypes.data_as(c_dp),
                     )
 
         best_dt = float("inf")
@@ -966,10 +1178,18 @@ def run_openifs_fortran_kernel(
         out = {
             "evel": _unpack_nproma_3d(pcty[:, 0], nlat, nlon, nlev + 1, nproma, out_dt),
             "vvel": _unpack_nproma_3d(pcty[:, 1, 1:], nlat, nlon, nlev, nproma, out_dt),
-            "omega": _unpack_nproma_3d(pcty[:, 1, 1:] * presf, nlat, nlon, nlev, nproma, out_dt),
-            "psdiv": _unpack_nproma_3d(pcty[:, 2], nlat, nlon, nlev + 1, nproma, out_dt),
-            "psdvbc": _unpack_nproma_3d(pcty[:, 3], nlat, nlon, nlev + 1, nproma, out_dt),
-            "divdp": _unpack_nproma_3d(pcty[:, 4, 1:], nlat, nlon, nlev, nproma, out_dt),
+            "omega": _unpack_nproma_3d(
+                pcty[:, 1, 1:] * presf, nlat, nlon, nlev, nproma, out_dt
+            ),
+            "psdiv": _unpack_nproma_3d(
+                pcty[:, 2], nlat, nlon, nlev + 1, nproma, out_dt
+            ),
+            "psdvbc": _unpack_nproma_3d(
+                pcty[:, 3], nlat, nlon, nlev + 1, nproma, out_dt
+            ),
+            "divdp": _unpack_nproma_3d(
+                pcty[:, 4, 1:], nlat, nlon, nlev, nproma, out_dt
+            ),
             "dps_dt": _unpack_nproma_2d(-pcty[:, 3, nlev], nlat, nlon, out_dt),
         }
         return out, best_dt, used_t
@@ -984,10 +1204,22 @@ def run_openifs_fortran_kernel(
         paprsf = _pack_nproma_3d(inputs["pres_full"], nproma)
         pt = _pack_nproma_3d(inputs["temp"], nproma)
         out_names = (
-            "bsfsi", "bsfsl", "bsfti", "bsftl",
-            "eoasi", "eoasl", "eoati", "eoatl",
-            "eodsi", "eodsl", "eodti", "eodtl",
-            "usai", "usal", "usbi", "usbl",
+            "bsfsi",
+            "bsfsl",
+            "bsfti",
+            "bsftl",
+            "eoasi",
+            "eoasl",
+            "eoati",
+            "eoatl",
+            "eodsi",
+            "eodsl",
+            "eodti",
+            "eodtl",
+            "usai",
+            "usal",
+            "usbi",
+            "usbl",
         )
         outs = [np.empty((nblocks, nlev, nproma), dtype=np.float64) for _ in out_names]
         best_dt = float("inf")
@@ -995,10 +1227,17 @@ def run_openifs_fortran_kernel(
             t0 = time.perf_counter()
             for b in range(nblocks):
                 cdll.cy50r1_ac_cloud_model_c(
-                    nproma, nlev, 1, 1, 1.0e-12,
-                    pdelp[b].ctypes.data_as(c_dp), pneb[b].ctypes.data_as(c_dp),
-                    pqi[b].ctypes.data_as(c_dp), pql[b].ctypes.data_as(c_dp),
-                    pr[b].ctypes.data_as(c_dp), paprsf[b].ctypes.data_as(c_dp),
+                    nproma,
+                    nlev,
+                    1,
+                    1,
+                    1.0e-12,
+                    pdelp[b].ctypes.data_as(c_dp),
+                    pneb[b].ctypes.data_as(c_dp),
+                    pqi[b].ctypes.data_as(c_dp),
+                    pql[b].ctypes.data_as(c_dp),
+                    pr[b].ctypes.data_as(c_dp),
+                    paprsf[b].ctypes.data_as(c_dp),
                     pt[b].ctypes.data_as(c_dp),
                     *(arr[b].ctypes.data_as(c_dp) for arr in outs),
                 )
@@ -1006,7 +1245,7 @@ def run_openifs_fortran_kernel(
         return (
             {
                 key: _unpack_nproma_3d(arr, nlat, nlon, nlev, nproma, out_dt)
-                for key, arr in zip(out_names, outs)
+                for key, arr in zip(out_names, outs, strict=False)
             },
             best_dt,
             1,
@@ -1031,24 +1270,50 @@ def run_openifs_fortran_kernel(
         def _invoke() -> None:
             if omp is not None and nblocks > 1:
                 omp.bench_omp_diag_turb(
-                    sym_turb, nblocks, nproma, nlev, klaunch, njkt1, njkt5, njkt8, eff_threads,
-                    ktype.ctypes.data_as(c_ip), paph.ctypes.data_as(c_dp),
-                    pu.ctypes.data_as(c_dp), pv.ctypes.data_as(c_dp),
-                    tud.ctypes.data_as(c_dp), tvd.ctypes.data_as(c_dp),
-                    tend_t.ctypes.data_as(c_dp), dcu.ctypes.data_as(c_dp),
-                    ugw.ctypes.data_as(c_dp), vgw.ctypes.data_as(c_dp),
-                    pedrp1.ctypes.data_as(c_dp), pedrp2.ctypes.data_as(c_dp),
+                    sym_turb,
+                    nblocks,
+                    nproma,
+                    nlev,
+                    klaunch,
+                    njkt1,
+                    njkt5,
+                    njkt8,
+                    eff_threads,
+                    ktype.ctypes.data_as(c_ip),
+                    paph.ctypes.data_as(c_dp),
+                    pu.ctypes.data_as(c_dp),
+                    pv.ctypes.data_as(c_dp),
+                    tud.ctypes.data_as(c_dp),
+                    tvd.ctypes.data_as(c_dp),
+                    tend_t.ctypes.data_as(c_dp),
+                    dcu.ctypes.data_as(c_dp),
+                    ugw.ctypes.data_as(c_dp),
+                    vgw.ctypes.data_as(c_dp),
+                    pedrp1.ctypes.data_as(c_dp),
+                    pedrp2.ctypes.data_as(c_dp),
                 )
             else:
                 for b in range(nblocks):
                     cdll.cy50r1_diag_turb_c(
-                        nproma, nlev, 0, klaunch, njkt1, njkt5, njkt8,
-                        ktype[b].ctypes.data_as(c_ip), paph[b].ctypes.data_as(c_dp),
-                        pu[b].ctypes.data_as(c_dp), pv[b].ctypes.data_as(c_dp),
-                        tud[b].ctypes.data_as(c_dp), tvd[b].ctypes.data_as(c_dp),
-                        tend_t[b].ctypes.data_as(c_dp), dcu[b].ctypes.data_as(c_dp),
-                        ugw[b].ctypes.data_as(c_dp), vgw[b].ctypes.data_as(c_dp),
-                        pedrp1[b].ctypes.data_as(c_dp), pedrp2[b].ctypes.data_as(c_dp),
+                        nproma,
+                        nlev,
+                        0,
+                        klaunch,
+                        njkt1,
+                        njkt5,
+                        njkt8,
+                        ktype[b].ctypes.data_as(c_ip),
+                        paph[b].ctypes.data_as(c_dp),
+                        pu[b].ctypes.data_as(c_dp),
+                        pv[b].ctypes.data_as(c_dp),
+                        tud[b].ctypes.data_as(c_dp),
+                        tvd[b].ctypes.data_as(c_dp),
+                        tend_t[b].ctypes.data_as(c_dp),
+                        dcu[b].ctypes.data_as(c_dp),
+                        ugw[b].ctypes.data_as(c_dp),
+                        vgw[b].ctypes.data_as(c_dp),
+                        pedrp1[b].ctypes.data_as(c_dp),
+                        pedrp2[b].ctypes.data_as(c_dp),
                     )
 
         best_dt = float("inf")
@@ -1310,7 +1575,11 @@ def _run_horizontal_spectral_ocean_kernel(
             chunk_size=eff_chunk,
             num_threads=num_threads,
         )
-        return {"simr": sim_out["simr"], "sredb": sim_out["sredb"], "sim_ref_max": sim_max}
+        return {
+            "simr": sim_out["simr"],
+            "sredb": sim_out["sredb"],
+            "sim_ref_max": sim_max,
+        }
     if kernel == "surface_achmt":
         return call_with_threads(
             fp.diagnose_surface_achmt,
@@ -1421,99 +1690,184 @@ def _run_physics_kernel(
 
     if kernel == "satur":
         return call_with_threads(
-            fpp.diagnose_satur, inputs["pres_full"], inputs["temp"], chunks=chunks_pt, num_threads=num_threads
+            fpp.diagnose_satur,
+            inputs["pres_full"],
+            inputs["temp"],
+            chunks=chunks_pt,
+            num_threads=num_threads,
         )
     if kernel == "screen_level":
         return call_with_threads(
             fpp.diagnose_screen_level,
-            inputs["u_sfc"], inputs["v_sfc"], inputs["q_sfc"], inputs["geopot_sfc"],
-            extras["f290k"], extras["f292k"], inputs["sp"],
-            extras["f005"], extras["f01"], extras["f002"],
-            extras["f001"], extras["f001"], extras["f01"],
+            inputs["u_sfc"],
+            inputs["v_sfc"],
+            inputs["q_sfc"],
+            inputs["geopot_sfc"],
+            extras["f290k"],
+            extras["f292k"],
+            inputs["sp"],
+            extras["f005"],
+            extras["f01"],
+            extras["f002"],
+            extras["f001"],
+            extras["f001"],
+            extras["f01"],
             extras["qs"],
-            chunks=chunks_pt, num_threads=num_threads,
+            chunks=chunks_pt,
+            num_threads=num_threads,
         )
     if kernel == "pbl_height":
         return call_with_threads(
-            fpp.diagnose_pbl_height, inputs["u"], inputs["v"], inputs["temp"], inputs["q"], inputs["geopot"],
-            auto_stream=stream_kw if auto_slab is not None else None, num_threads=num_threads,
+            fpp.diagnose_pbl_height,
+            inputs["u"],
+            inputs["v"],
+            inputs["temp"],
+            inputs["q"],
+            inputs["geopot"],
+            auto_stream=stream_kw if auto_slab is not None else None,
+            num_threads=num_threads,
         )
     if kernel == "visibility":
         return call_with_threads(
             fpp.diagnose_visibility,
-            inputs["pres_full"], inputs["temp"], inputs["ql"], inputs["qi"], inputs["qr"], inputs["qs"],
-            chunks=chunks_pt, num_threads=num_threads,
+            inputs["pres_full"],
+            inputs["temp"],
+            inputs["ql"],
+            inputs["qi"],
+            inputs["qr"],
+            inputs["qs"],
+            chunks=chunks_pt,
+            num_threads=num_threads,
         )
     if kernel == "cloud_cover":
         return call_with_threads(
-            fpp.diagnose_cloud_cover, inputs["pres_half"], inputs["pneb"],
-            auto_stream=stream_kw if auto_slab is not None else None, num_threads=num_threads,
+            fpp.diagnose_cloud_cover,
+            inputs["pres_half"],
+            inputs["pneb"],
+            auto_stream=stream_kw if auto_slab is not None else None,
+            num_threads=num_threads,
         )
     if kernel == "aerosol_optics_550nm":
         p_in = extras["primary_da"] if auto_slab is True else inputs["pres_full"]
         return call_with_threads(
             fpp.diagnose_aerosol_optics_550nm,
-            p_in, inputs["pdelp"], inputs["temp"], inputs["q"],
-            species=extras["species"], chunks=chunks_lat, num_threads=num_threads,
+            p_in,
+            inputs["pdelp"],
+            inputs["temp"],
+            inputs["q"],
+            species=extras["species"],
+            chunks=chunks_lat,
+            num_threads=num_threads,
         )
     if kernel == "cape_cin":
         p_in = extras["primary_da"] if auto_slab is True else inputs["pres_full"]
         return call_with_threads(
             fpp.diagnose_cape_cin,
-            p_in, inputs["pres_half"], inputs["temp"], inputs["q"],
-            chunks=chunks_lat, num_threads=num_threads,
+            p_in,
+            inputs["pres_half"],
+            inputs["temp"],
+            inputs["q"],
+            chunks=chunks_lat,
+            num_threads=num_threads,
         )
     if kernel == "lightning":
         return call_with_threads(
             fpp.diagnose_lightning,
-            inputs["pres_full"], inputs["pres_half"], inputs["geopot_half"], inputs["geopot"],
-            inputs["temp"], extras["zeros_3d"], extras["zeros_3d"], extras["zeros_h"], extras["zeros_h"],
-            extras["ones_2d"], extras["f500_2d"],
-            extras["ldcum"], extras["ldland"], extras["kcbot"], extras["kctop"],
-            auto_stream=stream_kw if auto_slab is not None else None, num_threads=num_threads,
+            inputs["pres_full"],
+            inputs["pres_half"],
+            inputs["geopot_half"],
+            inputs["geopot"],
+            inputs["temp"],
+            extras["zeros_3d"],
+            extras["zeros_3d"],
+            extras["zeros_h"],
+            extras["zeros_h"],
+            extras["ones_2d"],
+            extras["f500_2d"],
+            extras["ldcum"],
+            extras["ldland"],
+            extras["kcbot"],
+            extras["kctop"],
+            auto_stream=stream_kw if auto_slab is not None else None,
+            num_threads=num_threads,
         )
     if kernel == "sso_drag":
         p_in = extras["primary_da"] if auto_slab is True else inputs["pres_full"]
         return call_with_threads(
             fpp.diagnose_sso_drag,
-            inputs["pres_half"], p_in, inputs["geopot"],
-            inputs["temp"], inputs["u"], inputs["v"],
-            extras["f150"], extras["f05"], extras["f02"], extras["f002"],
-            chunks=chunks_lat, num_threads=num_threads,
+            inputs["pres_half"],
+            p_in,
+            inputs["geopot"],
+            inputs["temp"],
+            inputs["u"],
+            inputs["v"],
+            extras["f150"],
+            extras["f05"],
+            extras["f02"],
+            extras["f002"],
+            chunks=chunks_lat,
+            num_threads=num_threads,
         )
     if kernel == "eddy_diffusivity":
         u_in = extras["primary_da"] if auto_slab is True else inputs["u"]
         return call_with_threads(
             fpp.diagnose_eddy_diffusivity,
-            u_in, inputs["v"], inputs["temp"], inputs["q"],
-            inputs["pres_full"], inputs["geopot"], extras["cptgz"],
-            inputs["pres_half"], inputs["geopot_half"],
-            extras["f005"], extras["f01"], extras["f10"], extras["f1e4"], extras["f10"],
-            k_inv=extras["k_int"], k_cbase=extras["k_int"], k_ctop=extras["k_int"],
+            u_in,
+            inputs["v"],
+            inputs["temp"],
+            inputs["q"],
+            inputs["pres_full"],
+            inputs["geopot"],
+            extras["cptgz"],
+            inputs["pres_half"],
+            inputs["geopot_half"],
+            extras["f005"],
+            extras["f01"],
+            extras["f10"],
+            extras["f1e4"],
+            extras["f10"],
+            k_inv=extras["k_int"],
+            k_cbase=extras["k_int"],
+            k_ctop=extras["k_int"],
             pbl_type=extras["pbl_type"],
-            chunks=chunks_lat, num_threads=num_threads,
+            chunks=chunks_lat,
+            num_threads=num_threads,
         )
     if kernel == "cos_sza":
         return call_with_threads(
             fpp.diagnose_cos_sza,
-            extras["sin_lat_2d"], inputs["lon_rad_2d"],
-            sin_decl=0.2, cos_decl=0.98, solar_time_rad=0.0,
-            chunks=chunks_pt, num_threads=num_threads,
+            extras["sin_lat_2d"],
+            inputs["lon_rad_2d"],
+            sin_decl=0.2,
+            cos_decl=0.98,
+            solar_time_rad=0.0,
+            chunks=chunks_pt,
+            num_threads=num_threads,
         )
     if kernel == "blending_wind":
         u_in = extras["primary_da"] if auto_slab is True else inputs["u"]
         return call_with_threads(
             fpp.diagnose_blending_wind,
-            u_in, inputs["v"], inputs["geopot"], extras["pbl_h"],
-            chunks=chunks_lat, num_threads=num_threads,
+            u_in,
+            inputs["v"],
+            inputs["geopot"],
+            extras["pbl_h"],
+            chunks=chunks_lat,
+            num_threads=num_threads,
         )
     if kernel == "cloud_satadj":
         p_in = extras["primary_da"] if auto_slab is True else inputs["pres_full"]
         return call_with_threads(
             fpp.diagnose_cloud_satadj,
-            p_in, inputs["pres_half"], inputs["temp"], inputs["q"],
-            inputs["pneb"], inputs["ql"], inputs["qi"],
-            chunks=chunks_lat, num_threads=num_threads,
+            p_in,
+            inputs["pres_half"],
+            inputs["temp"],
+            inputs["q"],
+            inputs["pneb"],
+            inputs["ql"],
+            inputs["qi"],
+            chunks=chunks_lat,
+            num_threads=num_threads,
         )
     if kernel == "surface_energy_balance":
         p0_in = extras["primary_da"] if auto_slab is True else extras["f290k_t"]
@@ -1521,63 +1875,124 @@ def _run_physics_kernel(
         tile_dim_kw = "tile" if auto_slab is True else None
         return call_with_threads(
             fpp.diagnose_surface_energy_balance,
-            p0_in, t_in, extras["f001_t"], extras["f1e3_t"],
-            extras["f10_t"], extras["f10_t"], extras["ones_t"], extras["ones_t"],
-            extras["f200_t"], extras["frti"], extras["t_3d"], extras["f5_t"],
-            extras["f300_2d"], inputs["temp_sfc"], extras["f098_2d"],
-            extras["ones_2d"], extras["f290k_2d"], extras["ones_2d"], extras["f001_2d"],
-            tile_dim=tile_dim_kw, chunks=chunks_lat, num_threads=num_threads,
+            p0_in,
+            t_in,
+            extras["f001_t"],
+            extras["f1e3_t"],
+            extras["f10_t"],
+            extras["f10_t"],
+            extras["ones_t"],
+            extras["ones_t"],
+            extras["f200_t"],
+            extras["frti"],
+            extras["t_3d"],
+            extras["f5_t"],
+            extras["f300_2d"],
+            inputs["temp_sfc"],
+            extras["f098_2d"],
+            extras["ones_2d"],
+            extras["f290k_2d"],
+            extras["ones_2d"],
+            extras["f001_2d"],
+            tile_dim=tile_dim_kw,
+            chunks=chunks_lat,
+            num_threads=num_threads,
         )
     if kernel == "eqsam4clim":
         return call_with_threads(
             fpp.diagnose_eqsam4clim,
-            inputs["pres_full"], inputs["temp"], extras["rh"],
-            nh4=extras["ion"], na=extras["ion"], so4=extras["ion"], no3=extras["ion"], cl=extras["ion"],
-            chunks=chunks_pt, num_threads=num_threads,
+            inputs["pres_full"],
+            inputs["temp"],
+            extras["rh"],
+            nh4=extras["ion"],
+            na=extras["ion"],
+            so4=extras["ion"],
+            no3=extras["ion"],
+            cl=extras["ion"],
+            chunks=chunks_pt,
+            num_threads=num_threads,
         )
     if kernel == "aerosol_dry_dep":
         return call_with_threads(
             fpp.diagnose_aerosol_dry_deposition_velocity,
-            extras["season_we"], extras["veg_zh"], extras["f1800"], extras["f2e7"],
-            extras["f18"], extras["f005"], extras["f03"], inputs["temp_sfc"], extras["f12"],
-            chunks=chunks_pt, num_threads=num_threads,
+            extras["season_we"],
+            extras["veg_zh"],
+            extras["f1800"],
+            extras["f2e7"],
+            extras["f18"],
+            extras["f005"],
+            extras["f03"],
+            inputs["temp_sfc"],
+            extras["f12"],
+            chunks=chunks_pt,
+            num_threads=num_threads,
         )
     if kernel == "ac_cloud_model":
         dp_in = extras["primary_da"] if auto_slab is True else inputs["pdelp"]
         return call_with_threads(
             fpp.diagnose_ac_cloud_model,
-            dp_in, inputs["pneb"], inputs["qi"], inputs["ql"],
-            inputs["pr"], inputs["pres_full"], inputs["temp"],
-            chunks=chunks_lat, num_threads=num_threads,
+            dp_in,
+            inputs["pneb"],
+            inputs["qi"],
+            inputs["ql"],
+            inputs["pr"],
+            inputs["pres_full"],
+            inputs["temp"],
+            chunks=chunks_lat,
+            num_threads=num_threads,
         )
     if kernel == "mcica_clouds":
         pneb_in = extras["primary_da"] if auto_slab is True else inputs["pneb"]
         return call_with_threads(
             fpp.diagnose_mcica_clouds,
-            pneb_in, inputs["ql"], inputs["qi"], inputs["qs"],
-            extras["pneb_h"], extras["ql_h"],
-            inputs["lat_rad_2d"], inputs["lon_rad_2d"],
-            extras["f05_3d"], inputs["temp"], inputs["pres_full"],
-            nx_loc=12, chunks=chunks_lat, num_threads=num_threads,
+            pneb_in,
+            inputs["ql"],
+            inputs["qi"],
+            inputs["qs"],
+            extras["pneb_h"],
+            extras["ql_h"],
+            inputs["lat_rad_2d"],
+            inputs["lon_rad_2d"],
+            extras["f05_3d"],
+            inputs["temp"],
+            inputs["pres_full"],
+            nx_loc=12,
+            chunks=chunks_lat,
+            num_threads=num_threads,
         )
     if kernel == "hydrometeor_visibility":
         return call_with_threads(
             fpp.diagnose_hydrometeor_visibility,
-            extras["rho"], inputs["qr"], inputs["qi"], inputs["qs"], inputs["qg"],
-            chunks=chunks_pt, num_threads=num_threads,
+            extras["rho"],
+            inputs["qr"],
+            inputs["qi"],
+            inputs["qs"],
+            inputs["qg"],
+            chunks=chunks_pt,
+            num_threads=num_threads,
         )
     if kernel == "dprecips_xfu":
         chunks_dp = "auto" if auto_slab is True else min(4, nlev)
         return call_with_threads(
-            fpp.diagnose_dprecips_xfu, extras["codes"], axis=0, chunks=chunks_dp, num_threads=num_threads
+            fpp.diagnose_dprecips_xfu,
+            extras["codes"],
+            axis=0,
+            chunks=chunks_dp,
+            num_threads=num_threads,
         )
     if kernel == "upper_level_edr":
         u_in = extras["primary_da"] if auto_slab is True else inputs["u"]
         return call_with_threads(
             fpp.diagnose_upper_level_edr,
-            u_in, inputs["v"], inputs["tud"], inputs["tvd"],
-            inputs["ugw"], inputs["vgw"], inputs["dcu"],
-            chunks=chunks_lat, num_threads=num_threads,
+            u_in,
+            inputs["v"],
+            inputs["tud"],
+            inputs["tvd"],
+            inputs["ugw"],
+            inputs["vgw"],
+            inputs["dcu"],
+            chunks=chunks_lat,
+            num_threads=num_threads,
         )
     raise ValueError(f"Unknown physics kernel: {kernel!r}")
 
@@ -1595,7 +2010,9 @@ def run_kernel_once(
     spec = KERNEL_BY_NAME.get(eff_name)
     if spec is None:
         raise ValueError(f"Unknown kernel: {kernel!r}")
-    eff_extras = extras if extras is not None else prepare_kernel_inputs(eff_name, inputs)
+    eff_extras = (
+        extras if extras is not None else prepare_kernel_inputs(eff_name, inputs)
+    )
     if spec.group == "vertical":
         return _run_vertical_kernel(
             eff_name, inputs, eff_extras, num_threads=num_threads, auto_slab=auto_slab

@@ -1,7 +1,11 @@
 from pathlib import Path
 
 import fullpos.native as native_module
-from fullpos.native import native_library_names_for_platform, native_prefix, native_runtime_dir
+from fullpos.native import (
+    native_library_names_for_platform,
+    native_prefix,
+    native_runtime_dir,
+)
 
 
 def test_native_prefix_uses_environment_override(monkeypatch) -> None:
@@ -12,7 +16,11 @@ def test_native_prefix_uses_environment_override(monkeypatch) -> None:
 
 def test_native_prefix_prefers_bundled_runtime(monkeypatch, tmp_path) -> None:
     package_dir = tmp_path / "fullpos"
-    runtime_dir = package_dir / "_native" / ("bin" if native_module.sys.platform == "win32" else "lib")
+    runtime_dir = (
+        package_dir
+        / "_native"
+        / ("bin" if native_module.sys.platform == "win32" else "lib")
+    )
     runtime_dir.mkdir(parents=True)
     for name in native_library_names_for_platform():
         (runtime_dir / name).write_text("", encoding="utf-8")

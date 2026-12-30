@@ -39,13 +39,21 @@ def _has_rad_micro_native() -> bool:
 
 def _synthetic_rad_micro_state(dtype: Any = np.float64) -> dict[str, Any]:
     nlev, ncol = 4, 3
-    p = np.repeat(np.array([25000.0, 50000.0, 75000.0, 95000.0], dtype=dtype)[:, None], ncol, axis=1)
+    p = np.repeat(
+        np.array([25000.0, 50000.0, 75000.0, 95000.0], dtype=dtype)[:, None],
+        ncol,
+        axis=1,
+    )
     paph = np.zeros((nlev + 1, ncol), dtype=dtype)
     paph[0, :] = dtype(10000.0)
     paph[1:-1, :] = dtype(0.5) * (p[:-1, :] + p[1:, :])
     paph[-1, :] = dtype(101325.0)
-    t = np.repeat(np.array([220.0, 250.0, 272.0, 285.0], dtype=dtype)[:, None], ncol, axis=1)
-    q = np.repeat(np.array([2.0e-5, 5.0e-4, 4.0e-3, 1.0e-2], dtype=dtype)[:, None], ncol, axis=1)
+    t = np.repeat(
+        np.array([220.0, 250.0, 272.0, 285.0], dtype=dtype)[:, None], ncol, axis=1
+    )
+    q = np.repeat(
+        np.array([2.0e-5, 5.0e-4, 4.0e-3, 1.0e-2], dtype=dtype)[:, None], ncol, axis=1
+    )
     cc = np.array(
         [
             [0.4, 0.0, 0.5],
@@ -163,14 +171,26 @@ def test_budget_policy_resolution_and_aerosol_helpers() -> None:
     seq11 = list(range(11))
     ss, om, bc, su, du = rm_mod._resolve_prog_aerosols(
         seq11,
-        {"aero_ss": None, "aero_om": None, "aero_bc": None, "aero_su": None, "aero_du": None},
+        {
+            "aero_ss": None,
+            "aero_om": None,
+            "aero_bc": None,
+            "aero_su": None,
+            "aero_du": None,
+        },
     )
     assert (ss, om, bc, su, du) == (0, 6, 8, 10, 3)
 
     with pytest.raises(ValueError, match="missing aerosol"):
         rm_mod._resolve_prog_aerosols(
             None,
-            {"aero_ss": 1, "aero_om": None, "aero_bc": None, "aero_su": None, "aero_du": None},
+            {
+                "aero_ss": 1,
+                "aero_om": None,
+                "aero_bc": None,
+                "aero_su": None,
+                "aero_du": None,
+            },
         )
     with pytest.raises(ValueError, match="at least 4"):
         rm_mod._resolve_clim_qaer(
@@ -179,7 +199,9 @@ def test_budget_policy_resolution_and_aerosol_helpers() -> None:
         )
 
 
-@pytest.mark.skipif(not _has_rad_micro_native(), reason="native rad-micro bindings unavailable")
+@pytest.mark.skipif(
+    not _has_rad_micro_native(), reason="native rad-micro bindings unavailable"
+)
 def test_constants_bundles_validation_and_pickle() -> None:
     sc = fp_physics.SolarZenithConstants()
     lc = fp_physics.LiquidEffectiveRadiusConstants()
@@ -197,7 +219,12 @@ def test_constants_bundles_validation_and_pickle() -> None:
     assert fp_physics.SolarZenithConstants(rday=86400.0).is_default
     assert fp_physics.LiquidEffectiveRadiusConstants(min_re_um=5.0).min_re_um == 5.0
     assert fp_physics.IceEffectiveRadiusConstants(rminice=35.0).rminice == 35.0
-    assert fp_physics.CdncActivationConstants(optical_wavelength_nm=550.0).optical_wavelength_nm == 550.0
+    assert (
+        fp_physics.CdncActivationConstants(
+            optical_wavelength_nm=550.0
+        ).optical_wavelength_nm
+        == 550.0
+    )
 
     with pytest.raises(ValueError):
         fp_physics.SolarZenithConstants(rday=-1.0)
@@ -209,7 +236,9 @@ def test_constants_bundles_validation_and_pickle() -> None:
         fp_physics.CdncActivationConstants(optical_wavelength_nm=600.0)
 
 
-@pytest.mark.skipif(not _has_rad_micro_native(), reason="native rad-micro bindings unavailable")
+@pytest.mark.skipif(
+    not _has_rad_micro_native(), reason="native rad-micro bindings unavailable"
+)
 def test_cos_sza_and_effective_radius_numpy_f32_f64() -> None:
     st64 = _synthetic_rad_micro_state(np.float64)
     st32 = _synthetic_rad_micro_state(np.float32)
@@ -262,7 +291,9 @@ def test_cos_sza_and_effective_radius_numpy_f32_f64() -> None:
     assert re_liq64.dtype == np.float64
     assert re_liq32.dtype == np.float32
     assert np.all((re_liq64 >= 4.0) & (re_liq64 <= 30.0))
-    np.testing.assert_allclose(re_liq32.astype(np.float64), re_liq64, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(
+        re_liq32.astype(np.float64), re_liq64, rtol=1e-4, atol=1e-4
+    )
 
     re_ice64 = fp_physics.diagnose_ice_effective_radius(
         st64["p"],
@@ -288,10 +319,14 @@ def test_cos_sza_and_effective_radius_numpy_f32_f64() -> None:
     assert re_ice32.dtype == np.float32
     np.testing.assert_allclose(re_ice64[0, 1], 80.0 * 0.64952, rtol=1e-12)
     assert 10.0 * 0.64952 <= re_ice64[1, 1] <= 155.0 * 0.64952
-    np.testing.assert_allclose(re_ice32.astype(np.float64), re_ice64, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(
+        re_ice32.astype(np.float64), re_ice64, rtol=1e-4, atol=1e-4
+    )
 
 
-@pytest.mark.skipif(not _has_rad_micro_native(), reason="native rad-micro bindings unavailable")
+@pytest.mark.skipif(
+    not _has_rad_micro_native(), reason="native rad-micro bindings unavailable"
+)
 def test_cdnc_activation_and_effective_radius_coupling() -> None:
     st = _synthetic_rad_micro_state(np.float64)
 
@@ -316,7 +351,14 @@ def test_cdnc_activation_and_effective_radius_coupling() -> None:
         axis=0,
     )
     for out in (prog, clim):
-        assert set(out) == {"plcrit_aer", "picrit_aer", "pre_liq", "pre_ice", "pccn", "pnice"}
+        assert set(out) == {
+            "plcrit_aer",
+            "picrit_aer",
+            "pre_liq",
+            "pre_ice",
+            "pccn",
+            "pnice",
+        }
         assert np.all(out["pccn"] > 0.0)
         assert np.all(out["pnice"] > 0.0)
         assert np.all(out["plcrit_aer"] > 0.0)
@@ -340,7 +382,9 @@ def test_cdnc_activation_and_effective_radius_coupling() -> None:
     assert np.all((re_coupled >= 4.0) & (re_coupled <= 30.0))
 
 
-@pytest.mark.skipif(not _has_rad_micro_native(), reason="native rad-micro bindings unavailable")
+@pytest.mark.skipif(
+    not _has_rad_micro_native(), reason="native rad-micro bindings unavailable"
+)
 def test_xarray_accessors_and_dask_budget_policy_parity() -> None:
     xr = pytest.importorskip("xarray")
     da_mod = pytest.importorskip("dask.array")
@@ -402,16 +446,22 @@ def test_xarray_accessors_and_dask_budget_policy_parity() -> None:
     )
     np.testing.assert_allclose(mu_da.values, mu_ds.values, rtol=1e-13, atol=1e-14)
 
-    mu_lazy = ds["sin_lat"].chunk({"col": 2}).fp.diagnose_cos_sza(
-        ds["lon_rad"].chunk({"col": 2}),
-        sin_decl=0.3,
-        cos_decl=0.95,
-        solar_time_rad=2.5,
-        budget=budget,
-        policy=policy,
+    mu_lazy = (
+        ds["sin_lat"]
+        .chunk({"col": 2})
+        .fp.diagnose_cos_sza(
+            ds["lon_rad"].chunk({"col": 2}),
+            sin_decl=0.3,
+            cos_decl=0.95,
+            solar_time_rad=2.5,
+            budget=budget,
+            policy=policy,
+        )
     )
     assert isinstance(mu_lazy.data, da_mod.Array)
-    np.testing.assert_allclose(mu_lazy.compute().values, mu_da.values, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(
+        mu_lazy.compute().values, mu_da.values, rtol=1e-13, atol=1e-14
+    )
 
     re_liq_ds = ds.fp.diagnose_liquid_effective_radius(
         ccn_land="ccn_land",
@@ -419,16 +469,20 @@ def test_xarray_accessors_and_dask_budget_policy_parity() -> None:
         budget=budget,
         policy=policy,
     )
-    re_liq_lazy = ds["p"].chunk({"col": 2}).fp.diagnose_liquid_effective_radius(
-        ds["t"].chunk({"col": 2}),
-        ds["cc"].chunk({"col": 2}),
-        ds["ql"].chunk({"col": 2}),
-        ds["qr"].chunk({"col": 2}),
-        ds["land_frac"].chunk({"col": 2}),
-        ccn_land=ds["ccn_land"].chunk({"col": 2}),
-        ccn_sea=ds["ccn_sea"].chunk({"col": 2}),
-        budget=budget,
-        policy=policy,
+    re_liq_lazy = (
+        ds["p"]
+        .chunk({"col": 2})
+        .fp.diagnose_liquid_effective_radius(
+            ds["t"].chunk({"col": 2}),
+            ds["cc"].chunk({"col": 2}),
+            ds["ql"].chunk({"col": 2}),
+            ds["qr"].chunk({"col": 2}),
+            ds["land_frac"].chunk({"col": 2}),
+            ccn_land=ds["ccn_land"].chunk({"col": 2}),
+            ccn_sea=ds["ccn_sea"].chunk({"col": 2}),
+            budget=budget,
+            policy=policy,
+        )
     )
     assert isinstance(re_liq_lazy.data, da_mod.Array)
     np.testing.assert_allclose(
@@ -439,18 +493,28 @@ def test_xarray_accessors_and_dask_budget_policy_parity() -> None:
     assert re_ice_ds.attrs["units"] == "um"
 
     cdnc_ds = ds.fp.diagnose_cdnc_activation(budget=budget, policy=policy)
-    cdnc_lazy = ds["t"].chunk({"col": 2}).fp.diagnose_cdnc_activation(
-        ds["p"].chunk({"col": 2}),
-        ds["ql"].chunk({"col": 2}),
-        ds["qi"].chunk({"col": 2}),
-        ds["cc"].chunk({"col": 2}),
-        species=[ds[k].chunk({"col": 2}) for k in ("aero_ss", "aero_om", "aero_bc", "aero_su", "aero_du")],
-        budget=budget,
-        policy=policy,
+    cdnc_lazy = (
+        ds["t"]
+        .chunk({"col": 2})
+        .fp.diagnose_cdnc_activation(
+            ds["p"].chunk({"col": 2}),
+            ds["ql"].chunk({"col": 2}),
+            ds["qi"].chunk({"col": 2}),
+            ds["cc"].chunk({"col": 2}),
+            species=[
+                ds[k].chunk({"col": 2})
+                for k in ("aero_ss", "aero_om", "aero_bc", "aero_su", "aero_du")
+            ],
+            budget=budget,
+            policy=policy,
+        )
     )
     assert isinstance(cdnc_lazy["pccn"].data, da_mod.Array)
     np.testing.assert_allclose(
-        cdnc_lazy["pccn"].compute().values, cdnc_ds["pccn"].values, rtol=1e-13, atol=1e-14
+        cdnc_lazy["pccn"].compute().values,
+        cdnc_ds["pccn"].values,
+        rtol=1e-13,
+        atol=1e-14,
     )
 
     clim_ds = ds.fp.diagnose_cdnc_activation_climatology(budget=budget, policy=policy)

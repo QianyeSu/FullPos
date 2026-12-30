@@ -13,13 +13,13 @@ from __future__ import annotations
 import argparse
 import ctypes
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any
 import urllib.request
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -94,8 +94,8 @@ STUB_INCLUDES = (
     "ddr_zh_seasonone.intfb.h",
 )
 
-SHIM_PATH = Path(__file__).resolve().with_name(
-    "openifs_cy50r1_aerosol_deposition_shim.F90"
+SHIM_PATH = (
+    Path(__file__).resolve().with_name("openifs_cy50r1_aerosol_deposition_shim.F90")
 )
 DEFAULT_OUT_PATH = (
     _REPO_ROOT
@@ -197,10 +197,20 @@ def _compile_shared(openifs_root: Path, build_dir: Path, *, fc: str) -> Path:
         objs.append(obj)
 
     so_path = build_dir / "libopenifs_cy50r1_aerdep_golden.so"
-    link_cmd = [fc, "-shared", "-O2", *(str(o) for o in objs), "-o", str(so_path), "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-O2",
+        *(str(o) for o in objs),
+        "-o",
+        str(so_path),
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"Link failed:\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
+        raise RuntimeError(
+            f"Link failed:\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}"
+        )
     return so_path
 
 
@@ -213,35 +223,129 @@ def _bind_library(so_path: Path) -> ctypes.CDLL:
     c_cp = ctypes.c_char_p
 
     lib.cy50r1_aer_eqsam4clim_c.argtypes = [
-        c_d, c_d, c_d, c_d, c_d, c_d,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_ip,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_aer_eqsam4clim_ifs_c.argtypes = [
-        c_i, c_i, c_ip, c_d,
+        c_i,
+        c_i,
+        c_ip,
+        c_d,
         *(c_dp for _ in range(41)),
     ]
     lib.cy50r1_aer_vgrav_c.argtypes = [c_i, c_d, c_d, c_d, c_d, c_d, c_dp]
     lib.cy50r1_aer_drydepvel_c.argtypes = [
-        c_i, c_i, c_i, c_i, *(c_d for _ in range(9)), c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        *(c_d for _ in range(9)),
+        c_dp,
     ]
     lib.cy50r1_ddr_season_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_dp, c_ip, c_ip, c_ip, c_ip,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
     ]
     lib.cy50r1_ddr_laminar_res_c.argtypes = [
-        c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_ddr_surf_res_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_cp,
-        c_d, c_d, c_d, c_d, c_dp, c_d, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_ip, c_ip, c_ip, c_ip, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_cp,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_dp,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_depvel_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i, c_i, c_cp,
-        c_d, c_d, c_d, c_d, c_d,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_ip, c_ip,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_cp,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     for fn in (
         lib.cy50r1_aer_eqsam4clim_c,
@@ -280,32 +384,204 @@ def _ff64(data: Any) -> np.ndarray:
 def _build_eqsam4clim_case(lib: ctypes.CDLL) -> dict[str, Any]:
     points = [
         # (P, T, RH, nh4, na, k, ca, mg, so4, hso4, no3, cl, ql, pr, wh2o_in, dd)
-        (101325.0, 293.15, 0.85, 8e-8, 5e-9, 1e-9, 2e-9, 1e-9, 3e-8, 0.0, 6e-8, 5e-9, 0.0, 0.0, 0.0, 2e-7),
-        (95000.0, 285.0, 0.35, 1e-8, 0.0, 0.0, 0.0, 0.0, 4e-8, 0.0, 5e-8, 0.0, 0.0, 0.0, 0.0, 1.5e-7),
-        (85000.0, 278.0, 0.72, 1.2e-7, 2e-8, 3e-9, 8e-9, 4e-9, 4e-8, 1e-9, 9e-8, 2e-8, 2e-4, 5e-5, 1e-10, 3e-7),
-        (100000.0, 300.0, 0.92, 4e-8, 1.5e-7, 2e-9, 1e-8, 1e-8, 2e-8, 0.0, 3e-8, 1.4e-7, 0.0, 0.0, 0.0, 5e-7),
-        (70000.0, 260.0, 0.65, 2e-8, 0.0, 0.0, 1.5e-8, 0.0, 2.5e-8, 0.0, 4e-8, 0.0, 1e-4, 0.0, 0.0, 2.5e-7),
-        (50000.0, 245.0, 0.50, 5e-9, 0.0, 0.0, 0.0, 0.0, 1e-8, 0.0, 2e-9, 0.0, 0.0, 0.0, 0.0, 1e-7),
-        (101325.0, 290.0, 0.78, 0.0, 0.0, 0.0, 0.0, 0.0, 1e-12, 0.0, 1e-12, 0.0, 0.0, 0.0, 0.0, 2e-7),
-        (98000.0, 288.0, 0.88, 6e-8, 1e-8, 5e-9, 2e-8, 5e-9, 3.5e-8, 0.0, 5e-8, 1e-8, 3e-4, 2e-4, 0.0, 4e-7),
+        (
+            101325.0,
+            293.15,
+            0.85,
+            8e-8,
+            5e-9,
+            1e-9,
+            2e-9,
+            1e-9,
+            3e-8,
+            0.0,
+            6e-8,
+            5e-9,
+            0.0,
+            0.0,
+            0.0,
+            2e-7,
+        ),
+        (
+            95000.0,
+            285.0,
+            0.35,
+            1e-8,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            4e-8,
+            0.0,
+            5e-8,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.5e-7,
+        ),
+        (
+            85000.0,
+            278.0,
+            0.72,
+            1.2e-7,
+            2e-8,
+            3e-9,
+            8e-9,
+            4e-9,
+            4e-8,
+            1e-9,
+            9e-8,
+            2e-8,
+            2e-4,
+            5e-5,
+            1e-10,
+            3e-7,
+        ),
+        (
+            100000.0,
+            300.0,
+            0.92,
+            4e-8,
+            1.5e-7,
+            2e-9,
+            1e-8,
+            1e-8,
+            2e-8,
+            0.0,
+            3e-8,
+            1.4e-7,
+            0.0,
+            0.0,
+            0.0,
+            5e-7,
+        ),
+        (
+            70000.0,
+            260.0,
+            0.65,
+            2e-8,
+            0.0,
+            0.0,
+            1.5e-8,
+            0.0,
+            2.5e-8,
+            0.0,
+            4e-8,
+            0.0,
+            1e-4,
+            0.0,
+            0.0,
+            2.5e-7,
+        ),
+        (
+            50000.0,
+            245.0,
+            0.50,
+            5e-9,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1e-8,
+            0.0,
+            2e-9,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1e-7,
+        ),
+        (
+            101325.0,
+            290.0,
+            0.78,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1e-12,
+            0.0,
+            1e-12,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            2e-7,
+        ),
+        (
+            98000.0,
+            288.0,
+            0.88,
+            6e-8,
+            1e-8,
+            5e-9,
+            2e-8,
+            5e-9,
+            3.5e-8,
+            0.0,
+            5e-8,
+            1e-8,
+            3e-4,
+            2e-4,
+            0.0,
+            4e-7,
+        ),
     ]
     names = [
-        "aer_water", "total_water", "hno3_gas", "hcl_gas", "nh3_gas", "h2so4_gas",
-        "nh4_aq", "nh4_solid", "no3_aq", "no3_solid", "no3_na", "no3_ca", "no3_other",
-        "pm_dry_umol", "pm_aq_umol", "pm_dry_ug", "pm_total_ug", "wet_density",
-        "volume", "ph", "aer_ph", "cloud_ph", "rain_ph", "h_plus", "growth_factor", "domain",
+        "aer_water",
+        "total_water",
+        "hno3_gas",
+        "hcl_gas",
+        "nh3_gas",
+        "h2so4_gas",
+        "nh4_aq",
+        "nh4_solid",
+        "no3_aq",
+        "no3_solid",
+        "no3_na",
+        "no3_ca",
+        "no3_other",
+        "pm_dry_umol",
+        "pm_aq_umol",
+        "pm_dry_ug",
+        "pm_total_ug",
+        "wet_density",
+        "volume",
+        "ph",
+        "aer_ph",
+        "cloud_ph",
+        "rain_ph",
+        "h_plus",
+        "growth_factor",
+        "domain",
     ]
     out: dict[str, list[float]] = {k: [] for k in names}
     cols: dict[str, list[float]] = {
         k: []
         for k in (
-            "pressure", "temperature", "rh", "nh4", "na", "k", "ca", "mg",
-            "so4", "hso4", "no3", "cl", "cloud_water", "rain_water", "aer_water_in", "dry_diameter",
+            "pressure",
+            "temperature",
+            "rh",
+            "nh4",
+            "na",
+            "k",
+            "ca",
+            "mg",
+            "so4",
+            "hso4",
+            "no3",
+            "cl",
+            "cloud_water",
+            "rain_water",
+            "aer_water_in",
+            "dry_diameter",
         )
     }
     for row in points:
         (pp, tt, rh, nh4, na, kk, ca, mg, so4, hso4, no3, cl, plp, prp, wh_in, dd) = row
-        for key, val in zip(cols, row):
+        for key, val in zip(cols, row, strict=False):
             cols[key].append(val)
         wh = _f64([wh_in])
         ypa = _f64([nh4, na, kk, ca, mg])
@@ -316,13 +592,40 @@ def _build_eqsam4clim_case(lib: ctypes.CDLL) -> dict[str, Any]:
         lskip = ctypes.c_int(0)
         scalars = [ctypes.c_double(0.0) for _ in range(17)]
         lib.cy50r1_aer_eqsam4clim_c(
-            pp, tt, rh, plp, prp, dd,
-            _dp(wh), _dp(ypa), _dp(yps), _dp(yma), _dp(yms), _dp(yg), ctypes.byref(lskip),
+            pp,
+            tt,
+            rh,
+            plp,
+            prp,
+            dd,
+            _dp(wh),
+            _dp(ypa),
+            _dp(yps),
+            _dp(yma),
+            _dp(yms),
+            _dp(yg),
+            ctypes.byref(lskip),
             *(ctypes.byref(s) for s in scalars),
         )
-        xad, xspm, xapm, xpms, xpmt, xrho, xvol, xph, xhp, xgf, n2na, n2ca, n2oth, aph, cph, rph, awat = [
-            s.value for s in scalars
-        ]
+        (
+            xad,
+            xspm,
+            xapm,
+            xpms,
+            xpmt,
+            xrho,
+            xvol,
+            xph,
+            xhp,
+            xgf,
+            n2na,
+            n2ca,
+            n2oth,
+            aph,
+            cph,
+            rph,
+            awat,
+        ) = [s.value for s in scalars]
         vals = {
             "aer_water": float(awat),
             "total_water": float(wh[0]),
@@ -364,7 +667,9 @@ def _build_eqsam4clim_ifs_case(lib: ctypes.CDLL) -> dict[str, Any]:
 
     p_col = np.linspace(10000.0, 100000.0, nlev)
     pressure = np.vstack([p_col, p_col * 0.98])
-    temperature = np.vstack([np.linspace(215.0, 295.0, nlev), np.linspace(218.0, 288.0, nlev)])
+    temperature = np.vstack(
+        [np.linspace(215.0, 295.0, nlev), np.linspace(218.0, 288.0, nlev)]
+    )
     rho = pressure / (287.058 * temperature)
     dz = np.full((ncol, nlev), 900.0, dtype=np.float64)
     dp = np.full((ncol, nlev), 6500.0, dtype=np.float64)
@@ -410,13 +715,36 @@ def _build_eqsam4clim_ifs_case(lib: ctypes.CDLL) -> dict[str, Any]:
     f_in = [
         _ff64(a)
         for a in (
-            pressure, so4, no3_1, no3_2, nh4, nh3, hno3,
-            dust1, dust2, dust3, om1, om2, bc1, bc2, soa1, soa2,
-            ss1, ss2, ss3, rho, dz, rh, temperature, dp,
+            pressure,
+            so4,
+            no3_1,
+            no3_2,
+            nh4,
+            nh3,
+            hno3,
+            dust1,
+            dust2,
+            dust3,
+            om1,
+            om2,
+            bc1,
+            bc2,
+            soa1,
+            soa2,
+            ss1,
+            ss2,
+            ss3,
+            rho,
+            dz,
+            rh,
+            temperature,
+            dp,
         )
     ]
     f_ca = [_f64(frac_ca1), _f64(frac_ca2)]
-    f_cl = [_ff64(a) for a in (ql, qi, flxr, flxs, flxrc, flxsc, cloud_frac, precip_cov)]
+    f_cl = [
+        _ff64(a) for a in (ql, qi, flxr, flxs, flxrc, flxsc, cloud_frac, precip_cov)
+    ]
 
     ptno3_1 = np.zeros((ncol, nlev), dtype=np.float64, order="F")
     ptno3_2 = np.zeros((ncol, nlev), dtype=np.float64, order="F")
@@ -433,11 +761,24 @@ def _build_eqsam4clim_ifs_case(lib: ctypes.CDLL) -> dict[str, Any]:
     pad = np.zeros(ncol, dtype=np.float64)
 
     lib.cy50r1_aer_eqsam4clim_ifs_c(
-        ncol, nlev, _ip(klevtrop_f), dt,
+        ncol,
+        nlev,
+        _ip(klevtrop_f),
+        dt,
         *(_dp(a) for a in (*f_in, *f_ca, *f_cl)),
-        _dp(ptno3_1), _dp(ptno3_2), _dp(ptnh4), _dp(pthno3), _dp(ptnh3),
-        _dp(pfno3_1), _dp(pfno3_2), _dp(pfnh4),
-        _dp(paerph), _dp(pcloudph), _dp(prainph), _dp(paerwat), _dp(pad),
+        _dp(ptno3_1),
+        _dp(ptno3_2),
+        _dp(ptnh4),
+        _dp(pthno3),
+        _dp(ptnh3),
+        _dp(pfno3_1),
+        _dp(pfno3_2),
+        _dp(pfnh4),
+        _dp(paerph),
+        _dp(pcloudph),
+        _dp(prainph),
+        _dp(paerwat),
+        _dp(pad),
     )
 
     return {
@@ -543,14 +884,29 @@ def _build_aer_drydepvel_case(lib: ctypes.CDLL) -> dict[str, Any]:
             res.append(float(vr.value))
         schemes[name] = res
     keys = [
-        "season_we", "veg_ifs", "veg_zh", "lai", "rho_p", "wet_diameter",
-        "sigma", "z0m", "ustar", "temperature", "rho_air", "dust_rebound",
+        "season_we",
+        "veg_ifs",
+        "veg_zh",
+        "lai",
+        "rho_p",
+        "wet_diameter",
+        "sigma",
+        "z0m",
+        "ustar",
+        "temperature",
+        "rho_air",
+        "dust_rebound",
     ]
-    return {"inputs": {k: [s[i] for s in samples] for i, k in enumerate(keys)}, "surface_resistance": schemes}
+    return {
+        "inputs": {k: [s[i] for s in samples] for i, k in enumerate(keys)},
+        "surface_resistance": schemes,
+    }
 
 
 def _build_season_case(lib: ctypes.CDLL) -> dict[str, Any]:
-    lat_deg = np.array([-75.0, -45.0, -25.0, -5.0, 12.0, 35.0, 52.0, 72.0], dtype=np.float64)
+    lat_deg = np.array(
+        [-75.0, -45.0, -25.0, -5.0, 12.0, 35.0, 52.0, 72.0], dtype=np.float64
+    )
     lat = _f64(np.deg2rad(lat_deg))
     tile = _i32([2, 4, 8, 6, 1, 4, 5, 7])
     veg = _i32([12, 2, 8, 6, 15, 1, 7, 3])
@@ -560,14 +916,19 @@ def _build_season_case(lib: ctypes.CDLL) -> dict[str, Any]:
         for month, day in [(1, 15), (4, 15), (7, 15), (10, 15)]:
             sea = np.zeros(n, dtype=np.int32)
             vg = np.zeros(n, dtype=np.int32)
-            lib.cy50r1_ddr_season_c(code, n, month, day, _dp(lat), _ip(tile), _ip(veg), _ip(sea), _ip(vg))
+            lib.cy50r1_ddr_season_c(
+                code, n, month, day, _dp(lat), _ip(tile), _ip(veg), _ip(sea), _ip(vg)
+            )
             out[f"{name}_m{month:02d}_d{day:02d}"] = {
                 "month": month,
                 "day": day,
                 "season": sea.tolist(),
                 "veg_type": vg.tolist(),
             }
-    return {"inputs": {"lat": lat.tolist(), "tile": tile.tolist(), "veg_ifs": veg.tolist()}, "schemes": out}
+    return {
+        "inputs": {"lat": lat.tolist(), "tile": tile.tolist(), "veg_ifs": veg.tolist()},
+        "schemes": out,
+    }
 
 
 def _build_laminar_case(lib: ctypes.CDLL) -> dict[str, Any]:
@@ -579,8 +940,12 @@ def _build_laminar_case(lib: ctypes.CDLL) -> dict[str, Any]:
     n = len(ustar)
     rb_w = np.zeros(n, dtype=np.float64)
     rb_g = np.zeros(n, dtype=np.float64)
-    lib.cy50r1_ddr_laminar_res_c(1, n, _dp(ustar), _dp(dimo), _dp(ts), _dp(pres), _dp(molar), _dp(rb_w))
-    lib.cy50r1_ddr_laminar_res_c(2, n, _dp(ustar), _dp(dimo), _dp(ts), _dp(pres), _dp(molar), _dp(rb_g))
+    lib.cy50r1_ddr_laminar_res_c(
+        1, n, _dp(ustar), _dp(dimo), _dp(ts), _dp(pres), _dp(molar), _dp(rb_w)
+    )
+    lib.cy50r1_ddr_laminar_res_c(
+        2, n, _dp(ustar), _dp(dimo), _dp(ts), _dp(pres), _dp(molar), _dp(rb_g)
+    )
     return {
         "inputs": {
             "ustar": ustar.tolist(),
@@ -604,7 +969,9 @@ def _build_surf_res_case(lib: ctypes.CDLL) -> dict[str, Any]:
     veg = _i32([2, 4, 1, 6, 11, 1, 8, 3])
     lai = _f64([3.2, 4.1, 0.5, 5.8, 0.0, 0.0, 0.2, 2.8])
     csza = _f64([0.85, 0.35, -0.2, 0.95, 0.65, 0.25, 0.80, 0.55])
-    pres = _f64([101325.0, 99000.0, 95000.0, 100500.0, 101325.0, 88000.0, 97000.0, 93000.0])
+    pres = _f64(
+        [101325.0, 99000.0, 95000.0, 100500.0, 101325.0, 88000.0, 97000.0, 93000.0]
+    )
     itm = _f64([1.0 if t not in (1, 9) else 0.0 for t in tile])
     n = len(ts)
 
@@ -627,10 +994,28 @@ def _build_surf_res_case(lib: ctypes.CDLL) -> dict[str, Any]:
         for vname, code, kchem in variants:
             wrc = np.zeros(n, dtype=np.float64)
             lib.cy50r1_ddr_surf_res_c(
-                code, kchem, n, len(sp_b), sp_b,
-                hen, hexp, dimo, react, _dp(csza), mw, _dp(pres),
-                _dp(ts), _dp(itm), _dp(fso), _dp(rsto),
-                _ip(tile), _ip(tile_nw), _ip(sea_we), _ip(veg), _dp(lai), _dp(wrc),
+                code,
+                kchem,
+                n,
+                len(sp_b),
+                sp_b,
+                hen,
+                hexp,
+                dimo,
+                react,
+                _dp(csza),
+                mw,
+                _dp(pres),
+                _dp(ts),
+                _dp(itm),
+                _dp(fso),
+                _dp(rsto),
+                _ip(tile),
+                _ip(tile_nw),
+                _ip(sea_we),
+                _ip(veg),
+                _dp(lai),
+                _dp(wrc),
             )
             sp_out[vname] = wrc.tolist()
         results[sp] = {
@@ -662,10 +1047,10 @@ def _build_depvel_case(lib: ctypes.CDLL) -> dict[str, Any]:
     # 5 columns x 8 IFS tiles
     pfrti = np.array(
         [
-            [0.95, 0.0, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0],   # water dom
+            [0.95, 0.0, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0],  # water dom
             [0.0, 0.0, 0.65, 0.25, 0.0, 0.10, 0.0, 0.0],  # wet skin dom
-            [0.0, 0.0, 0.05, 0.70, 0.0, 0.20, 0.0, 0.05], # low veg dom
-            [0.0, 0.0, 0.05, 0.15, 0.0, 0.75, 0.05, 0.0], # high veg dom
+            [0.0, 0.0, 0.05, 0.70, 0.0, 0.20, 0.0, 0.05],  # low veg dom
+            [0.0, 0.0, 0.05, 0.15, 0.0, 0.75, 0.05, 0.0],  # high veg dom
             [0.0, 0.15, 0.0, 0.0, 0.25, 0.0, 0.0, 0.60],  # bare soil + snow mix
         ],
         dtype=np.float64,
@@ -702,11 +1087,36 @@ def _build_depvel_case(lib: ctypes.CDLL) -> dict[str, Any]:
         sp_b = sp.encode("ascii")
         vdep = np.zeros(n, dtype=np.float64)
         lib.cy50r1_depvel_c(
-            scheme_code, kchem, n, ntiles, month, len(sp_b), sp_b,
-            hen, hexp, dimo, react, mw,
-            _dp(pfrti_f), _dp(lat), _dp(pcvl), _dp(pcvh), _dp(plail), _dp(plaih),
-            _ip(ktvl), _ip(ktvh), _dp(pcrl), _dp(pcrh), _dp(pcrhs),
-            _dp(ts), _dp(fso), _dp(kclev), _dp(ustar), _dp(pres), _dp(csza), _dp(vdep),
+            scheme_code,
+            kchem,
+            n,
+            ntiles,
+            month,
+            len(sp_b),
+            sp_b,
+            hen,
+            hexp,
+            dimo,
+            react,
+            mw,
+            _dp(pfrti_f),
+            _dp(lat),
+            _dp(pcvl),
+            _dp(pcvh),
+            _dp(plail),
+            _dp(plaih),
+            _ip(ktvl),
+            _ip(ktvh),
+            _dp(pcrl),
+            _dp(pcrh),
+            _dp(pcrhs),
+            _dp(ts),
+            _dp(fso),
+            _dp(kclev),
+            _dp(ustar),
+            _dp(pres),
+            _dp(csza),
+            _dp(vdep),
         )
         out[label] = {
             "scheme": "wesely" if scheme_code == 1 else "geos_chem",
@@ -745,7 +1155,9 @@ def _build_depvel_case(lib: ctypes.CDLL) -> dict[str, Any]:
 
 
 def _build_payload(lib: ctypes.CDLL, fc: str) -> dict[str, Any]:
-    proc = subprocess.run([fc, "--version"], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [fc, "--version"], capture_output=True, text=True, check=False
+    )
     fc_ver = (proc.stdout.splitlines() or [fc])[0].strip()
     return {
         "provenance": {

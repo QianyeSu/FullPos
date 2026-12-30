@@ -56,7 +56,9 @@ def test_pep562_lazy_import_vector_exports() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = """
 import sys
 import fullpos
@@ -123,7 +125,9 @@ def test_uv_cartesian_3d_roundtrip_including_poles(dtype: np.dtype) -> None:
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_cross_polar_and_solid_body_zero_azimuth_distortion_at_poles(dtype: np.dtype) -> None:
+def test_cross_polar_and_solid_body_zero_azimuth_distortion_at_poles(
+    dtype: np.dtype,
+) -> None:
     src = "O16"
     from fullpos.grids import parse_grid
     from fullpos.interpolation.regridder import _target_latlon_rad_1d
@@ -164,15 +168,21 @@ def test_cross_polar_and_solid_body_zero_azimuth_distortion_at_poles(dtype: np.d
             **kw,
         )
         # Scalar regridding of (u, v) fails catastrophically at the poles (cancels to ~0)
-        u_sca = regrid_values(u_src, source_grid=src, target_grid=tgt_g, method=method, **kw)
-        v_sca = regrid_values(v_src, source_grid=src, target_grid=tgt_g, method=method, **kw)
+        u_sca = regrid_values(
+            u_src, source_grid=src, target_grid=tgt_g, method=method, **kw
+        )
+        v_sca = regrid_values(
+            v_src, source_grid=src, target_grid=tgt_g, method=method, **kw
+        )
         idx_poles = [0, -1]
         assert np.max(np.hypot(u_sca[idx_poles], v_sca[idx_poles])) < 1.0e-4, (
             f"{method} scalar unexpectedly nonzero"
         )
 
         # 3D Cartesian vector preserves exact cross-polar azimuth (u == 0, v < 0 at both poles)
-        assert np.all(np.abs(u_vec[idx_poles]) <= tol), f"{method} polar zonal leakage: {u_vec[idx_poles]}"
+        assert np.all(np.abs(u_vec[idx_poles]) <= tol), (
+            f"{method} polar zonal leakage: {u_vec[idx_poles]}"
+        )
         assert v_vec[0] < -19.0 and v_vec[-1] < -19.0
 
     # 2) Same-grid / identity-point / nearest solid-body preservation across +-90 deg
@@ -181,7 +191,9 @@ def test_cross_polar_and_solid_body_zero_azimuth_distortion_at_poles(dtype: np.d
         longitudes=np.array([0.0, 90.0, 180.0, 270.0]),
         name="ll_poles",
     )
-    la2d, lo2d = np.meshgrid(ll_poles.lat_values(), ll_poles.lon_values(), indexing="ij")
+    la2d, lo2d = np.meshgrid(
+        ll_poles.lat_values(), ll_poles.lon_values(), indexing="ij"
+    )
     u_cp, v_cp = _cross_polar_wind(la2d, lo2d, omega=25.0)
     u_zb, v_zb = _zonal_solid_body_wind(la2d, omega=30.0)
     u_stack = np.stack([u_cp, u_zb], axis=0).astype(dtype)
@@ -194,7 +206,9 @@ def test_cross_polar_and_solid_body_zero_azimuth_distortion_at_poles(dtype: np.d
         np.array([0.0, 90.0, 45.0, 180.0]),
         name="poles_shifted",
     )
-    u_exact, v_exact = _cross_polar_wind(poles_shifted.lats, poles_shifted.lons, omega=25.0)
+    u_exact, v_exact = _cross_polar_wind(
+        poles_shifted.lats, poles_shifted.lons, omega=25.0
+    )
     u_z_exact, v_z_exact = _zonal_solid_body_wind(poles_shifted.lats, omega=30.0)
 
     u_out, v_out = vector_interpolate(
@@ -226,7 +240,9 @@ def test_all_six_grid_families_and_all_weight_engines_parity() -> None:
     g_unstr = unstructured_grid(
         np.array([-20.0, -20.0, 20.0, 20.0, 0.0]),
         np.array([10.0, 50.0, 50.0, 10.0, 30.0]),
-        triangles=np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]], dtype=np.uint32),
+        triangles=np.array(
+            [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]], dtype=np.uint32
+        ),
         cell_areas=np.array([1.0, 1.0, 1.0, 1.0, 0.5]),
         name="tri5",
     )
@@ -250,10 +266,16 @@ def test_all_six_grid_families_and_all_weight_engines_parity() -> None:
     for src, tgt, method, kw in cases:
         rg = Regridder(src, tgt, method=method, **kw)
         s_lat_rad, s_lon_rad = _target_latlon_rad_1d(rg.source_grid)
-        u_cp, v_cp = _cross_polar_wind(np.rad2deg(s_lat_rad), np.rad2deg(s_lon_rad), omega=18.0)
+        u_cp, v_cp = _cross_polar_wind(
+            np.rad2deg(s_lat_rad), np.rad2deg(s_lon_rad), omega=18.0
+        )
         u_zb, v_zb = _zonal_solid_body_wind(np.rad2deg(s_lat_rad), omega=22.0)
-        u_in = np.stack([u_cp.reshape(rg.source_shape), u_zb.reshape(rg.source_shape)], axis=0)
-        v_in = np.stack([v_cp.reshape(rg.source_shape), v_zb.reshape(rg.source_shape)], axis=0)
+        u_in = np.stack(
+            [u_cp.reshape(rg.source_shape), u_zb.reshape(rg.source_shape)], axis=0
+        )
+        v_in = np.stack(
+            [v_cp.reshape(rg.source_shape), v_zb.reshape(rg.source_shape)], axis=0
+        )
 
         u_out, v_out = regrid_vector(
             u_in,
@@ -273,8 +295,12 @@ def test_all_six_grid_families_and_all_weight_engines_parity() -> None:
         vz_r = rg.regrid_values(vz)
         u_ref, v_ref = cartesian_3d_to_uv(vx_r, vy_r, vz_r, grid=rg.target_grid)
 
-        np.testing.assert_allclose(u_out, u_ref, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
-        np.testing.assert_allclose(v_out, v_ref, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+        np.testing.assert_allclose(
+            u_out, u_ref, rtol=1.0e-13, atol=1.0e-13, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            v_out, v_ref, rtol=1.0e-13, atol=1.0e-13, equal_nan=True
+        )
 
 
 @pytest.mark.parametrize(
@@ -286,7 +312,9 @@ def test_all_six_grid_families_and_all_weight_engines_parity() -> None:
         "heaviest",
     ],
 )
-def test_coupled_uv_nonlinear_missing_value_policies(tmp_path: Path, policy: str) -> None:
+def test_coupled_uv_nonlinear_missing_value_policies(
+    tmp_path: Path, policy: str
+) -> None:
     u = np.full((2, 8, 16), 12.0, dtype=np.float64)
     v = np.full((2, 8, 16), -5.0, dtype=np.float64)
     # Field 0: only u is NaN at (2, 4), v is finite!
@@ -341,10 +369,38 @@ def test_coupled_uv_nonlinear_missing_value_policies(tmp_path: Path, policy: str
 
 def test_grid_azimuth_rotation_roundtrip_projected_and_curvilinear() -> None:
     proj_grids = [
-        lambert_conformal_grid(nx=9, ny=7, dx=25_000.0, dy=25_000.0, lat1=30.0, lat2=60.0, lat0=45.0, lon0=10.0),
-        mercator_grid(nx=8, ny=6, dx=25_000.0, dy=25_000.0, lat_ts=20.0, lat0=0.0, lon0=100.0),
-        polar_stereographic_grid(nx=9, ny=9, dx=50_000.0, dy=50_000.0, lat_ts=60.0, lon0=20.0, north_pole=True),
-        rotated_latlon_grid(nx=9, ny=7, dlat=1.0, dlon=1.0, rlat_start=-3.0, rlon_start=-4.0, south_pole_lat=-35.0, south_pole_lon=15.0),
+        lambert_conformal_grid(
+            nx=9,
+            ny=7,
+            dx=25_000.0,
+            dy=25_000.0,
+            lat1=30.0,
+            lat2=60.0,
+            lat0=45.0,
+            lon0=10.0,
+        ),
+        mercator_grid(
+            nx=8, ny=6, dx=25_000.0, dy=25_000.0, lat_ts=20.0, lat0=0.0, lon0=100.0
+        ),
+        polar_stereographic_grid(
+            nx=9,
+            ny=9,
+            dx=50_000.0,
+            dy=50_000.0,
+            lat_ts=60.0,
+            lon0=20.0,
+            north_pole=True,
+        ),
+        rotated_latlon_grid(
+            nx=9,
+            ny=7,
+            dlat=1.0,
+            dlon=1.0,
+            rlat_start=-3.0,
+            rlon_start=-4.0,
+            south_pole_lat=-35.0,
+            south_pole_lon=15.0,
+        ),
     ]
 
     for pg in proj_grids:
@@ -393,8 +449,12 @@ def test_grid_azimuth_rotation_roundtrip_projected_and_curvilinear() -> None:
     )
     # Interior azimuth must match RotatedLatLon analytical rotation
     u_pg, v_pg = rotate_winds_to_grid(u_geo, v_geo, rot_pg, inverse=False)
-    np.testing.assert_allclose(u_cg[2:-2, 2:-2], u_pg[2:-2, 2:-2], rtol=1.0e-4, atol=1.0e-4)
-    np.testing.assert_allclose(v_cg[2:-2, 2:-2], v_pg[2:-2, 2:-2], rtol=1.0e-4, atol=1.0e-4)
+    np.testing.assert_allclose(
+        u_cg[2:-2, 2:-2], u_pg[2:-2, 2:-2], rtol=1.0e-4, atol=1.0e-4
+    )
+    np.testing.assert_allclose(
+        v_cg[2:-2, 2:-2], v_pg[2:-2, 2:-2], rtol=1.0e-4, atol=1.0e-4
+    )
     # Exact round-trip back to geographic
     u_back, v_back = regrid_vector(
         u_cg,
@@ -427,15 +487,21 @@ def test_regridder_apply_vector_fpw_mmap_dask_and_xarray(tmp_path: Path) -> None
         from fullpos.interpolation.regridder import _target_latlon_rad_1d
 
         s_lat_rad, s_lon_rad = _target_latlon_rad_1d(rg.source_grid)
-        u_base, v_base = _cross_polar_wind(np.rad2deg(s_lat_rad), np.rad2deg(s_lon_rad), omega=22.0)
+        u_base, v_base = _cross_polar_wind(
+            np.rad2deg(s_lat_rad), np.rad2deg(s_lon_rad), omega=22.0
+        )
         u_np = np.stack([u_base, 0.5 * u_base, -u_base], axis=0)
         v_np = np.stack([v_base, 0.5 * v_base, -v_base], axis=0)
         u_np[1, 10] = np.nan
 
         u_eager, v_eager = rg.apply_vector(u_np, v_np)
         u_mmap, v_mmap = rg_mmap.apply_vector(u_np, v_np)
-        np.testing.assert_allclose(u_mmap, u_eager, rtol=1.0e-14, atol=1.0e-14, equal_nan=True)
-        np.testing.assert_allclose(v_mmap, v_eager, rtol=1.0e-14, atol=1.0e-14, equal_nan=True)
+        np.testing.assert_allclose(
+            u_mmap, u_eager, rtol=1.0e-14, atol=1.0e-14, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            v_mmap, v_eager, rtol=1.0e-14, atol=1.0e-14, equal_nan=True
+        )
 
         # Lazy Dask execution (including non-trailing horizontal axis)
         u_da = dask_array.from_array(u_np.T, chunks=(200, 2))
@@ -444,8 +510,20 @@ def test_regridder_apply_vector_fpw_mmap_dask_and_xarray(tmp_path: Path) -> None
         assert isinstance(u_lazy, dask_array.Array)
         assert isinstance(v_lazy, dask_array.Array)
         u_comp, v_comp = dask_array.compute(u_lazy, v_lazy)
-        np.testing.assert_allclose(u_comp, u_eager.transpose(1, 2, 0), rtol=1.0e-14, atol=1.0e-14, equal_nan=True)
-        np.testing.assert_allclose(v_comp, v_eager.transpose(1, 2, 0), rtol=1.0e-14, atol=1.0e-14, equal_nan=True)
+        np.testing.assert_allclose(
+            u_comp,
+            u_eager.transpose(1, 2, 0),
+            rtol=1.0e-14,
+            atol=1.0e-14,
+            equal_nan=True,
+        )
+        np.testing.assert_allclose(
+            v_comp,
+            v_eager.transpose(1, 2, 0),
+            rtol=1.0e-14,
+            atol=1.0e-14,
+            equal_nan=True,
+        )
 
         # xarray DataArray & Dataset with CF metadata & grid_mapping hygiene
         g_proj = polar_stereographic_grid(
@@ -456,7 +534,9 @@ def test_regridder_apply_vector_fpw_mmap_dask_and_xarray(tmp_path: Path) -> None
             dims=("time", "values"),
             coords={
                 "time": [0, 1, 2],
-                "crs": xr.Variable((), np.int32(0), {"grid_mapping_name": "latitude_longitude"}),
+                "crs": xr.Variable(
+                    (), np.int32(0), {"grid_mapping_name": "latitude_longitude"}
+                ),
             },
             attrs={
                 "units": "m s-1",
@@ -477,10 +557,16 @@ def test_regridder_apply_vector_fpw_mmap_dask_and_xarray(tmp_path: Path) -> None
         da_v.attrs["GRIB_paramId"] = 132
 
         ds = xr.Dataset(
-            {"u": da_u, "v": da_v, "scalar": xr.DataArray(np.array([1.0, 2.0, 3.0]), dims=("time",))},
+            {
+                "u": da_u,
+                "v": da_v,
+                "scalar": xr.DataArray(np.array([1.0, 2.0, 3.0]), dims=("time",)),
+            },
             attrs={"Conventions": "CF-1.8", "GRIB_gridType": "reduced_gg"},
         )
-        ds_out = regrid_vector(ds, target_grid=g_proj, method="bilinear", rotate_to_grid=True)
+        ds_out = regrid_vector(
+            ds, target_grid=g_proj, method="bilinear", rotate_to_grid=True
+        )
         assert isinstance(ds_out, xr.Dataset)
         assert "u" in ds_out and "v" in ds_out and "scalar" in ds_out
         assert ds_out["u"].dims == ("time", "y", "x")
@@ -500,10 +586,18 @@ def test_regridder_apply_vector_fpw_mmap_dask_and_xarray(tmp_path: Path) -> None
         u_da_lazy, v_da_lazy = rg_mmap.apply_vector(da_u_dask, da_v_dask)
         assert u_da_lazy.chunks is not None and v_da_lazy.chunks is not None
         np.testing.assert_allclose(
-            u_da_lazy.compute().values, u_eager, rtol=1.0e-14, atol=1.0e-14, equal_nan=True
+            u_da_lazy.compute().values,
+            u_eager,
+            rtol=1.0e-14,
+            atol=1.0e-14,
+            equal_nan=True,
         )
         np.testing.assert_allclose(
-            v_da_lazy.compute().values, v_eager, rtol=1.0e-14, atol=1.0e-14, equal_nan=True
+            v_da_lazy.compute().values,
+            v_eager,
+            rtol=1.0e-14,
+            atol=1.0e-14,
+            equal_nan=True,
         )
     finally:
         rg_mmap.close()

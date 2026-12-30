@@ -142,7 +142,9 @@ def test_p244_pundef_nan_in_fpint4x_fpavg_and_fpnear() -> None:
     pwxx[0, 3, 13] = 0.5
     ldmask = np.array([0], dtype=np.int32)
     out4x = fpint4x_fn(pbuf4x, kl0, pwxx, kpsl, ldmask, pundef=float("nan"))
-    np.testing.assert_allclose(out4x[0, 0], 0.2 * 10.0 + 0.3 * 30.0 + 0.5 * 50.0, atol=1.0e-13)
+    np.testing.assert_allclose(
+        out4x[0, 0], 0.2 * 10.0 + 0.3 * 30.0 + 0.5 * 50.0, atol=1.0e-13
+    )
 
     halo_buf = np.array([10.0, np.nan, 30.0, 40.0, 50.0, 60.0], dtype=np.float64)
     ks0 = np.array([[1, 4]], dtype=np.int32)
@@ -280,7 +282,9 @@ def test_p244_cgrid_conservative_cache_tracks_staggered_uv() -> None:
     assert not np.allclose(u_a, u_b, equal_nan=True)
 
 
-def test_p244_crop_reduced_gaussian_honors_ring_dlons_and_vector_1d_uint8_mask() -> None:
+def test_p244_crop_reduced_gaussian_honors_ring_dlons_and_vector_1d_uint8_mask() -> (
+    None
+):
     from fullpos.native import load_native_fn
 
     crop_rgg = load_native_fn("crop_reduced_gaussian")
@@ -379,7 +383,14 @@ def test_p277_planner_lcc_space_view_and_gridbox_count() -> None:
     assert np.isnan(x_sp[0]) and np.isnan(y_sp[0])
 
     lcc_s = lambert_conformal_grid(
-        nx=5, ny=5, dx=50_000.0, dy=50_000.0, lat1=-30.0, lat2=-60.0, lon0=0.0, lat0=-45.0
+        nx=5,
+        ny=5,
+        dx=50_000.0,
+        dy=50_000.0,
+        lat1=-30.0,
+        lat2=-60.0,
+        lon0=0.0,
+        lat0=-45.0,
     )
     xs_np, ys_np = lcc_s.forward(np.array([90.0]), np.array([0.0]))
     xs_sp, ys_sp = lcc_s.forward(np.array([-90.0]), np.array([0.0]))
@@ -392,7 +403,9 @@ def test_p277_planner_lcc_space_view_and_gridbox_count() -> None:
     mf = sv.map_factor()
     valid = np.isfinite(mf)
     assert valid.any()
-    np.testing.assert_allclose(h[valid] * k[valid], mf[valid] ** 2, rtol=1.0e-11, atol=1.0e-12)
+    np.testing.assert_allclose(
+        h[valid] * k[valid], mf[valid] ** 2, rtol=1.0e-11, atol=1.0e-12
+    )
     off_nadir = valid.copy()
     off_nadir[10, 10] = False
     assert not np.allclose(h[off_nadir], k[off_nadir])

@@ -239,7 +239,15 @@ def _compile_shared(
         objs.append(obj)
 
     so_path = build_dir / "libopenifs_cy50r1_mcica_golden.so"
-    link_cmd = [fc, "-shared", "-O2", *(str(o) for o in objs), "-o", str(so_path), "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-O2",
+        *(str(o) for o in objs),
+        "-o",
+        str(so_path),
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -691,7 +699,9 @@ def _build_mcica_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 
 
 def _compiler_id(fc: str) -> str:
-    proc = subprocess.run([fc, "--version"], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [fc, "--version"], capture_output=True, text=True, check=False
+    )
     first_line = (proc.stdout or proc.stderr or "").splitlines()[0:1]
     return first_line[0].strip() if first_line else "gfortran"
 
@@ -719,7 +729,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--openifs-dir", type=pathlib.Path, default=None)
     parser.add_argument("--out-dir", type=pathlib.Path, default=DEFAULT_OUT_DIR)
-    parser.add_argument("--fc", type=str, default=shutil.which("gfortran") or "gfortran")
+    parser.add_argument(
+        "--fc", type=str, default=shutil.which("gfortran") or "gfortran"
+    )
     args = parser.parse_args(argv)
 
     with tempfile.TemporaryDirectory(

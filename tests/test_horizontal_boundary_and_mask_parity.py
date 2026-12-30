@@ -22,7 +22,9 @@ def _tol(dtype: type) -> tuple[float, float]:
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("method", ["quadratic12", "bilinear", "cubic_qm", "weno"])
-def test_402_two_row_nonpolar_grid_no_polar_reflection(dtype: type, method: str) -> None:
+def test_402_two_row_nonpolar_grid_no_polar_reflection(
+    dtype: type, method: str
+) -> None:
     nloen2 = np.array([8, 8], dtype=np.uint32)
     src_lats2 = np.array([0.2, -0.2], dtype=np.float64)
     lons = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
@@ -173,7 +175,13 @@ def test_402_masked_nlat1_1d_zonal_override(
 @pytest.mark.parametrize("method", ["bilinear", "quadratic12", "nearest", "average"])
 @pytest.mark.parametrize(
     "missing_mode",
-    ["renormalize", "missing_if_any", "missing_if_heaviest", "missing_if_all", "heaviest"],
+    [
+        "renormalize",
+        "missing_if_any",
+        "missing_if_heaviest",
+        "missing_if_all",
+        "heaviest",
+    ],
 )
 @pytest.mark.parametrize("fallback_radius", [0, 2])
 def test_402_nonfinite_target_coords_return_fill(
@@ -293,21 +301,27 @@ def test_402_bilinear_missing_if_any_negative_extrap_weight_and_mono_nan(
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_403_quad12_monotonic_stencil_heaviest_signed_and_cancellation(dtype: type) -> None:
+def test_403_quad12_monotonic_stencil_heaviest_signed_and_cancellation(
+    dtype: type,
+) -> None:
     rtol, atol = _tol(dtype)
     vals = np.arange(1, 13, dtype=dtype)[None, :]
     col_idx = np.arange(12, dtype=np.uint32)
 
     # 1. Heaviest snaps on all-valid stencil (slot 0 -> 1.0)
     w1 = np.array([0.4, 0.3, 0.2, 0.1, 0, 0, 0, 0, 0, 0, 0, 0], dtype=np.float64)
-    out_h = rs.stencil_apply_quadratic12_monotonic_batch(vals, col_idx, w1, 12, None, "heaviest")
+    out_h = rs.stencil_apply_quadratic12_monotonic_batch(
+        vals, col_idx, w1, 12, None, "heaviest"
+    )
     np.testing.assert_allclose(out_h[0, 0], 1.0, rtol=rtol, atol=atol)
 
     # 2. Signed max selects +0.5 (slot 5 -> 6.0), not -0.5 or -0.8
     w2 = np.array([0.4, 0.3, 0.2, 0.1, -0.8, 0.5, 0, 0, 0, 0, 0, 0], dtype=np.float64)
     mask2 = np.ones(12, dtype=np.bool_)
     mask2[1] = False
-    out_neg = rs.stencil_apply_quadratic12_monotonic_batch(vals, col_idx, w2, 12, mask2, "heaviest")
+    out_neg = rs.stencil_apply_quadratic12_monotonic_batch(
+        vals, col_idx, w2, 12, mask2, "heaviest"
+    )
     np.testing.assert_allclose(out_neg[0, 0], 6.0, rtol=rtol, atol=atol)
 
     # Also verify missing_if_heaviest checks slot 5 (not slot 4) when slot 4 is masked
@@ -319,31 +333,61 @@ def test_403_quad12_monotonic_stencil_heaviest_signed_and_cancellation(dtype: ty
     assert np.isfinite(out_mih[0, 0])
 
     # 3. Near-zero weight cancellation returns NaN instead of ~1e16 blow-up
-    w3 = np.array([0.25, 0.25, 0.25, 0.25, 0.3, -0.3 + 1.0e-16, 0, 0, 0, 0, 0, 0], dtype=np.float64)
+    w3 = np.array(
+        [0.25, 0.25, 0.25, 0.25, 0.3, -0.3 + 1.0e-16, 0, 0, 0, 0, 0, 0],
+        dtype=np.float64,
+    )
     mask3 = np.array(
-        [False, False, False, False, True, True, False, False, False, False, False, False],
+        [
+            False,
+            False,
+            False,
+            False,
+            True,
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+        ],
         dtype=np.bool_,
     )
     vals3 = np.array([[0, 0, 0, 0, 10.0, 20.0, 0, 0, 0, 0, 0, 0]], dtype=dtype)
     for mode in ("renormalize", "missing_if_all"):
-        out_c = rs.stencil_apply_quadratic12_monotonic_batch(vals3, col_idx, w3, 12, mask3, mode)
+        out_c = rs.stencil_apply_quadratic12_monotonic_batch(
+            vals3, col_idx, w3, 12, mask3, mode
+        )
         assert np.isnan(out_c[0, 0])
 
     # 4. All-zero or NaN weights return NaN
     w_zero = np.zeros(12, dtype=np.float64)
-    out_z = rs.stencil_apply_quadratic12_monotonic_batch(vals, col_idx, w_zero, 12, None, "heaviest")
+    out_z = rs.stencil_apply_quadratic12_monotonic_batch(
+        vals, col_idx, w_zero, 12, None, "heaviest"
+    )
     assert np.isnan(out_z[0, 0])
     w_nan = np.full(12, np.nan, dtype=np.float64)
-    out_n = rs.stencil_apply_quadratic12_monotonic_batch(vals, col_idx, w_nan, 12, None, "heaviest")
+    out_n = rs.stencil_apply_quadratic12_monotonic_batch(
+        vals, col_idx, w_nan, 12, None, "heaviest"
+    )
     assert np.isnan(out_n[0, 0])
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize(
     "missing_mode",
-    ["renormalize", "missing_if_any", "missing_if_heaviest", "missing_if_all", "heaviest"],
+    [
+        "renormalize",
+        "missing_if_any",
+        "missing_if_heaviest",
+        "missing_if_all",
+        "heaviest",
+    ],
 )
-def test_403_stencil_matches_masked_plan_and_csr_parity(dtype: type, missing_mode: str) -> None:
+def test_403_stencil_matches_masked_plan_and_csr_parity(
+    dtype: type, missing_mode: str
+) -> None:
     rtol, atol = _tol(dtype)
     # Build an unmasked regular grid -> extract quadratic12 stencil -> compare batch stencil
     # against MaskedHorizontalPlan (and CSR for heaviest/missing_if_any)
@@ -383,13 +427,25 @@ def test_403_stencil_matches_masked_plan_and_csr_parity(dtype: type, missing_mod
         missing_mode,
     )
     if missing_mode == "heaviest":
-        np.testing.assert_allclose(got_stencil, ref_masked, rtol=rtol, atol=atol, equal_nan=True)
+        np.testing.assert_allclose(
+            got_stencil, ref_masked, rtol=rtol, atol=atol, equal_nan=True
+        )
         csr_out = rs.csr_apply_batch(
-            src_vals[None, :], row_ptr, col_idx, weights, nlat * nlon, src_mask, missing_mode
+            src_vals[None, :],
+            row_ptr,
+            col_idx,
+            weights,
+            nlat * nlon,
+            src_mask,
+            missing_mode,
         )[0]
-        np.testing.assert_allclose(got_stencil, csr_out, rtol=rtol, atol=atol, equal_nan=True)
+        np.testing.assert_allclose(
+            got_stencil, csr_out, rtol=rtol, atol=atol, equal_nan=True
+        )
     elif missing_mode == "missing_if_any":
-        np.testing.assert_allclose(got_stencil, ref_masked, rtol=rtol, atol=atol, equal_nan=True)
+        np.testing.assert_allclose(
+            got_stencil, ref_masked, rtol=rtol, atol=atol, equal_nan=True
+        )
 
     # Also verify exact parity on all-valid stencils across all modes
     got_valid = rs.stencil_apply_quadratic12_monotonic_batch(
@@ -411,7 +467,9 @@ def test_403_stencil_matches_masked_plan_and_csr_parity(dtype: type, missing_mod
         np.nan,
         missing_mode,
     )
-    np.testing.assert_allclose(got_valid, ref_valid, rtol=rtol, atol=atol, equal_nan=True)
+    np.testing.assert_allclose(
+        got_valid, ref_valid, rtol=rtol, atol=atol, equal_nan=True
+    )
 
 
 # =============================================================================
@@ -438,7 +496,10 @@ def test_407_target_mask_da_alignment_regrid_and_horizontal(grid_kind: str) -> N
     da = xr.DataArray(
         np.arange(9 * 18, dtype=np.float64).reshape(9, 18),
         dims=("latitude", "longitude"),
-        coords={"latitude": np.linspace(80.0, -80.0, 9), "longitude": np.linspace(0.0, 340.0, 18)},
+        coords={
+            "latitude": np.linspace(80.0, -80.0, 9),
+            "longitude": np.linspace(0.0, 340.0, 18),
+        },
     )
     raw_mask = np.zeros((ny, nx), dtype=bool)
     raw_mask[0, :] = True
@@ -449,18 +510,29 @@ def test_407_target_mask_da_alignment_regrid_and_horizontal(grid_kind: str) -> N
     # 1. fp.regrid
     ref = fp.regrid(da, target_grid=tgt, method="bilinear", target_mask=mask_da)
     got_t = fp.regrid(
-        da, target_grid=tgt, method="bilinear", target_mask=mask_da.transpose("longitude", "latitude")
+        da,
+        target_grid=tgt,
+        method="bilinear",
+        target_mask=mask_da.transpose("longitude", "latitude"),
     )
     got_short = fp.regrid(
-        da, target_grid=tgt, method="bilinear", target_mask=mask_latlon.transpose("lon", "lat")
+        da,
+        target_grid=tgt,
+        method="bilinear",
+        target_mask=mask_latlon.transpose("lon", "lat"),
     )
     np.testing.assert_allclose(got_t.values, ref.values, equal_nan=True)
     np.testing.assert_allclose(got_short.values, ref.values, equal_nan=True)
 
     # 2. fp.horizontal_interpolate (DataArray and NumPy values)
-    ref_h = fp.horizontal_interpolate(da, target_grid=tgt, method="bilinear", target_mask=mask_da)
+    ref_h = fp.horizontal_interpolate(
+        da, target_grid=tgt, method="bilinear", target_mask=mask_da
+    )
     got_ht = fp.horizontal_interpolate(
-        da, target_grid=tgt, method="bilinear", target_mask=mask_da.transpose("longitude", "latitude")
+        da,
+        target_grid=tgt,
+        method="bilinear",
+        target_mask=mask_da.transpose("longitude", "latitude"),
     )
     np.testing.assert_allclose(got_ht.values, ref_h.values, equal_nan=True)
 
@@ -484,7 +556,11 @@ def test_407_target_mask_da_alignment_regrid_and_horizontal(grid_kind: str) -> N
             fp.regrid(da, target_grid=tgt, method="bilinear", target_mask=bad)
         with pytest.raises(ValueError, match="target_mask dims"):
             fp.horizontal_interpolate(
-                da.values, source_grid=src_g, target_grid=tgt, method="bilinear", target_mask=bad
+                da.values,
+                source_grid=src_g,
+                target_grid=tgt,
+                method="bilinear",
+                target_mask=bad,
             )
 
 
@@ -547,7 +623,9 @@ def test_403_multifield_outer_clamp_fallback_and_f32_overflow_nan() -> None:
     out_batch = rs.stencil_apply_quadratic12_monotonic_batch(
         vals_batch, col_idx, w_outer, 12, None, "renormalize"
     )
-    np.testing.assert_allclose(out_batch[:, 0], [10.0, 20.0, -5.0], rtol=1.0e-11, atol=1.0e-12)
+    np.testing.assert_allclose(
+        out_batch[:, 0], [10.0, 20.0, -5.0], rtol=1.0e-11, atol=1.0e-12
+    )
 
     # 2. f32 overflow (+Inf after T::from_f64(sum)) becomes NaN in both stencil batch and masked plan
     w_ovf = np.array([0.6, 0.6, 0.0, 0.0, -0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
@@ -595,7 +673,9 @@ def test_407_target_mask_da_alignment_all_grid_types() -> None:
     # 1. Reduced Gaussian O4
     tgt_o4 = parse_grid("O4")
     mask_o4 = xr.DataArray((np.arange(tgt_o4.size) % 2) == 0, dims=("values",))
-    ref_o4 = fp.horizontal_interpolate(da, target_grid=tgt_o4, method="bilinear", target_mask=mask_o4)
+    ref_o4 = fp.horizontal_interpolate(
+        da, target_grid=tgt_o4, method="bilinear", target_mask=mask_o4
+    )
     got_rgrid = fp.horizontal_interpolate(
         da,
         target_grid=tgt_o4,
@@ -606,10 +686,14 @@ def test_407_target_mask_da_alignment_all_grid_types() -> None:
     for bad_1d in (
         xr.DataArray(mask_o4.values, dims=("foo",)),
         xr.DataArray(mask_o4.values, dims=("latitude",)),
-        xr.DataArray(np.ones((4, tgt_o4.size // 4), dtype=bool), dims=("latitude", "longitude")),
+        xr.DataArray(
+            np.ones((4, tgt_o4.size // 4), dtype=bool), dims=("latitude", "longitude")
+        ),
     ):
         with pytest.raises(ValueError, match="target_mask dims"):
-            fp.horizontal_interpolate(da, target_grid=tgt_o4, method="bilinear", target_mask=bad_1d)
+            fp.horizontal_interpolate(
+                da, target_grid=tgt_o4, method="bilinear", target_mask=bad_1d
+            )
 
     # 2. UnstructuredGrid
     tgt_unstr = fp.unstructured_grid(
@@ -637,7 +721,10 @@ def test_407_target_mask_da_alignment_all_grid_types() -> None:
     mask_yx = xr.DataArray(raw_yx, dims=("y", "x"))
     ref_c = fp.regrid(da, target_grid=tgt_curv, method="bilinear", target_mask=mask_yx)
     got_ct = fp.regrid(
-        da, target_grid=tgt_curv, method="bilinear", target_mask=mask_yx.transpose("x", "y")
+        da,
+        target_grid=tgt_curv,
+        method="bilinear",
+        target_mask=mask_yx.transpose("x", "y"),
     )
     np.testing.assert_allclose(got_ct.values, ref_c.values, equal_nan=True)
     for bad_c in (
@@ -653,7 +740,10 @@ def test_407_target_mask_da_alignment_all_grid_types() -> None:
     )
     ref_p = fp.regrid(da, target_grid=tgt_proj, method="bilinear", target_mask=mask_yx)
     got_pt = fp.regrid(
-        da, target_grid=tgt_proj, method="bilinear", target_mask=mask_yx.transpose("x", "y")
+        da,
+        target_grid=tgt_proj,
+        method="bilinear",
+        target_mask=mask_yx.transpose("x", "y"),
     )
     np.testing.assert_allclose(got_pt.values, ref_p.values, equal_nan=True)
     with pytest.raises(ValueError, match="target_mask dims"):

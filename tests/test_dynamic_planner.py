@@ -43,7 +43,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _sample_dataset(nt: int = 8, nl: int = 3, dtype: np.dtype = np.float32) -> xr.Dataset:
+def _sample_dataset(
+    nt: int = 8, nl: int = 3, dtype: np.dtype = np.float32
+) -> xr.Dataset:
     rng = np.random.default_rng(2026)
     return xr.Dataset(
         {
@@ -82,7 +84,9 @@ def test_pep562_lazy_exports_keep_heavy_modules_unloaded() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = """
 import sys
 import fullpos
@@ -124,7 +128,11 @@ def test_live_probe_system_memory_is_cross_platform_and_sane() -> None:
     assert info["total_bytes"] >= info["available_bytes"]
     assert info["process_rss_bytes"] > 0
     assert info["logical_cpus"] >= 1
-    if sys.platform.startswith("linux") or sys.platform == "darwin" or sys.platform.startswith("win"):
+    if (
+        sys.platform.startswith("linux")
+        or sys.platform == "darwin"
+        or sys.platform.startswith("win")
+    ):
         assert info["probe_source"] != "fallback_conservative"
 
 
@@ -158,7 +166,7 @@ def test_rust_u128_planner_multistage_and_tile_repack_from_python() -> None:
     tiles = rs.repack_contiguous_tiles(arr, [1, 2, 4])
     reconstructed = np.empty_like(arr)
     for starts, sub_shape, raw in tiles:
-        sl = tuple(slice(s, s + n) for s, n in zip(starts, sub_shape))
+        sl = tuple(slice(s, s + n) for s, n in zip(starts, sub_shape, strict=False))
         reconstructed[sl] = np.frombuffer(raw, dtype=np.float32).reshape(sub_shape)
     np.testing.assert_array_equal(reconstructed, arr)
 
@@ -202,7 +210,9 @@ def test_plan_stream_regrid_inspectable_fields_repr_and_execute(tmp_path: Path) 
         np.testing.assert_array_equal(out[name].values, ref[name].values)
 
 
-def test_zarr_v3_sharded_and_two_stage_orthogonal_bit_exact_parity(tmp_path: Path) -> None:
+def test_zarr_v3_sharded_and_two_stage_orthogonal_bit_exact_parity(
+    tmp_path: Path,
+) -> None:
     zarr = pytest.importorskip("zarr")
     from fullpos.interpolation.zarr_io import _zarr_major_version
 
@@ -343,10 +353,14 @@ def test_closed_loop_rss_governor_contracts_on_pressure_and_preserves_alignment(
     np.testing.assert_array_equal(out["t"].values, ref.values)
     # Must have shrunk batch size dynamically after the initial batch
     assert len(observed_steps) >= 2
-    assert observed_steps[-1] < observed_steps[0] or min(observed_steps) < max(observed_steps)
+    assert observed_steps[-1] < observed_steps[0] or min(observed_steps) < max(
+        observed_steps
+    )
 
 
-def test_backward_compat_explicit_batch_size_and_max_mem_validation(tmp_path: Path) -> None:
+def test_backward_compat_explicit_batch_size_and_max_mem_validation(
+    tmp_path: Path,
+) -> None:
     zarr = pytest.importorskip("zarr")
     from fullpos.interpolation.zarr_io import _zarr_major_version
 
@@ -436,7 +450,7 @@ def test_planner_coalesce_cap_shard_div_chunks_compat_cf_and_multistage(
         False,
     )
     assert raw_shard["strategy"] == "zarr_v3_sharded"
-    for s, w in zip(raw_shard["shard_chunks"], raw_shard["write_chunks"]):
+    for s, w in zip(raw_shard["shard_chunks"], raw_shard["write_chunks"], strict=False):
         assert s % w == 0
 
     # End-to-end non-divisible sharded regrid parity
@@ -533,7 +547,9 @@ def test_planner_coalesce_cap_shard_div_chunks_compat_cf_and_multistage(
         rs.repack_contiguous_tiles(np.array(["a", "b"], dtype=object), [1])
 
 
-def _spawn_worker_task(task_idx: int) -> tuple[int, dict[str, str], int, int, np.ndarray]:
+def _spawn_worker_task(
+    task_idx: int,
+) -> tuple[int, dict[str, str], int, int, np.ndarray]:
     ds = _sample_dataset(nt=2, nl=2, dtype=np.float32)[["t"]]
     rg = Regridder("F4", "LL30.0", method="bilinear")
     plan = plan_stream_regrid(ds, regridder=rg, max_mem="8MiB")
@@ -547,7 +563,13 @@ def _spawn_worker_task(task_idx: int) -> tuple[int, dict[str, str], int, int, np
             "OPENBLAS_NUM_THREADS",
         )
     }
-    return task_idx, env_snapshot, plan.num_workers, plan.budget_bytes, np.asarray(out["t"].values)
+    return (
+        task_idx,
+        env_snapshot,
+        plan.num_workers,
+        plan.budget_bytes,
+        np.asarray(out["t"].values),
+    )
 
 
 def test_multiprocess_budget_env_guard_and_oversubscription(
@@ -733,7 +755,9 @@ def test_plan_worker_pool_clamping_tail_balance_and_spawn_enforcement(
     assert spawn_pool.env_recommendations["RAYON_NUM_THREADS"] == "2"
 
     ref_ds = _sample_dataset(nt=2, nl=2, dtype=np.float32)[["t"]]
-    ref_out = Regridder("F4", "LL30.0", method="bilinear").regrid_data_array(ref_ds["t"])
+    ref_out = Regridder("F4", "LL30.0", method="bilinear").regrid_data_array(
+        ref_ds["t"]
+    )
 
     ctx = mp.get_context("spawn")
     with concurrent.futures.ProcessPoolExecutor(
@@ -915,8 +939,13 @@ def test_quadratic12_monotonic_fpw_mmap_persistence(tmp_path: Path) -> None:
 
         npts = rg_ref.source_grid.size
         rng = np.random.default_rng(70)
-        field_64 = np.sin(np.linspace(0.0, 12.0, npts)) + 0.1 * rng.standard_normal(npts)
-        field_32 = np.stack([field_64.astype(np.float32), (2.0 * field_64 + 1.0).astype(np.float32)], axis=0)
+        field_64 = np.sin(np.linspace(0.0, 12.0, npts)) + 0.1 * rng.standard_normal(
+            npts
+        )
+        field_32 = np.stack(
+            [field_64.astype(np.float32), (2.0 * field_64 + 1.0).astype(np.float32)],
+            axis=0,
+        )
 
         np.testing.assert_allclose(
             rg_fpw.regrid_values(field_64),
@@ -950,7 +979,9 @@ def test_quadratic12_monotonic_fpw_mmap_persistence(tmp_path: Path) -> None:
         rg_fpw.close()
 
 
-def test_resource_budget_env_precedence_and_clamp_escape_hatch(tmp_path: Path, monkeypatch) -> None:
+def test_resource_budget_env_precedence_and_clamp_escape_hatch(
+    tmp_path: Path, monkeypatch
+) -> None:
     if not _has_native_backend():
         pytest.skip("native extension unavailable")
 
@@ -989,7 +1020,10 @@ def test_resource_budget_env_precedence_and_clamp_escape_hatch(tmp_path: Path, m
     )
     assert unclamped.low_ram_clamped is False
     assert unclamped.num_workers == 4
-    assert unclamped.vertical_chunk_levels is not None and unclamped.vertical_chunk_levels > 4
+    assert (
+        unclamped.vertical_chunk_levels is not None
+        and unclamped.vertical_chunk_levels > 4
+    )
 
     # 2. Cross-package env fallback SKYBORN_NUM_WORKERS + FULLPOS_MAX_MEM_BYTES + strict opt-in ledger
     ledger_dir = tmp_path / "optin_ledger"
@@ -1008,14 +1042,21 @@ def test_resource_budget_env_precedence_and_clamp_escape_hatch(tmp_path: Path, m
         assert on_plan.ledger_reserved_bytes == 8 * gib
         assert on_plan.available_bytes == 4 * gib
         # Explicit False still disables even when env var is set
-        force_off = plan_worker_pool(max_workers=4, cooperative_ledger=False, mem_info_override=laptop_16g)
+        force_off = plan_worker_pool(
+            max_workers=4, cooperative_ledger=False, mem_info_override=laptop_16g
+        )
         assert force_off.ledger_reserved_bytes == 0
 
     # Clean env vars
     monkeypatch.delenv("SKYBORN_COOPERATIVE_LEASES", raising=False)
     monkeypatch.delenv("FULLPOS_HOST_LEDGER_DIR", raising=False)
 
-    hpc_64g = {**laptop_16g, "total_bytes": 128 * gib, "available_bytes": 64 * gib, "logical_cpus": 32}
+    hpc_64g = {
+        **laptop_16g,
+        "total_bytes": 128 * gib,
+        "available_bytes": 64 * gib,
+        "logical_cpus": 32,
+    }
     monkeypatch.setenv("SKYBORN_NUM_WORKERS", "6")
     monkeypatch.setenv("FULLPOS_MAX_MEM_BYTES", str(8 * gib))
     env_plan = plan_worker_pool(mem_info_override=hpc_64g)
@@ -1023,7 +1064,9 @@ def test_resource_budget_env_precedence_and_clamp_escape_hatch(tmp_path: Path, m
     assert env_plan.estimated_total_rss_bytes <= 8 * gib
 
     # 3. Nestable resource_budget precedence: explicit > active resource_budget > env vars
-    with resource_budget(num_workers=4, max_mem="16GiB", clamp_low_ram=False) as outer_b:
+    with resource_budget(
+        num_workers=4, max_mem="16GiB", clamp_low_ram=False
+    ) as outer_b:
         assert outer_b.num_workers == 4
         b_plan = plan_worker_pool(mem_info_override=hpc_64g)
         assert b_plan.num_workers == 4
@@ -1035,7 +1078,9 @@ def test_resource_budget_env_precedence_and_clamp_escape_hatch(tmp_path: Path, m
             assert nested_plan.estimated_total_rss_bytes <= 16 * gib
 
             # Explicit per-call override beats active resource_budget
-            explicit_plan = plan_worker_pool(max_workers=3, max_mem="4GiB", mem_info_override=hpc_64g)
+            explicit_plan = plan_worker_pool(
+                max_workers=3, max_mem="4GiB", mem_info_override=hpc_64g
+            )
             assert explicit_plan.num_workers == 3
             assert explicit_plan.estimated_total_rss_bytes <= 4 * gib
 
@@ -1044,12 +1089,16 @@ def test_resource_budget_env_precedence_and_clamp_escape_hatch(tmp_path: Path, m
 
     # Duck-typed plan reuse inside resource_budget
     with resource_budget(unclamped):
-        reused = plan_worker_pool(total_levels=32, per_level_bytes=64 * mib, mem_info_override=laptop_16g)
+        reused = plan_worker_pool(
+            total_levels=32, per_level_bytes=64 * mib, mem_info_override=laptop_16g
+        )
         assert reused.num_workers == 4
         assert reused.low_ram_clamped is False
 
 
-def test_two_stage_rechunk_zarr_group_temp_store_and_oversized_outer_chunks(tmp_path: Path) -> None:
+def test_two_stage_rechunk_zarr_group_temp_store_and_oversized_outer_chunks(
+    tmp_path: Path,
+) -> None:
     zarr = pytest.importorskip("zarr")
     import fullpos
     from fullpos.interpolation import zarr_io
@@ -1064,7 +1113,12 @@ def test_two_stage_rechunk_zarr_group_temp_store_and_oversized_outer_chunks(tmp_
         longitudes=np.linspace(0, 342.0, 20),
     )
     ds = xr.Dataset(
-        {"t": (("time", "latitude", "longitude"), np.arange(16 * 8 * 16, dtype=np.float64).reshape(16, 8, 16))},
+        {
+            "t": (
+                ("time", "latitude", "longitude"),
+                np.arange(16 * 8 * 16, dtype=np.float64).reshape(16, 8, 16),
+            )
+        },
         coords={
             "time": np.arange(16),
             "latitude": np.array(src_g.latitudes),
@@ -1088,8 +1142,16 @@ def test_two_stage_rechunk_zarr_group_temp_store_and_oversized_outer_chunks(tmp_
     # 2. Subgroup zarr.Group as temp_store works across Zarr v2 and v3.
     formats = (2, 3) if zarr_major >= 3 else (2,)
     for zfmt in formats:
-        tmp_ms = zarr.storage.MemoryStore() if hasattr(zarr.storage, "MemoryStore") else zarr.MemoryStore()
-        out_ms = zarr.storage.MemoryStore() if hasattr(zarr.storage, "MemoryStore") else zarr.MemoryStore()
+        tmp_ms = (
+            zarr.storage.MemoryStore()
+            if hasattr(zarr.storage, "MemoryStore")
+            else zarr.MemoryStore()
+        )
+        out_ms = (
+            zarr.storage.MemoryStore()
+            if hasattr(zarr.storage, "MemoryStore")
+            else zarr.MemoryStore()
+        )
         open_kw = {"zarr_format": zfmt} if zarr_major >= 3 else {}
         tmp_grp = zarr.open_group(tmp_ms, mode="w", path="stage_tmp", **open_kw)
 
@@ -1109,7 +1171,11 @@ def test_two_stage_rechunk_zarr_group_temp_store_and_oversized_outer_chunks(tmp_
         out_ds.close()
 
         # Shared MemoryStore with distinct subgroups (mode="a" preserves sibling tmp subgroup).
-        shared_ms = zarr.storage.MemoryStore() if hasattr(zarr.storage, "MemoryStore") else zarr.MemoryStore()
+        shared_ms = (
+            zarr.storage.MemoryStore()
+            if hasattr(zarr.storage, "MemoryStore")
+            else zarr.MemoryStore()
+        )
         shared_tmp = zarr.open_group(shared_ms, mode="w", path="stage_tmp", **open_kw)
         shared_out = zarr.open_group(shared_ms, mode="a", path="out_grp", **open_kw)
         out_shared = stream_regrid(
@@ -1130,7 +1196,9 @@ def test_two_stage_rechunk_zarr_group_temp_store_and_oversized_outer_chunks(tmp_
         out_shared.close()
 
         # Also test non-split horizontal oversized outer chunks with disk-backed zarr.Group temp_store.
-        disk_tmp_grp = zarr.open_group(str(tmp_path / f"tmp_v{zfmt}.zarr"), mode="w", path="nested/tmp", **open_kw)
+        disk_tmp_grp = zarr.open_group(
+            str(tmp_path / f"tmp_v{zfmt}.zarr"), mode="w", path="nested/tmp", **open_kw
+        )
         disk_out_path = tmp_path / f"out_v{zfmt}.zarr"
         out_ds2 = stream_regrid(
             ds,
@@ -1172,7 +1240,11 @@ def test_two_stage_rechunk_zarr_group_temp_store_and_oversized_outer_chunks(tmp_
             return sess
 
     zfmt_ic = 3 if zarr_major >= 3 else 2
-    mem_sess = zarr.storage.MemoryStore() if hasattr(zarr.storage, "MemoryStore") else zarr.MemoryStore()
+    mem_sess = (
+        zarr.storage.MemoryStore()
+        if hasattr(zarr.storage, "MemoryStore")
+        else zarr.MemoryStore()
+    )
     out_ic1 = tmp_path / "out_ic_sess.zarr"
     res_ic1 = stream_regrid(
         ds,
@@ -1187,7 +1259,11 @@ def test_two_stage_rechunk_zarr_group_temp_store_and_oversized_outer_chunks(tmp_
     np.testing.assert_allclose(res_ic1["t"].values, ref.values)
     res_ic1.close()
 
-    mem_repo = zarr.storage.MemoryStore() if hasattr(zarr.storage, "MemoryStore") else zarr.MemoryStore()
+    mem_repo = (
+        zarr.storage.MemoryStore()
+        if hasattr(zarr.storage, "MemoryStore")
+        else zarr.MemoryStore()
+    )
     repo_tmp = _DuckRepo(mem_repo)
     out_ic2 = tmp_path / "out_ic_repo.zarr"
     res_ic2 = stream_regrid(
@@ -1240,7 +1316,9 @@ def test_cooperative_ledger_cross_platform_hardening(
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(zarr_io.os, "open", _spy_open)
-    with CooperativeHostLease(reserved_bytes=1024 * 1024, workers=1, ledger_dir=created_dir) as lease:
+    with CooperativeHostLease(
+        reserved_bytes=1024 * 1024, workers=1, ledger_dir=created_dir
+    ) as lease:
         assert lease.active
         assert observed_lease_flags
         assert observed_lease_flags[0] & os.O_EXCL
@@ -1251,11 +1329,19 @@ def test_cooperative_ledger_cross_platform_hardening(
     bounds_dir.mkdir(mode=0o700)
     if sys.platform != "win32":
         os.chmod(bounds_dir, 0o700)
-    huge_digits_lease = bounds_dir / f"lease.3.{'9' * 30}.999999999999.aabbccddeeff.lock"
+    huge_digits_lease = (
+        bounds_dir / f"lease.3.{'9' * 30}.999999999999.aabbccddeeff.lock"
+    )
     huge_digits_lease.write_text("bogus", encoding="utf-8")
-    over_cap_lease = bounds_dir / f"lease.4.{zarr_io._MAX_LEASE_RESERVED_BYTES + 1}.1.ffeeddccbbaa.lock"
+    over_cap_lease = (
+        bounds_dir
+        / f"lease.4.{zarr_io._MAX_LEASE_RESERVED_BYTES + 1}.1.ffeeddccbbaa.lock"
+    )
     over_cap_lease.write_text("bogus", encoding="utf-8")
-    over_cpu_lease = bounds_dir / f"lease.5.1024.{zarr_io._MAX_LEASE_RESERVED_CPUS + 1}.1122aabbccdd.lock"
+    over_cpu_lease = (
+        bounds_dir
+        / f"lease.5.1024.{zarr_io._MAX_LEASE_RESERVED_CPUS + 1}.1122aabbccdd.lock"
+    )
     over_cpu_lease.write_text("bogus", encoding="utf-8")
     snap_bounds = read_cooperative_ledger(bounds_dir)
     assert snap_bounds.active_leases == 0
@@ -1280,7 +1366,9 @@ def test_cooperative_ledger_cross_platform_hardening(
         return real_mkdir(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "mkdir", _raced_mkdir)
-    with pytest.raises(PermissionError, match="Cannot create or open|Cannot create or inspect"):
+    with pytest.raises(
+        PermissionError, match="Cannot create or open|Cannot create or inspect"
+    ):
         CooperativeHostLease(reserved_bytes=1024, ledger_dir=raced_dir)
     monkeypatch.setattr(Path, "mkdir", real_mkdir)
 
@@ -1301,7 +1389,10 @@ def test_cooperative_ledger_cross_platform_hardening(
         assert read_cooperative_ledger(junction_dir).active_leases == 0
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX UID, permissions, dir_fd, and O_NOFOLLOW semantics")
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX UID, permissions, dir_fd, and O_NOFOLLOW semantics",
+)
 def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1357,7 +1448,9 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(zarr_io.os, "open", _spy_open)
-    with CooperativeHostLease(reserved_bytes=1024 * 1024, workers=1, ledger_dir=created_dir) as lease:
+    with CooperativeHostLease(
+        reserved_bytes=1024 * 1024, workers=1, ledger_dir=created_dir
+    ) as lease:
         assert stat.S_IMODE(os.lstat(created_dir).st_mode) == 0o700
         assert stat.S_IMODE(os.lstat(lease.path).st_mode) == 0o600
         assert observed_calls
@@ -1395,7 +1488,10 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
 
             def _raced_stat(path, *args, **kwargs):
                 nonlocal raced_stat_hits
-                if isinstance(path, (str, os.PathLike)) and Path(path).name == symlink_lease.name:
+                if (
+                    isinstance(path, (str, os.PathLike))
+                    and Path(path).name == symlink_lease.name
+                ):
                     raced_stat_hits += 1
                     return real_stat(canary_target)
                 return real_stat(path, *args, **kwargs)
@@ -1458,7 +1554,9 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
         "getgrgid",
         lambda _g: SimpleNamespace(gr_name="alice", gr_mem=[]),
     )
-    with CooperativeHostLease(reserved_bytes=2048, workers=1, ledger_dir=group_dir) as upg_lease:
+    with CooperativeHostLease(
+        reserved_bytes=2048, workers=1, ledger_dir=group_dir
+    ) as upg_lease:
         assert upg_lease.active
         upg_snap = read_cooperative_ledger(group_dir)
         assert upg_snap.active_leases == 1
@@ -1514,4 +1612,3 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
         assert read_cooperative_ledger(other_uid_dir).active_leases == 0
     monkeypatch.setattr(zarr_io.os, "fstat", real_fstat)
     monkeypatch.setattr(zarr_io.os, "lstat", real_lstat_uid)
-

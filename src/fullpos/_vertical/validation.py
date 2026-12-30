@@ -20,7 +20,9 @@ def metric_block(reference: Any, candidate: Any) -> dict[str, float | int]:
     ref = np.asarray(reference, dtype=np.float64)
     cand = np.asarray(candidate, dtype=np.float64)
     if ref.shape != cand.shape:
-        raise ValueError(f"metric inputs must have matching shapes: {ref.shape} vs {cand.shape}")
+        raise ValueError(
+            f"metric inputs must have matching shapes: {ref.shape} vs {cand.shape}"
+        )
     mask = np.isfinite(ref) & np.isfinite(cand)
     count = int(mask.sum())
     if count == 0:

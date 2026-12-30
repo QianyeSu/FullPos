@@ -51,7 +51,11 @@ def test_healpix_grid_parsing_and_grib2_autodetect():
         healpix_grid(12, order="nested")
 
     # GRIB2 metadata auto-detection
-    attrs_ring = {"GRIB_gridType": "healpix", "GRIB_Nside": 8, "GRIB_orderingConvention": "ring"}
+    attrs_ring = {
+        "GRIB_gridType": "healpix",
+        "GRIB_Nside": 8,
+        "GRIB_orderingConvention": "ring",
+    }
     attrs_nest = {"gridType": "healpix", "Nside": 8, "orderingConvention": "nested"}
     assert fullpos.grids.infer_grid_from_attrs(attrs_ring) == HealpixGrid(8, "ring")
     assert fullpos.grids.infer_grid_from_attrs(attrs_nest) == HealpixGrid(8, "nested")
@@ -92,12 +96,16 @@ def test_grid_cell_areas_sum_to_four_pi():
         areas = grid_cell_areas(grid_name)
         assert areas.dtype == np.float64
         assert np.all(areas > 0.0)
-        assert abs(float(np.sum(areas)) - four_pi) < 1.0e-12, f"area sum mismatch for {grid_name}"
+        assert abs(float(np.sum(areas)) - four_pi) < 1.0e-12, (
+            f"area sum mismatch for {grid_name}"
+        )
 
     # Verify ECMWF MIR 1.30.2 Gaussian quadrature-weight latitude edges (ring solid angle == 2*pi * w_leggauss)
     _, w_np = np.polynomial.legendre.leggauss(32)
     f16_ring_areas = np.sum(grid_cell_areas("F16").reshape(32, 64), axis=1)
-    np.testing.assert_allclose(f16_ring_areas, 2.0 * np.pi * w_np, rtol=1.0e-13, atol=1.0e-14)
+    np.testing.assert_allclose(
+        f16_ring_areas, 2.0 * np.pi * w_np, rtol=1.0e-13, atol=1.0e-14
+    )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -114,14 +122,20 @@ def test_grid_cell_areas_sum_to_four_pi():
         ("O8", "H8"),
     ],
 )
-def test_conservative_global_integral_and_constant_preservation(src_name, tgt_name, dtype):
+def test_conservative_global_integral_and_constant_preservation(
+    src_name, tgt_name, dtype
+):
     src_areas = grid_cell_areas(src_name)
     tgt_areas = grid_cell_areas(tgt_name)
     src_grid = fullpos.grids.parse_grid(src_name)
     src_shape = (
         (src_grid.npoints,)
         if isinstance(src_grid, HealpixGrid)
-        else ((src_grid.size,) if src_grid.is_reduced else (src_grid.nlat, src_grid.work_nlon))
+        else (
+            (src_grid.size,)
+            if src_grid.is_reduced
+            else (src_grid.nlat, src_grid.work_nlon)
+        )
     )
 
     # Constant field + smooth spatially varying field (batched 2 fields)
@@ -135,8 +149,14 @@ def test_conservative_global_integral_and_constant_preservation(src_name, tgt_na
             lo = grid_longitudes(src_name)
         else:
             la = np.repeat(lats_deg, np.asarray(src_grid.pl, dtype=np.int64))
-            lo = np.concatenate([fullpos.grids.regular_longitudes(int(n)) for n in src_grid.pl])
-    smooth = (2.5 + np.cos(np.deg2rad(la)) * np.cos(np.deg2rad(lo)) + 0.5 * np.sin(2.0 * np.deg2rad(la))).astype(dtype)
+            lo = np.concatenate(
+                [fullpos.grids.regular_longitudes(int(n)) for n in src_grid.pl]
+            )
+    smooth = (
+        2.5
+        + np.cos(np.deg2rad(la)) * np.cos(np.deg2rad(lo))
+        + 0.5 * np.sin(2.0 * np.deg2rad(la))
+    ).astype(dtype)
     const = np.full(src_shape, 3.25, dtype=dtype)
     batch = np.stack([const, smooth], axis=0)
 
@@ -160,7 +180,9 @@ def test_conservative_mask_nan_renormalization_and_xarray_routing():
     mask[-128:] = False
     vals[:32] = np.nan
 
-    out = conservative_interpolate(vals, source_grid="H16", target_grid="H8", src_mask=mask)
+    out = conservative_interpolate(
+        vals, source_grid="H16", target_grid="H8", src_mask=mask
+    )
     valid = np.isfinite(out)
     assert np.any(valid)
     # Where at least one valid child exists, renormalized constant stays exactly 7.0
@@ -170,13 +192,18 @@ def test_conservative_mask_nan_renormalization_and_xarray_routing():
 
     # 2D per-field src_mask support (field 0 masks north, field 1 masks south)
     batch_vals = np.stack(
-        [np.full(h16.npoints, 3.0, dtype=np.float64), np.full(h16.npoints, 9.0, dtype=np.float64)],
+        [
+            np.full(h16.npoints, 3.0, dtype=np.float64),
+            np.full(h16.npoints, 9.0, dtype=np.float64),
+        ],
         axis=0,
     )
     batch_mask = np.ones((2, h16.npoints), dtype=bool)
     batch_mask[0, :64] = False
     batch_mask[1, -64:] = False
-    out_2d = conservative_interpolate(batch_vals, source_grid="H16", target_grid="H8", src_mask=batch_mask)
+    out_2d = conservative_interpolate(
+        batch_vals, source_grid="H16", target_grid="H8", src_mask=batch_mask
+    )
     assert out_2d.shape == (2, 12 * 8 * 8)
     assert np.isnan(out_2d[0, 0]) and np.isfinite(out_2d[0, -1])
     assert np.isfinite(out_2d[1, 0]) and np.isnan(out_2d[1, -1])
@@ -184,10 +211,16 @@ def test_conservative_mask_nan_renormalization_and_xarray_routing():
     np.testing.assert_allclose(out_2d[1, np.isfinite(out_2d[1])], 9.0, atol=1.0e-13)
 
     # Routing via horizontal_interpolate(..., method="conservative") & regrid(..., method="conservative")
-    da = xr.DataArray(np.full(h16.npoints, 4.5, dtype=np.float64), dims=("values",), attrs=h16.to_grib_attrs())
+    da = xr.DataArray(
+        np.full(h16.npoints, 4.5, dtype=np.float64),
+        dims=("values",),
+        attrs=h16.to_grib_attrs(),
+    )
     out_hi = horizontal_interpolate(da, target_grid="H8", method="conservative")
     out_rg = regrid(da, target_grid="H8", method="conservative")
-    assert out_hi.attrs["GRIB_gridType"] == "healpix" and out_hi.attrs["GRIB_Nside"] == 8
+    assert (
+        out_hi.attrs["GRIB_gridType"] == "healpix" and out_hi.attrs["GRIB_Nside"] == 8
+    )
     np.testing.assert_allclose(out_hi.values, 4.5, atol=1.0e-13)
     np.testing.assert_allclose(out_rg.values, 4.5, atol=1.0e-13)
 
@@ -197,14 +230,18 @@ def test_healpix_horizontal_interpolate_bilinear_and_nearest(dtype):
     h16 = healpix_grid(16, order="nested")
     field = (1.5 + np.sin(np.deg2rad(h16.lat_values()))).astype(dtype)
     for method in ("bilinear", "nearest"):
-        out_ll = healpix_interpolate(field, source_grid="HN16", target_grid="LL15.0", method=method)
+        out_ll = healpix_interpolate(
+            field, source_grid="HN16", target_grid="LL15.0", method=method
+        )
         assert out_ll.dtype == dtype
         assert out_ll.shape == (12, 24)
         assert np.all(np.isfinite(out_ll))
 
     # Gaussian -> HEALPix via regrid_values & horizontal_interpolate
     f16_const = np.full((32, 64), 2.75, dtype=dtype)
-    out_hp = regrid_values(f16_const, source_grid="F16", target_grid="HN8", method="bilinear")
+    out_hp = regrid_values(
+        f16_const, source_grid="F16", target_grid="HN8", method="bilinear"
+    )
     assert out_hp.dtype == dtype and out_hp.shape == (768,)
     tol = 1.0e-12 if dtype == np.float64 else 1.0e-5
     np.testing.assert_allclose(out_hp, 2.75, rtol=tol, atol=tol)
@@ -226,7 +263,9 @@ def test_healpix_spherical_harmonics_roundtrip_ring_nested_and_vordiv(dtype):
 
     # Ring vs Nested equivalence after reorder
     nest_as_ring = healpix_reorder(grid_nest, grid="HN16", to_order="ring")
-    np.testing.assert_allclose(nest_as_ring, grid_ring, rtol=1.0e-14 if dtype == np.float64 else 1.0e-6)
+    np.testing.assert_allclose(
+        nest_as_ring, grid_ring, rtol=1.0e-14 if dtype == np.float64 else 1.0e-6
+    )
 
     # Iterative Richardson fit round-trip (niter=3 fast convergence, niter=8 near machine precision)
     coeffs_n3 = healpix_fit(grid_ring, "H16", ntrunc=trunc, niter=3)

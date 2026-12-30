@@ -12,13 +12,18 @@ from typing import Any
 import numpy as np
 import pytest
 import xarray as xr
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 sys.dont_write_bytecode = True
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-GOLDEN_PATH = REPO_ROOT / "tests" / "fixtures" / "golden" / "openifs_cy50r1_turbulence_edr_v1.json"
+GOLDEN_PATH = (
+    REPO_ROOT
+    / "tests"
+    / "fixtures"
+    / "golden"
+    / "openifs_cy50r1_turbulence_edr_v1.json"
+)
 EXPECTED_COMMIT = "19586bc5de41a2713a6f112bae071336b8792e0d"
 
 
@@ -38,7 +43,7 @@ def _has_turbulence_edr_native() -> bool:
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(GOLDEN_PATH)["cases"]
 
@@ -73,7 +78,9 @@ for sym in (
 blocked_after = sorted({{"numpy", "xarray", "dask", "pandas", "fullpos._fullpos_rs", "fullpos.xarray_accessor"}} & set(sys.modules))
 assert not blocked_after, f"Unexpected imports inspecting exports: {{blocked_after}}"
 """
-    proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False
+    )
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
@@ -85,15 +92,22 @@ def test_turbulence_edr_golden_fixture_valid() -> None:
     assert prov["upstream_version"] == "CY50R1"
     assert prov["upstream_commit_sha"] == EXPECTED_COMMIT
     assert prov["routine_or_api"] == "DIAG_TURB,TYPES_FPCAT,SUEDRD,FPEDRD_LL"
-    assert prov["generated_by"] == "tools/golden_drivers/gen_openifs_cy50r1_turbulence_edr.py"
+    assert (
+        prov["generated_by"]
+        == "tools/golden_drivers/gen_openifs_cy50r1_turbulence_edr.py"
+    )
     cases = payload["cases"]
     assert "diag_turb" in cases and "suedrd_multilayer" in cases
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_golden_cy50r1_diag_turb_presets_and_branches_parity(dtype: type[np.floating[Any]]) -> None:
+def test_golden_cy50r1_diag_turb_presets_and_branches_parity(
+    dtype: type[np.floating[Any]],
+) -> None:
     if not _has_turbulence_edr_native():
-        pytest.skip("compiled fullpos._fullpos_rs turbulence_edr extension not available")
+        pytest.skip(
+            "compiled fullpos._fullpos_rs turbulence_edr extension not available"
+        )
     from fullpos.physics import UpperLevelEdrConstants, diagnose_upper_level_edr
 
     case = _load_cases()["diag_turb"]
@@ -123,7 +137,13 @@ def test_golden_cy50r1_diag_turb_presets_and_branches_parity(dtype: type[np.floa
     # 1. Direct unmodified DIAG_TURB parity (Ko & Bechtold 2024 + TCo1279)
     for use_gwd, gkey in ((False, "legwwms_false"), (True, "legwwms_true")):
         res = diagnose_upper_level_edr(
-            u, v, tud, tvd, ugw, vgw, dcu,
+            u,
+            v,
+            tud,
+            tvd,
+            ugw,
+            vgw,
+            dcu,
             k_top=k_top,
             axis=0,
             **(gwd_kwargs if use_gwd else {}),
@@ -131,8 +151,18 @@ def test_golden_cy50r1_diag_turb_presets_and_branches_parity(dtype: type[np.floa
         assert res["edr_cat"].dtype == dt
         assert res["edr_mwt"].dtype == dt
         exp = case["direct_golden"][gkey]
-        np.testing.assert_allclose(res["edr_cat"], np.asarray(exp["pedrp1"], dtype=np.float64), rtol=rtol, atol=atol)
-        np.testing.assert_allclose(res["edr_mwt"], np.asarray(exp["pedrp2"], dtype=np.float64), rtol=rtol, atol=atol)
+        np.testing.assert_allclose(
+            res["edr_cat"],
+            np.asarray(exp["pedrp1"], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
+        )
+        np.testing.assert_allclose(
+            res["edr_mwt"],
+            np.asarray(exp["pedrp2"], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
+        )
 
     # 2. All climatology x resolution x LLOPT_SEVTURB variants
     variants = case["variants_golden"]
@@ -145,7 +175,13 @@ def test_golden_cy50r1_diag_turb_presets_and_branches_parity(dtype: type[np.floa
     for label, clim, res_name, sev, use_gwd in configs:
         ec = UpperLevelEdrConstants.from_preset(clim, res_name)
         out = diagnose_upper_level_edr(
-            u, v, tud, tvd, ugw, vgw, dcu,
+            u,
+            v,
+            tud,
+            tvd,
+            ugw,
+            vgw,
+            dcu,
             k_top=k_top,
             severe_turb_opt=sev,
             edr_constants=ec,
@@ -153,8 +189,18 @@ def test_golden_cy50r1_diag_turb_presets_and_branches_parity(dtype: type[np.floa
             **(gwd_kwargs if use_gwd else {}),
         )
         exp = variants[label]
-        np.testing.assert_allclose(out["edr_cat"], np.asarray(exp["pedrp1"], dtype=np.float64), rtol=rtol, atol=atol)
-        np.testing.assert_allclose(out["edr_mwt"], np.asarray(exp["pedrp2"], dtype=np.float64), rtol=rtol, atol=atol)
+        np.testing.assert_allclose(
+            out["edr_cat"],
+            np.asarray(exp["pedrp1"], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
+        )
+        np.testing.assert_allclose(
+            out["edr_mwt"],
+            np.asarray(exp["pedrp2"], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
+        )
 
     # 3. Ellrod-1 only (`LLCOMP_ELLR`) and 3D Frontogenesis MWT (`LLCOMP_F3D` + GWD)
     grad_kwargs = {
@@ -168,17 +214,43 @@ def test_golden_cy50r1_diag_turb_presets_and_branches_parity(dtype: type[np.floa
         "ri": _arr(case["ri"], dt),
     }
     out_ellr = diagnose_upper_level_edr(
-        u, v, tud, tvd, ugw, vgw, dcu,
+        u,
+        v,
+        tud,
+        tvd,
+        ugw,
+        vgw,
+        dcu,
         k_top=k_top,
         compute_ellrod=True,
         axis=0,
         **grad_kwargs,
     )
     exp_ellr = variants["ko2024_tco1279_ellrod_only"]
-    np.testing.assert_allclose(out_ellr["edr_cat"], np.asarray(exp_ellr["pedrp1"], dtype=np.float64), rtol=rtol, atol=atol)
-    np.testing.assert_allclose(out_ellr["edr_mwt"], np.asarray(exp_ellr["pedrp2"], dtype=np.float64), rtol=rtol, atol=atol)
-    np.testing.assert_allclose(out_ellr["ellrod1"], np.asarray(exp_ellr["ellrod1"], dtype=np.float64), rtol=rtol, atol=atol)
-    np.testing.assert_allclose(out_ellr["edr_ellrod"], np.asarray(exp_ellr["edr_ellrod"], dtype=np.float64), rtol=rtol, atol=atol)
+    np.testing.assert_allclose(
+        out_ellr["edr_cat"],
+        np.asarray(exp_ellr["pedrp1"], dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
+    )
+    np.testing.assert_allclose(
+        out_ellr["edr_mwt"],
+        np.asarray(exp_ellr["pedrp2"], dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
+    )
+    np.testing.assert_allclose(
+        out_ellr["ellrod1"],
+        np.asarray(exp_ellr["ellrod1"], dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
+    )
+    np.testing.assert_allclose(
+        out_ellr["edr_ellrod"],
+        np.asarray(exp_ellr["edr_ellrod"], dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
+    )
 
     k950 = int(case["k_950_0idx"])
     k850 = int(case["k_850_0idx"])
@@ -191,7 +263,13 @@ def test_golden_cy50r1_diag_turb_presets_and_branches_parity(dtype: type[np.floa
         "k_850": k850,
     }
     out_f3d = diagnose_upper_level_edr(
-        u, v, tud, tvd, ugw, vgw, dcu,
+        u,
+        v,
+        tud,
+        tvd,
+        ugw,
+        vgw,
+        dcu,
         k_top=k_top,
         compute_ellrod=True,
         axis=0,
@@ -203,17 +281,28 @@ def test_golden_cy50r1_diag_turb_presets_and_branches_parity(dtype: type[np.floa
     for key in ("edr_cat", "edr_mwt", "ellrod1", "edr_ellrod", "f3d_abs"):
         gold_key = {"edr_cat": "pedrp1", "edr_mwt": "pedrp2"}.get(key, key)
         np.testing.assert_allclose(
-            out_f3d[key], np.asarray(exp_f3d[gold_key], dtype=np.float64), rtol=rtol, atol=atol
+            out_f3d[key],
+            np.asarray(exp_f3d[gold_key], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
         )
 
     # Equivalent uv_low path matches k_950 + k_850 path across all output fields
-    uv_low_arr = np.maximum(np.hypot(u[k950], v[k950]), np.hypot(u[k850], v[k850])).astype(dt)
+    uv_low_arr = np.maximum(
+        np.hypot(u[k950], v[k950]), np.hypot(u[k850], v[k850])
+    ).astype(dt)
     f3d_uvl_kwargs = dict(f3d_kwargs)
     f3d_uvl_kwargs.pop("k_950")
     f3d_uvl_kwargs.pop("k_850")
     f3d_uvl_kwargs["uv_low"] = uv_low_arr
     out_uvl = diagnose_upper_level_edr(
-        u, v, tud, tvd, ugw, vgw, dcu,
+        u,
+        v,
+        tud,
+        tvd,
+        ugw,
+        vgw,
+        dcu,
         k_top=k_top,
         compute_ellrod=True,
         axis=0,
@@ -229,8 +318,14 @@ def test_golden_cy50r1_diag_turb_presets_and_branches_parity(dtype: type[np.floa
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_cy50r1_suedrd_multilayer_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_turbulence_edr_native():
-        pytest.skip("compiled fullpos._fullpos_rs turbulence_edr extension not available")
-    from fullpos.physics import LowLevelEdrConfig, diagnose_low_level_edr, diagnose_multilayer_edr
+        pytest.skip(
+            "compiled fullpos._fullpos_rs turbulence_edr extension not available"
+        )
+    from fullpos.physics import (
+        LowLevelEdrConfig,
+        diagnose_low_level_edr,
+        diagnose_multilayer_edr,
+    )
 
     case = _load_cases()["suedrd_multilayer"]
     dt = np.dtype(dtype)
@@ -249,29 +344,55 @@ def test_golden_cy50r1_suedrd_multilayer_parity(dtype: type[np.floating[Any]]) -
     dut = _arr(case["dut"], dt)
 
     res_all = diagnose_multilayer_edr(
-        pres_2d, dfr=dfr, edr=edr, tke=tke, invritw=invritw, vvsq=vvsq, wnd=wnd, dut=dut, axis=0
+        pres_2d,
+        dfr=dfr,
+        edr=edr,
+        tke=tke,
+        invritw=invritw,
+        vvsq=vvsq,
+        wnd=wnd,
+        dut=dut,
+        axis=0,
     )
     exp_all = case["golden"]["all_7_indices"]
     for key in ("edrdc", "edrdc_high", "edrdc_medium", "edrdc_low"):
         assert res_all[key].dtype == dt
-        np.testing.assert_allclose(res_all[key], np.asarray(exp_all[key], dtype=np.float64), rtol=rtol, atol=atol)
+        np.testing.assert_allclose(
+            res_all[key],
+            np.asarray(exp_all[key], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
+        )
     # Above PPRESH (rows 0, 1: 5000, 7169 Pa) outputs are strictly 0.0
     np.testing.assert_array_equal(res_all["edrdc"][:2], 0.0)
 
     # 1D uniform pressure layout parity
     res_1d = diagnose_multilayer_edr(
-        p_1d, dfr=dfr, edr=edr, tke=tke, invritw=invritw, vvsq=vvsq, wnd=wnd, dut=dut, axis=0
+        p_1d,
+        dfr=dfr,
+        edr=edr,
+        tke=tke,
+        invritw=invritw,
+        vvsq=vvsq,
+        wnd=wnd,
+        dut=dut,
+        axis=0,
     )
     exp_1d = case["golden"]["uniform_1d_p_all_7"]
     for key in ("edrdc", "edrdc_high", "edrdc_medium", "edrdc_low"):
-        np.testing.assert_allclose(res_1d[key], np.asarray(exp_1d[key], dtype=np.float64), rtol=rtol, atol=atol)
+        np.testing.assert_allclose(
+            res_1d[key], np.asarray(exp_1d[key], dtype=np.float64), rtol=rtol, atol=atol
+        )
 
     # Low-level subset matches FPEDRD_LL in pure LOW layer
     res_low = diagnose_multilayer_edr(pres_2d, edr=edr, tke=tke, wnd=wnd, axis=0)
     exp_low = case["golden"]["low_subset_edr_tke_wnd"]
     for key in ("edrdc", "edrdc_high", "edrdc_medium", "edrdc_low"):
         np.testing.assert_allclose(
-            res_low[key], np.asarray(exp_low[key], dtype=np.float64), rtol=rtol, atol=atol
+            res_low[key],
+            np.asarray(exp_low[key], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
         )
     if not is_f32:
         ll = diagnose_low_level_edr(
@@ -287,7 +408,9 @@ def test_golden_cy50r1_suedrd_multilayer_parity(dtype: type[np.floating[Any]]) -
 
 def test_turbulence_edr_nan_and_inf_propagation() -> None:
     if not _has_turbulence_edr_native():
-        pytest.skip("compiled fullpos._fullpos_rs turbulence_edr extension not available")
+        pytest.skip(
+            "compiled fullpos._fullpos_rs turbulence_edr extension not available"
+        )
     from fullpos.physics import diagnose_multilayer_edr, diagnose_upper_level_edr
 
     case_u = _load_cases()["diag_turb"]
@@ -305,7 +428,9 @@ def test_turbulence_edr_nan_and_inf_propagation() -> None:
             args = [x.copy() for x in (u0, v0, tud0, tvd0, ugw0, vgw0, dcu0)]
             args[name_idx][3, 1] = bad
             res = diagnose_upper_level_edr(*args, k_top=k_top, axis=0)
-            assert np.isnan(res["edr_cat"][3, 1]), f"bad={bad} in field {name_idx} was not NaN"
+            assert np.isnan(res["edr_cat"][3, 1]), (
+                f"bad={bad} in field {name_idx} was not NaN"
+            )
             assert np.isfinite(res["edr_cat"][3, 0])
 
         # Ellrod & F3D non-finite propagation
@@ -325,19 +450,52 @@ def test_turbulence_edr_nan_and_inf_propagation() -> None:
         ri_b = ri.copy()
         ri_b[4, 2] = bad
         out_ri = diagnose_upper_level_edr(
-            u0, v0, tud0, tvd0, ugw0, vgw0, dcu0,
-            k_top=k_top, compute_ellrod=True, t=t, p=p, geom=geom,
-            dudx=dudx, dvdx=dvdx, vor=vor, div=div, ri=ri_b, axis=0,
+            u0,
+            v0,
+            tud0,
+            tvd0,
+            ugw0,
+            vgw0,
+            dcu0,
+            k_top=k_top,
+            compute_ellrod=True,
+            t=t,
+            p=p,
+            geom=geom,
+            dudx=dudx,
+            dvdx=dvdx,
+            vor=vor,
+            div=div,
+            ri=ri_b,
+            axis=0,
         )
         assert np.isnan(out_ri["edr_ellrod"][4, 2])
 
         orog_b = orog.copy()
         orog_b[0] = bad
         out_og = diagnose_upper_level_edr(
-            u0, v0, tud0, tvd0, ugw0, vgw0, dcu0,
-            k_top=k_top, t=t, p=p, geom=geom, dudx=dudx, dvdx=dvdx, vor=vor, div=div,
-            dtdx=dtdx, dtdy=dtdy, orog=orog_b, orog_std=orog_std,
-            k_950=int(case_u["k_950_0idx"]), k_850=int(case_u["k_850_0idx"]), axis=0,
+            u0,
+            v0,
+            tud0,
+            tvd0,
+            ugw0,
+            vgw0,
+            dcu0,
+            k_top=k_top,
+            t=t,
+            p=p,
+            geom=geom,
+            dudx=dudx,
+            dvdx=dvdx,
+            vor=vor,
+            div=div,
+            dtdx=dtdx,
+            dtdy=dtdy,
+            orog=orog_b,
+            orog_std=orog_std,
+            k_950=int(case_u["k_950_0idx"]),
+            k_850=int(case_u["k_850_0idx"]),
+            axis=0,
         )
         assert np.all(np.isnan(out_og["edr_mwt"][k_top:, 0]))
         assert np.all(np.isfinite(out_og["edr_mwt"][k_top:, 1]))
@@ -346,11 +504,21 @@ def test_turbulence_edr_nan_and_inf_propagation() -> None:
         tt_b = _arr(case_u["tend_t"], np.dtype(np.float64))
         tt_b[3, 0] = bad
         out_gwd = diagnose_upper_level_edr(
-            u0, v0, tud0, tvd0, ugw0, vgw0, dcu0,
-            k_top=k_top, k_type=np.ascontiguousarray(case_u["ktype"], dtype=np.int32),
-            k_launch=int(case_u["k_launch_0idx"]), k_heat_top=int(case_u["k_heat_top_0idx"]),
-            k_heat_bot=int(case_u["k_heat_bot_0idx"]), tend_t=tt_b,
-            paph=_arr(case_u["paph"], np.dtype(np.float64)), axis=0,
+            u0,
+            v0,
+            tud0,
+            tvd0,
+            ugw0,
+            vgw0,
+            dcu0,
+            k_top=k_top,
+            k_type=np.ascontiguousarray(case_u["ktype"], dtype=np.int32),
+            k_launch=int(case_u["k_launch_0idx"]),
+            k_heat_top=int(case_u["k_heat_top_0idx"]),
+            k_heat_bot=int(case_u["k_heat_bot_0idx"]),
+            tend_t=tt_b,
+            paph=_arr(case_u["paph"], np.dtype(np.float64)),
+            axis=0,
         )
         assert np.isnan(out_gwd["edr_cat"][3, 0])
         assert np.isnan(out_gwd["edr_mwt"][3, 0])
@@ -387,7 +555,9 @@ def test_turbulence_edr_nan_and_inf_propagation() -> None:
 
 def test_turbulence_edr_constants_exposure_validation_and_sensitivity() -> None:
     if not _has_turbulence_edr_native():
-        pytest.skip("compiled fullpos._fullpos_rs turbulence_edr extension not available")
+        pytest.skip(
+            "compiled fullpos._fullpos_rs turbulence_edr extension not available"
+        )
     from fullpos.physics import (
         MultiLayerEdrConstants,
         UpperLevelEdrConstants,
@@ -495,7 +665,9 @@ def test_turbulence_edr_constants_exposure_validation_and_sensitivity() -> None:
         ("edrdc", {"ratio": (1.2, 1.2, 1.2)}),
     ):
         m_mod_cfg = m_def.replace(**{m_field: m_val})
-        m_mod = diagnose_multilayer_edr(p_m, **m_all_inputs, constants=m_mod_cfg, axis=0)
+        m_mod = diagnose_multilayer_edr(
+            p_m, **m_all_inputs, constants=m_mod_cfg, axis=0
+        )
         assert any(
             not np.allclose(m_base[out_k], m_mod[out_k])
             for out_k in ("edrdc", "edrdc_high", "edrdc_medium", "edrdc_low")
@@ -528,7 +700,9 @@ def test_turbulence_edr_constants_exposure_validation_and_sensitivity() -> None:
         constants=m_zero_rat,
         axis=0,
     )
-    np.testing.assert_allclose(res_zero_rat["edrdc"][0, 0], np.exp(m_zero_rat.edrdc["delta"][0]))
+    np.testing.assert_allclose(
+        res_zero_rat["edrdc"][0, 0], np.exp(m_zero_rat.edrdc["delta"][0])
+    )
 
     # Remaining UpperLevelEdrConstants sensitivity coverage across all fields
     t_u = _arr(case_u["t"], np.dtype(np.float64))
@@ -612,7 +786,9 @@ def test_turbulence_edr_constants_exposure_validation_and_sensitivity() -> None:
 
 def test_turbulence_edr_edges_strides_and_errors() -> None:
     if not _has_turbulence_edr_native():
-        pytest.skip("compiled fullpos._fullpos_rs turbulence_edr extension not available")
+        pytest.skip(
+            "compiled fullpos._fullpos_rs turbulence_edr extension not available"
+        )
     from fullpos._fullpos_rs import physics_diagnose_upper_level_edr
     from fullpos.physics import diagnose_multilayer_edr, diagnose_upper_level_edr
 
@@ -644,7 +820,13 @@ def test_turbulence_edr_edges_strides_and_errors() -> None:
 
     # nlev == 1 and 1D (nlev,) inputs
     one_lvl_u = diagnose_upper_level_edr(
-        u[:1, :1], v[:1, :1], tud[:1, :1], tvd[:1, :1], ugw[:1, :1], vgw[:1, :1], dcu[:1, :1],
+        u[:1, :1],
+        v[:1, :1],
+        tud[:1, :1],
+        tvd[:1, :1],
+        ugw[:1, :1],
+        vgw[:1, :1],
+        dcu[:1, :1],
         k_top=0,
         axis=0,
     )
@@ -652,7 +834,13 @@ def test_turbulence_edr_edges_strides_and_errors() -> None:
     assert np.isfinite(one_lvl_u["edr_cat"][0, 0])
 
     one_d_u = diagnose_upper_level_edr(
-        u[:, 0], v[:, 0], tud[:, 0], tvd[:, 0], ugw[:, 0], vgw[:, 0], dcu[:, 0],
+        u[:, 0],
+        v[:, 0],
+        tud[:, 0],
+        tvd[:, 0],
+        ugw[:, 0],
+        vgw[:, 0],
+        dcu[:, 0],
         k_top=int(case_u["k_top_0idx"]),
         axis=0,
     )
@@ -676,17 +864,27 @@ def test_turbulence_edr_edges_strides_and_errors() -> None:
         np.asfortranarray(p_m)[:, ::2], wnd=np.asfortranarray(wnd_m)[:, ::2], axis=0
     )
     np.testing.assert_allclose(res_m_strided["edrdc"], res_m_full["edrdc"][:, ::2])
-    one_d_m = diagnose_multilayer_edr(_arr(case_m["p_1d"], np.dtype(np.float64)), wnd=wnd_m[:, 0], axis=0)
+    one_d_m = diagnose_multilayer_edr(
+        _arr(case_m["p_1d"], np.dtype(np.float64)), wnd=wnd_m[:, 0], axis=0
+    )
     np.testing.assert_allclose(one_d_m["edrdc"], res_m_full["edrdc"][:, 0])
 
     # Invalid index, shape, and bool rejections (including raw PyO3 binding)
     with pytest.raises(TypeError):
         physics_diagnose_upper_level_edr(u, v, tud, tvd, ugw, vgw, dcu, k_top=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        diagnose_upper_level_edr(u, v, tud, tvd, ugw, vgw, dcu, k_top=u.shape[0], axis=0)
+        diagnose_upper_level_edr(
+            u, v, tud, tvd, ugw, vgw, dcu, k_top=u.shape[0], axis=0
+        )
     with pytest.raises(ValueError):
         diagnose_upper_level_edr(
-            u, v, tud, tvd, ugw, vgw, dcu,
+            u,
+            v,
+            tud,
+            tvd,
+            ugw,
+            vgw,
+            dcu,
             compute_ellrod=False,
             t=_arr(case_u["t"], np.dtype(np.float64)),
             p=_arr(case_u["pap"], np.dtype(np.float64)),
@@ -705,7 +903,13 @@ def test_turbulence_edr_edges_strides_and_errors() -> None:
         )
     with pytest.raises(ValueError):
         diagnose_upper_level_edr(
-            u, v, tud, tvd, ugw, vgw, dcu,
+            u,
+            v,
+            tud,
+            tvd,
+            ugw,
+            vgw,
+            dcu,
             k_type=np.asarray(case_u["ktype"], dtype=np.int32),
             k_launch=u.shape[0],
             k_heat_top=1,
@@ -716,7 +920,13 @@ def test_turbulence_edr_edges_strides_and_errors() -> None:
         )
     with pytest.raises(ValueError):
         diagnose_upper_level_edr(
-            u, v, tud, tvd, ugw, vgw, dcu,
+            u,
+            v,
+            tud,
+            tvd,
+            ugw,
+            vgw,
+            dcu,
             k_type=np.asarray(case_u["ktype"], dtype=np.int32),
             k_launch=5,
             k_heat_top=4,
@@ -727,7 +937,13 @@ def test_turbulence_edr_edges_strides_and_errors() -> None:
         )
     with pytest.raises(ValueError):
         diagnose_upper_level_edr(
-            u, v, tud, tvd, ugw, vgw, dcu,
+            u,
+            v,
+            tud,
+            tvd,
+            ugw,
+            vgw,
+            dcu,
             k_type=np.asarray(case_u["ktype"], dtype=np.int32),
             k_launch=5,
             k_heat_top=1,
@@ -742,7 +958,9 @@ def test_turbulence_edr_edges_strides_and_errors() -> None:
 
 def test_turbulence_edr_xarray_accessor_history_and_dask_parity() -> None:
     if not _has_turbulence_edr_native():
-        pytest.skip("compiled fullpos._fullpos_rs turbulence_edr extension not available")
+        pytest.skip(
+            "compiled fullpos._fullpos_rs turbulence_edr extension not available"
+        )
     pytest.importorskip("dask.array")
     import fullpos
     from fullpos.physics import diagnose_multilayer_edr, diagnose_upper_level_edr

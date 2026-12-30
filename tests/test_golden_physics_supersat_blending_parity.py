@@ -9,7 +9,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -35,7 +34,7 @@ def _has_native() -> bool:
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(FIXTURE_PATH)["cases"]
 
@@ -117,9 +116,7 @@ def test_vdffblend_cy50r1_golden_parity(dtype: Any) -> None:
     vc = _arr(case["v_curr"], dt)
     rtol, atol = (1e-11, 1e-12) if dt == np.float64 else (1e-5, 1e-5)
 
-    got_curr = diagnose_blending_wind(
-        u, v, geop, bheight, u_curr=uc, v_curr=vc, axis=0
-    )
+    got_curr = diagnose_blending_wind(u, v, geop, bheight, u_curr=uc, v_curr=vc, axis=0)
     assert got_curr.dtype == dt
     np.testing.assert_allclose(
         got_curr,

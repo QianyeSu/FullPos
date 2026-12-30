@@ -1,6 +1,6 @@
+import numpy as np
 import pytest
 import xarray as xr
-import numpy as np
 
 from fullpos import (
     Regridder,
@@ -28,14 +28,18 @@ def test_regrid_rejects_non_xarray_input() -> None:
 
 
 def test_regrid_accepts_small_xarray_input_until_backend_dependency() -> None:
-    obj = xr.DataArray(np.ones((8, 16), dtype=np.float32), dims=("latitude", "longitude"))
+    obj = xr.DataArray(
+        np.ones((8, 16), dtype=np.float32), dims=("latitude", "longitude")
+    )
     out = regrid(obj, source_grid="N4", target_grid="N4")
     assert out.shape == obj.shape
     np.testing.assert_allclose(out.values, 1.0, atol=1.0e-5)
 
 
 def test_regrid_supports_small_regular_to_octahedral() -> None:
-    obj = xr.DataArray(np.ones((8, 16), dtype=np.float32), dims=("latitude", "longitude"))
+    obj = xr.DataArray(
+        np.ones((8, 16), dtype=np.float32), dims=("latitude", "longitude")
+    )
     out = regrid(obj, source_grid="N4", target_grid="O4")
     assert out.dims == ("values",)
     assert out.size == 208
@@ -227,7 +231,9 @@ def test_regrid_values_can_preserve_nan_propagating_backend_behavior() -> None:
 
 
 def test_spectral_regrid_supports_gaussian_targets() -> None:
-    obj = xr.DataArray(np.ones((8, 16), dtype=np.float32), dims=("latitude", "longitude"))
+    obj = xr.DataArray(
+        np.ones((8, 16), dtype=np.float32), dims=("latitude", "longitude")
+    )
 
     out = spectral_regrid(obj, source_grid="N4", target_grid="O4")
 
@@ -237,7 +243,9 @@ def test_spectral_regrid_supports_gaussian_targets() -> None:
 
 
 def test_spectral_regrid_rejects_regular_latlon_targets() -> None:
-    obj = xr.DataArray(np.ones((8, 16), dtype=np.float32), dims=("latitude", "longitude"))
+    obj = xr.DataArray(
+        np.ones((8, 16), dtype=np.float32), dims=("latitude", "longitude")
+    )
 
     with pytest.raises(ValueError, match="only supports Gaussian"):
         spectral_regrid(obj, source_grid="F4", target_grid="LL1.0")
@@ -246,7 +254,9 @@ def test_spectral_regrid_rejects_regular_latlon_targets() -> None:
 def test_spectral_regrid_values_supports_gaussian_targets() -> None:
     values = np.ones((3, 208), dtype=np.float32)
 
-    out = spectral_regrid_values(values, source_grid="O4", target_grid="N4", chunk_size=2)
+    out = spectral_regrid_values(
+        values, source_grid="O4", target_grid="N4", chunk_size=2
+    )
 
     assert out.shape == (3, 8, 16)
     np.testing.assert_allclose(out, 1.0, atol=1.0e-5)
@@ -259,11 +269,15 @@ def test_spectral_regrid_values_rejects_regular_latlon_targets() -> None:
         spectral_regrid_values(values, source_grid="F4", target_grid="LL1.0")
 
 
-def test_canonical_public_api_has_single_spectral_regrid_values_and_no_removed_aliases() -> None:
+def test_canonical_public_api_has_single_spectral_regrid_values_and_no_removed_aliases() -> (
+    None
+):
     import fullpos
 
     assert fullpos.spectral_regrid_values is fullpos.api.spectral_regrid_values
-    assert fullpos.spectral_regrid_values is fullpos.interpolation.spectral_regrid_values
+    assert (
+        fullpos.spectral_regrid_values is fullpos.interpolation.spectral_regrid_values
+    )
     for removed in ("pp2dint", "spectral_interpolate", "spectral_interpolate_values"):
         assert removed not in fullpos.__all__
         assert removed not in fullpos.api.__all__
@@ -302,7 +316,9 @@ def test_masked_regrid_data_array_marks_output_method() -> None:
 
 def test_regrid_values_restores_non_trailing_horizontal_axis() -> None:
     values = np.ones((208, 3), dtype=np.float32)
-    out = regrid_values(values, source_grid="O4", target_grid="N4", axis=0, chunk_size=2)
+    out = regrid_values(
+        values, source_grid="O4", target_grid="N4", axis=0, chunk_size=2
+    )
     assert out.shape == (8, 16, 3)
     np.testing.assert_allclose(out, 1.0, atol=1.0e-5)
 
@@ -375,7 +391,9 @@ def test_regridder_from_dataarray_infers_classic_reduced_source_grid() -> None:
     assert regridder.source_grid.size == int(pl.sum())
 
 
-def test_regridder_from_dataarray_uses_classic_reduced_grid_for_explicit_n_alias() -> None:
+def test_regridder_from_dataarray_uses_classic_reduced_grid_for_explicit_n_alias() -> (
+    None
+):
     pl = np.array([10, 12, 14, 16, 16, 14, 12, 10], dtype=np.int64)
     obj = xr.DataArray(
         np.ones(int(pl.sum()), dtype=np.float32),
@@ -394,7 +412,9 @@ def test_regridder_from_dataarray_uses_classic_reduced_grid_for_explicit_n_alias
     assert regridder.target_grid.name == "F4"
 
 
-def test_regridder_from_dataarray_uses_classic_reduced_grid_for_explicit_n_target() -> None:
+def test_regridder_from_dataarray_uses_classic_reduced_grid_for_explicit_n_target() -> (
+    None
+):
     pl = np.array([10, 12, 14, 16, 16, 14, 12, 10], dtype=np.int64)
     obj = xr.DataArray(
         np.ones(int(pl.sum()), dtype=np.float32),
@@ -414,7 +434,9 @@ def test_regridder_from_dataarray_uses_classic_reduced_grid_for_explicit_n_targe
     assert regridder.target_grid.size == int(pl.sum())
 
 
-def test_regridder_from_dataarray_uses_preserved_source_pl_for_explicit_n_target() -> None:
+def test_regridder_from_dataarray_uses_preserved_source_pl_for_explicit_n_target() -> (
+    None
+):
     pl = np.array([10, 12, 14, 16, 16, 14, 12, 10], dtype=np.int64)
     obj = xr.DataArray(
         np.ones((8, 16), dtype=np.float32),
@@ -488,7 +510,10 @@ def test_regrid_dataset_regrids_multiple_horizontal_variables() -> None:
     ds = xr.Dataset(
         data_vars={
             "t": (("time", "hybrid", "values"), np.ones((2, 3, 208), dtype=np.float32)),
-            "q": (("time", "hybrid", "values"), np.full((2, 3, 208), 2.0, dtype=np.float32)),
+            "q": (
+                ("time", "hybrid", "values"),
+                np.full((2, 3, 208), 2.0, dtype=np.float32),
+            ),
             "surface": ("time", np.arange(2, dtype=np.float32)),
         },
         coords={

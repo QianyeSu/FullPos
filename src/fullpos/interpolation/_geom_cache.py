@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
 import contextlib
 import contextvars
 import threading
+from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import Any
 
@@ -16,7 +16,12 @@ from ..grids import (
     ProjectedGrid,
     RegularLatLonGrid,
 )
-from ._grid_utils import _CF_LAT_ATTRS, _CF_LON_ATTRS, _grid_horiz_shape, _target_horiz_coords
+from ._grid_utils import (
+    _CF_LAT_ATTRS,
+    _CF_LON_ATTRS,
+    _grid_horiz_shape,
+    _target_horiz_coords,
+)
 
 _ACTIVE_PREPARED_GEOM: contextvars.ContextVar[_PreparedGeometryCache | None] = (
     contextvars.ContextVar("fullpos_active_prepared_geom", default=None)
@@ -160,7 +165,9 @@ class _PreparedGeometryCache:
                 _resolve_source_pl,
             )
 
-            nloen = _resolve_source_pl(source_pl=None, source_grid=source_grid, attrs=None)
+            nloen = _resolve_source_pl(
+                source_pl=None, source_grid=source_grid, attrs=None
+            )
             source_shape, src_lats, src_lons = _resolve_source_geometry(
                 source_pl=nloen,
                 source_grid=source_grid,
@@ -369,8 +376,16 @@ class _PreparedGeometryCache:
                 coords: dict[str, Any] = {
                     "y": _freeze_ro_array(target_grid.y_values()),
                     "x": _freeze_ro_array(target_grid.x_values()),
-                    "latitude": (("y", "x"), raw_lats, MappingProxyType(dict(_CF_LAT_ATTRS))),
-                    "longitude": (("y", "x"), raw_lons, MappingProxyType(dict(_CF_LON_ATTRS))),
+                    "latitude": (
+                        ("y", "x"),
+                        raw_lats,
+                        MappingProxyType(dict(_CF_LAT_ATTRS)),
+                    ),
+                    "longitude": (
+                        ("y", "x"),
+                        raw_lons,
+                        MappingProxyType(dict(_CF_LON_ATTRS)),
+                    ),
                 }
             else:
                 _, raw_coords = _target_horiz_coords(target_grid)

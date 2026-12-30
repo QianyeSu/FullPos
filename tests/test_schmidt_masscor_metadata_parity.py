@@ -35,7 +35,6 @@ from fullpos.grids import (
 from fullpos.mass_correction import _resolve_spectral_grid
 from fullpos.metadata import infer_source_grid, resolve_source_grid, resolve_target_grid
 
-
 # ---------------------------------------------------------------------------
 # Issue #227: schmidt_rotate_winds inverse-permutation axis restoration
 # ---------------------------------------------------------------------------
@@ -86,8 +85,16 @@ def test_schmidt_rotate_winds_reversed_and_non_adjacent_axes(use_dask: bool) -> 
         )
         u_nonadj = np.moveaxis(u_3d_ref, 0, 1).copy()  # (lat, level, lon)
         v_nonadj = np.moveaxis(v_3d_ref, 0, 1).copy()
-        u_3_in = dask_da.from_array(u_nonadj, chunks=(nlat, max(2, nlev // 2), nlon)) if use_dask else u_nonadj
-        v_3_in = dask_da.from_array(v_nonadj, chunks=(nlat, max(2, nlev // 2), nlon)) if use_dask else v_nonadj
+        u_3_in = (
+            dask_da.from_array(u_nonadj, chunks=(nlat, max(2, nlev // 2), nlon))
+            if use_dask
+            else u_nonadj
+        )
+        v_3_in = (
+            dask_da.from_array(v_nonadj, chunks=(nlat, max(2, nlev // 2), nlon))
+            if use_dask
+            else v_nonadj
+        )
 
         uo_nonadj, vo_nonadj = schmidt_rotate_winds(
             u_3_in, v_3_in, grid=g, rstret=1.6, lon_p=15.0, lat_p=50.0, axis=(0, 2)
@@ -102,8 +109,12 @@ def test_schmidt_rotate_winds_reversed_and_non_adjacent_axes(use_dask: bool) -> 
             np.moveaxis(vo_nonadj_np, 1, 0), vo_3d_ref, rtol=1e-12, atol=1e-12
         )
 
-        da_u_na = xr.DataArray(u_3_in, dims=("latitude", "level", "longitude"), name="u")
-        da_v_na = xr.DataArray(v_3_in, dims=("latitude", "level", "longitude"), name="v")
+        da_u_na = xr.DataArray(
+            u_3_in, dims=("latitude", "level", "longitude"), name="u"
+        )
+        da_v_na = xr.DataArray(
+            v_3_in, dims=("latitude", "level", "longitude"), name="v"
+        )
         da_uo_na, da_vo_na = schmidt_rotate_winds(
             da_u_na, da_v_na, grid=g, rstret=1.6, lon_p=15.0, lat_p=50.0
         )
@@ -158,7 +169,12 @@ def test_schmidt_metadata_hygiene_and_filter_interop() -> None:
 
     # Tilted/stretched regrid O8 -> F16 also clears stale O8 attrs
     f16_tilt = schmidt_spectral_regrid(
-        o8_da, source_grid="O8", target_grid="F16", tgt_rstret=1.5, tgt_lon_p=5.0, tgt_lat_p=45.0
+        o8_da,
+        source_grid="O8",
+        target_grid="F16",
+        tgt_rstret=1.5,
+        tgt_lon_p=5.0,
+        tgt_lat_p=45.0,
     )
     assert infer_source_grid(f16_tilt) == "F16"
     assert "GRIB_pl" not in f16_tilt.attrs
@@ -170,8 +186,12 @@ def test_schmidt_wind_pair_dataarray_dim_alignment() -> None:
     u_arr = rng.standard_normal((4, 4, g.nlat, g.work_nlon))
     v_arr = rng.standard_normal((4, 4, g.nlat, g.work_nlon))
 
-    u_da = xr.DataArray(u_arr, dims=("time", "level", "latitude", "longitude"), name="u")
-    v_da_canon = xr.DataArray(v_arr, dims=("time", "level", "latitude", "longitude"), name="v")
+    u_da = xr.DataArray(
+        u_arr, dims=("time", "level", "latitude", "longitude"), name="u"
+    )
+    v_da_canon = xr.DataArray(
+        v_arr, dims=("time", "level", "latitude", "longitude"), name="v"
+    )
     v_da_trans = v_da_canon.transpose("level", "time", "latitude", "longitude")
 
     uo_ref, vo_ref = schmidt_rotate_winds(
@@ -181,25 +201,49 @@ def test_schmidt_wind_pair_dataarray_dim_alignment() -> None:
         u_da, v_da_trans, grid=g, rstret=1.5, lon_p=2.0, lat_p=45.0
     )
     assert uo.dims == u_da.dims and vo.dims == u_da.dims
-    np.testing.assert_allclose(uo.values, uo_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(vo.values, vo_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        uo.values, uo_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        vo.values, vo_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # Also test schmidt_spectral_regrid_vector with transposed square leading dims
     ur_ref, vr_ref = schmidt_spectral_regrid_vector(
-        u_da, v_da_canon, source_grid="F8", target_grid="F16", tgt_rstret=1.5, tgt_lon_p=2.0, tgt_lat_p=45.0
+        u_da,
+        v_da_canon,
+        source_grid="F8",
+        target_grid="F16",
+        tgt_rstret=1.5,
+        tgt_lon_p=2.0,
+        tgt_lat_p=45.0,
     )
     ur, vr = schmidt_spectral_regrid_vector(
-        u_da, v_da_trans, source_grid="F8", target_grid="F16", tgt_rstret=1.5, tgt_lon_p=2.0, tgt_lat_p=45.0
+        u_da,
+        v_da_trans,
+        source_grid="F8",
+        target_grid="F16",
+        tgt_rstret=1.5,
+        tgt_lon_p=2.0,
+        tgt_lat_p=45.0,
     )
     assert ur.dims == ur_ref.dims and vr.dims == vr_ref.dims
-    np.testing.assert_allclose(ur.values, ur_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(vr.values, vr_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        ur.values, ur_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        vr.values, vr_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # Pointwise DataArray alignment
     lon_pt = np.array([10.0, 20.0])
     lat_pt = np.array([35.0, 55.0])
-    up_da = xr.DataArray(rng.standard_normal((3, 3, 2)), dims=("time", "level", "pt"), name="u")
-    vp_canon = xr.DataArray(rng.standard_normal((3, 3, 2)), dims=("time", "level", "pt"), name="v")
+    up_da = xr.DataArray(
+        rng.standard_normal((3, 3, 2)), dims=("time", "level", "pt"), name="u"
+    )
+    vp_canon = xr.DataArray(
+        rng.standard_normal((3, 3, 2)), dims=("time", "level", "pt"), name="v"
+    )
     vp_trans = vp_canon.transpose("level", "time", "pt")
     up_o_ref, vp_o_ref = schmidt_rotate_winds(
         up_da, vp_canon, lon=lon_pt, lat=lat_pt, rstret=1.5, lon_p=10.0, lat_p=60.0
@@ -207,8 +251,12 @@ def test_schmidt_wind_pair_dataarray_dim_alignment() -> None:
     up_o, vp_o = schmidt_rotate_winds(
         up_da, vp_trans, lon=lon_pt, lat=lat_pt, rstret=1.5, lon_p=10.0, lat_p=60.0
     )
-    np.testing.assert_allclose(up_o.values, up_o_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(vp_o.values, vp_o_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        up_o.values, up_o_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        vp_o.values, vp_o_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # Mismatched dim names must raise ValueError
     v_bad = xr.DataArray(v_arr, dims=("time", "member", "latitude", "longitude"))
@@ -227,7 +275,13 @@ def test_schmidt_rotate_winds_scalar_lon_lat_pointwise(use_dask: bool) -> None:
         u_np = rng.standard_normal(shape)
         v_np = rng.standard_normal(shape)
         uo_ref, vo_ref = schmidt_rotate_winds(
-            u_np[..., None], v_np[..., None], lon=lon_1, lat=lat_1, rstret=1.5, lon_p=10.0, lat_p=60.0
+            u_np[..., None],
+            v_np[..., None],
+            lon=lon_1,
+            lat=lat_1,
+            rstret=1.5,
+            lon_p=10.0,
+            lat_p=60.0,
         )
         uo_ref = uo_ref[..., 0]
         vo_ref = vo_ref[..., 0]
@@ -256,7 +310,9 @@ def test_schmidt_rotate_winds_scalar_lon_lat_pointwise(use_dask: bool) -> None:
 
 
 @pytest.mark.parametrize("grid_spec", ["F8", "O8", "N8_classic", "LL10.0"])
-def test_mass_correction_resolve_spectral_grid_none_and_explicit(grid_spec: str) -> None:
+def test_mass_correction_resolve_spectral_grid_none_and_explicit(
+    grid_spec: str,
+) -> None:
     if grid_spec == "N8_classic":
         pl = [16, 20, 24, 28, 32, 32, 32, 32, 32, 32, 32, 32, 28, 24, 20, 16]
         g = fp.grids.classic_reduced_grid_from_pl(8, pl)
@@ -291,16 +347,25 @@ def test_mass_correction_resolve_spectral_grid_none_and_explicit(grid_spec: str)
     rhs_da = (da_in - da_in.mean()).assign_attrs(da_in.attrs)
     res_auto = solve_spherical_poisson(rhs_da)
     res_expl = solve_spherical_poisson(rhs_da, grid=g)
-    np.testing.assert_allclose(res_auto["chi"].values, res_expl["chi"].values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        res_auto["chi"].values, res_expl["chi"].values, rtol=1e-12, atol=1e-12
+    )
 
     div_auto = spectral_flux_divergence(res_auto["grad_chi_u"], res_auto["grad_chi_v"])
-    div_expl = spectral_flux_divergence(res_expl["grad_chi_u"], res_expl["grad_chi_v"], grid=g)
+    div_expl = spectral_flux_divergence(
+        res_expl["grad_chi_u"], res_expl["grad_chi_v"], grid=g
+    )
     np.testing.assert_allclose(div_auto.values, div_expl.values, rtol=1e-12, atol=1e-12)
 
     mc_auto = diagnose_gpmasscor(da_in, mass_target=101000.0, mode="proportional")
-    mc_expl = diagnose_gpmasscor(da_in, grid=g, mass_target=101000.0, mode="proportional")
+    mc_expl = diagnose_gpmasscor(
+        da_in, grid=g, mass_target=101000.0, mode="proportional"
+    )
     np.testing.assert_allclose(
-        mc_auto["ps_corrected"].values, mc_expl["ps_corrected"].values, rtol=1e-12, atol=1e-12
+        mc_auto["ps_corrected"].values,
+        mc_expl["ps_corrected"].values,
+        rtol=1e-12,
+        atol=1e-12,
     )
 
 
@@ -317,12 +382,16 @@ def test_mass_correction_dask_regular_axes_and_mixed_inputs() -> None:
     d_2d = dask_da.from_array(rhs_2d, chunks=(nlat // 2, nlon // 2))
     out_2d = solve_spherical_poisson(d_2d, grid=g)
     for key in ("chi", "grad_chi_u", "grad_chi_v", "global_mean_rhs"):
-        np.testing.assert_allclose(out_2d[key].compute(), ref_2d[key], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            out_2d[key].compute(), ref_2d[key], rtol=1e-12, atol=1e-12
+        )
 
     d_2d_rev = dask_da.from_array(rhs_2d.T.copy(), chunks=(nlon // 2, nlat // 2))
     out_2d_rev = solve_spherical_poisson(d_2d_rev, grid=g, axis=(1, 0))
     assert out_2d_rev["chi"].shape == (nlon, nlat)
-    np.testing.assert_allclose(out_2d_rev["chi"].compute(), ref_2d["chi"].T, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_2d_rev["chi"].compute(), ref_2d["chi"].T, rtol=1e-12, atol=1e-12
+    )
 
     # 2. 3D Dask & eager with axis=(0, 1) and axis=(0, 2) (including nt == nlon)
     for nt in (3, nlon):
@@ -342,7 +411,9 @@ def test_mass_correction_dask_regular_axes_and_mixed_inputs() -> None:
         )
         assert div_eager_llt.shape == (nlat, nlon, nt)
         assert div_dask_llt.shape == (nlat, nlon, nt)
-        np.testing.assert_allclose(np.moveaxis(div_eager_llt, -1, 0), div_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            np.moveaxis(div_eager_llt, -1, 0), div_ref, rtol=1e-12, atol=1e-12
+        )
         np.testing.assert_allclose(
             np.moveaxis(div_dask_llt.compute(), -1, 0), div_ref, rtol=1e-12, atol=1e-12
         )
@@ -359,7 +430,9 @@ def test_mass_correction_dask_regular_axes_and_mixed_inputs() -> None:
         )
         assert div_eager_ltl.shape == (nlat, nt, nlon)
         assert div_dask_ltl.shape == (nlat, nt, nlon)
-        np.testing.assert_allclose(np.moveaxis(div_eager_ltl, 1, 0), div_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            np.moveaxis(div_eager_ltl, 1, 0), div_ref, rtol=1e-12, atol=1e-12
+        )
         np.testing.assert_allclose(
             np.moveaxis(div_dask_ltl.compute(), 1, 0), div_ref, rtol=1e-12, atol=1e-12
         )
@@ -379,7 +452,9 @@ def test_mass_correction_dask_regular_axes_and_mixed_inputs() -> None:
     lnsp_4 = np.log(101325.0 + 200.0 * rng.standard_normal((4, nlat, nlon)))
     orog_2 = 1500.0 * rng.random((nlat, nlon))
     targets_4 = np.array([101000.0, 101100.0, 101200.0, 101300.0])
-    mc_ref = diagnose_gpmasscor(lnsp_4, grid=g, orog=orog_2, mass_target=targets_4, mode="weighted")
+    mc_ref = diagnose_gpmasscor(
+        lnsp_4, grid=g, orog=orog_2, mass_target=targets_4, mode="weighted"
+    )
 
     mc_dask_both = diagnose_gpmasscor(
         dask_da.from_array(lnsp_4, chunks=(2, nlat, nlon)),
@@ -399,13 +474,24 @@ def test_mass_correction_dask_regular_axes_and_mixed_inputs() -> None:
     assert mc_mixed["ps_corrected"].shape == (4, nlat, nlon)
     assert mc_mixed["dm"].shape == (4,)
     for out_d in (mc_dask_both, mc_mixed):
-        for k in ("lnsp_corrected", "ps_corrected", "delta_ps", "weights", "dm", "mass_current"):
-            np.testing.assert_allclose(out_d[k].compute(), mc_ref[k], rtol=1e-12, atol=1e-12, equal_nan=True)
+        for k in (
+            "lnsp_corrected",
+            "ps_corrected",
+            "delta_ps",
+            "weights",
+            "dm",
+            "mass_current",
+        ):
+            np.testing.assert_allclose(
+                out_d[k].compute(), mc_ref[k], rtol=1e-12, atol=1e-12, equal_nan=True
+            )
 
     # 5. 4D Dask lnsp (time=3, ens=2, nlat, nlon) + 1D mass_target of length 6
     lnsp_4d = np.log(101325.0 + 150.0 * rng.standard_normal((3, 2, nlat, nlon)))
     targets_1d = np.linspace(100900.0, 101400.0, 6)
-    mc_4d_ref = diagnose_gpmasscor(lnsp_4d, grid=g, mass_target=targets_1d, mode="proportional")
+    mc_4d_ref = diagnose_gpmasscor(
+        lnsp_4d, grid=g, mass_target=targets_1d, mode="proportional"
+    )
     mc_4d_dask = diagnose_gpmasscor(
         dask_da.from_array(lnsp_4d, chunks=(2, 1, nlat, nlon)),
         grid=g,
@@ -413,7 +499,13 @@ def test_mass_correction_dask_regular_axes_and_mixed_inputs() -> None:
         mode="proportional",
     )
     for k in ("lnsp_corrected", "ps_corrected", "delta_ps", "dm", "mass_target"):
-        np.testing.assert_allclose(mc_4d_dask[k].compute(), mc_4d_ref[k], rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            mc_4d_dask[k].compute(),
+            mc_4d_ref[k],
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -436,19 +528,25 @@ def test_regular_ll_scanning_flags_and_regional_roundtrip() -> None:
         _analytic_latlon_field(lats_ns, lons_we),
         dims=("latitude", "longitude"),
         coords={"latitude": lats_ns, "longitude": lons_we},
-        attrs=regular_latlon_grid(latitudes=lats_ns, longitudes=lons_we).to_grib_attrs(),
+        attrs=regular_latlon_grid(
+            latitudes=lats_ns, longitudes=lons_we
+        ).to_grib_attrs(),
     )
     da_sn = xr.DataArray(
         _analytic_latlon_field(lats_sn, lons_we),
         dims=("latitude", "longitude"),
         coords={"latitude": lats_sn, "longitude": lons_we},
-        attrs=regular_latlon_grid(latitudes=lats_sn, longitudes=lons_we).to_grib_attrs(),
+        attrs=regular_latlon_grid(
+            latitudes=lats_sn, longitudes=lons_we
+        ).to_grib_attrs(),
     )
     da_ew = xr.DataArray(
         _analytic_latlon_field(lats_ns, lons_ew),
         dims=("latitude", "longitude"),
         coords={"latitude": lats_ns, "longitude": lons_ew},
-        attrs=regular_latlon_grid(latitudes=lats_ns, longitudes=lons_ew).to_grib_attrs(),
+        attrs=regular_latlon_grid(
+            latitudes=lats_ns, longitudes=lons_ew
+        ).to_grib_attrs(),
     )
 
     g_sn = infer_source_grid(da_sn)
@@ -462,22 +560,38 @@ def test_regular_ll_scanning_flags_and_regional_roundtrip() -> None:
     c_ns = conservative_interpolate(da_ns, target_grid=tgt)
     c_sn = conservative_interpolate(da_sn, target_grid=tgt)
     c_ew = conservative_interpolate(da_ew, target_grid=tgt)
-    np.testing.assert_allclose(c_sn.values, c_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(c_ew.values, c_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        c_sn.values, c_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        c_ew.values, c_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     r_ns = Regridder.from_dataarray(da_ns, target_grid=tgt)(da_ns)
     r_sn = Regridder.from_dataarray(da_sn, target_grid=tgt)(da_sn)
     r_ew = Regridder.from_dataarray(da_ew, target_grid=tgt)(da_ew)
-    np.testing.assert_allclose(r_sn.values, r_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(r_ew.values, r_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        r_sn.values, r_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        r_ew.values, r_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     gx_ns, gy_ns = nabla_gradient(da_ns)
     gx_sn, gy_sn = nabla_gradient(da_sn)
     gx_ew, gy_ew = nabla_gradient(da_ew)
-    np.testing.assert_allclose(gx_sn.values[::-1, :], gx_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(gy_sn.values[::-1, :], gy_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(gx_ew.values[:, ::-1], gx_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(gy_ew.values[:, ::-1], gy_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        gx_sn.values[::-1, :], gx_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        gy_sn.values[::-1, :], gy_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        gx_ew.values[:, ::-1], gx_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        gy_ew.values[:, ::-1], gy_ns.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # Contradictory attrs vs coords must fail loudly
     da_bad = da_sn.copy()
@@ -501,18 +615,29 @@ def test_regular_ll_scanning_flags_and_regional_roundtrip() -> None:
         longitudes=cropped.coords["longitude"].values,
     )
     assert isinstance(inferred_crop, RegularLatLonGrid)
-    assert (inferred_crop.nlat, inferred_crop.nlon) == (explicit_crop.nlat, explicit_crop.nlon)
-    np.testing.assert_array_equal(inferred_crop.lat_values(), explicit_crop.lat_values())
-    np.testing.assert_array_equal(inferred_crop.lon_values(), explicit_crop.lon_values())
+    assert (inferred_crop.nlat, inferred_crop.nlon) == (
+        explicit_crop.nlat,
+        explicit_crop.nlon,
+    )
+    np.testing.assert_array_equal(
+        inferred_crop.lat_values(), explicit_crop.lat_values()
+    )
+    np.testing.assert_array_equal(
+        inferred_crop.lon_values(), explicit_crop.lon_values()
+    )
 
-    reg_from_da = Regridder.from_dataarray(cropped, target_grid=tgt, method="conservative")
+    reg_from_da = Regridder.from_dataarray(
+        cropped, target_grid=tgt, method="conservative"
+    )
     assert reg_from_da.source_grid == explicit_crop
     reg_auto = reg_from_da(cropped)
     reg_expl = Regridder(explicit_crop, tgt, method="conservative")(cropped)
     np.testing.assert_array_equal(reg_auto.values, reg_expl.values)
 
     cons_auto = conservative_interpolate(cropped, target_grid=tgt)
-    cons_expl = conservative_interpolate(cropped, source_grid=explicit_crop, target_grid=tgt)
+    cons_expl = conservative_interpolate(
+        cropped, source_grid=explicit_crop, target_grid=tgt
+    )
     np.testing.assert_array_equal(cons_auto.values, cons_expl.values)
 
     gx_auto, gy_auto = nabla_gradient(cropped)
@@ -575,7 +700,9 @@ def test_metadata_n_override_dataset_scan_and_ke_spectrum() -> None:
     ds_aux = xr.Dataset(
         {
             "hyam": xr.DataArray(np.array([0.0, 100.0]), dims=("lev",)),
-            "t": xr.DataArray(np.zeros(o16.size), dims=("values",), attrs=o16.to_grib_attrs()),
+            "t": xr.DataArray(
+                np.zeros(o16.size), dims=("values",), attrs=o16.to_grib_attrs()
+            ),
         }
     )
     assert infer_source_grid(ds_aux) == "O16"
@@ -583,8 +710,14 @@ def test_metadata_n_override_dataset_scan_and_ke_spectrum() -> None:
     f8 = parse_grid("F8")
     ds_conflict = xr.Dataset(
         {
-            "t": xr.DataArray(np.zeros(o16.size), dims=("values",), attrs=o16.to_grib_attrs()),
-            "u": xr.DataArray(np.zeros((f8.nlat, f8.work_nlon)), dims=("latitude", "longitude"), attrs=f8.to_grib_attrs()),
+            "t": xr.DataArray(
+                np.zeros(o16.size), dims=("values",), attrs=o16.to_grib_attrs()
+            ),
+            "u": xr.DataArray(
+                np.zeros((f8.nlat, f8.work_nlon)),
+                dims=("latitude", "longitude"),
+                attrs=f8.to_grib_attrs(),
+            ),
         }
     )
     with pytest.raises(ValueError, match="conflicting"):
@@ -592,7 +725,11 @@ def test_metadata_n_override_dataset_scan_and_ke_spectrum() -> None:
 
     ds_malformed = xr.Dataset(
         {
-            "t": xr.DataArray(np.zeros(o16.size), dims=("values",), attrs={"GRIB_gridType": "reduced_gg"}),
+            "t": xr.DataArray(
+                np.zeros(o16.size),
+                dims=("values",),
+                attrs={"GRIB_gridType": "reduced_gg"},
+            ),
         }
     )
     with pytest.raises(ValueError, match="GRIB_pl"):

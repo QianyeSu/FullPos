@@ -46,14 +46,35 @@ def test_442_sigma_to_depth_slab_sign_flip_parity(
     h = np.full((2, 2), 100.0, dtype=dtype)
 
     ref = ocean_sigma_to_depth(
-        s, h, cs=cs, hc=10.0, vtransform=vtransform, positive=positive, axis=0, chunk_size=None
+        s,
+        h,
+        cs=cs,
+        hc=10.0,
+        vtransform=vtransform,
+        positive=positive,
+        axis=0,
+        chunk_size=None,
     )
     slab = ocean_sigma_to_depth(
-        s, h, cs=cs, hc=10.0, vtransform=vtransform, positive=positive, axis=0, chunk_size=1
+        s,
+        h,
+        cs=cs,
+        hc=10.0,
+        vtransform=vtransform,
+        positive=positive,
+        axis=0,
+        chunk_size=1,
     )
     with resource_budget(ResourceBudget(max_mem=64)):
         budget_slab = ocean_sigma_to_depth(
-            s, h, cs=cs, hc=10.0, vtransform=vtransform, positive=positive, axis=0, chunk_size="auto"
+            s,
+            h,
+            cs=cs,
+            hc=10.0,
+            vtransform=vtransform,
+            positive=positive,
+            axis=0,
+            chunk_size="auto",
         )
     dask_out = ocean_sigma_to_depth(
         s,
@@ -79,8 +100,12 @@ def test_442_sigma_to_depth_slab_tiny_noise_boundary() -> None:
     h = np.full((2, 2), 100.0, dtype=np.float64)
 
     for s in (s_down_noise, s_up_noise):
-        ref = ocean_sigma_to_depth(s, h, cs=cs, hc=10.0, vtransform=2, positive="down", chunk_size=None)
-        slab = ocean_sigma_to_depth(s, h, cs=cs, hc=10.0, vtransform=2, positive="down", chunk_size=1)
+        ref = ocean_sigma_to_depth(
+            s, h, cs=cs, hc=10.0, vtransform=2, positive="down", chunk_size=None
+        )
+        slab = ocean_sigma_to_depth(
+            s, h, cs=cs, hc=10.0, vtransform=2, positive="down", chunk_size=1
+        )
         np.testing.assert_allclose(slab, ref, rtol=1e-11, atol=1e-12, equal_nan=True)
 
 
@@ -128,8 +153,12 @@ def test_442_sigma_to_depth_mixed_rank_dataarray_parity(
     assert eager.dims == lazy_v.dims
     assert eager.shape == lazy_v.shape
     tol = 1e-12 if dtype == np.float64 else 1e-5
-    np.testing.assert_allclose(eager.values, lazy_v.values, rtol=tol, atol=tol, equal_nan=True)
-    np.testing.assert_allclose(slab.values, lazy_v.values, rtol=tol, atol=tol, equal_nan=True)
+    np.testing.assert_allclose(
+        eager.values, lazy_v.values, rtol=tol, atol=tol, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        slab.values, lazy_v.values, rtol=tol, atol=tol, equal_nan=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +180,9 @@ def test_442_dask_vertical_chunks_with_numpy_aux_all_five() -> None:
     sal_np = 34.5 + 0.005 * z_3d
     bathy_np = np.full((ny, nx), 180.0, dtype=np.float64)
 
-    vals_da = xr.DataArray(da.from_array(vals_np, chunks=(2, 2, 3)), dims=("deptht", "y", "x"))
+    vals_da = xr.DataArray(
+        da.from_array(vals_np, chunks=(2, 2, 3)), dims=("deptht", "y", "x")
+    )
     z_np_da = xr.DataArray(z_3d, dims=("deptht", "y", "x"))
     e_np_da = xr.DataArray(edges_3d, dims=("depth_w", "y", "x"))
     th_np_da = xr.DataArray(thick_3d, dims=("deptht", "y", "x"))
@@ -162,52 +193,116 @@ def test_442_dask_vertical_chunks_with_numpy_aux_all_five() -> None:
     # 1. NumPy source_depth (linear + pchip)
     for method in ("linear", "pchip"):
         ref = ocean_vertical_interpolate(
-            vals_np, target="depth", levels=[12.0, 55.0, 140.0], source_depth=z_3d, bathymetry=bathy_np, method=method, axis=0, auto_stream=False
+            vals_np,
+            target="depth",
+            levels=[12.0, 55.0, 140.0],
+            source_depth=z_3d,
+            bathymetry=bathy_np,
+            method=method,
+            axis=0,
+            auto_stream=False,
         )
         got = ocean_vertical_interpolate(
-            vals_da, target="depth", levels=[12.0, 55.0, 140.0], source_depth=z_np_da, bathymetry=b_da, method=method
+            vals_da,
+            target="depth",
+            levels=[12.0, 55.0, 140.0],
+            source_depth=z_np_da,
+            bathymetry=b_da,
+            method=method,
         )
         _assert_no_rechunk(got)
-        np.testing.assert_allclose(got.compute().values, ref, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got.compute().values, ref, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     # 2. NumPy source_edges (conservative)
     dst_edges = np.array([0.0, 40.0, 120.0, 200.0], dtype=np.float64)
     ref_e = ocean_vertical_interpolate(
-        vals_np, target="depth", method="conservative", source_edges=edges_3d, target_edges=dst_edges, bathymetry=bathy_np, axis=0, auto_stream=False
+        vals_np,
+        target="depth",
+        method="conservative",
+        source_edges=edges_3d,
+        target_edges=dst_edges,
+        bathymetry=bathy_np,
+        axis=0,
+        auto_stream=False,
     )
     got_e = ocean_vertical_interpolate(
-        vals_da, target="depth", method="conservative", source_edges=e_np_da, target_edges=dst_edges, bathymetry=b_da
+        vals_da,
+        target="depth",
+        method="conservative",
+        source_edges=e_np_da,
+        target_edges=dst_edges,
+        bathymetry=b_da,
     )
     _assert_no_rechunk(got_e)
-    np.testing.assert_allclose(got_e.compute().values, ref_e, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_e.compute().values, ref_e, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 3. NumPy source_thickness (conservative)
     ref_th = ocean_vertical_interpolate(
-        vals_np, target="depth", method="conservative", source_thickness=thick_3d, target_edges=dst_edges, bathymetry=bathy_np, axis=0, auto_stream=False
+        vals_np,
+        target="depth",
+        method="conservative",
+        source_thickness=thick_3d,
+        target_edges=dst_edges,
+        bathymetry=bathy_np,
+        axis=0,
+        auto_stream=False,
     )
     got_th = ocean_vertical_interpolate(
-        vals_da, target="depth", method="conservative", source_thickness=th_np_da, target_edges=dst_edges, bathymetry=b_da
+        vals_da,
+        target="depth",
+        method="conservative",
+        source_thickness=th_np_da,
+        target_edges=dst_edges,
+        bathymetry=b_da,
     )
     _assert_no_rechunk(got_th)
-    np.testing.assert_allclose(got_th.compute().values, ref_th, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_th.compute().values, ref_th, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 4 & 5. NumPy temperature + Dask salinity, and Dask temperature + NumPy salinity (isopycnal)
-    t_dask_da = xr.DataArray(da.from_array(temp_np, chunks=(2, 2, 3)), dims=("deptht", "y", "x"))
-    s_dask_da = xr.DataArray(da.from_array(sal_np, chunks=(2, 2, 3)), dims=("deptht", "y", "x"))
+    t_dask_da = xr.DataArray(
+        da.from_array(temp_np, chunks=(2, 2, 3)), dims=("deptht", "y", "x")
+    )
+    s_dask_da = xr.DataArray(
+        da.from_array(sal_np, chunks=(2, 2, 3)), dims=("deptht", "y", "x")
+    )
     iso_levels = [25.2, 26.0, 26.8]
     ref_iso = ocean_vertical_interpolate(
-        vals_np, target="isopycnal", levels=iso_levels, temperature=temp_np, salinity=sal_np, axis=0, auto_stream=False
+        vals_np,
+        target="isopycnal",
+        levels=iso_levels,
+        temperature=temp_np,
+        salinity=sal_np,
+        axis=0,
+        auto_stream=False,
     )
     got_iso_np_t = ocean_vertical_interpolate(
-        vals_da, target="isopycnal", levels=iso_levels, temperature=t_np_da, salinity=s_dask_da
+        vals_da,
+        target="isopycnal",
+        levels=iso_levels,
+        temperature=t_np_da,
+        salinity=s_dask_da,
     )
     got_iso_np_s = ocean_vertical_interpolate(
-        vals_da, target="isopycnal", levels=iso_levels, temperature=t_dask_da, salinity=s_np_da
+        vals_da,
+        target="isopycnal",
+        levels=iso_levels,
+        temperature=t_dask_da,
+        salinity=s_np_da,
     )
     _assert_no_rechunk(got_iso_np_t)
     _assert_no_rechunk(got_iso_np_s)
-    np.testing.assert_allclose(got_iso_np_t.compute().values, ref_iso, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(got_iso_np_s.compute().values, ref_iso, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_iso_np_t.compute().values, ref_iso, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        got_iso_np_s.compute().values, ref_iso, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -216,8 +311,12 @@ def test_442_dask_vertical_chunks_with_numpy_aux_all_five() -> None:
 
 
 def test_442_dask_positive_auto_land_corner_nan() -> None:
-    z_up = np.broadcast_to(np.array([-5.0, -15.0, -35.0, -60.0])[:, None, None], (4, 3, 3)).copy()
-    v_np = np.broadcast_to(np.array([20.0, 15.0, 10.0, 5.0])[:, None, None], (4, 3, 3)).copy()
+    z_up = np.broadcast_to(
+        np.array([-5.0, -15.0, -35.0, -60.0])[:, None, None], (4, 3, 3)
+    ).copy()
+    v_np = np.broadcast_to(
+        np.array([20.0, 15.0, 10.0, 5.0])[:, None, None], (4, 3, 3)
+    ).copy()
     h_np = np.full((3, 3), 40.0)
     z_up[:, 0, 0] = np.nan
     v_np[:, 0, 0] = np.nan
@@ -237,7 +336,9 @@ def test_442_dask_positive_auto_land_corner_nan() -> None:
         xr.DataArray(da.from_array(v_np, chunks=(2, 3, 3)), dims=("depth", "y", "x")),
         target="depth",
         levels=[-10.0, -30.0, -50.0],
-        source_depth=xr.DataArray(da.from_array(z_up, chunks=(2, 3, 3)), dims=("depth", "y", "x")),
+        source_depth=xr.DataArray(
+            da.from_array(z_up, chunks=(2, 3, 3)), dims=("depth", "y", "x")
+        ),
         bathymetry=xr.DataArray(h_np, dims=("y", "x")),
         positive=None,
     )
@@ -247,8 +348,12 @@ def test_442_dask_positive_auto_land_corner_nan() -> None:
     np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12, equal_nan=True)
 
     # Also verify large >65536 element chunked Dask path where entire corner chunk is NaN land
-    z_big = np.broadcast_to(np.array([-5.0, -15.0, -35.0, -60.0])[:, None, None], (4, 130, 130)).copy()
-    v_big = np.broadcast_to(np.array([20.0, 15.0, 10.0, 5.0])[:, None, None], (4, 130, 130)).copy()
+    z_big = np.broadcast_to(
+        np.array([-5.0, -15.0, -35.0, -60.0])[:, None, None], (4, 130, 130)
+    ).copy()
+    v_big = np.broadcast_to(
+        np.array([20.0, 15.0, 10.0, 5.0])[:, None, None], (4, 130, 130)
+    ).copy()
     h_big = np.full((130, 130), 40.0)
     # Entire corner chunk (0:65, 0:65) is NaN land
     z_big[:, :65, :65] = np.nan
@@ -256,18 +361,31 @@ def test_442_dask_positive_auto_land_corner_nan() -> None:
     h_big[:65, :65] = np.nan
 
     ref_big = ocean_vertical_interpolate(
-        v_big, target="depth", levels=[-10.0, -30.0, -50.0], axis=0, source_depth=z_big, bathymetry=h_big, positive=None, auto_stream=False
-    )
-    got_big = ocean_vertical_interpolate(
-        xr.DataArray(da.from_array(v_big, chunks=(2, 65, 65)), dims=("depth", "y", "x")),
+        v_big,
         target="depth",
         levels=[-10.0, -30.0, -50.0],
-        source_depth=xr.DataArray(da.from_array(z_big, chunks=(2, 65, 65)), dims=("depth", "y", "x")),
+        axis=0,
+        source_depth=z_big,
+        bathymetry=h_big,
+        positive=None,
+        auto_stream=False,
+    )
+    got_big = ocean_vertical_interpolate(
+        xr.DataArray(
+            da.from_array(v_big, chunks=(2, 65, 65)), dims=("depth", "y", "x")
+        ),
+        target="depth",
+        levels=[-10.0, -30.0, -50.0],
+        source_depth=xr.DataArray(
+            da.from_array(z_big, chunks=(2, 65, 65)), dims=("depth", "y", "x")
+        ),
         bathymetry=xr.DataArray(h_big, dims=("y", "x")),
         positive=None,
     )
     _assert_no_rechunk(got_big)
-    np.testing.assert_allclose(got_big.compute().values, ref_big, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_big.compute().values, ref_big, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -320,9 +438,20 @@ def test_442_sigma_conservative_stretched_cs_parity(
         else np.array([0.0, -0.225, -0.5, -0.775, -1.0], dtype=np.float64)
     )
     cs_edges_ref = fp.ocean._edges_from_centers(cs, axis=0, positive_down=positive_s)
-    cs_edges_ref = np.clip(cs_edges_ref, 0.0, 1.0) if positive_s else np.clip(cs_edges_ref, -1.0, 0.0)
+    cs_edges_ref = (
+        np.clip(cs_edges_ref, 0.0, 1.0)
+        if positive_s
+        else np.clip(cs_edges_ref, -1.0, 0.0)
+    )
     z_edges_ref = ocean_sigma_to_depth(
-        s_edges_ref, bathy, ssh=ssh, cs=cs_edges_ref, hc=hc, vtransform=vtransform, positive="down", axis=-1
+        s_edges_ref,
+        bathy,
+        ssh=ssh,
+        cs=cs_edges_ref,
+        hc=hc,
+        vtransform=vtransform,
+        positive="down",
+        axis=-1,
     )
     out_explicit = ocean_vertical_interpolate(
         vals_cell,
@@ -334,7 +463,9 @@ def test_442_sigma_conservative_stretched_cs_parity(
         axis=-1,
         auto_stream=False,
     )
-    np.testing.assert_allclose(out_mono, out_explicit, rtol=1e-13, atol=1e-13, equal_nan=True)
+    np.testing.assert_allclose(
+        out_mono, out_explicit, rtol=1e-13, atol=1e-13, equal_nan=True
+    )
 
     # Dask parity
     out_dask = ocean_vertical_interpolate(
@@ -350,7 +481,9 @@ def test_442_sigma_conservative_stretched_cs_parity(
         vtransform=vtransform,
         axis=-1,
     ).compute()
-    np.testing.assert_allclose(out_dask, out_mono, rtol=1e-13, atol=1e-13, equal_nan=True)
+    np.testing.assert_allclose(
+        out_dask, out_mono, rtol=1e-13, atol=1e-13, equal_nan=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -358,7 +491,9 @@ def test_442_sigma_conservative_stretched_cs_parity(
 # ---------------------------------------------------------------------------
 
 
-def _make_latlon_cgrid(ny: int, nx: int, *, north_fold: str = "none", with_island: bool = False) -> ArakawaCGrid:
+def _make_latlon_cgrid(
+    ny: int, nx: int, *, north_fold: str = "none", with_island: bool = False
+) -> ArakawaCGrid:
     lats = np.linspace(-60.0, 60.0 if north_fold == "none" else 84.0, ny)
     lons = np.linspace(0.0, 360.0 - 360.0 / nx, nx)
     la, lo = np.meshgrid(lats, lons, indexing="ij")
@@ -390,13 +525,30 @@ def test_442_cgrid_to_cgrid_applies_target_mask(
     tmask_da = xr.DataArray(tmask_ext, dims=("y", "x"))
 
     u_ref, v_ref = regrid_staggered_vector(
-        uc, vc, source_grid=src_cg, target_grid=tgt_cg, method="conservative", dry_value=dry_value
+        uc,
+        vc,
+        source_grid=src_cg,
+        target_grid=tgt_cg,
+        method="conservative",
+        dry_value=dry_value,
     )
     u_masked, v_masked = regrid_staggered_vector(
-        uc, vc, source_grid=src_cg, target_grid=tgt_cg, method="conservative", dry_value=dry_value, target_mask=tmask_da
+        uc,
+        vc,
+        source_grid=src_cg,
+        target_grid=tgt_cg,
+        method="conservative",
+        dry_value=dry_value,
+        target_mask=tmask_da,
     )
     u_masked_tr, v_masked_tr = regrid_staggered_vector(
-        uc, vc, source_grid=src_cg, target_grid=tgt_cg, method="conservative", dry_value=dry_value, target_mask=tmask_da.transpose("x", "y")
+        uc,
+        vc,
+        source_grid=src_cg,
+        target_grid=tgt_cg,
+        method="conservative",
+        dry_value=dry_value,
+        target_mask=tmask_da.transpose("x", "y"),
     )
     assert u_masked.dtype == np.dtype(dtype) and v_masked.dtype == np.dtype(dtype)
     np.testing.assert_allclose(u_masked_tr, u_masked, equal_nan=True)
@@ -409,7 +561,9 @@ def test_442_cgrid_to_cgrid_applies_target_mask(
             if tgt_cg.umask[j, i]:
                 u_kept = tmask_ext[j, i] and tmask_ext[j, ir]
                 if not u_kept:
-                    assert np.isnan(u_masked[j, i]), f"expected NaN at masked U({j},{i}), got {u_masked[j, i]}"
+                    assert np.isnan(u_masked[j, i]), (
+                        f"expected NaN at masked U({j},{i}), got {u_masked[j, i]}"
+                    )
                 elif tmask_ext[j, i] and tmask_ext[j, ir]:
                     assert np.isfinite(u_masked[j, i])
             elif not np.isnan(dry_value):
@@ -422,9 +576,13 @@ def test_442_cgrid_to_cgrid_applies_target_mask(
                     v_kept = tmask_ext[j, i] and tmask_ext[j, tgt_cg.nx - 1 - i]
                 else:
                     im = (tgt_cg.nx - i) % tgt_cg.nx
-                    v_kept = tmask_ext[j, i] and tmask_ext[j - 1, im] and tmask_ext[j, im]
+                    v_kept = (
+                        tmask_ext[j, i] and tmask_ext[j - 1, im] and tmask_ext[j, im]
+                    )
                 if not v_kept:
-                    assert np.isnan(v_masked[j, i]), f"expected NaN at masked V({j},{i}), got {v_masked[j, i]}"
+                    assert np.isnan(v_masked[j, i]), (
+                        f"expected NaN at masked V({j},{i}), got {v_masked[j, i]}"
+                    )
                 else:
                     assert np.isfinite(v_masked[j, i])
             elif not np.isnan(dry_value):

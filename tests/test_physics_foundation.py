@@ -76,7 +76,9 @@ assert not blocked_after, f"Unexpected optional imports on resolving dispatch he
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-def test_accessor_physics_capabilities_delegation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_accessor_physics_capabilities_delegation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fullpos.register_xarray_accessor()
     monkeypatch.setattr(xa, "_FN_CACHE", {})
     sentinel = {
@@ -188,7 +190,9 @@ def test_pointwise_slabbed_dataarray_coords_history_and_constants(
     if not _has_physics_native():
         import fullpos._physics._dispatch as dispatch_mod
 
-        monkeypatch.setattr(dispatch_mod, "coerce_constants", lambda _c: _FakeConstants())
+        monkeypatch.setattr(
+            dispatch_mod, "coerce_constants", lambda _c: _FakeConstants()
+        )
 
     lat = np.linspace(-30.0, 30.0, 4)
     lon = np.linspace(0.0, 90.0, 6)
@@ -336,7 +340,9 @@ def test_column_streamed_mock_accumulator_contract(
     )
     created: list[_MockColumnAccumulator] = []
 
-    def _make_acc(block: xr.DataArray, _sel: dict[str, slice]) -> _MockColumnAccumulator:
+    def _make_acc(
+        block: xr.DataArray, _sel: dict[str, slice]
+    ) -> _MockColumnAccumulator:
         shape_no_v = tuple(block.sizes[d] for d in block.dims if d != "level")
         acc = _MockColumnAccumulator(shape_no_v, block.sizes["level"])
         created.append(acc)
@@ -405,7 +411,10 @@ def test_fast_verify_routes_fullpos_physics_and_core() -> None:
     fast_verify = _load_fast_verify()
     assert "fullpos-physics" in fast_verify.PURE_RUST_CRATES
     assert "fullpos-physics" in fast_verify.CRATE_DEPENDENTS["fullpos-core"]
-    assert fast_verify.CRATE_DEPENDENTS["fullpos-physics"] == ("fullpos-physics", "fullpos-py")
+    assert fast_verify.CRATE_DEPENDENTS["fullpos-physics"] == (
+        "fullpos-physics",
+        "fullpos-py",
+    )
 
     physics_plan = fast_verify.build_verification_plan(
         ["rust/fullpos-physics/src/execution.rs"],

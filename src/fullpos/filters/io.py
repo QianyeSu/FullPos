@@ -69,6 +69,8 @@ def load_filter_matrix(path) -> dict:
     with np.load(Path(path), allow_pickle=False) as data:
         return {
             "profile": np.asarray(data["profile"], dtype=np.float64),
-            "coefficient_weights": np.asarray(data["coefficient_weights"], dtype=np.float64),
+            "coefficient_weights": np.asarray(
+                data["coefficient_weights"], dtype=np.float64
+            ),
             "metadata": json.loads(str(data["metadata"].item())),
         }

@@ -224,7 +224,15 @@ def _compile_cy50r1_shared(
         objs.append(obj)
 
     so_path = build_dir / "libopenifs_cy50r1_golden.so"
-    link_cmd = [fc, "-shared", "-O2", *(str(o) for o in objs), "-o", str(so_path), "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-O2",
+        *(str(o) for o in objs),
+        "-o",
+        str(so_path),
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -242,28 +250,85 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
 
     lib.cy50r1_init_constants_c.argtypes = []
     lib.cy50r1_troplev_c.argtypes = [
-        c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_ip,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
     ]
     lib.cy50r1_fpedrd_ll_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_laqmlimiter_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i, c_i,
-        c_dp, c_ip, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_ip,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_fpicing_c.argtypes = [
-        c_i, c_i, c_i,
-        c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_vdfexcu_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_d, c_d, c_d,
-        c_ip, c_ip, c_ip, c_ip,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_ip,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_d,
+        c_d,
+        c_d,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
     ]
 
     lib.cy50r1_init_constants_c()
@@ -296,12 +361,50 @@ def _build_troplev_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     # Col 5: Fallback column (steep cooling everywhere in 70-500 hPa -> hits PRESF > 5e4 fallback)
     p_1d = np.array(
         [
-            1000.0, 2000.0, 3500.0, 5000.0, 6500.0, 7200.0, 8000.0, 8800.0,
-            9500.0, 10200.0, 11000.0, 12000.0, 13000.0, 14200.0, 15500.0, 17000.0,
-            18500.0, 20000.0, 21500.0, 23000.0, 24500.0, 26000.0, 27500.0, 29000.0,
-            30500.0, 32500.0, 35000.0, 37500.0, 40000.0, 43000.0, 46000.0, 49000.0,
-            52000.0, 56000.0, 60000.0, 65000.0, 70000.0, 76000.0, 82000.0, 88000.0,
-            92000.0, 95500.0, 98000.0, 100000.0,
+            1000.0,
+            2000.0,
+            3500.0,
+            5000.0,
+            6500.0,
+            7200.0,
+            8000.0,
+            8800.0,
+            9500.0,
+            10200.0,
+            11000.0,
+            12000.0,
+            13000.0,
+            14200.0,
+            15500.0,
+            17000.0,
+            18500.0,
+            20000.0,
+            21500.0,
+            23000.0,
+            24500.0,
+            26000.0,
+            27500.0,
+            29000.0,
+            30500.0,
+            32500.0,
+            35000.0,
+            37500.0,
+            40000.0,
+            43000.0,
+            46000.0,
+            49000.0,
+            52000.0,
+            56000.0,
+            60000.0,
+            65000.0,
+            70000.0,
+            76000.0,
+            82000.0,
+            88000.0,
+            92000.0,
+            95500.0,
+            98000.0,
+            100000.0,
         ],
         dtype=np.float64,
     )
@@ -315,17 +418,23 @@ def _build_troplev_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 
     # Col 0: Polar (tropopause at ~30,500 Pa, z ~ 8.7 km)
     z0 = 8650.0
-    t[:, 0] = np.where(z_approx <= z0, 270.0 - 0.0068 * z_approx, 211.0 + 0.0012 * (z_approx - z0))
+    t[:, 0] = np.where(
+        z_approx <= z0, 270.0 - 0.0068 * z_approx, 211.0 + 0.0012 * (z_approx - z0)
+    )
     q[:, 0] = np.where(p_1d >= 30500.0, 1.2e-5 * (p_1d / 30500.0) ** 3, 1.5e-6)
 
     # Col 1: Mid-latitude (tropopause at ~21,500 Pa, z ~ 11.2 km)
     z1 = 11200.0
-    t[:, 1] = np.where(z_approx <= z1, 288.0 - 0.0067 * z_approx, 213.0 + 0.0018 * (z_approx - z1))
+    t[:, 1] = np.where(
+        z_approx <= z1, 288.0 - 0.0067 * z_approx, 213.0 + 0.0018 * (z_approx - z1)
+    )
     q[:, 1] = np.where(p_1d >= 21500.0, 1.5e-5 * (p_1d / 21500.0) ** 3, 1.8e-6)
 
     # Col 2: Tropical high (tropopause at ~10,200 Pa, z ~ 16.7 km)
     z2 = 16650.0
-    t[:, 2] = np.where(z_approx <= z2, 302.0 - 0.0066 * z_approx, 192.0 + 0.0032 * (z_approx - z2))
+    t[:, 2] = np.where(
+        z_approx <= z2, 302.0 - 0.0066 * z_approx, 192.0 + 0.0032 * (z_approx - z2)
+    )
     q[:, 2] = np.where(p_1d >= 10200.0, 1.0e-5 * (p_1d / 10200.0) ** 3, 1.2e-6)
 
     # Col 3: Tropical double-tropopause:
@@ -358,7 +467,9 @@ def _build_troplev_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     t[:, 4] = 288.0 - 0.0062 * z_approx
     # Above 20,000 Pa: warm stratosphere (stability tropopause at 20,000 Pa)
     z_200 = z_approx[p_1d == 20000.0][0]
-    t[p_1d < 20000.0, 4] = (288.0 - 0.0062 * z_200) + 0.0018 * (z_approx[p_1d < 20000.0] - z_200)
+    t[p_1d < 20000.0, 4] = (288.0 - 0.0062 * z_200) + 0.0018 * (
+        z_approx[p_1d < 20000.0] - z_200
+    )
     # Steep tropospheric lapse below 32,500 Pa so ZSTAB > RKAPPA at 32,500 Pa
     z_325 = z_approx[p_1d == 32500.0][0]
     t_325 = 288.0 - 0.0062 * z_325
@@ -377,8 +488,13 @@ def _build_troplev_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     for ktroptype in (1, 2, 3, 4):
         kltrop = _i32(np.zeros(ncol))
         lib.cy50r1_troplev_c(
-            ncol, nlev, ktroptype,
-            _ptr_f64(t), _ptr_f64(q), _ptr_f64(presf), _ptr_i32(kltrop),
+            ncol,
+            nlev,
+            ktroptype,
+            _ptr_f64(t),
+            _ptr_f64(q),
+            _ptr_f64(presf),
+            _ptr_i32(kltrop),
         )
         golden[f"ktroptype_{ktroptype}"] = kltrop.tolist()
 
@@ -449,8 +565,17 @@ def _build_fpedrd_ll_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     for label, is_h, c_wnd, c_edr, c_tke, conv in configs:
         pedrdc = _f64(np.zeros((nlev, ncol)))
         lib.cy50r1_fpedrd_ll_c(
-            ncol, nlev, is_h, c_wnd, c_edr, c_tke, conv,
-            _ptr_f64(pxlev), _ptr_f64(tke), _ptr_f64(wnd), _ptr_f64(edr),
+            ncol,
+            nlev,
+            is_h,
+            c_wnd,
+            c_edr,
+            c_tke,
+            conv,
+            _ptr_f64(pxlev),
+            _ptr_f64(tke),
+            _ptr_f64(wnd),
+            _ptr_f64(edr),
             _ptr_f64(pedrdc),
         )
         golden[label] = pedrdc.tolist()
@@ -489,13 +614,13 @@ def _run_laqmlimiter_grid(
             kl0[1, k, j] = base1
             kl0[2, k, j] = base1 + 2 * kslb1
             s = stencil_8[k, j]
-            pxsl[base1 + kslb1] = s[0]          # ZF111
-            pxsl[base1 + 1 + kslb1] = s[1]      # ZF211
-            pxsl[base1 + 2 * kslb1] = s[2]      # ZF112
+            pxsl[base1 + kslb1] = s[0]  # ZF111
+            pxsl[base1 + 1 + kslb1] = s[1]  # ZF211
+            pxsl[base1 + 2 * kslb1] = s[2]  # ZF112
             pxsl[base1 + 1 + 2 * kslb1] = s[3]  # ZF212
-            pxsl[base1 + 3 * kslb1] = s[4]      # ZF121
+            pxsl[base1 + 3 * kslb1] = s[4]  # ZF121
             pxsl[base1 + 1 + 3 * kslb1] = s[5]  # ZF221
-            pxsl[base1 + 4 * kslb1] = s[6]      # ZF122
+            pxsl[base1 + 4 * kslb1] = s[6]  # ZF122
             pxsl[base1 + 1 + 4 * kslb1] = s[7]  # ZF222
 
     kl0 = _i32(kl0)
@@ -508,8 +633,16 @@ def _run_laqmlimiter_grid(
     for ldqm3dcons, label in ((0, "ldqm3dcons_false"), (1, "ldqm3dcons_true")):
         pxf = _f64(pxf_in.copy())
         lib.cy50r1_laqmlimiter_c(
-            ncol, nlev, kslb1, kfldn, kfldx, ldqm3dcons,
-            _ptr_f64(vetah), _ptr_i32(kl0), _ptr_f64(pxsl), _ptr_f64(pxf),
+            ncol,
+            nlev,
+            kslb1,
+            kfldn,
+            kfldx,
+            ldqm3dcons,
+            _ptr_f64(vetah),
+            _ptr_i32(kl0),
+            _ptr_f64(pxsl),
+            _ptr_f64(pxf),
         )
         golden[label] = pxf.tolist()
 
@@ -527,7 +660,21 @@ def _run_laqmlimiter_grid(
 def _build_laqmlimiter_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     # Case 1: Heterogeneous L137-like VETAH grid (12 levels x 5 columns)
     vetah_het = np.array(
-        [0.0, 0.004, 0.012, 0.028, 0.058, 0.110, 0.190, 0.310, 0.460, 0.620, 0.770, 0.900, 1.0],
+        [
+            0.0,
+            0.004,
+            0.012,
+            0.028,
+            0.058,
+            0.110,
+            0.190,
+            0.310,
+            0.460,
+            0.620,
+            0.770,
+            0.900,
+            1.0,
+        ],
         dtype=np.float64,
     )
     nlev, ncol = 12, 5
@@ -634,8 +781,12 @@ def _build_fpicing_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     ):
         pice = _f64(np.zeros((nlev, ncol)))
         lib.cy50r1_fpicing_c(
-            ncol, nlev, ldfprh100_flag,
-            _ptr_f64(t_k), _ptr_f64(rh_in), _ptr_f64(pice),
+            ncol,
+            nlev,
+            ldfprh100_flag,
+            _ptr_f64(t_k),
+            _ptr_f64(rh_in),
+            _ptr_f64(pice),
         )
         golden[label] = pice.tolist()
 
@@ -670,7 +821,9 @@ def _build_vdfexcu_dataset(
     papm1 = _f64(np.repeat(p_full_1d[:, None], ncol, axis=1))
 
     z_full = 7300.0 * np.log(100_000.0 / p_full_1d)
-    z_half = np.where(p_half_1d < 100_000.0, 7300.0 * np.log(100_000.0 / p_half_1d), 0.0)
+    z_half = np.where(
+        p_half_1d < 100_000.0, 7300.0 * np.log(100_000.0 / p_half_1d), 0.0
+    )
     z_half[-1] = 0.0
     geom1 = _f64(np.repeat((z_full * RG)[:, None], ncol, axis=1))
     geoh = _f64(np.repeat((z_half * RG)[:, None], ncol, axis=1))
@@ -684,10 +837,16 @@ def _build_vdfexcu_dataset(
     hrsw = np.zeros((nlev, ncol), dtype=np.float64)
 
     # Tropopause around ~20,000 Pa (levels where p_full < 20,000 Pa increase in T with height)
-    t_base = np.where(p_full_1d >= 20_000.0, 290.0 - 0.0066 * z_full, 212.0 + 0.0022 * (z_full - 11_750.0))
+    t_base = np.where(
+        p_full_1d >= 20_000.0,
+        290.0 - 0.0066 * z_full,
+        212.0 + 0.0022 * (z_full - 11_750.0),
+    )
     for j in range(ncol):
         t[:, j] = t_base + (j - 2) * 1.5
-        q[:, j] = np.where(p_full_1d >= 20_000.0, 0.012 * (p_full_1d / 100_000.0) ** 2.2, 1.5e-6)
+        q[:, j] = np.where(
+            p_full_1d >= 20_000.0, 0.012 * (p_full_1d / 100_000.0) ** 2.2, 1.5e-6
+        )
         u[:, j] = 8.0 + 18.0 * (1.0 - p_full_1d / 100_000.0) + 1.5 * j
         v[:, j] = -3.0 + 6.0 * (1.0 - p_full_1d / 100_000.0) - 0.8 * j
 
@@ -718,7 +877,9 @@ def _build_vdfexcu_dataset(
     v[:, 4] = np.full(nlev, 0.01)
     iinv4_1b = int(kinv_arr[4]) - 1
     # Make CPTGZ(JK-1) - CPTGZ(JK) and Q equal across IINV so ZDTV == 0 <= 1e-3
-    t[iinv4_1b - 2, 4] = t[iinv4_1b - 1, 4] - (geom1[iinv4_1b - 2, 4] - geom1[iinv4_1b - 1, 4]) / CP_D
+    t[iinv4_1b - 2, 4] = (
+        t[iinv4_1b - 1, 4] - (geom1[iinv4_1b - 2, 4] - geom1[iinv4_1b - 1, 4]) / CP_D
+    )
     q[iinv4_1b - 2, 4] = q[iinv4_1b - 1, 4]
 
     # Richardson number PRI:
@@ -766,15 +927,41 @@ def _build_vdfexcu_dataset(
         pkh = _f64(np.zeros((nlev, ncol)))
         iklevtrop = _i32(np.zeros(ncol))
         lib.cy50r1_vdfexcu_c(
-            ncol, nlev, lrdiff, ndiff, float(trop_diff), float(upper_pa), float(plam),
-            _ptr_i32(kinv_arr), _ptr_i32(kcbase_arr), _ptr_i32(kctop_arr), _ptr_i32(kpbltype_arr),
-            _ptr_f64(z0mm), _ptr_f64(hrlw), _ptr_f64(hrsw),
-            _ptr_f64(u), _ptr_f64(v), _ptr_f64(t), _ptr_f64(q),
-            _ptr_f64(paphm1), _ptr_f64(papm1), _ptr_f64(geom1), _ptr_f64(geoh),
-            _ptr_f64(gelat), _ptr_f64(cptgz),
-            _ptr_f64(kmfl), _ptr_f64(khfl), _ptr_f64(kqfl), _ptr_f64(khvfl),
-            _ptr_f64(zinv), _ptr_f64(pri), _ptr_f64(zcldbase),
-            _ptr_f64(pcfm), _ptr_f64(pcfh), _ptr_f64(pkm), _ptr_f64(pkh),
+            ncol,
+            nlev,
+            lrdiff,
+            ndiff,
+            float(trop_diff),
+            float(upper_pa),
+            float(plam),
+            _ptr_i32(kinv_arr),
+            _ptr_i32(kcbase_arr),
+            _ptr_i32(kctop_arr),
+            _ptr_i32(kpbltype_arr),
+            _ptr_f64(z0mm),
+            _ptr_f64(hrlw),
+            _ptr_f64(hrsw),
+            _ptr_f64(u),
+            _ptr_f64(v),
+            _ptr_f64(t),
+            _ptr_f64(q),
+            _ptr_f64(paphm1),
+            _ptr_f64(papm1),
+            _ptr_f64(geom1),
+            _ptr_f64(geoh),
+            _ptr_f64(gelat),
+            _ptr_f64(cptgz),
+            _ptr_f64(kmfl),
+            _ptr_f64(khfl),
+            _ptr_f64(kqfl),
+            _ptr_f64(khvfl),
+            _ptr_f64(zinv),
+            _ptr_f64(pri),
+            _ptr_f64(zcldbase),
+            _ptr_f64(pcfm),
+            _ptr_f64(pcfh),
+            _ptr_f64(pkm),
+            _ptr_f64(pkh),
             _ptr_i32(iklevtrop),
         )
         golden[label] = {
@@ -825,9 +1012,29 @@ def _build_vdfexcu_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     # (a) Exact integer-Pa full/half pressures covering NDIFF_STRATO = 0, 1, 2
     p_half_int = np.array(
         [
-            100.0, 500.0, 900.0, 1100.0, 1500.0, 3000.0, 6000.0, 10000.0,
-            15000.0, 18500.0, 19200.0, 20000.0, 25000.0, 35000.0, 50000.0,
-            65000.0, 78000.0, 86000.0, 91000.0, 95000.0, 97500.0, 99000.0, 100000.0,
+            100.0,
+            500.0,
+            900.0,
+            1100.0,
+            1500.0,
+            3000.0,
+            6000.0,
+            10000.0,
+            15000.0,
+            18500.0,
+            19200.0,
+            20000.0,
+            25000.0,
+            35000.0,
+            50000.0,
+            65000.0,
+            78000.0,
+            86000.0,
+            91000.0,
+            95000.0,
+            97500.0,
+            99000.0,
+            100000.0,
         ],
         dtype=np.float64,
     )
@@ -852,9 +1059,24 @@ def _build_vdfexcu_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     # and half-level 18400.35 Pa sits inside [PTROP - 2000, PTROP] quadratic blend!
     p_half_frac = np.array(
         [
-            100.25, 650.40, 1050.60, 2500.80, 7000.30, 13000.50,
-            18400.35, 19388.40, 19389.30, 21500.20, 24500.60,
-            35000.75, 55000.40, 75000.25, 88000.65, 95000.30, 98500.80, 100125.40,
+            100.25,
+            650.40,
+            1050.60,
+            2500.80,
+            7000.30,
+            13000.50,
+            18400.35,
+            19388.40,
+            19389.30,
+            21500.20,
+            24500.60,
+            35000.75,
+            55000.40,
+            75000.25,
+            88000.65,
+            95000.30,
+            98500.80,
+            100125.40,
         ],
         dtype=np.float64,
     )

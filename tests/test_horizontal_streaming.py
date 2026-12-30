@@ -13,15 +13,16 @@ import xarray as xr
 from fullpos import _resource_budget as rb_mod
 from fullpos._resource_budget import resource_budget
 from fullpos.grids import UnstructuredGrid
-from fullpos.interpolation import api as interp_api
-from fullpos.interpolation import conservative as cons_mod
-from fullpos.interpolation import gridbox_stats as gbs_mod
-from fullpos.interpolation import horizontal as horiz_mod
-from fullpos.interpolation import regridder as reg_mod
-from fullpos.interpolation import unstructured as unst_mod
-from fullpos.interpolation import vector as vec_mod
+from fullpos.interpolation import (
+    api as interp_api,
+    conservative as cons_mod,
+    gridbox_stats as gbs_mod,
+    horizontal as horiz_mod,
+    regridder as reg_mod,
+    unstructured as unst_mod,
+    vector as vec_mod,
+)
 from fullpos.interpolation.regridder import DEFAULT_CHUNK_SIZE, Regridder
-
 
 _HAS_DASK = importlib.util.find_spec("dask") is not None
 
@@ -34,7 +35,9 @@ def _has_native_backend() -> bool:
     return hasattr(rs, "csr_apply_batch")
 
 
-def _toy_unstructured_pair(n_src: int, n_tgt: int) -> tuple[UnstructuredGrid, UnstructuredGrid]:
+def _toy_unstructured_pair(
+    n_src: int, n_tgt: int
+) -> tuple[UnstructuredGrid, UnstructuredGrid]:
     src = UnstructuredGrid(
         lats=np.linspace(-10.0, 10.0, n_src),
         lons=np.linspace(0.0, 20.0, n_src),
@@ -87,15 +90,23 @@ def test_invalid_chunk_size_rejected_eagerly(bad_chunk_size) -> None:
     tgt_lons = np.array([0.5, 1.5])
 
     with pytest.raises((TypeError, ValueError)):
-        interp_api.regrid_values(arr, source_grid="O16", target_grid="O24", chunk_size=bad_chunk_size)
+        interp_api.regrid_values(
+            arr, source_grid="O16", target_grid="O24", chunk_size=bad_chunk_size
+        )
     with pytest.raises((TypeError, ValueError)):
-        vec_mod.uv_to_cartesian_3d(arr, arr, src_lats, src_lons, chunk_size=bad_chunk_size)
+        vec_mod.uv_to_cartesian_3d(
+            arr, arr, src_lats, src_lons, chunk_size=bad_chunk_size
+        )
     with pytest.raises((TypeError, ValueError)):
-        vec_mod.cartesian_3d_to_uv(arr, arr, arr, src_lats, src_lons, chunk_size=bad_chunk_size)
+        vec_mod.cartesian_3d_to_uv(
+            arr, arr, arr, src_lats, src_lons, chunk_size=bad_chunk_size
+        )
     with pytest.raises((TypeError, ValueError)):
         cons_mod.caas_filter(arr, weights=np.ones(4), chunk_size=bad_chunk_size)
     with pytest.raises((TypeError, ValueError)):
-        gbs_mod.gridbox_statistics(arr, source_grid="O16", target_grid="O24", chunk_size=bad_chunk_size)
+        gbs_mod.gridbox_statistics(
+            arr, source_grid="O16", target_grid="O24", chunk_size=bad_chunk_size
+        )
     with pytest.raises((TypeError, ValueError)):
         unst_mod.knn_interpolate(
             arr,
@@ -113,20 +124,41 @@ def test_regrid_csr_numpy_zero_slowdown_and_budget_slabbing(monkeypatch) -> None
 
     def _fake_load(name: str):
         if name == "csr_apply_batch":
-            def _apply(values, row_ptr, col_idx, weights, n_src_arg, src_mask=None, missing_mode=None):
+
+            def _apply(
+                values,
+                row_ptr,
+                col_idx,
+                weights,
+                n_src_arg,
+                src_mask=None,
+                missing_mode=None,
+            ):
                 v2d = np.atleast_2d(values)
                 calls.append(v2d.shape)
                 res = np.empty((v2d.shape[0], n_tgt), dtype=values.dtype)
                 for row_i in range(n_tgt):
                     res[:, row_i] = v2d[:, row_i % n_src] * 2.0
                 return res[0] if np.ndim(values) == 1 else res
+
             return _apply
         if name == "csr_apply_batch_into":
-            def _apply_into(values, row_ptr, col_idx, weights, n_src_arg, out, src_mask=None, missing_mode=None):
+
+            def _apply_into(
+                values,
+                row_ptr,
+                col_idx,
+                weights,
+                n_src_arg,
+                out,
+                src_mask=None,
+                missing_mode=None,
+            ):
                 v2d = np.atleast_2d(values)
                 calls.append(v2d.shape)
                 for row_i in range(n_tgt):
                     out[:, row_i] = v2d[:, row_i % n_src] * 2.0
+
             return _apply_into
         raise KeyError(name)
 
@@ -335,26 +367,32 @@ def test_gridbox_statistics_caas_and_knn_slabbing_with_mock_native(monkeypatch) 
 
     def _fake_cons_native(name: str):
         if name == "caas_filter_batch":
+
             def _caas(values, **kwargs):
                 caas_calls.append(int(np.atleast_2d(values).shape[0]))
                 return values * 1.0
+
             return _caas
         raise KeyError(name)
 
     def _fake_gbs_native(name: str):
         if name == "gridbox_statistics_batch":
+
             def _gbs(values, src_spec, tgt_spec, **kwargs):
                 v2d = np.atleast_2d(values)
                 gbs_calls.append(int(v2d.shape[0]))
                 return v2d[:, :2] * 3.0
+
             return _gbs
         raise KeyError(name)
 
     def _fake_unst_native(name: str):
         if name == "knn_interpolate_batch":
+
             def _knn(values, *args, **kwargs):
                 knn_calls.append(int(np.atleast_2d(values).shape[0]))
                 return np.atleast_2d(values)[:, :3] + 5.0
+
             return _knn
         raise KeyError(name)
 
@@ -366,11 +404,15 @@ def test_gridbox_statistics_caas_and_knn_slabbing_with_mock_native(monkeypatch) 
     areas = np.ones(6, dtype=np.float64)
 
     caas_calls.clear()
-    out_auto = cons_mod.caas_filter(vals, weights=areas, min_val=0.0, max_val=100.0, chunk_size="auto")
+    out_auto = cons_mod.caas_filter(
+        vals, weights=areas, min_val=0.0, max_val=100.0, chunk_size="auto"
+    )
     assert caas_calls == [10]
 
     caas_calls.clear()
-    out_cs4 = cons_mod.caas_filter(vals, weights=areas, min_val=0.0, max_val=100.0, chunk_size=4)
+    out_cs4 = cons_mod.caas_filter(
+        vals, weights=areas, min_val=0.0, max_val=100.0, chunk_size=4
+    )
     assert caas_calls == [4, 4, 2]
     np.testing.assert_allclose(out_cs4, out_auto)
 
@@ -379,11 +421,15 @@ def test_gridbox_statistics_caas_and_knn_slabbing_with_mock_native(monkeypatch) 
     monkeypatch.setattr(gbs_mod, "parse_grid", lambda g: g)
     monkeypatch.setattr(gbs_mod, "_resolve_source_for_obj", lambda obj, sg: sg)
     monkeypatch.setattr(gbs_mod, "grid_to_conservative_spec", lambda g: {"name": g})
-    monkeypatch.setattr(gbs_mod, "_grid_horiz_shape", lambda g: (4,) if g == "toy_src" else (2,))
+    monkeypatch.setattr(
+        gbs_mod, "_grid_horiz_shape", lambda g: (4,) if g == "toy_src" else (2,)
+    )
     monkeypatch.setattr(gbs_mod, "_grid_size", lambda g: 4 if g == "toy_src" else 2)
 
     gbs_calls.clear()
-    out_gbs_auto = gbs_mod.gridbox_statistics(src_vals, source_grid="toy_src", target_grid="toy_tgt")
+    out_gbs_auto = gbs_mod.gridbox_statistics(
+        src_vals, source_grid="toy_src", target_grid="toy_tgt"
+    )
     assert gbs_calls == [7]
 
     gbs_calls.clear()
@@ -400,13 +446,17 @@ def test_gridbox_statistics_caas_and_knn_slabbing_with_mock_native(monkeypatch) 
     assert knn_calls == [10]
 
     knn_calls.clear()
-    out_knn_cs4 = unst_mod.knn_interpolate(vals, source_grid=src_g, target_grid=tgt_g, chunk_size=4)
+    out_knn_cs4 = unst_mod.knn_interpolate(
+        vals, source_grid=src_g, target_grid=tgt_g, chunk_size=4
+    )
     assert knn_calls == [4, 4, 2]
     np.testing.assert_allclose(out_knn_cs4, out_knn_auto)
 
     knn_calls.clear()
     with resource_budget(max_mem="256B", slab_min_levels=1, slab_max_levels=3):
-        out_knn_bdg = unst_mod.knn_interpolate(vals, source_grid=src_g, target_grid=tgt_g)
+        out_knn_bdg = unst_mod.knn_interpolate(
+            vals, source_grid=src_g, target_grid=tgt_g
+        )
     assert all(c <= 3 for c in knn_calls) and len(knn_calls) > 1
     np.testing.assert_allclose(out_knn_bdg, out_knn_auto)
 
@@ -437,7 +487,9 @@ def test_optional_dask_laziness_horizontal_and_cartesian(monkeypatch) -> None:
     lats = np.linspace(-0.5, 0.5, 6)
     lons = np.linspace(0.0, 3.0, 6)
 
-    vx, vy, vz = vec_mod.uv_to_cartesian_3d(u_dask, v_dask, lats=lats, lons=lons, chunk_size=2)
+    vx, vy, vz = vec_mod.uv_to_cartesian_3d(
+        u_dask, v_dask, lats=lats, lons=lons, chunk_size=2
+    )
     assert vec_mod.is_dask_array(vx)
     assert vec_mod.is_dask_array(vy)
     assert vec_mod.is_dask_array(vz)
@@ -464,12 +516,16 @@ def test_optional_dask_laziness_horizontal_and_cartesian(monkeypatch) -> None:
     assert isinstance(vx_xr, xr.DataArray) and cons_mod.is_dask_xarray(vx_xr)
 
     src_g, tgt_g = _toy_unstructured_pair(6, 3)
-    knn_out = unst_mod.knn_interpolate(da_u, source_grid=src_g, target_grid=tgt_g, chunks={"time": 2})
+    knn_out = unst_mod.knn_interpolate(
+        da_u, source_grid=src_g, target_grid=tgt_g, chunks={"time": 2}
+    )
     assert isinstance(knn_out, xr.DataArray) and cons_mod.is_dask_xarray(knn_out)
     np.testing.assert_allclose(knn_out.compute().values, 2.0)
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="native _fullpos_rs backend not built")
+@pytest.mark.skipif(
+    not _has_native_backend(), reason="native _fullpos_rs backend not built"
+)
 def test_native_horizontal_and_regridder_chunk_parity() -> None:
     rng = np.random.default_rng(101)
     rg_auto = Regridder("O4", "O6", method="bilinear", chunk_size="auto")
@@ -482,6 +538,10 @@ def test_native_horizontal_and_regridder_chunk_parity() -> None:
         out_budget = rg_auto.regrid_values(src)
     np.testing.assert_allclose(out_budget, out_auto, rtol=1e-12, atol=1e-12)
 
-    cons_auto = cons_mod.conservative_interpolate(src, source_grid="O4", target_grid="O6")
-    cons_cs2 = cons_mod.conservative_interpolate(src, source_grid="O4", target_grid="O6", chunk_size=2)
+    cons_auto = cons_mod.conservative_interpolate(
+        src, source_grid="O4", target_grid="O6"
+    )
+    cons_cs2 = cons_mod.conservative_interpolate(
+        src, source_grid="O4", target_grid="O6", chunk_size=2
+    )
     np.testing.assert_allclose(cons_cs2, cons_auto, rtol=1e-12, atol=1e-12)

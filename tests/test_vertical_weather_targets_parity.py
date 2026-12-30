@@ -72,7 +72,9 @@ def test_issue_198_fpps_height_above_sea_uses_ctstar_below_orography() -> None:
     presh_top = ak[2] + bk[2] * ps[0]
     presh_bot = ps[0]
     presf_bot = 0.5 * (presh_top + presh_bot)
-    expected = _reference_ctstar_and_pppmer(float(t[0, 2]), float(ps[0]), float(presf_bot), float(orog[0]))
+    expected = _reference_ctstar_and_pppmer(
+        float(t[0, 2]), float(ps[0]), float(presf_bot), float(orog[0])
+    )
     np.testing.assert_allclose(p_sea[0, 0], expected, rtol=1e-11, atol=1e-12)
 
 
@@ -101,12 +103,18 @@ def test_issue_201_cloud_base_pressure_no_zbuf_bleed_on_invalid_interior_p() -> 
             dtype=np.float64,
         )
         res_pair = diagnose_cloud_base(cc, pressure=p, temperature=t, axis=0)
-        res_solo = diagnose_cloud_base(cc[:, 1:2], pressure=p[:, 1:2], temperature=t[:, 1:2], axis=0)
+        res_solo = diagnose_cloud_base(
+            cc[:, 1:2], pressure=p[:, 1:2], temperature=t[:, 1:2], axis=0
+        )
         assert np.isfinite(res_pair["cloud_base"][0])
         assert np.isnan(res_pair["cloud_base"][1])
         assert np.isnan(res_pair["ceiling"][1])
-        np.testing.assert_allclose(res_pair["cloud_base"][1:2], res_solo["cloud_base"], equal_nan=True)
-        np.testing.assert_allclose(res_pair["ceiling"][1:2], res_solo["ceiling"], equal_nan=True)
+        np.testing.assert_allclose(
+            res_pair["cloud_base"][1:2], res_solo["cloud_base"], equal_nan=True
+        )
+        np.testing.assert_allclose(
+            res_pair["ceiling"][1:2], res_solo["ceiling"], equal_nan=True
+        )
 
 
 def test_issue_202_srh_geopotential_validation_and_matching_fields() -> None:
@@ -117,12 +125,40 @@ def test_issue_202_srh_geopotential_validation_and_matching_fields() -> None:
     dp_pa = np.array([-15000.0, -12000.0, -9000.0, -5000.0], dtype=np.float64)
 
     coords = {"level": np.arange(nlev), "y": [0, 1], "x": [0, 1]}
-    u = xr.DataArray(np.broadcast_to(np.array([15.0, 10.0, 5.0, 0.0])[:, None, None], (nlev, ny, nx)).copy(), dims=("level", "y", "x"), coords=coords)
-    v = xr.DataArray(np.broadcast_to(np.array([5.0, 12.0, 8.0, 2.0])[:, None, None], (nlev, ny, nx)).copy(), dims=("level", "y", "x"), coords=coords)
-    geop = xr.DataArray(np.broadcast_to((z_m * 9.80665)[:, None, None], (nlev, ny, nx)).copy(), dims=("level", "y", "x"), coords=coords)
-    pres = xr.DataArray(np.broadcast_to(p_pa[:, None, None], (nlev, ny, nx)).copy(), dims=("level", "y", "x"), coords=coords)
-    delp = xr.DataArray(np.broadcast_to(dp_pa[:, None, None], (nlev, ny, nx)).copy(), dims=("level", "y", "x"), coords=coords)
-    orog = xr.DataArray(np.zeros((ny, nx), dtype=np.float64), dims=("y", "x"), coords={"y": [0, 1], "x": [0, 1]})
+    u = xr.DataArray(
+        np.broadcast_to(
+            np.array([15.0, 10.0, 5.0, 0.0])[:, None, None], (nlev, ny, nx)
+        ).copy(),
+        dims=("level", "y", "x"),
+        coords=coords,
+    )
+    v = xr.DataArray(
+        np.broadcast_to(
+            np.array([5.0, 12.0, 8.0, 2.0])[:, None, None], (nlev, ny, nx)
+        ).copy(),
+        dims=("level", "y", "x"),
+        coords=coords,
+    )
+    geop = xr.DataArray(
+        np.broadcast_to((z_m * 9.80665)[:, None, None], (nlev, ny, nx)).copy(),
+        dims=("level", "y", "x"),
+        coords=coords,
+    )
+    pres = xr.DataArray(
+        np.broadcast_to(p_pa[:, None, None], (nlev, ny, nx)).copy(),
+        dims=("level", "y", "x"),
+        coords=coords,
+    )
+    delp = xr.DataArray(
+        np.broadcast_to(dp_pa[:, None, None], (nlev, ny, nx)).copy(),
+        dims=("level", "y", "x"),
+        coords=coords,
+    )
+    orog = xr.DataArray(
+        np.zeros((ny, nx), dtype=np.float64),
+        dims=("y", "x"),
+        coords={"y": [0, 1], "x": [0, 1]},
+    )
 
     res_ok = diagnose_srh(
         u,
@@ -213,16 +249,22 @@ def test_issue_226_tropopause_hybrid_rejects_mismatched_ak_bk() -> None:
     ak_short = np.array([0.0, 10000.0, 20000.0, 10000.0, 0.0], dtype=np.float64)
     bk_short = np.array([0.0, 0.0, 0.2, 0.6, 1.0], dtype=np.float64)
     with pytest.raises(ValueError, match="dimension mismatch"):
-        _fullpos_rs.diagnose_tropopause_pressure(t_6, ak=ak_short, bk=bk_short, ps=ps, mode=0)
+        _fullpos_rs.diagnose_tropopause_pressure(
+            t_6, ak=ak_short, bk=bk_short, ps=ps, mode=0
+        )
 
     ak_long = np.zeros(9, dtype=np.float64)
     bk_long = np.linspace(0.0, 1.0, 9, dtype=np.float64)
     with pytest.raises(ValueError, match="dimension mismatch"):
-        _fullpos_rs.diagnose_tropopause_pressure(t_6, ak=ak_long, bk=bk_long, ps=ps, mode=0)
+        _fullpos_rs.diagnose_tropopause_pressure(
+            t_6, ak=ak_long, bk=bk_long, ps=ps, mode=0
+        )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_issue_274_nan_propagation_fpsaturcap_ppthpw_ppltw_ppltp(dtype: np.dtype) -> None:
+def test_issue_274_nan_propagation_fpsaturcap_ppthpw_ppltw_ppltp(
+    dtype: np.dtype,
+) -> None:
     """Issue #274: FPSATURCAP, PPTHPW, PPLTW, and PPLTP propagate NaN in f64 and f32."""
     # 1. FPSATURCAP: single-field and all-field NaN
     t_cap = np.array([[280.0, np.nan, 280.0, np.nan]], dtype=dtype)
@@ -235,10 +277,21 @@ def test_issue_274_nan_propagation_fpsaturcap_ppthpw_ppltw_ppltp(dtype: np.dtype
     assert np.isnan(res_cap[0, 3])
 
     # 2. PPTHPW: NaN in qv, ql, qi, T, or p
-    t_da = xr.DataArray(np.array([[285.0, 285.0, 285.0, np.nan, np.nan]], dtype=dtype), dims=("col", "level"))
-    q_da = xr.DataArray(np.array([[np.nan, 0.005, 0.005, 0.005, np.nan]], dtype=dtype), dims=("col", "level"))
-    ql_da = xr.DataArray(np.array([[0.0, np.nan, 0.0, 0.0, np.nan]], dtype=dtype), dims=("col", "level"))
-    p_da = xr.DataArray(np.array([[85000.0, 85000.0, np.nan, 85000.0, np.nan]], dtype=np.float64), dims=("col", "level"))
+    t_da = xr.DataArray(
+        np.array([[285.0, 285.0, 285.0, np.nan, np.nan]], dtype=dtype),
+        dims=("col", "level"),
+    )
+    q_da = xr.DataArray(
+        np.array([[np.nan, 0.005, 0.005, 0.005, np.nan]], dtype=dtype),
+        dims=("col", "level"),
+    )
+    ql_da = xr.DataArray(
+        np.array([[0.0, np.nan, 0.0, 0.0, np.nan]], dtype=dtype), dims=("col", "level")
+    )
+    p_da = xr.DataArray(
+        np.array([[85000.0, 85000.0, np.nan, 85000.0, np.nan]], dtype=np.float64),
+        dims=("col", "level"),
+    )
     thw = diagnose_wet_bulb_potential_temperature(t_da, q_da, pressure=p_da, ql=ql_da)
     assert np.all(np.isnan(thw.values))
 
@@ -247,16 +300,25 @@ def test_issue_274_nan_propagation_fpsaturcap_ppthpw_ppltw_ppltp(dtype: np.dtype
     bk = np.array([0.0, 0.5, 1.0], dtype=np.float64)
     ps = np.array([100000.0], dtype=np.float64)
     t_nan = np.array([[np.nan, np.nan]], dtype=np.float64)
-    tp = _fullpos_rs.temperature_pressures(t_nan, ak, bk, ps, np.array([273.15], dtype=np.float64))
+    tp = _fullpos_rs.temperature_pressures(
+        t_nan, ak, bk, ps, np.array([273.15], dtype=np.float64)
+    )
     assert np.isnan(tp[0, 0])
 
     # 4. PPLTP via potential_vorticity_pressures
     ak4 = np.array([0.0, 10000.0, 30000.0, 60000.0, 0.0], dtype=np.float64)
     bk4 = np.array([0.0, 0.0, 0.2, 0.6, 1.0], dtype=np.float64)
-    pv = np.array([[3.0, np.nan, 1.0, 0.5], [np.nan, np.nan, np.nan, np.nan]], dtype=np.float64)
+    pv = np.array(
+        [[3.0, np.nan, 1.0, 0.5], [np.nan, np.nan, np.nan, np.nan]], dtype=np.float64
+    )
     cor = np.array([1.0e-4, 1.0e-4], dtype=np.float64)
     p_pv = _fullpos_rs.potential_vorticity_pressures(
-        pv, ak4, bk4, np.array([100000.0, 100000.0], dtype=np.float64), cor, np.array([2.0], dtype=np.float64)
+        pv,
+        ak4,
+        bk4,
+        np.array([100000.0, 100000.0], dtype=np.float64),
+        cor,
+        np.array([2.0], dtype=np.float64),
     )
     assert np.all(np.isnan(p_pv))
 
@@ -309,7 +371,9 @@ def test_issue_279_cold_temperature_lcl_and_wet_bulb_no_panic() -> None:
         )
         assert np.isfinite(ptype_batch[0])
 
-        acc = StreamingPrecipitationTypeAccumulator.hybrid(ak, bk, ps, use_wet_bulb=True)
+        acc = StreamingPrecipitationTypeAccumulator.hybrid(
+            ak, bk, ps, use_wet_bulb=True
+        )
         for k in reversed(range(3)):
             if acc.update(k, k + 1, t_meso[:, k : k + 1], q=q_meso[:, k : k + 1]):
                 break

@@ -5,7 +5,6 @@ import pytest
 
 import fullpos as fp
 from fullpos import (
-    StreamingColumnCumsumAccumulator,
     StreamingMassStreamfunctionAccumulator,
     StreamingVerticalVelocityAccumulator,
     apache_pressure_interpolate,
@@ -46,8 +45,12 @@ def test_vvel_hybrid_half_streaming_parity_mre_184() -> None:
         coords=coords,
     )
     q = xr.DataArray(np.full((4, 2), 0.005), dims=("level", "col"), coords=coords)
-    ps = xr.DataArray(np.array([101325.0, 95000.0]), dims=("col",), coords={"col": coords["col"]})
-    dlnps_dt = xr.DataArray(np.array([1e-5, -1e-5]), dims=("col",), coords={"col": coords["col"]})
+    ps = xr.DataArray(
+        np.array([101325.0, 95000.0]), dims=("col",), coords={"col": coords["col"]}
+    )
+    dlnps_dt = xr.DataArray(
+        np.array([1e-5, -1e-5]), dims=("col",), coords={"col": coords["col"]}
+    )
 
     for out, extra in (("omega", {}), ("w", {}), ("sigma_dot", {"dlnps_dt": dlnps_dt})):
         batch = fp.vertical_velocity(
@@ -127,7 +130,11 @@ def test_vvel_hybrid_half_streaming_parity_mre_184() -> None:
                 for ks in range(0, 4, cl)
             ]
             np.testing.assert_allclose(
-                np.concatenate(pieces, axis=1), ref3, rtol=1e-11, atol=1e-12, equal_nan=True
+                np.concatenate(pieces, axis=1),
+                ref3,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
             )
 
 
@@ -168,30 +175,47 @@ def test_vvel_empty_ncol_and_mixed_zero_top_186() -> None:
         surface_pressure=np.array([5.0]),
         axis=-1,
     )
-    np.testing.assert_allclose(out_mixed[1], out_single[0], rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        out_mixed[1], out_single[0], rtol=1e-11, atol=1e-12, equal_nan=True
+    )
     assert np.all(np.isfinite(out_mixed))
 
     acc_mix = StreamingVerticalVelocityAccumulator(
-        div.shape, axis=-1, hybrid_coefficients=(ak_sig, bk), surface_pressure=np.array([101325.0, 5.0])
+        div.shape,
+        axis=-1,
+        hybrid_coefficients=(ak_sig, bk),
+        surface_pressure=np.array([101325.0, 5.0]),
     )
     acc_sng = StreamingVerticalVelocityAccumulator(
-        div[1:2].shape, axis=-1, hybrid_coefficients=(ak_sig, bk), surface_pressure=np.array([5.0])
+        div[1:2].shape,
+        axis=-1,
+        hybrid_coefficients=(ak_sig, bk),
+        surface_pressure=np.array([5.0]),
     )
-    s_mix = np.concatenate([acc_mix.update(div[:, 0:1]), acc_mix.update(div[:, 1:3])], axis=1)
+    s_mix = np.concatenate(
+        [acc_mix.update(div[:, 0:1]), acc_mix.update(div[:, 1:3])], axis=1
+    )
     s_sng = acc_sng.update(div[1:2])
-    np.testing.assert_allclose(s_mix[1], s_sng[0], rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        s_mix[1], s_sng[0], rtol=1e-11, atol=1e-12, equal_nan=True
+    )
     np.testing.assert_allclose(s_mix, out_mixed, rtol=1e-11, atol=1e-12, equal_nan=True)
 
     # Zero surface pressure is rejected with ValueError, never an OOB panic
     with pytest.raises(ValueError, match="surface_pressure"):
         vertical_velocity(
-            div, hybrid_coefficients=(ak, bk), surface_pressure=np.array([101325.0, 0.0]), axis=-1
+            div,
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=np.array([101325.0, 0.0]),
+            axis=-1,
         )
 
 
 def test_vvel_pressure_half_w_accuracy_and_nan_parity_188() -> None:
     """Issue #188: pressure-coord level_location='half', output='w' uses half-level p_h/T_h and kh=0 omega_to_w."""
-    p_half = np.array([10_000.0, 30_000.0, 60_000.0, 90_000.0, 100_000.0], dtype=np.float64)
+    p_half = np.array(
+        [10_000.0, 30_000.0, 60_000.0, 90_000.0, 100_000.0], dtype=np.float64
+    )
     p_full = 0.5 * (p_half[:-1] + p_half[1:])
     div = np.full((2, 4, 3), -1.5e-5, dtype=np.float64)
     t = np.broadcast_to(
@@ -202,7 +226,9 @@ def test_vvel_pressure_half_w_accuracy_and_nan_parity_188() -> None:
     q[1, 0, 2] = np.nan
 
     # Analytical reference on half levels
-    omega_half = vertical_velocity(div, half_pressures=p_half, axis=1, output="omega", level_location="half")
+    omega_half = vertical_velocity(
+        div, half_pressures=p_half, axis=1, output="omega", level_location="half"
+    )
     t_h = np.empty((2, 5, 3), dtype=np.float64)
     t_h[:, 0, :] = t[:, 0, :]
     t_h[:, 1:-1, :] = 0.5 * (t[:, :-1, :] + t[:, 1:, :])
@@ -224,7 +250,9 @@ def test_vvel_pressure_half_w_accuracy_and_nan_parity_188() -> None:
         level_location="half",
         auto_stream=False,
     )
-    np.testing.assert_allclose(w_batch, expected_w, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        w_batch, expected_w, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
     assert np.isnan(w_batch[0, 0, 0])
     assert np.isnan(w_batch[0, 1, 0])
     assert np.isnan(w_batch[1, 0, 2])
@@ -250,11 +278,17 @@ def test_vvel_pressure_half_w_accuracy_and_nan_parity_188() -> None:
             for ks in range(0, 4, cl)
         ]
         np.testing.assert_allclose(
-            np.concatenate(pieces, axis=1), w_batch, rtol=1e-12, atol=1e-12, equal_nan=True
+            np.concatenate(pieces, axis=1),
+            w_batch,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
         )
 
     # Full-level pressure input with p_h[0] == 0.0 -> NaN at kh=0 via omega_to_w
-    p_full_zero_top = np.array([10_000.0, 30_000.0, 50_000.0, 70_000.0], dtype=np.float64)
+    p_full_zero_top = np.array(
+        [10_000.0, 30_000.0, 50_000.0, 70_000.0], dtype=np.float64
+    )
     w_pf_batch = vertical_velocity(
         div,
         temperature=t,
@@ -282,7 +316,9 @@ def test_vvel_pressure_half_w_accuracy_and_nan_parity_188() -> None:
         ],
         axis=1,
     )
-    np.testing.assert_allclose(w_pf_stream, w_pf_batch, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        w_pf_stream, w_pf_batch, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
     _ = p_full
 
 
@@ -316,7 +352,9 @@ def test_msf_bottom_up_truncation_and_is_full_extension_189_195_225() -> None:
     # #189 + #225: 3 layers with elevated terrain (ps straddling layer 1, layer 2 underground)
     p_half3 = np.array([0.0, 30_000.0, 60_000.0, 90_000.0], dtype=np.float64)
     v3 = np.full((3, 2, 2), _RG, dtype=np.float64)
-    targets3 = np.array([15_000.0, 35_000.0, 40_000.0, 40_001.0, 75_000.0], dtype=np.float64)
+    targets3 = np.array(
+        [15_000.0, 35_000.0, 40_000.0, 40_001.0, 75_000.0], dtype=np.float64
+    )
     for ps_val in (40_000.0, 55_000.0):
         ps3 = np.full((2, 2), ps_val, dtype=np.float64)
         for policy in ("mask", "clamp", "zero"):
@@ -353,7 +391,9 @@ def test_msf_bottom_up_truncation_and_is_full_extension_189_195_225() -> None:
                 )
 
     # #195: is_full=True with ps > p_hi[-1], nonzero barotropic_wind, below_surface='mask' and 'clamp'
-    p_full = np.array([20_000.0, 50_000.0, 80_000.0], dtype=np.float64)  # p_hi[-1] = 95_000.0
+    p_full = np.array(
+        [20_000.0, 50_000.0, 80_000.0], dtype=np.float64
+    )  # p_hi[-1] = 95_000.0
     ps_high = np.full((2, 2), 102_000.0, dtype=np.float64)
     bw = np.full((2, 2), 0.5 * _RG, dtype=np.float64)
     targets_hi = np.array([15_000.0, 96_000.0, 102_000.0, 105_000.0], dtype=np.float64)
@@ -385,7 +425,9 @@ def test_msf_bottom_up_truncation_and_is_full_extension_189_195_225() -> None:
             for ks, ke in order:
                 acc.update(v3[ks:ke], k_start=ks, k_stop=ke)
             got_hi, _ = acc.finalize(barotropic_wind=bw)
-            np.testing.assert_allclose(got_hi, batch_hi, rtol=1e-12, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                got_hi, batch_hi, rtol=1e-12, atol=1e-12, equal_nan=True
+            )
         if policy == "mask":
             assert np.isfinite(batch_hi[1, 0]) and np.isfinite(batch_hi[2, 0])
             assert np.isnan(batch_hi[3, 0])
@@ -421,29 +463,39 @@ def test_layout_tuple_validation_mre_245() -> None:
             apache_remap_927(t, ak, bk, ps, target_pressures=bad_tgt)
 
     with pytest.raises(ValueError):
-        apache_pressure_interpolate(t, ak=ak, bk=bk, ps=ps_bad_2d, targets=tgt_ok, axis=1)
+        apache_pressure_interpolate(
+            t, ak=ak, bk=bk, ps=ps_bad_2d, targets=tgt_ok, axis=1
+        )
     with pytest.raises(ValueError):
         apache_remap_927(t, ak, bk, ps_bad_2d, target_pressures=tgt_ok)
     with pytest.raises(ValueError):
-        apache_remap_927(t, ak, bk, ps, target_pressures=tgt_ok, source_orography=ps_bad_2d)
+        apache_remap_927(
+            t, ak, bk, ps, target_pressures=tgt_ok, source_orography=ps_bad_2d
+        )
     with pytest.raises(ValueError):
         fpps_terrain_ps(t, ak, bk, ps_bad_2d, ps, ps)
 
     # vertical_velocity_continuity and StreamingVerticalVelocityAccumulator.update
     div = np.full((n_outer, nlev, n_inner), 1e-5, dtype=np.float64)
-    temp_ok = np.linspace(210.0, 300.0, n_outer * nlev * n_inner, dtype=np.float64).reshape(
-        n_outer, nlev, n_inner
-    )
+    temp_ok = np.linspace(
+        210.0, 300.0, n_outer * nlev * n_inner, dtype=np.float64
+    ).reshape(n_outer, nlev, n_inner)
     temp_wrong_2d = temp_ok.reshape(n_outer * n_inner, nlev)
     temp_wrong_3d = temp_ok.reshape(3, nlev, 2)
 
-    w_ok = vertical_velocity_continuity(div, temperature=temp_ok, ak=ak, bk=bk, ps=ps.ravel(), output="w")
+    w_ok = vertical_velocity_continuity(
+        div, temperature=temp_ok, ak=ak, bk=bk, ps=ps.ravel(), output="w"
+    )
     assert w_ok.shape == div.shape
     for bad_aux in (temp_wrong_2d, temp_wrong_3d):
         with pytest.raises(ValueError):
-            vertical_velocity_continuity(div, temperature=bad_aux, ak=ak, bk=bk, ps=ps.ravel(), output="w")
+            vertical_velocity_continuity(
+                div, temperature=bad_aux, ak=ak, bk=bk, ps=ps.ravel(), output="w"
+            )
         with pytest.raises(ValueError):
-            vertical_velocity_continuity(div, u_grad_lnps=bad_aux, ak=ak, bk=bk, ps=ps.ravel())
+            vertical_velocity_continuity(
+                div, u_grad_lnps=bad_aux, ak=ak, bk=bk, ps=ps.ravel()
+            )
         with pytest.raises(ValueError):
             vertical_velocity_continuity(
                 div,
@@ -462,7 +514,13 @@ def test_layout_tuple_validation_mre_245() -> None:
         with pytest.raises(ValueError):
             acc.update(div, temperature_chunk=bad_aux, k_start=0, k_stop=nlev)
         with pytest.raises(ValueError):
-            acc.update(div, u_grad_lnps_chunk=bad_aux, temperature_chunk=temp_ok, k_start=0, k_stop=nlev)
+            acc.update(
+                div,
+                u_grad_lnps_chunk=bad_aux,
+                temperature_chunk=temp_ok,
+                k_start=0,
+                k_stop=nlev,
+            )
     w_stream = acc.update(div, temperature_chunk=temp_ok, k_start=0, k_stop=nlev)
     np.testing.assert_allclose(w_stream, w_ok, rtol=1e-13, atol=1e-13)
 
@@ -479,8 +537,12 @@ def test_empty_ncol_streaming_cumsum_and_vvel_shapes_254() -> None:
         acc_inner0 = RsStreamingColumnCumsumAccumulator(
             n_outer=2, nlev=4, n_inner=0, p_full=p_full, level_location=loc, is_3d=True
         )
-        c0 = acc_inner0.update(np.empty((2, 2, 0), dtype=np.float64), k_start=0, k_stop=2)
-        c1 = acc_inner0.update(np.empty((2, 2, 0), dtype=np.float64), k_start=2, k_stop=4)
+        c0 = acc_inner0.update(
+            np.empty((2, 2, 0), dtype=np.float64), k_start=0, k_stop=2
+        )
+        c1 = acc_inner0.update(
+            np.empty((2, 2, 0), dtype=np.float64), k_start=2, k_stop=4
+        )
         assert c0.shape == (2, 2 + extra, 0)
         assert c1.shape == (2, 2, 0)
         assert acc_inner0.finalize().shape == (2, 0)
@@ -489,18 +551,31 @@ def test_empty_ncol_streaming_cumsum_and_vvel_shapes_254() -> None:
         acc_outer0_3d = RsStreamingColumnCumsumAccumulator(
             n_outer=0, nlev=4, n_inner=1, p_full=p_full, level_location=loc, is_3d=True
         )
-        out0_3d = acc_outer0_3d.update(np.empty((0, 4, 1), dtype=np.float64), k_start=0, k_stop=4)
+        out0_3d = acc_outer0_3d.update(
+            np.empty((0, 4, 1), dtype=np.float64), k_start=0, k_stop=4
+        )
         mono_3d = column_cumsum(
-            np.empty((0, 4, 1), dtype=np.float64), pressure=p_full, axis=1, level_location=loc
+            np.empty((0, 4, 1), dtype=np.float64),
+            pressure=p_full,
+            axis=1,
+            level_location=loc,
         )
         assert out0_3d.shape == mono_3d.shape == (0, 4 + extra, 1)
         np.testing.assert_array_equal(out0_3d, mono_3d)
 
         acc_outer0_2d = RsStreamingColumnCumsumAccumulator(
-            n_outer=0, nlev=4, n_inner=1, ak=ak, bk=bk, ps=np.empty((0,), dtype=np.float64),
-            level_location=loc, is_3d=False,
+            n_outer=0,
+            nlev=4,
+            n_inner=1,
+            ak=ak,
+            bk=bk,
+            ps=np.empty((0,), dtype=np.float64),
+            level_location=loc,
+            is_3d=False,
         )
-        out0_2d = acc_outer0_2d.update(np.empty((0, 4), dtype=np.float64), k_start=0, k_stop=4)
+        out0_2d = acc_outer0_2d.update(
+            np.empty((0, 4), dtype=np.float64), k_start=0, k_stop=4
+        )
         mono_2d = column_cumsum(
             np.empty((0, 4), dtype=np.float64),
             hybrid_coefficients=(ak, bk),
@@ -512,8 +587,14 @@ def test_empty_ncol_streaming_cumsum_and_vvel_shapes_254() -> None:
 
         # 3. StreamingVerticalVelocityAccumulator with n_inner == 0 and n_outer == 0
         vv0 = RsStreamingVerticalVelocityAccumulator(
-            n_outer=2, nlev=4, n_inner=0, ak=ak, bk=bk, ps=np.empty((0,), dtype=np.float64),
-            level_location=loc, is_3d=True,
+            n_outer=2,
+            nlev=4,
+            n_inner=0,
+            ak=ak,
+            bk=bk,
+            ps=np.empty((0,), dtype=np.float64),
+            level_location=loc,
+            is_3d=True,
         )
         vvc0 = vv0.update(np.empty((2, 2, 0), dtype=np.float64), k_start=0, k_stop=2)
         vvc1 = vv0.update(np.empty((2, 2, 0), dtype=np.float64), k_start=2, k_stop=4)
@@ -524,7 +605,9 @@ def test_empty_ncol_streaming_cumsum_and_vvel_shapes_254() -> None:
         vv_out0 = StreamingVerticalVelocityAccumulator(
             (0, 4, 1), axis=1, pressure=p_full, level_location=loc
         )
-        assert vv_out0.update(np.empty((0, 4, 1), dtype=np.float64), k_start=0, k_stop=4).shape == (
+        assert vv_out0.update(
+            np.empty((0, 4, 1), dtype=np.float64), k_start=0, k_stop=4
+        ).shape == (
             0,
             4 + extra,
             1,

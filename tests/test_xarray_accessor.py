@@ -160,8 +160,12 @@ def _make_f4_ds(
     v_data = np.empty((nt, nlev, 8, 16), dtype=np.float64)
     for it in range(nt):
         for k in range(nlev):
-            t_data[it, k] = 220.0 + 10.0 * k + 8.0 * base_pattern + 0.1 * rng.normal(size=(8, 16))
-            q_data[it, k] = np.clip(0.001 + 0.002 * k + 0.0005 * np.cos(lat2d), 1e-5, 0.03)
+            t_data[it, k] = (
+                220.0 + 10.0 * k + 8.0 * base_pattern + 0.1 * rng.normal(size=(8, 16))
+            )
+            q_data[it, k] = np.clip(
+                0.001 + 0.002 * k + 0.0005 * np.cos(lat2d), 1e-5, 0.03
+            )
             u_data[it, k] = 10.0 * np.cos(lat2d) + 2.0 * np.sin(lon2d) + 0.2 * it
             v_data[it, k] = 4.0 * np.sin(2.0 * lat2d) * np.cos(lon2d)
     sp_data = np.full((nt, 8, 16), 101_000.0, dtype=np.float64) + 500.0 * base_pattern
@@ -169,7 +173,11 @@ def _make_f4_ds(
 
     return xr.Dataset(
         data_vars={
-            "t": (("time", "hybrid", "latitude", "longitude"), t_data, {"units": "K", **hybrid_attrs}),
+            "t": (
+                ("time", "hybrid", "latitude", "longitude"),
+                t_data,
+                {"units": "K", **hybrid_attrs},
+            ),
             "q": (
                 ("time", "hybrid", "latitude", "longitude"),
                 q_data,
@@ -185,9 +193,17 @@ def _make_f4_ds(
                 v_data,
                 {"units": "m s-1", **hybrid_attrs},
             ),
-            "sp": (("time", "latitude", "longitude"), sp_data, {"units": "Pa", **grid_attrs}),
+            "sp": (
+                ("time", "latitude", "longitude"),
+                sp_data,
+                {"units": "Pa", **grid_attrs},
+            ),
             "z": (("latitude", "longitude"), z_sfc, {"units": "m2 s-2", **grid_attrs}),
-            "meta_tag": (("time",), np.array([10, 20][:nt], dtype=np.int64), {"long_name": "tag"}),
+            "meta_tag": (
+                ("time",),
+                np.array([10, 20][:nt], dtype=np.int64),
+                {"long_name": "tag"},
+            ),
         },
         coords=coords,
         attrs={"source": "unit-test", "GRIB_edition": 2},
@@ -200,7 +216,9 @@ def _assert_da_exact_parity(actual: xr.DataArray, expected: xr.DataArray) -> Non
     np.testing.assert_array_equal(actual.values, expected.values)
     for cname in expected.coords:
         assert cname in actual.coords
-        np.testing.assert_array_equal(actual.coords[cname].values, expected.coords[cname].values)
+        np.testing.assert_array_equal(
+            actual.coords[cname].values, expected.coords[cname].values
+        )
     for k, v in expected.attrs.items():
         if k == "history":
             assert "history" in actual.attrs
@@ -216,7 +234,9 @@ def _assert_ds_exact_parity(actual: xr.Dataset, expected: xr.Dataset) -> None:
         _assert_da_exact_parity(actual[name], expected[name])
     for cname in expected.coords:
         assert cname in actual.coords
-        np.testing.assert_array_equal(actual.coords[cname].values, expected.coords[cname].values)
+        np.testing.assert_array_equal(
+            actual.coords[cname].values, expected.coords[cname].values
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -224,11 +244,15 @@ def _assert_ds_exact_parity(actual: xr.Dataset, expected: xr.Dataset) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_pep562_lazy_import_before_and_after_resolving_register_xarray_accessor() -> None:
+def test_pep562_lazy_import_before_and_after_resolving_register_xarray_accessor() -> (
+    None
+):
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{_REPO_SRC}{os.pathsep}{existing}" if existing else str(_REPO_SRC)
+    env["PYTHONPATH"] = (
+        f"{_REPO_SRC}{os.pathsep}{existing}" if existing else str(_REPO_SRC)
+    )
 
     code = """
 import sys
@@ -291,7 +315,9 @@ def test_import_fullpos_xarray_accessor_auto_registers_without_warnings() -> Non
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{_REPO_SRC}{os.pathsep}{existing}" if existing else str(_REPO_SRC)
+    env["PYTHONPATH"] = (
+        f"{_REPO_SRC}{os.pathsep}{existing}" if existing else str(_REPO_SRC)
+    )
 
     code = """
 import sys
@@ -327,7 +353,9 @@ def _run_subprocess(code: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{_REPO_SRC}{os.pathsep}{existing}" if existing else str(_REPO_SRC)
+    env["PYTHONPATH"] = (
+        f"{_REPO_SRC}{os.pathsep}{existing}" if existing else str(_REPO_SRC)
+    )
     return subprocess.run(
         [sys.executable, "-B", "-c", code],
         env=env,
@@ -421,7 +449,9 @@ else:
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-def test_auto_register_skips_preexisting_fp_collision_and_allows_force_override() -> None:
+def test_auto_register_skips_preexisting_fp_collision_and_allows_force_override() -> (
+    None
+):
     code = """
 import xarray as xr
 
@@ -704,7 +734,10 @@ def test_horizontal_and_regridding_parity_and_metadata() -> None:
 
     # regrid (DataArray & Dataset, positional & keyword)
     _assert_da_exact_parity(da.fp.regrid("O4"), regrid(da, target_grid="O4"))
-    _assert_da_exact_parity(da.fp.regrid(target_grid="LL15.0", method="bilinear"), regrid(da, target_grid="LL15.0", method="bilinear"))
+    _assert_da_exact_parity(
+        da.fp.regrid(target_grid="LL15.0", method="bilinear"),
+        regrid(da, target_grid="LL15.0", method="bilinear"),
+    )
     _assert_ds_exact_parity(
         ds.fp.regrid("O4", method="conservative", variables=["t", "sp"]),
         regrid(ds, target_grid="O4", method="conservative", variables=["t", "sp"]),
@@ -717,11 +750,15 @@ def test_horizontal_and_regridding_parity_and_metadata() -> None:
     )
     _assert_ds_exact_parity(
         ds.fp.horizontal_interpolate("F6", method="quadratic12", variables=["t"]),
-        horizontal_interpolate(ds, target_grid="F6", method="quadratic12", variables=["t"]),
+        horizontal_interpolate(
+            ds, target_grid="F6", method="quadratic12", variables=["t"]
+        ),
     )
 
     # spectral_regrid
-    _assert_da_exact_parity(da.fp.spectral_regrid("O4"), spectral_regrid(da, target_grid="O4"))
+    _assert_da_exact_parity(
+        da.fp.spectral_regrid("O4"), spectral_regrid(da, target_grid="O4")
+    )
     _assert_ds_exact_parity(
         ds.fp.spectral_regrid("O4", variables=["t", "q"]),
         spectral_regrid(ds, target_grid="O4", variables=["t", "q"]),
@@ -733,7 +770,9 @@ def test_horizontal_and_regridding_parity_and_metadata() -> None:
         vec_ds.fp.regrid_vector("F6", method="bilinear"),
         regrid_vector(vec_ds, target_grid="F6", method="bilinear"),
     )
-    u_out, v_out = ds["u"].fp.regrid_vector(ds["v"], target_grid="F6", method="bilinear")
+    u_out, v_out = ds["u"].fp.regrid_vector(
+        ds["v"], target_grid="F6", method="bilinear"
+    )
     u_ref, v_ref = regrid_vector(ds["u"], ds["v"], target_grid="F6", method="bilinear")
     _assert_da_exact_parity(u_out, u_ref)
     _assert_da_exact_parity(v_out, v_ref)
@@ -758,7 +797,9 @@ def test_spatial_and_filter_ops_parity_and_chaining() -> None:
     ds = _make_f4_ds(nt=2, nlev=4)
 
     # shift_longitude & crop_area
-    _assert_da_exact_parity(da.fp.shift_longitude("-180..180"), shift_longitude(da, convention="-180..180"))
+    _assert_da_exact_parity(
+        da.fp.shift_longitude("-180..180"), shift_longitude(da, convention="-180..180")
+    )
     _assert_ds_exact_parity(
         ds.fp.shift_longitude("-180..180", variables=["t", "u"]),
         shift_longitude(ds, convention="-180..180", variables=["t", "u"]),
@@ -766,7 +807,10 @@ def test_spatial_and_filter_ops_parity_and_chaining() -> None:
 
     area = (60.0, 30.0, -30.0, 150.0)
     _assert_da_exact_parity(da.fp.crop_area(area), crop_area(da, area))
-    _assert_ds_exact_parity(ds.fp.crop_area(area, variables=["t", "sp"]), crop_area(ds, area, variables=["t", "sp"]))
+    _assert_ds_exact_parity(
+        ds.fp.crop_area(area, variables=["t", "sp"]),
+        crop_area(ds, area, variables=["t", "sp"]),
+    )
 
     # frame_filter & frame_expand
     ff_da = da.fp.frame_filter(1, mode="compact")
@@ -775,7 +819,9 @@ def test_spatial_and_filter_ops_parity_and_chaining() -> None:
 
     ff_ds = ds.fp.frame_filter(1, mode="compact", variables=["t"])
     _assert_ds_exact_parity(ff_ds, frame_filter(ds, 1, mode="compact", variables=["t"]))
-    _assert_ds_exact_parity(ff_ds.fp.frame_expand(variables=["t"]), frame_expand(ff_ds, variables=["t"]))
+    _assert_ds_exact_parity(
+        ff_ds.fp.frame_expand(variables=["t"]), frame_expand(ff_ds, variables=["t"])
+    )
 
     # spectral_filter & caas_filter
     _assert_da_exact_parity(da.fp.spectral_filter(3), spectral_filter(da, ntrunc=3))
@@ -808,29 +854,34 @@ def test_spatial_and_filter_ops_parity_and_chaining() -> None:
         np.testing.assert_array_equal(ke_da_ds[k].values, ke_raw[k])
 
     ke_ds = ds.fp.kinetic_energy_spectrum(ntrunc=3)
-    ke_ds_raw = kinetic_energy_spectrum(ds["u"].values, ds["v"].values, grid="F4", ntrunc=3)
+    ke_ds_raw = kinetic_energy_spectrum(
+        ds["u"].values, ds["v"].values, grid="F4", ntrunc=3
+    )
     for k in ("wavenumber", "total", "rotational", "divergent"):
         np.testing.assert_array_equal(ke_ds[k].values, ke_ds_raw[k])
 
     # Fluent multi-step chaining with CF/CRS preservation
-    chained = (
-        da.fp.shift_longitude("-180..180")
-        .fp.crop_area((70.0, -90.0, -70.0, 90.0))
+    chained = da.fp.shift_longitude("-180..180").fp.crop_area(
+        (70.0, -90.0, -70.0, 90.0)
     )
-    expected_chained = crop_area(shift_longitude(da, convention="-180..180"), (70.0, -90.0, -70.0, 90.0))
+    expected_chained = crop_area(
+        shift_longitude(da, convention="-180..180"), (70.0, -90.0, -70.0, 90.0)
+    )
     _assert_da_exact_parity(chained, expected_chained)
     assert chained.attrs["units"] == "K"
     assert chained.attrs["grid_mapping"] == "crs"
     assert "crs" in chained.coords
 
     chained_regrid = da.fp.regrid("F6").fp.spectral_filter(4)
-    _assert_da_exact_parity(chained_regrid, spectral_filter(regrid(da, target_grid="F6"), ntrunc=4))
+    _assert_da_exact_parity(
+        chained_regrid, spectral_filter(regrid(da, target_grid="F6"), ntrunc=4)
+    )
     assert chained_regrid.attrs["units"] == "K"
     assert chained_regrid.attrs["GRIB_N"] == 6
 
-    chained_horiz = da.fp.horizontal_interpolate("LL30.0", method="bilinear").fp.crop_area(
-        (60.0, 0.0, -60.0, 180.0)
-    )
+    chained_horiz = da.fp.horizontal_interpolate(
+        "LL30.0", method="bilinear"
+    ).fp.crop_area((60.0, 0.0, -60.0, 180.0))
     _assert_da_exact_parity(
         chained_horiz,
         crop_area(
@@ -864,10 +915,16 @@ def test_differential_operators_parity() -> None:
     _assert_da_exact_parity(ds_dx["t"], dx_t_ref)
     _assert_da_exact_parity(ds_dy["t"], dy_t_ref)
 
-    _assert_da_exact_parity(ds["u"].fp.nabla_divergence(ds["v"]), nabla_divergence(ds["u"], ds["v"]))
-    _assert_da_exact_parity(ds.fp.nabla_divergence(), nabla_divergence(ds["u"], ds["v"]))
+    _assert_da_exact_parity(
+        ds["u"].fp.nabla_divergence(ds["v"]), nabla_divergence(ds["u"], ds["v"])
+    )
+    _assert_da_exact_parity(
+        ds.fp.nabla_divergence(), nabla_divergence(ds["u"], ds["v"])
+    )
 
-    _assert_da_exact_parity(ds["u"].fp.nabla_curl(ds["v"]), nabla_curl(ds["u"], ds["v"]))
+    _assert_da_exact_parity(
+        ds["u"].fp.nabla_curl(ds["v"]), nabla_curl(ds["u"], ds["v"])
+    )
     _assert_da_exact_parity(ds.fp.nabla_curl(), nabla_curl(ds["u"], ds["v"]))
 
     _assert_da_exact_parity(da.fp.nabla_laplacian(), nabla_laplacian(da))
@@ -882,7 +939,9 @@ def test_differential_operators_parity() -> None:
     grad_dx_full, grad_dy_full = ds.fp.nabla_gradient()
     _assert_da_exact_parity(grad_dx_full["t"], dx_t_ref)
     _assert_da_exact_parity(grad_dy_full["t"], dy_t_ref)
-    np.testing.assert_array_equal(grad_dx_full["meta_tag"].values, ds["meta_tag"].values)
+    np.testing.assert_array_equal(
+        grad_dx_full["meta_tag"].values, ds["meta_tag"].values
+    )
 
 
 @pytestmark_native
@@ -922,31 +981,51 @@ def test_vertical_3d_column_ocean_and_streaming_parity(tmp_path: Path) -> None:
 
     # vertical_interpolate (DataArray & Dataset) + chaining regrid -> vertical_interpolate
     _assert_da_exact_parity(
-        ds["t"].fp.vertical_interpolate("pressure", levels=p_targets, surface_pressure=ds["sp"]),
-        vertical_interpolate(ds["t"], target="pressure", levels=p_targets, surface_pressure=ds["sp"]),
+        ds["t"].fp.vertical_interpolate(
+            "pressure", levels=p_targets, surface_pressure=ds["sp"]
+        ),
+        vertical_interpolate(
+            ds["t"], target="pressure", levels=p_targets, surface_pressure=ds["sp"]
+        ),
     )
     _assert_ds_exact_parity(
         ds.fp.vertical_interpolate(
-            "pressure", levels=p_targets, surface_pressure=ds["sp"], variables=["t", "q"]
+            "pressure",
+            levels=p_targets,
+            surface_pressure=ds["sp"],
+            variables=["t", "q"],
         ),
         vertical_interpolate(
-            ds, target="pressure", levels=p_targets, surface_pressure=ds["sp"], variables=["t", "q"]
+            ds,
+            target="pressure",
+            levels=p_targets,
+            surface_pressure=ds["sp"],
+            variables=["t", "q"],
         ),
     )
     regrid_ds = ds.fp.regrid("O4")
     chained_rv = regrid_ds.fp.vertical_interpolate(
-        "pressure", levels=p_targets, surface_pressure=regrid_ds["sp"], variables=["t", "q"]
+        "pressure",
+        levels=p_targets,
+        surface_pressure=regrid_ds["sp"],
+        variables=["t", "q"],
     )
     regrid_ref = regrid(ds, target_grid="O4")
     expected_rv = vertical_interpolate(
-        regrid_ref, target="pressure", levels=p_targets, surface_pressure=regrid_ref["sp"], variables=["t", "q"]
+        regrid_ref,
+        target="pressure",
+        levels=p_targets,
+        surface_pressure=regrid_ref["sp"],
+        variables=["t", "q"],
     )
     _assert_ds_exact_parity(chained_rv, expected_rv)
 
     # remap_vertical (vertical_conservative_remap)
     _assert_da_exact_parity(
         ds["q"].fp.remap_vertical(surface_pressure=ds["sp"], target_levels=p_targets),
-        vertical_conservative_remap(ds["q"], surface_pressure=ds["sp"], target_levels=p_targets),
+        vertical_conservative_remap(
+            ds["q"], surface_pressure=ds["sp"], target_levels=p_targets
+        ),
     )
     _assert_ds_exact_parity(
         ds.fp.remap_vertical(target_levels=p_targets, variables=["t", "q"]),
@@ -957,7 +1036,9 @@ def test_vertical_3d_column_ocean_and_streaming_parity(tmp_path: Path) -> None:
     ak_tgt, bk_tgt = _hybrid_ab(4)
     _assert_ds_exact_parity(
         ds.fp.remap_model_levels_3d("F6", target_hybrid_coefficients=(ak_tgt, bk_tgt)),
-        remap_model_levels_3d(ds, target_grid="F6", target_hybrid_coefficients=(ak_tgt, bk_tgt)),
+        remap_model_levels_3d(
+            ds, target_grid="F6", target_hybrid_coefficients=(ak_tgt, bk_tgt)
+        ),
     )
 
     # interpolate_3d_points & sample_trajectories
@@ -968,24 +1049,38 @@ def test_vertical_3d_column_ocean_and_streaming_parity(tmp_path: Path) -> None:
     da_3d = ds["t"].isel(time=0)
     ds_3d = ds[["t", "q"]].isel(time=0)
     _assert_da_exact_parity(
-        da_3d.fp.interpolate_3d_points(q_lat, q_lon, q_lev, ak=ak, bk=bk, sp=ds["sp"].isel(time=0)),
-        interpolate_3d_points(da_3d, q_lat, q_lon, q_lev, ak=ak, bk=bk, sp=ds["sp"].isel(time=0)),
+        da_3d.fp.interpolate_3d_points(
+            q_lat, q_lon, q_lev, ak=ak, bk=bk, sp=ds["sp"].isel(time=0)
+        ),
+        interpolate_3d_points(
+            da_3d, q_lat, q_lon, q_lev, ak=ak, bk=bk, sp=ds["sp"].isel(time=0)
+        ),
     )
     _assert_ds_exact_parity(
-        ds_3d.fp.interpolate_3d_points(q_lat, q_lon, q_lev, ak=ak, bk=bk, sp=ds["sp"].isel(time=0)),
-        interpolate_3d_points(ds_3d, q_lat, q_lon, q_lev, ak=ak, bk=bk, sp=ds["sp"].isel(time=0)),
+        ds_3d.fp.interpolate_3d_points(
+            q_lat, q_lon, q_lev, ak=ak, bk=bk, sp=ds["sp"].isel(time=0)
+        ),
+        interpolate_3d_points(
+            ds_3d, q_lat, q_lon, q_lev, ak=ak, bk=bk, sp=ds["sp"].isel(time=0)
+        ),
     )
 
     tr_lat = np.array([[10.0, 15.0], [-15.0, -10.0]], dtype=np.float64)
     tr_lon = np.array([[45.0, 50.0], [120.0, 125.0]], dtype=np.float64)
     tr_lev = np.array([[35_000.0, 40_000.0], [65_000.0, 70_000.0]], dtype=np.float64)
     _assert_da_exact_parity(
-        ds["t"].fp.sample_trajectories(tr_lat, tr_lon, tr_lev, ak=ak, bk=bk, sp=ds["sp"]),
+        ds["t"].fp.sample_trajectories(
+            tr_lat, tr_lon, tr_lev, ak=ak, bk=bk, sp=ds["sp"]
+        ),
         sample_trajectories(ds["t"], tr_lat, tr_lon, tr_lev, ak=ak, bk=bk, sp=ds["sp"]),
     )
     _assert_ds_exact_parity(
-        ds[["t", "q"]].fp.sample_trajectories(tr_lat, tr_lon, tr_lev, ak=ak, bk=bk, sp=ds["sp"]),
-        sample_trajectories(ds[["t", "q"]], tr_lat, tr_lon, tr_lev, ak=ak, bk=bk, sp=ds["sp"]),
+        ds[["t", "q"]].fp.sample_trajectories(
+            tr_lat, tr_lon, tr_lev, ak=ak, bk=bk, sp=ds["sp"]
+        ),
+        sample_trajectories(
+            ds[["t", "q"]], tr_lat, tr_lon, tr_lev, ak=ak, bk=bk, sp=ds["sp"]
+        ),
     )
 
     # column_integral, diagnose_tcwv, diagnose_ivt, diagnose_column_energy
@@ -1008,8 +1103,12 @@ def test_vertical_3d_column_ocean_and_streaming_parity(tmp_path: Path) -> None:
     )
     _assert_ds_exact_parity(ds.fp.diagnose_ivt(), diagnose_ivt(ds))
     _assert_ds_exact_parity(
-        ds["t"].fp.diagnose_column_energy(ds["q"], u=ds["u"], v=ds["v"], surface_pressure=ds["sp"]),
-        diagnose_column_energy(ds["t"], ds["q"], u=ds["u"], v=ds["v"], surface_pressure=ds["sp"]),
+        ds["t"].fp.diagnose_column_energy(
+            ds["q"], u=ds["u"], v=ds["v"], surface_pressure=ds["sp"]
+        ),
+        diagnose_column_energy(
+            ds["t"], ds["q"], u=ds["u"], v=ds["v"], surface_pressure=ds["sp"]
+        ),
     )
     _assert_ds_exact_parity(ds.fp.diagnose_column_energy(), diagnose_column_energy(ds))
 
@@ -1040,7 +1139,9 @@ def test_vertical_3d_column_ocean_and_streaming_parity(tmp_path: Path) -> None:
     if importlib.util.find_spec("zarr") is not None:
         zarr_out = tmp_path / "da_stream.zarr"
         zarr_ref = tmp_path / "da_stream_ref.zarr"
-        da_stored = ds["t"].fp.stream_regrid("O4", chunks={"time": 1}, output_store=zarr_out)
+        da_stored = ds["t"].fp.stream_regrid(
+            "O4", chunks={"time": 1}, output_store=zarr_out
+        )
         da_stored_ref = stream_regrid(
             ds["t"], target_grid="O4", chunks={"time": 1}, output_store=zarr_ref
         )
@@ -1057,7 +1158,9 @@ def test_vertical_3d_column_ocean_and_streaming_parity(tmp_path: Path) -> None:
     assert da_plan.read_chunks == da_plan_ref.read_chunks
     assert da_plan.write_chunks == da_plan_ref.write_chunks
     ds_plan = ds.fp.plan_stream_regrid("O4", variables=["t", "sp"], max_mem="256MiB")
-    ds_plan_ref = plan_stream_regrid(ds, target_grid="O4", variables=["t", "sp"], max_mem="256MiB")
+    ds_plan_ref = plan_stream_regrid(
+        ds, target_grid="O4", variables=["t", "sp"], max_mem="256MiB"
+    )
     assert ds_plan.strategy == ds_plan_ref.strategy
     assert ds_plan.batch_sizes == ds_plan_ref.batch_sizes
     _assert_ds_exact_parity(ds_plan.execute(), ds_plan_ref.execute())
@@ -1083,7 +1186,9 @@ def test_vertical_3d_column_ocean_and_streaming_parity(tmp_path: Path) -> None:
     assert ds_mp_plan.budget_bytes == 7 * 1024 * 1024
     assert ds_mp_plan.oversubscribed is False
 
-    da_pool = ds["t"].fp.plan_worker_pool(task_count=4, level_dim="hybrid", max_mem="16MiB")
+    da_pool = ds["t"].fp.plan_worker_pool(
+        task_count=4, level_dim="hybrid", max_mem="16MiB"
+    )
     assert da_pool.task_count == 4
     assert da_pool.vertical_chunk_levels is not None
     assert 1 <= da_pool.vertical_chunk_levels <= ds.sizes["hybrid"]
@@ -1109,15 +1214,42 @@ def test_vertical_3d_column_ocean_and_streaming_parity(tmp_path: Path) -> None:
 
     ak = np.linspace(0.0, 0.0, ds.sizes["hybrid"] + 1)
     bk = np.linspace(0.0, 1.0, ds.sizes["hybrid"] + 1)
-    ci_eager = ds["t"].fp.column_integral(hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], auto_stream=False)
-    ci_stream = ds["t"].fp.column_integral(hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], chunks={"hybrid": 2}, auto_stream=True)
+    ci_eager = ds["t"].fp.column_integral(
+        hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], auto_stream=False
+    )
+    ci_stream = ds["t"].fp.column_integral(
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ds["sp"],
+        chunks={"hybrid": 2},
+        auto_stream=True,
+    )
     assert ci_stream.dims == ci_eager.dims and ci_stream.shape == ci_eager.shape
-    np.testing.assert_allclose(ci_stream.values, ci_eager.values, rtol=1e-13, atol=1e-12)
-    cs_eager = ds["t"].fp.column_cumsum(hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], auto_stream=False)
-    cs_stream = ds["t"].fp.column_cumsum(hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], chunks={"hybrid": 2}, auto_stream=True)
+    np.testing.assert_allclose(
+        ci_stream.values, ci_eager.values, rtol=1e-13, atol=1e-12
+    )
+    cs_eager = ds["t"].fp.column_cumsum(
+        hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], auto_stream=False
+    )
+    cs_stream = ds["t"].fp.column_cumsum(
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ds["sp"],
+        chunks={"hybrid": 2},
+        auto_stream=True,
+    )
     assert cs_stream.dims == cs_eager.dims and cs_stream.shape == cs_eager.shape
-    np.testing.assert_allclose(cs_stream.values, cs_eager.values, rtol=1e-13, atol=1e-12)
-    vv_eager = ds["t"].fp.vertical_velocity(hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], auto_stream=False)
-    vv_stream = ds["t"].fp.vertical_velocity(hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], chunks=2, auto_stream=True)
+    np.testing.assert_allclose(
+        cs_stream.values, cs_eager.values, rtol=1e-13, atol=1e-12
+    )
+    vv_eager = ds["t"].fp.vertical_velocity(
+        hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], auto_stream=False
+    )
+    vv_stream = ds["t"].fp.vertical_velocity(
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ds["sp"],
+        chunks=2,
+        auto_stream=True,
+    )
     assert vv_stream.dims == vv_eager.dims and vv_stream.shape == vv_eager.shape
-    np.testing.assert_allclose(vv_stream.values, vv_eager.values, rtol=1e-13, atol=1e-12)
+    np.testing.assert_allclose(
+        vv_stream.values, vv_eager.values, rtol=1e-13, atol=1e-12
+    )

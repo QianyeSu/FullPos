@@ -38,13 +38,16 @@ def _hybrid_l16() -> tuple[np.ndarray, np.ndarray]:
     return ak, bk
 
 
+_FLOAT64_DTYPE: np.dtype[np.floating] = np.dtype(np.float64)
+
+
 def _make_atmos_state(
     nt: int = 3,
     nlev: int = 16,
     ny: int = 3,
     nx: int = 4,
     *,
-    dtype: np.dtype[np.floating] = np.dtype(np.float64),
+    dtype: np.dtype[np.floating] = _FLOAT64_DTYPE,
 ) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(99)
     ak, bk = _hybrid_l16()
@@ -55,7 +58,9 @@ def _make_atmos_state(
     t = np.broadcast_to(t_prof[None, :, None, None], (nt, nlev, ny, nx)).copy()
     t += rng.normal(0.0, 1.5, size=t.shape)
     q = np.broadcast_to((0.015 * (k**2.5) + 1e-5)[None, :, None, None], t.shape).copy()
-    u = np.broadcast_to((5.0 + 18.0 * np.sin(np.pi * (1.0 - k)))[None, :, None, None], t.shape).copy()
+    u = np.broadcast_to(
+        (5.0 + 18.0 * np.sin(np.pi * (1.0 - k)))[None, :, None, None], t.shape
+    ).copy()
     u += rng.normal(0.0, 0.8, size=t.shape)
     v = np.broadcast_to((-2.0 + 10.0 * k)[None, :, None, None], t.shape).copy()
     v += rng.normal(0.0, 0.6, size=t.shape)
@@ -99,7 +104,12 @@ def test_column_integral_ivt_and_energy_streaming_parity(dtype) -> None:
 
     # NumPy eager vs auto_stream + tight max_mem
     iu_ref, iv_ref, im_ref = diagnose_ivt(
-        st["q"], st["u"], st["v"], hybrid_coefficients=(ak, bk), surface_pressure=st["sp"], axis=1
+        st["q"],
+        st["u"],
+        st["v"],
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=st["sp"],
+        axis=1,
     )
     iu_str, iv_str, im_str = diagnose_ivt(
         st["q"],
@@ -121,7 +131,11 @@ def test_column_integral_ivt_and_energy_streaming_parity(dtype) -> None:
         max_mem=512,
     )
     rtol = 1e-5 if dtype == np.float32 else 1e-10
-    for ref_a, str_a, mem_a in ((iu_ref, iu_str, iu_mem), (iv_ref, iv_str, iv_mem), (im_ref, im_str, im_mem)):
+    for ref_a, str_a, mem_a in (
+        (iu_ref, iu_str, iu_mem),
+        (iv_ref, iv_str, iv_mem),
+        (im_ref, im_str, im_mem),
+    ):
         np.testing.assert_allclose(str_a, ref_a, rtol=rtol, atol=1e-6)
         np.testing.assert_allclose(mem_a, ref_a, rtol=rtol, atol=1e-6)
 
@@ -131,22 +145,49 @@ def test_column_integral_ivt_and_energy_streaming_parity(dtype) -> None:
         st["t"], st["q"], u=st["u"], v=st["v"], pressure=p_desc, axis=1
     )
     dse_str, mse_str, ke_str = diagnose_column_energy(
-        st["t"], st["q"], u=st["u"], v=st["v"], pressure=p_desc, axis=1, chunks=4, auto_stream=True
+        st["t"],
+        st["q"],
+        u=st["u"],
+        v=st["v"],
+        pressure=p_desc,
+        axis=1,
+        chunks=4,
+        auto_stream=True,
     )
     dse_mem, mse_mem, ke_mem = diagnose_column_energy(
         st["t"], st["q"], u=st["u"], v=st["v"], pressure=p_desc, axis=1, max_mem=512
     )
-    for ref_a, str_a, mem_a in ((dse_ref, dse_str, dse_mem), (mse_ref, mse_str, mse_mem), (ke_ref, ke_str, ke_mem)):
+    for ref_a, str_a, mem_a in (
+        (dse_ref, dse_str, dse_mem),
+        (mse_ref, mse_str, mse_mem),
+        (ke_ref, ke_str, ke_mem),
+    ):
         assert ref_a is not None and str_a is not None and mem_a is not None
         np.testing.assert_allclose(str_a, ref_a, rtol=rtol, atol=1e-4)
         np.testing.assert_allclose(mem_a, ref_a, rtol=rtol, atol=1e-4)
 
     # Lazy Dask xarray Dataset for both diagnose_ivt & diagnose_column_energy
     grib_attrs = {"GRIB_pv": np.concatenate([ak, bk]).tolist()}
-    q_dask = xr.DataArray(da.from_array(st["q"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x"), attrs=grib_attrs)
-    u_dask = xr.DataArray(da.from_array(st["u"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x"), attrs=grib_attrs)
-    v_dask = xr.DataArray(da.from_array(st["v"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x"), attrs=grib_attrs)
-    t_dask = xr.DataArray(da.from_array(st["t"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x"), attrs=grib_attrs)
+    q_dask = xr.DataArray(
+        da.from_array(st["q"], chunks=(1, 4, 3, 4)),
+        dims=("time", "hybrid", "y", "x"),
+        attrs=grib_attrs,
+    )
+    u_dask = xr.DataArray(
+        da.from_array(st["u"], chunks=(1, 4, 3, 4)),
+        dims=("time", "hybrid", "y", "x"),
+        attrs=grib_attrs,
+    )
+    v_dask = xr.DataArray(
+        da.from_array(st["v"], chunks=(1, 4, 3, 4)),
+        dims=("time", "hybrid", "y", "x"),
+        attrs=grib_attrs,
+    )
+    t_dask = xr.DataArray(
+        da.from_array(st["t"], chunks=(1, 4, 3, 4)),
+        dims=("time", "hybrid", "y", "x"),
+        attrs=grib_attrs,
+    )
     q_spy, spy_calls = _track_dask_chunks(q_dask)
     ds = xr.Dataset(
         {"t": t_dask, "q": q_spy, "u": u_dask, "v": v_dask, "sp": sp_da},
@@ -160,9 +201,17 @@ def test_column_integral_ivt_and_energy_streaming_parity(dtype) -> None:
     np.testing.assert_allclose(ivt_xr["ivt_u"].values, iu_ref, rtol=rtol, atol=1e-6)
 
     ce_xr_dse, ce_xr_mse, ce_xr_ke = diagnose_column_energy(
-        st["t"], u=st["u"], v=st["v"], specific_humidity=st["q"], hybrid_coefficients=(ak, bk), surface_pressure=st["sp"], axis=1
+        st["t"],
+        u=st["u"],
+        v=st["v"],
+        specific_humidity=st["q"],
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=st["sp"],
+        axis=1,
     )
-    ce_xr = diagnose_column_energy(ds, auto_stream=True, chunks={"time": 1, "hybrid": 4})
+    ce_xr = diagnose_column_energy(
+        ds, auto_stream=True, chunks={"time": 1, "hybrid": 4}
+    )
     np.testing.assert_allclose(ce_xr["dse"].values, ce_xr_dse, rtol=rtol, atol=1e-4)
     assert ce_xr_mse is not None and ce_xr_ke is not None
     np.testing.assert_allclose(ce_xr["mse"].values, ce_xr_mse, rtol=rtol, atol=1e-4)
@@ -190,11 +239,25 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
     )
     ds_lazy = xr.Dataset(
         {
-            "t": xr.DataArray(da.from_array(st["t"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x")),
-            "q": xr.DataArray(da.from_array(st["q"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x")),
-            "u": xr.DataArray(da.from_array(st["u"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x")),
-            "v": xr.DataArray(da.from_array(st["v"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x")),
-            "sp": xr.DataArray(da.from_array(st["sp"], chunks=(1, 3, 4)), dims=("time", "y", "x")),
+            "t": xr.DataArray(
+                da.from_array(st["t"], chunks=(1, 4, 3, 4)),
+                dims=("time", "hybrid", "y", "x"),
+            ),
+            "q": xr.DataArray(
+                da.from_array(st["q"], chunks=(1, 4, 3, 4)),
+                dims=("time", "hybrid", "y", "x"),
+            ),
+            "u": xr.DataArray(
+                da.from_array(st["u"], chunks=(1, 4, 3, 4)),
+                dims=("time", "hybrid", "y", "x"),
+            ),
+            "v": xr.DataArray(
+                da.from_array(st["v"], chunks=(1, 4, 3, 4)),
+                dims=("time", "hybrid", "y", "x"),
+            ),
+            "sp": xr.DataArray(
+                da.from_array(st["sp"], chunks=(1, 3, 4)), dims=("time", "y", "x")
+            ),
         },
         coords=ds.coords,
         attrs=ds.attrs,
@@ -204,7 +267,10 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
     # 1. Tropopause streaming & tight budget (including geopotential & height with orography)
     orog_da = xr.DataArray(st["orog"], dims=("y", "x"))
     tr_ref = diagnose_tropopause(
-        ds["t"], surface_pressure=ds["sp"], orography_geopotential=orog_da, hybrid_coefficients=(ak, bk)
+        ds["t"],
+        surface_pressure=ds["sp"],
+        orography_geopotential=orog_da,
+        hybrid_coefficients=(ak, bk),
     )
     tr_str = diagnose_tropopause(
         ds_lazy["t"],
@@ -222,14 +288,35 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
         max_mem=512,
     )
     for var_f in ("pressure", "temperature", "geopotential", "height"):
-        np.testing.assert_allclose(tr_mem[var_f].values, tr_ref[var_f].values, rtol=rtol, atol=1e-4, err_msg=var_f)
-        np.testing.assert_allclose(tr_str[var_f].values, tr_ref[var_f].values, rtol=rtol, atol=1e-4, err_msg=var_f)
-    np.testing.assert_array_equal(tr_mem["level_index"].values, tr_ref["level_index"].values)
-    np.testing.assert_array_equal(tr_str["level_index"].values, tr_ref["level_index"].values)
+        np.testing.assert_allclose(
+            tr_mem[var_f].values,
+            tr_ref[var_f].values,
+            rtol=rtol,
+            atol=1e-4,
+            err_msg=var_f,
+        )
+        np.testing.assert_allclose(
+            tr_str[var_f].values,
+            tr_ref[var_f].values,
+            rtol=rtol,
+            atol=1e-4,
+            err_msg=var_f,
+        )
+    np.testing.assert_array_equal(
+        tr_mem["level_index"].values, tr_ref["level_index"].values
+    )
+    np.testing.assert_array_equal(
+        tr_str["level_index"].values, tr_ref["level_index"].values
+    )
 
     # 2. CAPE/CIN streaming & tight budget (parcel="surface" matches OpenIFS FPCINCAPE across all 8 outputs)
     cc_ref = diagnose_cape_cin(
-        ds["t"], ds["q"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), parcel="surface", auto_stream=False
+        ds["t"],
+        ds["q"],
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        parcel="surface",
+        auto_stream=False,
     )
     cc_str = diagnose_cape_cin(
         ds_lazy["t"],
@@ -240,14 +327,37 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
         auto_stream=True,
     )
     cc_mem = diagnose_cape_cin(
-        ds["t"], ds["q"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), parcel="surface", max_mem=512
+        ds["t"],
+        ds["q"],
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        parcel="surface",
+        max_mem=512,
     )
     for var_f in ("cape", "cin", "lcl_pressure", "lfc_pressure", "el_pressure"):
-        np.testing.assert_allclose(cc_mem[var_f].values, cc_ref[var_f].values, rtol=rtol, atol=1e-4, equal_nan=True, err_msg=var_f)
-        np.testing.assert_allclose(cc_str[var_f].values, cc_ref[var_f].values, rtol=rtol, atol=1e-4, equal_nan=True, err_msg=var_f)
+        np.testing.assert_allclose(
+            cc_mem[var_f].values,
+            cc_ref[var_f].values,
+            rtol=rtol,
+            atol=1e-4,
+            equal_nan=True,
+            err_msg=var_f,
+        )
+        np.testing.assert_allclose(
+            cc_str[var_f].values,
+            cc_ref[var_f].values,
+            rtol=rtol,
+            atol=1e-4,
+            equal_nan=True,
+            err_msg=var_f,
+        )
     for var_i in ("lcl_level", "lfc_level", "el_level"):
-        np.testing.assert_array_equal(cc_mem[var_i].values, cc_ref[var_i].values, err_msg=var_i)
-        np.testing.assert_array_equal(cc_str[var_i].values, cc_ref[var_i].values, err_msg=var_i)
+        np.testing.assert_array_equal(
+            cc_mem[var_i].values, cc_ref[var_i].values, err_msg=var_i
+        )
+        np.testing.assert_array_equal(
+            cc_str[var_i].values, cc_ref[var_i].values, err_msg=var_i
+        )
 
     # MUCAPE and MLCAPE monolithic vs tight max_mem=512 budget parity across all 8 outputs
     for parcel_mode in ("most_unstable", "mixed_layer"):
@@ -308,7 +418,10 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
         parcel="cls",
         t_cls=ds_lazy["t"].isel(hybrid=-1),
         p_cls=ds_lazy["sp"],
-        rh_cls=xr.DataArray(da.from_array(np.full(st["sp"].shape, 0.75, dtype=dtype), chunks=(1, 3, 4)), dims=("time", "y", "x")),
+        rh_cls=xr.DataArray(
+            da.from_array(np.full(st["sp"].shape, 0.75, dtype=dtype), chunks=(1, 3, 4)),
+            dims=("time", "y", "x"),
+        ),
         max_mem=512,
     )
     for var_f in ("cape", "cin", "lcl_pressure", "lfc_pressure", "el_pressure", "tcvs"):
@@ -321,7 +434,9 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
             err_msg=f"cls:{var_f}",
         )
     for var_i in ("lcl_level", "lfc_level", "el_level"):
-        np.testing.assert_array_equal(cls_str[var_i].values, cls_ref[var_i].values, err_msg=f"cls:{var_i}")
+        np.testing.assert_array_equal(
+            cls_str[var_i].values, cls_ref[var_i].values, err_msg=f"cls:{var_i}"
+        )
 
     from fullpos import StreamingCapeCinAccumulator
 
@@ -332,15 +447,26 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
         top_pressure_pa=0.0,
         input_itemsize=np.dtype(dtype).itemsize,
     )
-    t_flat = np.ascontiguousarray(st["t"].transpose(0, 2, 3, 1).reshape(-1, 16), dtype=dtype)
-    q_flat = np.ascontiguousarray(st["q"].transpose(0, 2, 3, 1).reshape(-1, 16), dtype=dtype)
+    t_flat = np.ascontiguousarray(
+        st["t"].transpose(0, 2, 3, 1).reshape(-1, 16), dtype=dtype
+    )
+    q_flat = np.ascontiguousarray(
+        st["q"].transpose(0, 2, 3, 1).reshape(-1, 16), dtype=dtype
+    )
     for ks, ke in ((12, 16), (8, 12), (4, 8), (0, 4)):
         if cape_acc.update(ks, ke, t_flat[:, ks:ke], q_flat[:, ks:ke]):
             break
     cape_acc_res = cape_acc.finalize(consume=True)
     for var_f in ("cape", "cin", "lcl_pressure", "lfc_pressure", "el_pressure"):
         got_v = np.asarray(cape_acc_res[var_f], dtype=dtype).reshape(st["sp"].shape)
-        np.testing.assert_allclose(got_v, cc_ref[var_f].values, rtol=rtol, atol=1e-4, equal_nan=True, err_msg=var_f)
+        np.testing.assert_allclose(
+            got_v,
+            cc_ref[var_f].values,
+            rtol=rtol,
+            atol=1e-4,
+            equal_nan=True,
+            err_msg=var_f,
+        )
     for var_i in ("lcl_level", "lfc_level", "el_level"):
         got_i = np.asarray(cape_acc_res[var_i], dtype=np.int32).reshape(st["sp"].shape)
         np.testing.assert_array_equal(got_i, cc_ref[var_i].values, err_msg=var_i)
@@ -372,7 +498,9 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
         auto_stream=True,
     )
     for k in ("srh", "storm_u", "storm_v"):
-        np.testing.assert_allclose(srh_str[k].values, srh_ref[k].values, rtol=rtol, atol=1e-4, err_msg=k)
+        np.testing.assert_allclose(
+            srh_str[k].values, srh_ref[k].values, rtol=rtol, atol=1e-4, err_msg=k
+        )
     srh_br_ref = diagnose_srh(
         ds["u"],
         ds["v"],
@@ -396,11 +524,19 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
         auto_stream=True,
     )
     for k in ("srh", "storm_u", "storm_v"):
-        np.testing.assert_allclose(srh_br_str[k].values, srh_br_ref[k].values, rtol=rtol, atol=1e-4, err_msg=f"bunkers:{k}")
+        np.testing.assert_allclose(
+            srh_br_str[k].values,
+            srh_br_ref[k].values,
+            rtol=rtol,
+            atol=1e-4,
+            err_msg=f"bunkers:{k}",
+        )
 
     # 4. Per-column thermodynamic kernels under tight resource_budget(max_mem=512)
     p3d = xr.DataArray(
-        np.broadcast_to(np.linspace(10000.0, 100000.0, 16)[None, :, None, None], st["t"].shape).astype(dtype),
+        np.broadcast_to(
+            np.linspace(10000.0, 100000.0, 16)[None, :, None, None], st["t"].shape
+        ).astype(dtype),
         dims=("time", "hybrid", "y", "x"),
     )
     wb_ref = diagnose_wet_bulb_potential_temperature(ds["t"], ds["q"], pressure=p3d)
@@ -410,7 +546,9 @@ def test_thermodynamics_streaming_and_per_column_budgets(dtype) -> None:
     tv_ref = ctvtot(ds["t"], ds["q"])
 
     with resource_budget(max_mem=512):
-        wb_b = diagnose_wet_bulb_potential_temperature(ds_lazy["t"], ds_lazy["q"], pressure=p3d, num_threads=2)
+        wb_b = diagnose_wet_bulb_potential_temperature(
+            ds_lazy["t"], ds_lazy["q"], pressure=p3d, num_threads=2
+        )
         cs_b = cap_saturation_humidity(ds_lazy["t"], ds_lazy["q"], pressure=p3d)
         ge_b = gpept(ds_lazy["t"], pressure=p3d)
         gi_b = gpiet(ds_lazy["t"], ds_lazy["q"], pressure=p3d)
@@ -431,20 +569,46 @@ def test_weather_streaming_and_lazy_slabbing(dtype) -> None:
 
     st = _make_atmos_state(nt=3, ny=3, nx=4, dtype=np.dtype(dtype))
     ak, bk = st["ak"], st["bk"]
-    sp_da = xr.DataArray(da.from_array(st["sp"], chunks=(1, 3, 4)), dims=("time", "y", "x"))
+    sp_da = xr.DataArray(
+        da.from_array(st["sp"], chunks=(1, 3, 4)), dims=("time", "y", "x")
+    )
     u10 = st["u"][:, -1, :, :] * 0.5
     v10 = st["v"][:, -1, :, :] * 0.5
 
     grib_attrs = {"GRIB_pv": np.concatenate([ak, bk]).tolist()}
     t_spy, t_calls = _track_dask_chunks(
-        xr.DataArray(da.from_array(st["t"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x"), attrs=grib_attrs)
+        xr.DataArray(
+            da.from_array(st["t"], chunks=(1, 4, 3, 4)),
+            dims=("time", "hybrid", "y", "x"),
+            attrs=grib_attrs,
+        )
     )
-    cc_dask = xr.DataArray(da.from_array(st["cc"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x"), attrs=grib_attrs)
-    q_dask = xr.DataArray(da.from_array(st["q"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x"), attrs=grib_attrs)
-    u_dask = xr.DataArray(da.from_array(st["u"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x"), attrs=grib_attrs)
-    v_dask = xr.DataArray(da.from_array(st["v"], chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x"), attrs=grib_attrs)
-    u10_dask = xr.DataArray(da.from_array(u10, chunks=(1, 3, 4)), dims=("time", "y", "x"))
-    v10_dask = xr.DataArray(da.from_array(v10, chunks=(1, 3, 4)), dims=("time", "y", "x"))
+    cc_dask = xr.DataArray(
+        da.from_array(st["cc"], chunks=(1, 4, 3, 4)),
+        dims=("time", "hybrid", "y", "x"),
+        attrs=grib_attrs,
+    )
+    q_dask = xr.DataArray(
+        da.from_array(st["q"], chunks=(1, 4, 3, 4)),
+        dims=("time", "hybrid", "y", "x"),
+        attrs=grib_attrs,
+    )
+    u_dask = xr.DataArray(
+        da.from_array(st["u"], chunks=(1, 4, 3, 4)),
+        dims=("time", "hybrid", "y", "x"),
+        attrs=grib_attrs,
+    )
+    v_dask = xr.DataArray(
+        da.from_array(st["v"], chunks=(1, 4, 3, 4)),
+        dims=("time", "hybrid", "y", "x"),
+        attrs=grib_attrs,
+    )
+    u10_dask = xr.DataArray(
+        da.from_array(u10, chunks=(1, 3, 4)), dims=("time", "y", "x")
+    )
+    v10_dask = xr.DataArray(
+        da.from_array(v10, chunks=(1, 3, 4)), dims=("time", "y", "x")
+    )
 
     ds_lazy = xr.Dataset(
         {
@@ -464,19 +628,50 @@ def test_weather_streaming_and_lazy_slabbing(dtype) -> None:
     rtol = 1e-4 if dtype == np.float32 else 1e-10
 
     # 1. Freezing level
-    fz_ref = diagnose_freezing_level(st["t"], specific_humidity=st["q"], ak=ak, bk=bk, surface_pressure=st["sp"], z_sfc=st["orog"] / 9.80665, axis=1)
+    fz_ref = diagnose_freezing_level(
+        st["t"],
+        specific_humidity=st["q"],
+        ak=ak,
+        bk=bk,
+        surface_pressure=st["sp"],
+        z_sfc=st["orog"] / 9.80665,
+        axis=1,
+    )
     fz_xr = diagnose_freezing_level(ds_lazy, num_threads=2)
     assert len(t_calls) >= 3
     assert all(shape[0] <= 1 and shape[1] <= 4 for shape in t_calls)
-    np.testing.assert_allclose(fz_xr["height"].values, fz_ref["height"], rtol=rtol, atol=1e-3, equal_nan=True)
     np.testing.assert_allclose(
-        fz_xr["height_above_orography"].values, fz_ref["height_above_orography"], rtol=rtol, atol=1e-3, equal_nan=True
+        fz_xr["height"].values, fz_ref["height"], rtol=rtol, atol=1e-3, equal_nan=True
     )
-    np.testing.assert_allclose(fz_xr["pressure"].values, fz_ref["pressure"], rtol=rtol, atol=1.0, equal_nan=True)
+    np.testing.assert_allclose(
+        fz_xr["height_above_orography"].values,
+        fz_ref["height_above_orography"],
+        rtol=rtol,
+        atol=1e-3,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        fz_xr["pressure"].values,
+        fz_ref["pressure"],
+        rtol=rtol,
+        atol=1.0,
+        equal_nan=True,
+    )
 
     # 2. Cloud base
-    cb_ref = diagnose_cloud_base(st["cc"], temperature=st["t"], specific_humidity=st["q"], ak=ak, bk=bk, surface_pressure=st["sp"], z_sfc=st["orog"] / 9.80665, axis=1)
-    cb_xr = diagnose_cloud_base(ds_lazy, auto_stream=True, chunks={"time": 1, "hybrid": 4})
+    cb_ref = diagnose_cloud_base(
+        st["cc"],
+        temperature=st["t"],
+        specific_humidity=st["q"],
+        ak=ak,
+        bk=bk,
+        surface_pressure=st["sp"],
+        z_sfc=st["orog"] / 9.80665,
+        axis=1,
+    )
+    cb_xr = diagnose_cloud_base(
+        ds_lazy, auto_stream=True, chunks={"time": 1, "hybrid": 4}
+    )
     for key in (
         "cloud_base",
         "ceiling",
@@ -485,7 +680,14 @@ def test_weather_streaming_and_lazy_slabbing(dtype) -> None:
         "cloud_base_pressure",
         "ceiling_pressure",
     ):
-        np.testing.assert_allclose(cb_xr[key].values, cb_ref[key], rtol=rtol, atol=1e-2, equal_nan=True, err_msg=key)
+        np.testing.assert_allclose(
+            cb_xr[key].values,
+            cb_ref[key],
+            rtol=rtol,
+            atol=1e-2,
+            equal_nan=True,
+            err_msg=key,
+        )
 
     # 3. Wind gust (2D lazy + tight max_mem AND 3D hybrid StreamingWindGustAccumulator)
     wg2_ref = diagnose_wind_gust(u10, v10)
@@ -494,17 +696,58 @@ def test_weather_streaming_and_lazy_slabbing(dtype) -> None:
     np.testing.assert_allclose(wg2_xr.values, wg2_ref, rtol=rtol)
     np.testing.assert_allclose(wg2_mem, wg2_ref, rtol=rtol)
 
-    wg3_ref = diagnose_wind_gust(u10, v10, u=st["u"], v=st["v"], ak=ak, bk=bk, surface_pressure=st["sp"], axis=1, auto_stream=False)
-    wg3_np = diagnose_wind_gust(u10, v10, u=st["u"], v=st["v"], ak=ak, bk=bk, surface_pressure=st["sp"], axis=1, auto_stream=True, chunks=4)
-    wg3_xr = diagnose_wind_gust(ds_lazy, u=ds_lazy["u"], v=ds_lazy["v"], chunks={"time": 1, "hybrid": 4})
+    wg3_ref = diagnose_wind_gust(
+        u10,
+        v10,
+        u=st["u"],
+        v=st["v"],
+        ak=ak,
+        bk=bk,
+        surface_pressure=st["sp"],
+        axis=1,
+        auto_stream=False,
+    )
+    wg3_np = diagnose_wind_gust(
+        u10,
+        v10,
+        u=st["u"],
+        v=st["v"],
+        ak=ak,
+        bk=bk,
+        surface_pressure=st["sp"],
+        axis=1,
+        auto_stream=True,
+        chunks=4,
+    )
+    wg3_xr = diagnose_wind_gust(
+        ds_lazy, u=ds_lazy["u"], v=ds_lazy["v"], chunks={"time": 1, "hybrid": 4}
+    )
     np.testing.assert_allclose(wg3_np, wg3_ref, rtol=rtol)
     np.testing.assert_allclose(wg3_xr.values, wg3_ref, rtol=rtol)
     assert np.all(wg3_np >= np.hypot(u10, v10) - 1e-6)
 
     # 4. Precipitation type (dry-bulb and wet-bulb with dry q=0 column against monolithic)
-    pt_ref = diagnose_precipitation_type(st["t"], ak=ak, bk=bk, surface_pressure=st["sp"], use_wet_bulb=False, axis=1)
-    pt_np = diagnose_precipitation_type(st["t"], ak=ak, bk=bk, surface_pressure=st["sp"], use_wet_bulb=False, axis=1, auto_stream=True, chunks=4)
-    pt_xr = diagnose_precipitation_type(ds_lazy["t"], surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk), use_wet_bulb=False, auto_stream=True, chunks={"time": 1, "hybrid": 4})
+    pt_ref = diagnose_precipitation_type(
+        st["t"], ak=ak, bk=bk, surface_pressure=st["sp"], use_wet_bulb=False, axis=1
+    )
+    pt_np = diagnose_precipitation_type(
+        st["t"],
+        ak=ak,
+        bk=bk,
+        surface_pressure=st["sp"],
+        use_wet_bulb=False,
+        axis=1,
+        auto_stream=True,
+        chunks=4,
+    )
+    pt_xr = diagnose_precipitation_type(
+        ds_lazy["t"],
+        surface_pressure=ds_lazy["sp"],
+        hybrid_coefficients=(ak, bk),
+        use_wet_bulb=False,
+        auto_stream=True,
+        chunks={"time": 1, "hybrid": 4},
+    )
     assert pt_np.dtype == np.int32 and pt_xr.dtype == np.int32
     assert pt_np.shape == pt_ref.shape and pt_xr.shape == pt_ref.shape
     np.testing.assert_array_equal(pt_np, pt_ref)
@@ -512,10 +755,41 @@ def test_weather_streaming_and_lazy_slabbing(dtype) -> None:
 
     q_dry_col = st["q"].copy()
     q_dry_col[:, :, 0, 0] = 0.0
-    q_dry_da = xr.DataArray(da.from_array(q_dry_col, chunks=(1, 4, 3, 4)), dims=("time", "hybrid", "y", "x"), attrs=grib_attrs)
-    pt_wb_ref = diagnose_precipitation_type(st["t"], specific_humidity=q_dry_col, ak=ak, bk=bk, surface_pressure=st["sp"], use_wet_bulb=True, axis=1, auto_stream=False)
-    pt_wb_np = diagnose_precipitation_type(st["t"], specific_humidity=q_dry_col, ak=ak, bk=bk, surface_pressure=st["sp"], use_wet_bulb=True, axis=1, auto_stream=True, chunks=4)
-    pt_wb_xr = diagnose_precipitation_type(ds_lazy["t"], specific_humidity=q_dry_da, surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk), use_wet_bulb=True, auto_stream=True, chunks={"time": 1, "hybrid": 4})
+    q_dry_da = xr.DataArray(
+        da.from_array(q_dry_col, chunks=(1, 4, 3, 4)),
+        dims=("time", "hybrid", "y", "x"),
+        attrs=grib_attrs,
+    )
+    pt_wb_ref = diagnose_precipitation_type(
+        st["t"],
+        specific_humidity=q_dry_col,
+        ak=ak,
+        bk=bk,
+        surface_pressure=st["sp"],
+        use_wet_bulb=True,
+        axis=1,
+        auto_stream=False,
+    )
+    pt_wb_np = diagnose_precipitation_type(
+        st["t"],
+        specific_humidity=q_dry_col,
+        ak=ak,
+        bk=bk,
+        surface_pressure=st["sp"],
+        use_wet_bulb=True,
+        axis=1,
+        auto_stream=True,
+        chunks=4,
+    )
+    pt_wb_xr = diagnose_precipitation_type(
+        ds_lazy["t"],
+        specific_humidity=q_dry_da,
+        surface_pressure=ds_lazy["sp"],
+        hybrid_coefficients=(ak, bk),
+        use_wet_bulb=True,
+        auto_stream=True,
+        chunks={"time": 1, "hybrid": 4},
+    )
     assert np.all((pt_wb_ref >= 0) & (pt_wb_ref <= 12))
     np.testing.assert_array_equal(pt_wb_np, pt_wb_ref)
     np.testing.assert_array_equal(pt_wb_xr.values, pt_wb_ref)
@@ -533,7 +807,16 @@ def test_remap_927_resource_budget_and_chunking() -> None:
 
     # apache_pressure_interpolate NumPy batched vs unbatched
     t_ref, u_ref, v_ref, q_ref = apache_pressure_interpolate(
-        st["t"], st["u"], st["v"], st["q"], ak, bk, st["sp"], target_ak=ak_tgt, target_bk=bk_tgt, axis=1
+        st["t"],
+        st["u"],
+        st["v"],
+        st["q"],
+        ak,
+        bk,
+        st["sp"],
+        target_ak=ak_tgt,
+        target_bk=bk_tgt,
+        axis=1,
     )
     t_b, u_b, v_b, q_b = apache_pressure_interpolate(
         st["t"],
@@ -557,18 +840,28 @@ def test_remap_927_resource_budget_and_chunking() -> None:
     # remap_model_levels_3d Dataset with lazy Dask chunks & tight max_mem
     grib_attrs = {"GRIB_pv": np.concatenate([ak, bk]).tolist()}
     t_spy, t_calls = _track_dask_chunks(
-        xr.DataArray(da.from_array(st["t"], chunks=(1, 16, 4, 4)), dims=("time", "hybrid", "lat", "lon"), attrs=grib_attrs)
+        xr.DataArray(
+            da.from_array(st["t"], chunks=(1, 16, 4, 4)),
+            dims=("time", "hybrid", "lat", "lon"),
+            attrs=grib_attrs,
+        )
     )
     ds_eager = xr.Dataset(
         {
-            "t": xr.DataArray(st["t"], dims=("time", "hybrid", "lat", "lon"), attrs=grib_attrs),
+            "t": xr.DataArray(
+                st["t"], dims=("time", "hybrid", "lat", "lon"), attrs=grib_attrs
+            ),
             "u": xr.DataArray(st["u"], dims=("time", "hybrid", "lat", "lon")),
             "v": xr.DataArray(st["v"], dims=("time", "hybrid", "lat", "lon")),
             "q": xr.DataArray(st["q"], dims=("time", "hybrid", "lat", "lon")),
             "sp": xr.DataArray(st["sp"], dims=("time", "lat", "lon")),
             "z": xr.DataArray(st["orog"], dims=("lat", "lon")),
         },
-        coords={"hybrid": np.arange(1, 17), "lat": np.linspace(-30.0, 30.0, 4), "lon": np.linspace(0.0, 90.0, 4)},
+        coords={
+            "hybrid": np.arange(1, 17),
+            "lat": np.linspace(-30.0, 30.0, 4),
+            "lon": np.linspace(0.0, 90.0, 4),
+        },
         attrs=grib_attrs,
     )
     ds_lazy = ds_eager.copy()
@@ -610,15 +903,22 @@ def test_sl3d_chunking_and_unused_var_avoidance() -> None:
     def _poison_block(arr):
         raise AssertionError("unused Dataset variable must not be materialized!")
 
-    poison_dask = da.from_array(np.zeros_like(t_arr), chunks=(1, nlev, ny, nx)).map_blocks(_poison_block, dtype=np.float64)
+    poison_dask = da.from_array(
+        np.zeros_like(t_arr), chunks=(1, nlev, ny, nx)
+    ).map_blocks(_poison_block, dtype=np.float64)
     t_spy, t_calls = _track_dask_chunks(
-        xr.DataArray(da.from_array(t_arr, chunks=(1, nlev, ny, nx)), dims=("time", "plev", "lat", "lon"))
+        xr.DataArray(
+            da.from_array(t_arr, chunks=(1, nlev, ny, nx)),
+            dims=("time", "plev", "lat", "lon"),
+        )
     )
 
     ds = xr.Dataset(
         {
             "t": t_spy,
-            "unused_poison": xr.DataArray(poison_dask, dims=("time", "plev", "lat", "lon")),
+            "unused_poison": xr.DataArray(
+                poison_dask, dims=("time", "plev", "lat", "lon")
+            ),
         },
         coords={"plev": plevs, "lat": lats, "lon": lons},
     )
@@ -627,8 +927,13 @@ def test_sl3d_chunking_and_unused_var_avoidance() -> None:
     q_lev = np.linspace(30000.0, 90000.0, 10)
 
     # interpolate_3d_points batched over time + point chunks
-    ds_eager = xr.Dataset({"t": xr.DataArray(t_arr, dims=("time", "plev", "lat", "lon"))}, coords=ds.coords)
-    pt_ref = interpolate_3d_points(ds_eager, q_lat, q_lon, q_lev, vertical_coord="pressure", variables=["t"])
+    ds_eager = xr.Dataset(
+        {"t": xr.DataArray(t_arr, dims=("time", "plev", "lat", "lon"))},
+        coords=ds.coords,
+    )
+    pt_ref = interpolate_3d_points(
+        ds_eager, q_lat, q_lon, q_lev, vertical_coord="pressure", variables=["t"]
+    )
     pt_bat = interpolate_3d_points(
         ds,
         q_lat,
@@ -649,7 +954,14 @@ def test_sl3d_chunking_and_unused_var_avoidance() -> None:
     traj_lat = np.broadcast_to(q_lat[:4, None], (4, nt))
     traj_lon = np.broadcast_to(q_lon[:4, None], (4, nt))
     traj_lev = np.broadcast_to(q_lev[:4, None], (4, nt))
-    tr_ref = sample_trajectories(ds_eager, traj_lat, traj_lon, traj_lev, vertical_coord="pressure", variables=["t"])
+    tr_ref = sample_trajectories(
+        ds_eager,
+        traj_lat,
+        traj_lon,
+        traj_lev,
+        vertical_coord="pressure",
+        variables=["t"],
+    )
     tr_bat = sample_trajectories(
         ds,
         traj_lat,

@@ -40,7 +40,9 @@ def test_pep562_lazy_import_stays_lightweight() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = """
 import sys
 import fullpos
@@ -69,13 +71,21 @@ assert fullpos.gridbox_statistics is fullpos.interpolation.gridbox_statistics
 def test_validation_errors() -> None:
     arr = np.ones((4, 8), dtype=np.float64)
     with pytest.raises(ValueError, match="unknown gridbox statistic"):
-        gridbox_statistics(arr, source_grid="LL45.0", target_grid="LL90.0", stat="bad_stat")
+        gridbox_statistics(
+            arr, source_grid="LL45.0", target_grid="LL90.0", stat="bad_stat"
+        )
     with pytest.raises(ValueError, match="requires quantile"):
-        gridbox_statistics(arr, source_grid="LL45.0", target_grid="LL90.0", stat="quantile")
+        gridbox_statistics(
+            arr, source_grid="LL45.0", target_grid="LL90.0", stat="quantile"
+        )
     for bad_q in (-0.1, 1.1, np.nan, np.inf):
         with pytest.raises(ValueError, match="quantile"):
             gridbox_statistics(
-                arr, source_grid="LL45.0", target_grid="LL90.0", stat="quantile", quantile=bad_q
+                arr,
+                source_grid="LL45.0",
+                target_grid="LL90.0",
+                stat="quantile",
+                quantile=bad_q,
             )
     with pytest.raises(ValueError, match="only valid with stat='quantile'"):
         gridbox_statistics(
@@ -98,7 +108,10 @@ def test_validation_errors() -> None:
         rg.to_csr_buffers()
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_all_13_mir_stats_and_quantiles_analytical(dtype) -> None:
     # Cell-centered 4x8 -> 2x4: exact disjoint 2x2 cell blocks per target cell.
@@ -145,7 +158,9 @@ def test_all_13_mir_stats_and_quantiles_analytical(dtype) -> None:
     wm = gridbox_statistics(
         src_vals, source_grid=src_cc, target_grid=tgt_cc, stat="weighted_mean"
     )
-    cons_ref = conservative_interpolate(src_vals, source_grid=src_cc, target_grid=tgt_cc)
+    cons_ref = conservative_interpolate(
+        src_vals, source_grid=src_cc, target_grid=tgt_cc
+    )
     assert wm.dtype == dtype
     np.testing.assert_allclose(wm, cons_ref, rtol=tol, atol=tol)
 
@@ -201,9 +216,14 @@ def test_all_13_mir_stats_and_quantiles_analytical(dtype) -> None:
     assert float(out_wq[0, 1]) > 0.5 and float(out_wq[0, 1]) <= 1.0
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_parity_with_voronoi_on_equal_area_healpix_and_uniform_checkerboard(dtype) -> None:
+def test_parity_with_voronoi_on_equal_area_healpix_and_uniform_checkerboard(
+    dtype,
+) -> None:
     # 1. HN4 -> HN2: exact 4-to-1 equal-area quadtree partition matches VoronoiStat 1:1
     rng = np.random.default_rng(42)
     vals_hp = rng.integers(0, 5, size=12 * 16).astype(dtype)
@@ -223,15 +243,23 @@ def test_parity_with_voronoi_on_equal_area_healpix_and_uniform_checkerboard(dtyp
         "mode_integral",
         "mode_boolean",
     ):
-        gb = gridbox_statistics(vals_hp, source_grid="HN4", target_grid="HN2", stat=stat_name)
+        gb = gridbox_statistics(
+            vals_hp, source_grid="HN4", target_grid="HN2", stat=stat_name
+        )
         vo = voronoi_interpolate(
-            vals_hp, source_grid="HN4", target_grid="HN2", stat=stat_name, disambiguate_max=True
+            vals_hp,
+            source_grid="HN4",
+            target_grid="HN2",
+            stat=stat_name,
+            disambiguate_max=True,
         )
         assert gb.dtype == dtype
         np.testing.assert_allclose(gb, vo, rtol=tol, atol=tol)
 
     # 2. Uniform field & checkerboard across F/O/N/LL/H/HN
-    pl_n8 = np.array([16, 20, 24, 28, 32, 32, 32, 32, 32, 32, 32, 32, 28, 24, 20, 16], dtype=np.int64)
+    pl_n8 = np.array(
+        [16, 20, 24, 28, 32, 32, 32, 32, 32, 32, 32, 32, 28, 24, 20, 16], dtype=np.int64
+    )
     n8 = classic_reduced_grid_from_pl(8, pl_n8)
     for src_grid, tgt_grid in [
         ("F8", "LL30.0"),
@@ -241,29 +269,50 @@ def test_parity_with_voronoi_on_equal_area_healpix_and_uniform_checkerboard(dtyp
         ("LL30.0", "H4"),
     ]:
         g_src = parse_grid(src_grid)
-        shape_src = (g_src.size,) if (hasattr(g_src, "is_reduced") and g_src.is_reduced) or hasattr(g_src, "nside") else (g_src.nlat, g_src.work_nlon if hasattr(g_src, "work_nlon") else g_src.nlon)
+        shape_src = (
+            (g_src.size,)
+            if (hasattr(g_src, "is_reduced") and g_src.is_reduced)
+            or hasattr(g_src, "nside")
+            else (
+                g_src.nlat,
+                g_src.work_nlon if hasattr(g_src, "work_nlon") else g_src.nlon,
+            )
+        )
         const_arr = np.full(shape_src, 3.25, dtype=dtype)
         for stat_name in ("mean", "weighted_mean", "min", "max", "median", "mode"):
-            res = gridbox_statistics(const_arr, source_grid=g_src, target_grid=tgt_grid, stat=stat_name)
+            res = gridbox_statistics(
+                const_arr, source_grid=g_src, target_grid=tgt_grid, stat=stat_name
+            )
             assert res.dtype == dtype
             np.testing.assert_allclose(res, 3.25, rtol=tol, atol=tol)
-        std_res = gridbox_statistics(const_arr, source_grid=g_src, target_grid=tgt_grid, stat="stddev")
+        std_res = gridbox_statistics(
+            const_arr, source_grid=g_src, target_grid=tgt_grid, stat="stddev"
+        )
         np.testing.assert_allclose(std_res, 0.0, atol=tol)
 
     # Checkerboard [0, 1] on LL45.0 -> LL90.0
     cb = np.fromfunction(lambda r, c: (r + c) % 2, (4, 8), dtype=float).astype(dtype)
     np.testing.assert_allclose(
-        gridbox_statistics(cb, source_grid="LL45.0", target_grid="LL90.0", stat="min"), 0.0, atol=tol
+        gridbox_statistics(cb, source_grid="LL45.0", target_grid="LL90.0", stat="min"),
+        0.0,
+        atol=tol,
     )
     np.testing.assert_allclose(
-        gridbox_statistics(cb, source_grid="LL45.0", target_grid="LL90.0", stat="max"), 1.0, atol=tol
+        gridbox_statistics(cb, source_grid="LL45.0", target_grid="LL90.0", stat="max"),
+        1.0,
+        atol=tol,
     )
     np.testing.assert_allclose(
-        gridbox_statistics(cb, source_grid="LL45.0", target_grid="LL90.0", stat="mean"), 0.5, atol=tol
+        gridbox_statistics(cb, source_grid="LL45.0", target_grid="LL90.0", stat="mean"),
+        0.5,
+        atol=tol,
     )
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_missing_value_modes_and_masks_all_kernels(dtype) -> None:
     # 1. SeparableRings: cell-centered 4x8 -> 2x4; row 1 is heaviest in block (0, 0)
@@ -287,19 +336,39 @@ def test_missing_value_modes_and_masks_all_kernels(dtype) -> None:
     batch = np.stack([f0, f1], axis=0)
 
     out_all = gridbox_statistics(
-        batch, source_grid=src_cc, target_grid=tgt_cc, stat="max", missing_policy="renormalize"
+        batch,
+        source_grid=src_cc,
+        target_grid=tgt_cc,
+        stat="max",
+        missing_policy="renormalize",
     )
     out_any = gridbox_statistics(
-        batch, source_grid=src_cc, target_grid=tgt_cc, stat="max", missing_policy="missing_if_any_missing"
+        batch,
+        source_grid=src_cc,
+        target_grid=tgt_cc,
+        stat="max",
+        missing_policy="missing_if_any_missing",
     )
     out_strict = gridbox_statistics(
-        batch, source_grid=src_cc, target_grid=tgt_cc, stat="max", missing_policy="strict"
+        batch,
+        source_grid=src_cc,
+        target_grid=tgt_cc,
+        stat="max",
+        missing_policy="strict",
     )
     out_mh = gridbox_statistics(
-        batch, source_grid=src_cc, target_grid=tgt_cc, stat="max", missing_policy="missing_if_heaviest_missing"
+        batch,
+        source_grid=src_cc,
+        target_grid=tgt_cc,
+        stat="max",
+        missing_policy="missing_if_heaviest_missing",
     )
     out_heav = gridbox_statistics(
-        batch, source_grid=src_cc, target_grid=tgt_cc, stat="max", missing_policy="heaviest"
+        batch,
+        source_grid=src_cc,
+        target_grid=tgt_cc,
+        stat="max",
+        missing_policy="heaviest",
     )
     assert out_all.dtype == dtype
     np.testing.assert_allclose(out_all[0, 0, 0], 400.0)
@@ -326,22 +395,38 @@ def test_missing_value_modes_and_masks_all_kernels(dtype) -> None:
     # 2. SparseCsr: H4 -> LL90.0
     h4 = np.arange(1, 12 * 16 + 1, dtype=dtype)
     h4[0] = np.nan
-    csr_any = gridbox_statistics(h4, source_grid="H4", target_grid="LL90.0", stat="min", nonlinear="strict")
-    csr_all = gridbox_statistics(h4, source_grid="H4", target_grid="LL90.0", stat="min", nonlinear="missing_if_all")
+    csr_any = gridbox_statistics(
+        h4, source_grid="H4", target_grid="LL90.0", stat="min", nonlinear="strict"
+    )
+    csr_all = gridbox_statistics(
+        h4,
+        source_grid="H4",
+        target_grid="LL90.0",
+        stat="min",
+        nonlinear="missing_if_all",
+    )
     assert csr_any.dtype == dtype and np.isnan(csr_any).any()
     assert np.all(np.isfinite(csr_all))
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_multiframe_noncontiguous_axis_and_empty_batch(dtype) -> None:
     # Multi-frame + non-contiguous axis=(1, 3)
     arr = np.arange(2 * 4 * 3 * 8, dtype=dtype).reshape(2, 4, 3, 8)
-    out = gridbox_statistics(arr, source_grid="LL45.0", target_grid="LL90.0", stat="max", axis=(1, 3))
+    out = gridbox_statistics(
+        arr, source_grid="LL45.0", target_grid="LL90.0", stat="max", axis=(1, 3)
+    )
     assert out.dtype == dtype
     assert out.shape == (2, 2, 4, 3)
     ref = gridbox_statistics(
-        np.transpose(arr, (0, 2, 1, 3)), source_grid="LL45.0", target_grid="LL90.0", stat="max"
+        np.transpose(arr, (0, 2, 1, 3)),
+        source_grid="LL45.0",
+        target_grid="LL90.0",
+        stat="max",
     )
     np.testing.assert_allclose(out, np.transpose(ref, (0, 2, 3, 1)))
 
@@ -356,7 +441,10 @@ def test_multiframe_noncontiguous_axis_and_empty_batch(dtype) -> None:
         assert out_empty.shape == (0, 2, 4)
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_api_wiring_and_xarray_dataarray_and_dataset() -> None:
     lats = gaussian_latitudes(8)
     lons = regular_longitudes(16)
@@ -377,7 +465,11 @@ def test_api_wiring_and_xarray_dataarray_and_dataset() -> None:
         dims=("time", "latitude", "longitude"),
         coords={"time": [0, 1], "latitude": lats, "longitude": lons, "crs": crs},
         name="q",
-        attrs={"units": "kg kg-1", "standard_name": "specific_humidity", "grid_mapping": "crs"},
+        attrs={
+            "units": "kg kg-1",
+            "standard_name": "specific_humidity",
+            "grid_mapping": "crs",
+        },
     )
     ds = xr.Dataset(
         {"t": da_t, "q": da_q, "ak": xr.DataArray([0.0, 1.0], dims=("coeff",))},
@@ -386,10 +478,18 @@ def test_api_wiring_and_xarray_dataarray_and_dataset() -> None:
 
     # 1. DataArray routing via all 3 public entrypoints
     da_gb = gridbox_statistics(da_t, source_grid="F4", target_grid="LL45.0", stat="max")
-    da_ci = conservative_interpolate(da_t, source_grid="F4", target_grid="LL45.0", stat="max")
-    da_rg = regrid(da_t, source_grid="F4", target_grid="LL45.0", method="conservative", stat="max")
+    da_ci = conservative_interpolate(
+        da_t, source_grid="F4", target_grid="LL45.0", stat="max"
+    )
+    da_rg = regrid(
+        da_t, source_grid="F4", target_grid="LL45.0", method="conservative", stat="max"
+    )
     da_rg_m = regrid(
-        da_t, source_grid="F4", target_grid="LL45.0", method="gridbox_statistics", stat="max"
+        da_t,
+        source_grid="F4",
+        target_grid="LL45.0",
+        method="gridbox_statistics",
+        stat="max",
     )
     np.testing.assert_allclose(da_gb.values, da_ci.values)
     np.testing.assert_allclose(da_gb.values, da_rg.values)
@@ -402,7 +502,12 @@ def test_api_wiring_and_xarray_dataarray_and_dataset() -> None:
 
     # regrid_values NumPy entrypoint
     arr_rg = regrid_values(
-        t_vals, source_grid="F4", target_grid="LL45.0", method="conservative", stat="quantile", quantile=0.9
+        t_vals,
+        source_grid="F4",
+        target_grid="LL45.0",
+        method="conservative",
+        stat="quantile",
+        quantile=0.9,
     )
     arr_gb = gridbox_statistics(
         t_vals, source_grid="F4", target_grid="LL45.0", stat="quantile", quantile=0.9
@@ -410,7 +515,9 @@ def test_api_wiring_and_xarray_dataarray_and_dataset() -> None:
     np.testing.assert_allclose(arr_rg, arr_gb)
 
     # 2. Multi-variable Dataset: CF metadata, grid_mapping hygiene, non-horizontal preservation, history
-    out_ds = gridbox_statistics(ds, source_grid="F4", target_grid="LL45.0", stat="stddev")
+    out_ds = gridbox_statistics(
+        ds, source_grid="F4", target_grid="LL45.0", stat="stddev"
+    )
     assert set(out_ds.data_vars) == {"t", "q", "ak"}
     assert out_ds["t"].shape == (2, 4, 8)
     assert out_ds["q"].shape == (2, 4, 8)
@@ -420,11 +527,16 @@ def test_api_wiring_and_xarray_dataarray_and_dataset() -> None:
     assert "grid_mapping" not in out_ds.attrs
     assert "grid_mapping" not in out_ds["t"].attrs
     assert out_ds.attrs["Conventions"] == "CF-1.8"
-    assert "raw" in out_ds.attrs["history"] and "gridbox:stddev" in out_ds.attrs["history"]
+    assert (
+        "raw" in out_ds.attrs["history"] and "gridbox:stddev" in out_ds.attrs["history"]
+    )
     np.testing.assert_array_equal(out_ds["ak"].values, [0.0, 1.0])
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_regridder_default_gridbox_statistics_and_dataset_aux_coords() -> None:
     # 1. Regridder(..., method="gridbox_statistics") defaults to stat="mean" (not weighted_mean)
     src_cc = regular_latlon_grid(
@@ -436,10 +548,15 @@ def test_regridder_default_gridbox_statistics_and_dataset_aux_coords() -> None:
         longitudes=np.arange(4) * 90.0 + 45.0,
     )
     arr = np.zeros((4, 8), dtype=np.float64)
-    arr[1, 0], arr[1, 1] = 10.0, 10.0  # block (0,0) has [0,0; 10,10] -> mean=5.0, weighted_mean>5.0
+    arr[1, 0], arr[1, 1] = (
+        10.0,
+        10.0,
+    )  # block (0,0) has [0,0; 10,10] -> mean=5.0, weighted_mean>5.0
     rg_gb = Regridder(src_cc, tgt_cc, method="gridbox_statistics")
     out_rg = rg_gb(arr)
-    out_ref = gridbox_statistics(arr, source_grid=src_cc, target_grid=tgt_cc, stat="mean")
+    out_ref = gridbox_statistics(
+        arr, source_grid=src_cc, target_grid=tgt_cc, stat="mean"
+    )
     np.testing.assert_allclose(out_rg, out_ref)
     np.testing.assert_allclose(out_rg[0, 0], 5.0)
     with pytest.raises(ValueError, match="non-linear reduction"):
@@ -487,7 +604,9 @@ def test_regridder_default_gridbox_statistics_and_dataset_aux_coords() -> None:
             "land_mask": (("latitude", "longitude"), np.zeros((16, 32), dtype=bool)),
         },
     )
-    out_ll = gridbox_statistics(ds_f8, source_grid="F8", target_grid="LL30.0", stat="mean")
+    out_ll = gridbox_statistics(
+        ds_f8, source_grid="F8", target_grid="LL30.0", stat="mean"
+    )
     assert out_ll["t"].shape == (2, 6, 12)
     assert "row_w" not in out_ll.coords
     assert "land_mask" not in out_ll.coords

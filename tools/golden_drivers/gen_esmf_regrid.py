@@ -35,7 +35,9 @@ from golden_reference import (  # noqa: E402
 DEFAULT_OUT_PATH = REPO_ROOT / "tests" / "fixtures" / "golden" / "esmf_regrid_v1.json"
 
 
-def _spherical_rect_areas_sr(lat_bounds_deg: np.ndarray, lon_bounds_deg: np.ndarray) -> np.ndarray:
+def _spherical_rect_areas_sr(
+    lat_bounds_deg: np.ndarray, lon_bounds_deg: np.ndarray
+) -> np.ndarray:
     """Compute exact spherical cell solid angles [steradians] for regular lat/lon bounds."""
     lat_b_rad = np.deg2rad(np.asarray(lat_bounds_deg, dtype=np.float64))
     lon_b_rad = np.deg2rad(np.asarray(lon_bounds_deg, dtype=np.float64))
@@ -124,7 +126,9 @@ def _build_global_ll_case() -> dict[str, Any]:
     vx_s, vy_s, vz_s = _uv_to_cartesian_3d(u_geo, v_geo, la_s, lo_s)
 
     ds_in = xr.Dataset({"lat": lat_s, "lon": lon_s, "lat_b": lat_s_b, "lon_b": lon_s_b})
-    ds_out = xr.Dataset({"lat": lat_t, "lon": lon_t, "lat_b": lat_t_b, "lon_b": lon_t_b})
+    ds_out = xr.Dataset(
+        {"lat": lat_t, "lon": lon_t, "lat_b": lat_t_b, "lon_b": lon_t_b}
+    )
 
     rg_cons = xesmf.Regridder(ds_in, ds_out, "conservative", periodic=True)
     rg_bil = xesmf.Regridder(ds_in, ds_out, "bilinear", periodic=True)
@@ -209,7 +213,9 @@ def _build_regional_ll_case() -> dict[str, Any]:
     )
 
     ds_in = xr.Dataset({"lat": lat_s, "lon": lon_s, "lat_b": lat_s_b, "lon_b": lon_s_b})
-    ds_out = xr.Dataset({"lat": lat_t, "lon": lon_t, "lat_b": lat_t_b, "lon_b": lon_t_b})
+    ds_out = xr.Dataset(
+        {"lat": lat_t, "lon": lon_t, "lat_b": lat_t_b, "lon_b": lon_t_b}
+    )
 
     rg_cons = xesmf.Regridder(ds_in, ds_out, "conservative", periodic=False)
     rg_bil = xesmf.Regridder(ds_in, ds_out, "bilinear", periodic=False)
@@ -258,9 +264,7 @@ def _build_curvilinear_to_ll_case() -> dict[str, Any]:
     tgt_lats = np.linspace(-14.0, 14.0, 5, dtype=np.float64)
     tgt_lons = np.linspace(102.0, 138.0, 6, dtype=np.float64)
 
-    ds_in = xr.Dataset(
-        {"lat": (("y", "x"), src_lats), "lon": (("y", "x"), src_lons)}
-    )
+    ds_in = xr.Dataset({"lat": (("y", "x"), src_lats), "lon": (("y", "x"), src_lons)})
     ds_out = xr.Dataset({"lat": tgt_lats, "lon": tgt_lons})
 
     rg_bil = xesmf.Regridder(ds_in, ds_out, "bilinear", periodic=False)
@@ -303,9 +307,7 @@ def _build_ll_to_curvilinear_case() -> dict[str, Any]:
     tgt_lons = 120.0 + 14.0 * i_idx + 1.5 * j_idx * i_idx
 
     ds_in = xr.Dataset({"lat": src_lats, "lon": src_lons})
-    ds_out = xr.Dataset(
-        {"lat": (("y", "x"), tgt_lats), "lon": (("y", "x"), tgt_lons)}
-    )
+    ds_out = xr.Dataset({"lat": (("y", "x"), tgt_lats), "lon": (("y", "x"), tgt_lons)})
 
     rg_bil = xesmf.Regridder(ds_in, ds_out, "bilinear", periodic=False)
     rg_near = xesmf.Regridder(ds_in, ds_out, "nearest_s2d", periodic=False)

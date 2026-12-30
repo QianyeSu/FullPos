@@ -91,12 +91,36 @@ def _make_canonical_l31_ds(dtype: np.dtype[np.floating]):
     }
     ds = xr.Dataset(
         {
-            "t": (("time", "hybrid", "latitude", "longitude"), t.astype(dtype), {"units": "K", **grib_attrs}),
-            "q": (("time", "hybrid", "latitude", "longitude"), q.astype(dtype), {"units": "kg kg-1", **grib_attrs}),
-            "u": (("time", "hybrid", "latitude", "longitude"), u.astype(dtype), {"units": "m s-1", **grib_attrs}),
-            "v": (("time", "hybrid", "latitude", "longitude"), v.astype(dtype), {"units": "m s-1", **grib_attrs}),
-            "cc": (("time", "hybrid", "latitude", "longitude"), cc.astype(dtype), {"units": "1", **grib_attrs}),
-            "sp": (("time", "latitude", "longitude"), ps.astype(dtype), {"units": "Pa"}),
+            "t": (
+                ("time", "hybrid", "latitude", "longitude"),
+                t.astype(dtype),
+                {"units": "K", **grib_attrs},
+            ),
+            "q": (
+                ("time", "hybrid", "latitude", "longitude"),
+                q.astype(dtype),
+                {"units": "kg kg-1", **grib_attrs},
+            ),
+            "u": (
+                ("time", "hybrid", "latitude", "longitude"),
+                u.astype(dtype),
+                {"units": "m s-1", **grib_attrs},
+            ),
+            "v": (
+                ("time", "hybrid", "latitude", "longitude"),
+                v.astype(dtype),
+                {"units": "m s-1", **grib_attrs},
+            ),
+            "cc": (
+                ("time", "hybrid", "latitude", "longitude"),
+                cc.astype(dtype),
+                {"units": "1", **grib_attrs},
+            ),
+            "sp": (
+                ("time", "latitude", "longitude"),
+                ps.astype(dtype),
+                {"units": "Pa"},
+            ),
             "z": (("latitude", "longitude"), orog.astype(dtype), {"units": "m2 s-2"}),
         },
         coords=coords,
@@ -123,18 +147,26 @@ def test_golden_pyproj_grids_and_geometry_parity() -> None:
         pytest.skip("compiled fullpos._fullpos_rs extension not available")
     import fullpos as fp
 
-    fixture = load_golden_fixture(REPO_ROOT / "tests" / "fixtures" / "golden" / "pyproj_grids_v1.json")
+    fixture = load_golden_fixture(
+        REPO_ROOT / "tests" / "fixtures" / "golden" / "pyproj_grids_v1.json"
+    )
     for case in fixture["cases"]:
         fn = getattr(fp, case["grid_fn"])
         grid = fn(**case["params"])
         lats = grid.lat_values()
         lons = grid.lon_values()
         exp_lats = np.array(
-            [[np.nan if v is None else float(v) for v in row] for row in case["expected_lats_deg"]],
+            [
+                [np.nan if v is None else float(v) for v in row]
+                for row in case["expected_lats_deg"]
+            ],
             dtype=np.float64,
         )
         exp_lons = np.array(
-            [[np.nan if v is None else float(v) for v in row] for row in case["expected_lons_deg"]],
+            [
+                [np.nan if v is None else float(v) for v in row]
+                for row in case["expected_lons_deg"]
+            ],
             dtype=np.float64,
         )
         if "expected_disk_mask" in case:
@@ -154,7 +186,9 @@ def test_golden_pyproj_grids_and_geometry_parity() -> None:
     lats = fp.grid_latitudes("F4")
     lons = fp.grid_longitudes("F4")
     arr = xr.DataArray(
-        np.arange(lats.size * lons.size, dtype=np.float64).reshape(lats.size, lons.size),
+        np.arange(lats.size * lons.size, dtype=np.float64).reshape(
+            lats.size, lons.size
+        ),
         dims=("latitude", "longitude"),
         coords={"latitude": lats, "longitude": lons},
     )
@@ -164,7 +198,10 @@ def test_golden_pyproj_grids_and_geometry_parity() -> None:
     cropped = fp.crop_area(arr, (45.0, 30.0, -45.0, 180.0))
     assert np.all(cropped.coords["latitude"].values >= -45.0)
     assert np.all(cropped.coords["latitude"].values <= 45.0)
-    np.testing.assert_allclose(cropped.values, arr.sel(latitude=cropped.latitude, longitude=cropped.longitude).values)
+    np.testing.assert_allclose(
+        cropped.values,
+        arr.sel(latitude=cropped.latitude, longitude=cropped.longitude).values,
+    )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -180,72 +217,274 @@ def test_vertical_parity_matrix_f32_f64(dtype) -> None:
     atol_t = 1e-3 if dtype == np.float32 else 1e-8
 
     # 1. vertical_interpolate & diagnose_geopotential (including below-surface 1050 hPa column)
-    p_ref = fp.vertical_interpolate(ds, target="pressure", levels=[105_000.0, 85_000.0, 30_000.0], variables=["t", "q"], auto_stream=False)
-    p_str = fp.vertical_interpolate(ds_lazy, target="pressure", levels=[105_000.0, 85_000.0, 30_000.0], variables=["t", "q"], auto_stream=True, chunks={"time": 1, "hybrid": 8})
+    p_ref = fp.vertical_interpolate(
+        ds,
+        target="pressure",
+        levels=[105_000.0, 85_000.0, 30_000.0],
+        variables=["t", "q"],
+        auto_stream=False,
+    )
+    p_str = fp.vertical_interpolate(
+        ds_lazy,
+        target="pressure",
+        levels=[105_000.0, 85_000.0, 30_000.0],
+        variables=["t", "q"],
+        auto_stream=True,
+        chunks={"time": 1, "hybrid": 8},
+    )
     with fp.resource_budget(max_mem=2048):
-        p_bud = fp.vertical_interpolate(ds_lazy, target="pressure", levels=[105_000.0, 85_000.0, 30_000.0], variables=["t", "q"])
+        p_bud = fp.vertical_interpolate(
+            ds_lazy,
+            target="pressure",
+            levels=[105_000.0, 85_000.0, 30_000.0],
+            variables=["t", "q"],
+        )
     for k in ("t", "q"):
-        np.testing.assert_allclose(p_str[k].values, p_ref[k].values, rtol=rtol, atol=atol_t)
-        np.testing.assert_allclose(p_bud[k].values, p_ref[k].values, rtol=rtol, atol=atol_t)
+        np.testing.assert_allclose(
+            p_str[k].values, p_ref[k].values, rtol=rtol, atol=atol_t
+        )
+        np.testing.assert_allclose(
+            p_bud[k].values, p_ref[k].values, rtol=rtol, atol=atol_t
+        )
 
-    z_ref = fp.diagnose_geopotential(ds["t"], levels=[105_000.0, 85_000.0, 30_000.0], surface_pressure=ds["sp"], orography_geopotential=ds["z"], specific_humidity=ds["q"], hybrid_coefficients=(ak, bk), auto_stream=False)
-    z_str = fp.diagnose_geopotential(ds_lazy["t"], levels=[105_000.0, 85_000.0, 30_000.0], surface_pressure=ds_lazy["sp"], orography_geopotential=ds_lazy["z"], specific_humidity=ds_lazy["q"], hybrid_coefficients=(ak, bk), chunks={"time": 1, "hybrid": 8}, auto_stream=True)
+    z_ref = fp.diagnose_geopotential(
+        ds["t"],
+        levels=[105_000.0, 85_000.0, 30_000.0],
+        surface_pressure=ds["sp"],
+        orography_geopotential=ds["z"],
+        specific_humidity=ds["q"],
+        hybrid_coefficients=(ak, bk),
+        auto_stream=False,
+    )
+    z_str = fp.diagnose_geopotential(
+        ds_lazy["t"],
+        levels=[105_000.0, 85_000.0, 30_000.0],
+        surface_pressure=ds_lazy["sp"],
+        orography_geopotential=ds_lazy["z"],
+        specific_humidity=ds_lazy["q"],
+        hybrid_coefficients=(ak, bk),
+        chunks={"time": 1, "hybrid": 8},
+        auto_stream=True,
+    )
     np.testing.assert_allclose(z_str.values, z_ref.values, rtol=rtol, atol=1e-2)
 
     # 2. Weather & thermodynamics: tropopause, ptype (wet-bulb + dry q=0), gust, CAPE (surface/MU/ML), SRH, cloud base
-    tr_ref = fp.diagnose_tropopause(ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), auto_stream=False)
-    tr_str = fp.diagnose_tropopause(ds_lazy["t"], surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk), chunks={"time": 1, "hybrid": 8}, auto_stream=True)
-    np.testing.assert_allclose(tr_str["pressure"].values, tr_ref["pressure"].values, rtol=rtol, atol=1.0)
-    np.testing.assert_allclose(tr_str["temperature"].values, tr_ref["temperature"].values, rtol=rtol, atol=1e-2)
+    tr_ref = fp.diagnose_tropopause(
+        ds["t"],
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        auto_stream=False,
+    )
+    tr_str = fp.diagnose_tropopause(
+        ds_lazy["t"],
+        surface_pressure=ds_lazy["sp"],
+        hybrid_coefficients=(ak, bk),
+        chunks={"time": 1, "hybrid": 8},
+        auto_stream=True,
+    )
+    np.testing.assert_allclose(
+        tr_str["pressure"].values, tr_ref["pressure"].values, rtol=rtol, atol=1.0
+    )
+    np.testing.assert_allclose(
+        tr_str["temperature"].values, tr_ref["temperature"].values, rtol=rtol, atol=1e-2
+    )
 
-    pt_ref = fp.diagnose_precipitation_type(ds["t"], specific_humidity=ds["q"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), use_wet_bulb=True, auto_stream=False)
-    pt_str = fp.diagnose_precipitation_type(ds_lazy["t"], specific_humidity=ds_lazy["q"], surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk), use_wet_bulb=True, chunks={"time": 1, "hybrid": 8}, auto_stream=True)
+    pt_ref = fp.diagnose_precipitation_type(
+        ds["t"],
+        specific_humidity=ds["q"],
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        use_wet_bulb=True,
+        auto_stream=False,
+    )
+    pt_str = fp.diagnose_precipitation_type(
+        ds_lazy["t"],
+        specific_humidity=ds_lazy["q"],
+        surface_pressure=ds_lazy["sp"],
+        hybrid_coefficients=(ak, bk),
+        use_wet_bulb=True,
+        chunks={"time": 1, "hybrid": 8},
+        auto_stream=True,
+    )
     assert np.all((pt_ref.values >= 0) & (pt_ref.values <= 12))
     np.testing.assert_array_equal(pt_str.values, pt_ref.values)
 
     u10 = ds["u"].isel(hybrid=-1) * 0.5
     v10 = ds["v"].isel(hybrid=-1) * 0.5
-    wg_ref = fp.diagnose_wind_gust(u10, v10, u=ds["u"], v=ds["v"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), auto_stream=False)
-    wg_str = fp.diagnose_wind_gust(u10, v10, u=ds_lazy["u"], v=ds_lazy["v"], surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk), chunks={"time": 1, "hybrid": 8}, auto_stream=True)
+    wg_ref = fp.diagnose_wind_gust(
+        u10,
+        v10,
+        u=ds["u"],
+        v=ds["v"],
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        auto_stream=False,
+    )
+    wg_str = fp.diagnose_wind_gust(
+        u10,
+        v10,
+        u=ds_lazy["u"],
+        v=ds_lazy["v"],
+        surface_pressure=ds_lazy["sp"],
+        hybrid_coefficients=(ak, bk),
+        chunks={"time": 1, "hybrid": 8},
+        auto_stream=True,
+    )
     np.testing.assert_allclose(wg_str.values, wg_ref.values, rtol=rtol, atol=1e-4)
 
     for parcel in ("surface", "most_unstable", "mixed_layer"):
-        cc_ref = fp.diagnose_cape_cin(ds["t"], ds["q"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), parcel=parcel, auto_stream=False)
-        cc_str = fp.diagnose_cape_cin(ds_lazy["t"], ds_lazy["q"], surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk), parcel=parcel, auto_stream=True)
-        np.testing.assert_allclose(cc_str["cape"].values, cc_ref["cape"].values, rtol=rtol, atol=1e-3, equal_nan=True)
+        cc_ref = fp.diagnose_cape_cin(
+            ds["t"],
+            ds["q"],
+            surface_pressure=ds["sp"],
+            hybrid_coefficients=(ak, bk),
+            parcel=parcel,
+            auto_stream=False,
+        )
+        cc_str = fp.diagnose_cape_cin(
+            ds_lazy["t"],
+            ds_lazy["q"],
+            surface_pressure=ds_lazy["sp"],
+            hybrid_coefficients=(ak, bk),
+            parcel=parcel,
+            auto_stream=True,
+        )
+        np.testing.assert_allclose(
+            cc_str["cape"].values,
+            cc_ref["cape"].values,
+            rtol=rtol,
+            atol=1e-3,
+            equal_nan=True,
+        )
 
     # 3. Column integrals, cumulative sum, TCWV, IVT, column energy, MSF, conservative remap, 927, SL3D, vertical_velocity
     ci_ref = fp.column_integral(ds, variables=["q"], auto_stream=False)
-    ci_str = fp.column_integral(ds_lazy, variables=["q"], chunks={"time": 1, "hybrid": 8}, auto_stream=True)
-    np.testing.assert_allclose(ci_str["q"].values, ci_ref["q"].values, rtol=rtol, atol=1e-4)
+    ci_str = fp.column_integral(
+        ds_lazy, variables=["q"], chunks={"time": 1, "hybrid": 8}, auto_stream=True
+    )
+    np.testing.assert_allclose(
+        ci_str["q"].values, ci_ref["q"].values, rtol=rtol, atol=1e-4
+    )
 
-    cs_ref = fp.column_cumsum(ds["q"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk), auto_stream=False)
-    cs_str = fp.column_cumsum(ds_lazy["q"], surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk), chunks={"time": 1, "hybrid": 8}, auto_stream=True)
+    cs_ref = fp.column_cumsum(
+        ds["q"],
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        auto_stream=False,
+    )
+    cs_str = fp.column_cumsum(
+        ds_lazy["q"],
+        surface_pressure=ds_lazy["sp"],
+        hybrid_coefficients=(ak, bk),
+        chunks={"time": 1, "hybrid": 8},
+        auto_stream=True,
+    )
     np.testing.assert_allclose(cs_str.values, cs_ref.values, rtol=rtol, atol=1e-4)
 
     tc_ref = fp.diagnose_tcwv(ds, auto_stream=False)
-    tc_str = fp.diagnose_tcwv(ds_lazy, chunks={"time": 1, "hybrid": 8}, auto_stream=True)
+    tc_str = fp.diagnose_tcwv(
+        ds_lazy, chunks={"time": 1, "hybrid": 8}, auto_stream=True
+    )
     np.testing.assert_allclose(tc_str.values, tc_ref.values, rtol=rtol, atol=1e-4)
 
-    msf_ref = fp.mass_streamfunction(ds["v"], grid=g_f4, hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], target_pressures=[30_000.0, 85_000.0], n_bins=8, auto_stream=False)
-    msf_str = fp.mass_streamfunction(ds_lazy["v"], grid=g_f4, hybrid_coefficients=(ak, bk), surface_pressure=ds_lazy["sp"], target_pressures=[30_000.0, 85_000.0], n_bins=8, auto_stream=True)
-    np.testing.assert_allclose(msf_str.values, msf_ref.values, rtol=1e-5, atol=1e-2, equal_nan=True)
+    msf_ref = fp.mass_streamfunction(
+        ds["v"],
+        grid=g_f4,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ds["sp"],
+        target_pressures=[30_000.0, 85_000.0],
+        n_bins=8,
+        auto_stream=False,
+    )
+    msf_str = fp.mass_streamfunction(
+        ds_lazy["v"],
+        grid=g_f4,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ds_lazy["sp"],
+        target_pressures=[30_000.0, 85_000.0],
+        n_bins=8,
+        auto_stream=True,
+    )
+    np.testing.assert_allclose(
+        msf_str.values, msf_ref.values, rtol=1e-5, atol=1e-2, equal_nan=True
+    )
 
-    cr_ref = fp.vertical_conservative_remap(ds, target_levels=[20_000.0, 60_000.0, 95_000.0], variables=["t"], auto_stream=False)
-    cr_str = fp.vertical_conservative_remap(ds_lazy, target_levels=[20_000.0, 60_000.0, 95_000.0], variables=["t"], chunks={"time": 1, "hybrid": 8}, auto_stream=True)
-    np.testing.assert_allclose(cr_str["t"].values, cr_ref["t"].values, rtol=rtol, atol=atol_t, equal_nan=True)
+    cr_ref = fp.vertical_conservative_remap(
+        ds,
+        target_levels=[20_000.0, 60_000.0, 95_000.0],
+        variables=["t"],
+        auto_stream=False,
+    )
+    cr_str = fp.vertical_conservative_remap(
+        ds_lazy,
+        target_levels=[20_000.0, 60_000.0, 95_000.0],
+        variables=["t"],
+        chunks={"time": 1, "hybrid": 8},
+        auto_stream=True,
+    )
+    np.testing.assert_allclose(
+        cr_str["t"].values, cr_ref["t"].values, rtol=rtol, atol=atol_t, equal_nan=True
+    )
 
-    rm_ref = fp.remap_model_levels_3d(ds, target_orography=ds["z"].values + 1500.0, target_pressure_levels=[85_000.0, 50_000.0], variables=["t", "u", "v", "q"])
+    rm_ref = fp.remap_model_levels_3d(
+        ds,
+        target_orography=ds["z"].values + 1500.0,
+        target_pressure_levels=[85_000.0, 50_000.0],
+        variables=["t", "u", "v", "q"],
+    )
     with fp.resource_budget(max_mem=4096):
-        rm_bud = fp.remap_model_levels_3d(ds_lazy, target_orography=ds["z"].values + 1500.0, target_pressure_levels=[85_000.0, 50_000.0], variables=["t", "u", "v", "q"])
-    np.testing.assert_allclose(rm_bud["t"].values, rm_ref["t"].values, rtol=rtol, atol=atol_t)
+        rm_bud = fp.remap_model_levels_3d(
+            ds_lazy,
+            target_orography=ds["z"].values + 1500.0,
+            target_pressure_levels=[85_000.0, 50_000.0],
+            variables=["t", "u", "v", "q"],
+        )
+    np.testing.assert_allclose(
+        rm_bud["t"].values, rm_ref["t"].values, rtol=rtol, atol=atol_t
+    )
 
-    p3_ref = fp.interpolate_3d_points(ds, np.array([-20.0, 20.0]), np.array([30.0, 120.0]), np.array([50_000.0, 85_000.0]), source_grid=g_f4, hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], variables=["t"])
-    p3_bud = fp.interpolate_3d_points(ds_lazy, np.array([-20.0, 20.0]), np.array([30.0, 120.0]), np.array([50_000.0, 85_000.0]), source_grid=g_f4, hybrid_coefficients=(ak, bk), surface_pressure=ds_lazy["sp"], variables=["t"], max_mem=2048)
-    np.testing.assert_allclose(p3_bud["t"].values, p3_ref["t"].values, rtol=rtol, atol=atol_t)
+    p3_ref = fp.interpolate_3d_points(
+        ds,
+        np.array([-20.0, 20.0]),
+        np.array([30.0, 120.0]),
+        np.array([50_000.0, 85_000.0]),
+        source_grid=g_f4,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ds["sp"],
+        variables=["t"],
+    )
+    p3_bud = fp.interpolate_3d_points(
+        ds_lazy,
+        np.array([-20.0, 20.0]),
+        np.array([30.0, 120.0]),
+        np.array([50_000.0, 85_000.0]),
+        source_grid=g_f4,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ds_lazy["sp"],
+        variables=["t"],
+        max_mem=2048,
+    )
+    np.testing.assert_allclose(
+        p3_bud["t"].values, p3_ref["t"].values, rtol=rtol, atol=atol_t
+    )
 
-    vv_ref = fp.vertical_velocity(u=ds["u"], v=ds["v"], grid=g_f4, hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"], auto_stream=False)
-    vv_str = fp.vertical_velocity(u=ds_lazy["u"], v=ds_lazy["v"], grid=g_f4, hybrid_coefficients=(ak, bk), surface_pressure=ds_lazy["sp"], chunks={"time": 1, "hybrid": 8}, auto_stream=True)
+    vv_ref = fp.vertical_velocity(
+        u=ds["u"],
+        v=ds["v"],
+        grid=g_f4,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ds["sp"],
+        auto_stream=False,
+    )
+    vv_str = fp.vertical_velocity(
+        u=ds_lazy["u"],
+        v=ds_lazy["v"],
+        grid=g_f4,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ds_lazy["sp"],
+        chunks={"time": 1, "hybrid": 8},
+        auto_stream=True,
+    )
     np.testing.assert_allclose(vv_str.values, vv_ref.values, rtol=rtol, atol=1e-4)
 
 
@@ -281,8 +520,12 @@ def test_spectral_lam_schmidt_filters_parity_matrix(dtype) -> None:
         np.testing.assert_allclose(h_chk[k], h_ref[k], rtol=rtol, atol=atol)
 
     vor_ref, div_ref = fp.spectral_vordiv(u, v, grid=g, ntrunc=ntrunc, chunk_size=None)
-    u_syn, v_syn = fp.spectral_wind_synthesis(vor_ref, div_ref, grid=g, ntrunc=ntrunc, chunk_size=1)
-    u_syn0, v_syn0 = fp.spectral_wind_synthesis(vor_ref, div_ref, grid=g, ntrunc=ntrunc, chunk_size=None)
+    u_syn, v_syn = fp.spectral_wind_synthesis(
+        vor_ref, div_ref, grid=g, ntrunc=ntrunc, chunk_size=1
+    )
+    u_syn0, v_syn0 = fp.spectral_wind_synthesis(
+        vor_ref, div_ref, grid=g, ntrunc=ntrunc, chunk_size=None
+    )
     np.testing.assert_allclose(u_syn, u_syn0, rtol=rtol, atol=atol)
     np.testing.assert_allclose(v_syn, v_syn0, rtol=rtol, atol=atol)
 
@@ -305,9 +548,21 @@ def test_spectral_lam_schmidt_filters_parity_matrix(dtype) -> None:
     sf_chk = fp.spectral_filter_fused(fld, grid=g, ntrunc=ntrunc, chunk_size=1)
     np.testing.assert_allclose(sf_chk, sf_ref, rtol=rtol, atol=atol)
 
-    sc_ref = fp.schmidt_spectral_fit(fld, grid=g, ntrunc=ntrunc, rstret=1.5, lon_p=2.0, lat_p=45.0)
-    sg_ref = fp.schmidt_spectral_synthesis(sc_ref, grid=g, ntrunc=ntrunc, rstret=1.5, lon_p=2.0, lat_p=45.0, chunk_size=None)
-    sg_chk = fp.schmidt_spectral_synthesis(sc_ref, grid=g, ntrunc=ntrunc, rstret=1.5, lon_p=2.0, lat_p=45.0, chunk_size=1)
+    sc_ref = fp.schmidt_spectral_fit(
+        fld, grid=g, ntrunc=ntrunc, rstret=1.5, lon_p=2.0, lat_p=45.0
+    )
+    sg_ref = fp.schmidt_spectral_synthesis(
+        sc_ref,
+        grid=g,
+        ntrunc=ntrunc,
+        rstret=1.5,
+        lon_p=2.0,
+        lat_p=45.0,
+        chunk_size=None,
+    )
+    sg_chk = fp.schmidt_spectral_synthesis(
+        sc_ref, grid=g, ntrunc=ntrunc, rstret=1.5, lon_p=2.0, lat_p=45.0, chunk_size=1
+    )
     np.testing.assert_allclose(sg_chk, sg_ref, rtol=rtol, atol=atol)
 
     lam_in = rng.normal(0.0, 1.0, size=(2, 8, 8)).astype(dtype)
@@ -315,9 +570,29 @@ def test_spectral_lam_schmidt_filters_parity_matrix(dtype) -> None:
     ext_chk = fp.lam_extend_ezone(lam_in, e_width=(2, 2), chunk_size=1)
     np.testing.assert_allclose(ext_chk, ext_ref, rtol=rtol, atol=atol)
     ny_e, nx_e = ext_ref.shape[-2], ext_ref.shape[-1]
-    lcf_ref = fp.lam_fit(ext_ref, dx=10_000.0, dy=10_000.0, nmsmax=3, nsmax=3, chunk_size=None)
-    lsy_ref = fp.lam_synthesis(lcf_ref, nx=nx_e, ny=ny_e, dx=10_000.0, dy=10_000.0, nmsmax=3, nsmax=3, chunk_size=None)
-    lsy_chk = fp.lam_synthesis(lcf_ref, nx=nx_e, ny=ny_e, dx=10_000.0, dy=10_000.0, nmsmax=3, nsmax=3, chunk_size=1)
+    lcf_ref = fp.lam_fit(
+        ext_ref, dx=10_000.0, dy=10_000.0, nmsmax=3, nsmax=3, chunk_size=None
+    )
+    lsy_ref = fp.lam_synthesis(
+        lcf_ref,
+        nx=nx_e,
+        ny=ny_e,
+        dx=10_000.0,
+        dy=10_000.0,
+        nmsmax=3,
+        nsmax=3,
+        chunk_size=None,
+    )
+    lsy_chk = fp.lam_synthesis(
+        lcf_ref,
+        nx=nx_e,
+        ny=ny_e,
+        dx=10_000.0,
+        dy=10_000.0,
+        nmsmax=3,
+        nsmax=3,
+        chunk_size=1,
+    )
     np.testing.assert_allclose(lsy_chk, lsy_ref, rtol=rtol, atol=atol)
 
 
@@ -339,12 +614,30 @@ def test_horizontal_surface_weights_and_zarr_parity_matrix(dtype) -> None:
 
     lats = fp.grid_latitudes("F4")
     lons = fp.grid_longitudes("F4")
-    grid_attrs = {"GRIB_gridType": "regular_gg", "GRIB_N": 4, "GRIB_Ni": nx, "GRIB_Nj": ny, "GRIB_numberOfPoints": ny * nx}
+    grid_attrs = {
+        "GRIB_gridType": "regular_gg",
+        "GRIB_N": 4,
+        "GRIB_Ni": nx,
+        "GRIB_Nj": ny,
+        "GRIB_numberOfPoints": ny * nx,
+    }
     ds = xr.Dataset(
         {
-            "t": (("time", "latitude", "longitude"), rng.normal(280.0, 5.0, size=(3, ny, nx)).astype(dtype), {"units": "K", **grid_attrs}),
-            "u": (("time", "latitude", "longitude"), rng.normal(6.0, 2.0, size=(3, ny, nx)).astype(dtype), {"units": "m s-1", **grid_attrs}),
-            "v": (("time", "latitude", "longitude"), rng.normal(-2.0, 2.0, size=(3, ny, nx)).astype(dtype), {"units": "m s-1", **grid_attrs}),
+            "t": (
+                ("time", "latitude", "longitude"),
+                rng.normal(280.0, 5.0, size=(3, ny, nx)).astype(dtype),
+                {"units": "K", **grid_attrs},
+            ),
+            "u": (
+                ("time", "latitude", "longitude"),
+                rng.normal(6.0, 2.0, size=(3, ny, nx)).astype(dtype),
+                {"units": "m s-1", **grid_attrs},
+            ),
+            "v": (
+                ("time", "latitude", "longitude"),
+                rng.normal(-2.0, 2.0, size=(3, ny, nx)).astype(dtype),
+                {"units": "m s-1", **grid_attrs},
+            ),
         },
         coords={"time": np.arange(3), "latitude": lats, "longitude": lons},
         attrs=grid_attrs,
@@ -362,8 +655,20 @@ def test_horizontal_surface_weights_and_zarr_parity_matrix(dtype) -> None:
         chunked = rg.regrid_values(ds["t"].values, chunk_size=1)
         np.testing.assert_allclose(chunked, mono, rtol=rtol, atol=atol)
 
-    ru_ref, rv_ref = fp.regrid_vector(ds["u"].values, ds["v"].values, source_grid="F4", target_grid="LL30.0", chunk_size=None)
-    ru_chk, rv_chk = fp.regrid_vector(ds["u"].values, ds["v"].values, source_grid="F4", target_grid="LL30.0", chunk_size=1)
+    ru_ref, rv_ref = fp.regrid_vector(
+        ds["u"].values,
+        ds["v"].values,
+        source_grid="F4",
+        target_grid="LL30.0",
+        chunk_size=None,
+    )
+    ru_chk, rv_chk = fp.regrid_vector(
+        ds["u"].values,
+        ds["v"].values,
+        source_grid="F4",
+        target_grid="LL30.0",
+        chunk_size=1,
+    )
     np.testing.assert_allclose(ru_chk, ru_ref, rtol=rtol, atol=atol)
     np.testing.assert_allclose(rv_chk, rv_ref, rtol=rtol, atol=atol)
 
@@ -376,8 +681,27 @@ def test_horizontal_surface_weights_and_zarr_parity_matrix(dtype) -> None:
     np.testing.assert_allclose(rot_chk[1], rot_ref[1], rtol=rtol, atol=atol)
 
     t2m = ds["t"].values
-    ach_ref = fp.diagnose_surface_achmt(t2m, np.full_like(t2m, 0.01), ds["u"].values, ds["v"].values, t2m + 1.0, np.full_like(t2m, 0.011), np.full_like(t2m, 0.01), np.full_like(t2m, 0.005))
-    ach_chk = fp.diagnose_surface_achmt(t2m, np.full_like(t2m, 0.01), ds["u"].values, ds["v"].values, t2m + 1.0, np.full_like(t2m, 0.011), np.full_like(t2m, 0.01), np.full_like(t2m, 0.005), chunk_size=1)
+    ach_ref = fp.diagnose_surface_achmt(
+        t2m,
+        np.full_like(t2m, 0.01),
+        ds["u"].values,
+        ds["v"].values,
+        t2m + 1.0,
+        np.full_like(t2m, 0.011),
+        np.full_like(t2m, 0.01),
+        np.full_like(t2m, 0.005),
+    )
+    ach_chk = fp.diagnose_surface_achmt(
+        t2m,
+        np.full_like(t2m, 0.01),
+        ds["u"].values,
+        ds["v"].values,
+        t2m + 1.0,
+        np.full_like(t2m, 0.011),
+        np.full_like(t2m, 0.01),
+        np.full_like(t2m, 0.005),
+        chunk_size=1,
+    )
     for k in ach_ref:
         np.testing.assert_allclose(ach_chk[k], ach_ref[k], rtol=rtol, atol=atol)
 
@@ -385,10 +709,14 @@ def test_horizontal_surface_weights_and_zarr_parity_matrix(dtype) -> None:
     oro_t = np.full((3, ny, nx), 800.0, dtype=dtype)
     rh2m_in = np.linspace(-0.1, 1.1, 3 * ny * nx, dtype=dtype).reshape(3, ny, nx)
     cor_ref = fp.correct_surface_orography(oro_s, oro_t, t2m=t2m, rh2m=rh2m_in)
-    cor_chk = fp.correct_surface_orography(oro_s, oro_t, t2m=t2m, rh2m=rh2m_in, chunk_size=1)
+    cor_chk = fp.correct_surface_orography(
+        oro_s, oro_t, t2m=t2m, rh2m=rh2m_in, chunk_size=1
+    )
     for k in ("t2m", "rh2m"):
         np.testing.assert_allclose(cor_chk[k], cor_ref[k], rtol=rtol, atol=atol)
-    np.testing.assert_allclose(cor_ref["rh2m"], np.clip(rh2m_in, 0.0, 1.0), rtol=rtol, atol=atol)
+    np.testing.assert_allclose(
+        cor_ref["rh2m"], np.clip(rh2m_in, 0.0, 1.0), rtol=rtol, atol=atol
+    )
 
     with tempfile.TemporaryDirectory() as td:
         tmp = pathlib.Path(td)
@@ -398,23 +726,46 @@ def test_horizontal_surface_weights_and_zarr_parity_matrix(dtype) -> None:
         fp.save_esmf_weights(rg_cons, esmf_p)
         fp.save_scrip_weights(rg_cons, scrip_p)
         rg_esmf = fp.load_esmf_weights(esmf_p, source_grid="F4", target_grid="LL30.0")
-        rg_scrip = fp.load_scrip_weights(scrip_p, source_grid="F4", target_grid="LL30.0")
+        rg_scrip = fp.load_scrip_weights(
+            scrip_p, source_grid="F4", target_grid="LL30.0"
+        )
         ref_t = rg_cons.regrid_values(ds["t"].values)
-        np.testing.assert_allclose(rg_esmf.regrid_values(ds["t"].values), ref_t, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(rg_scrip.regrid_values(ds["t"].values), ref_t, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            rg_esmf.regrid_values(ds["t"].values), ref_t, rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            rg_scrip.regrid_values(ds["t"].values), ref_t, rtol=1e-12, atol=1e-12
+        )
 
         src_store = tmp / "src.zarr"
         dst_store = tmp / "dst.zarr"
         zfmt = 3 if _zarr_major_version(zarr) >= 3 else 2
-        ds.to_zarr(src_store, mode="w", **({"zarr_format": zfmt, "consolidated": False} if zfmt >= 3 else {}))
-        z_out = fp.regrid_zarr(src_store, dst_store, regridder=rg_cons, batch_size=1, vector_pairs=[("u", "v")], zarr_format=zfmt)
+        ds.to_zarr(
+            src_store,
+            mode="w",
+            **({"zarr_format": zfmt, "consolidated": False} if zfmt >= 3 else {}),
+        )
+        z_out = fp.regrid_zarr(
+            src_store,
+            dst_store,
+            regridder=rg_cons,
+            batch_size=1,
+            vector_pairs=[("u", "v")],
+            zarr_format=zfmt,
+        )
         mem_ref = rg_cons.apply_chunked(ds, batch_size=1, vector_pairs=[("u", "v")])
         for vn in ("t", "u", "v"):
-            np.testing.assert_allclose(z_out[vn].values, mem_ref[vn].values, rtol=rtol, atol=atol)
+            np.testing.assert_allclose(
+                z_out[vn].values, mem_ref[vn].values, rtol=rtol, atol=atol
+            )
 
-        streamed = fp.stream_regrid(ds, regridder=rg_cons, batch_size=1, vector_pairs=[("u", "v")])
+        streamed = fp.stream_regrid(
+            ds, regridder=rg_cons, batch_size=1, vector_pairs=[("u", "v")]
+        )
         for vn in ("t", "u", "v"):
-            np.testing.assert_allclose(streamed[vn].values, mem_ref[vn].values, rtol=rtol, atol=atol)
+            np.testing.assert_allclose(
+                streamed[vn].values, mem_ref[vn].values, rtol=rtol, atol=atol
+            )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -429,28 +780,50 @@ def test_ocean_vertical_and_cgrid_parity_matrix(dtype) -> None:
     atol = 1e-5 if dtype == np.float32 else 1e-11
     nt, nz, ny, nx = 2, 6, 6, 8
     depths = np.array([5.0, 20.0, 50.0, 120.0, 250.0, 500.0], dtype=np.float64)
-    t_arr = (22.0 - 0.03 * depths[None, :, None, None] + rng.normal(0.0, 0.2, size=(nt, nz, ny, nx))).astype(dtype)
-    s_arr = (34.5 + 0.002 * depths[None, :, None, None] + rng.normal(0.0, 0.05, size=(nt, nz, ny, nx))).astype(dtype)
+    t_arr = (
+        22.0
+        - 0.03 * depths[None, :, None, None]
+        + rng.normal(0.0, 0.2, size=(nt, nz, ny, nx))
+    ).astype(dtype)
+    s_arr = (
+        34.5
+        + 0.002 * depths[None, :, None, None]
+        + rng.normal(0.0, 0.05, size=(nt, nz, ny, nx))
+    ).astype(dtype)
 
     rho_mono = fp.ocean_potential_density(t_arr, s_arr)
     with fp.resource_budget(max_mem=512):
         rho_bud = fp.ocean_potential_density(t_arr, s_arr)
     np.testing.assert_allclose(rho_bud, rho_mono, rtol=rtol, atol=atol)
 
-    t_da = xr.DataArray(t_arr, dims=("time", "depth", "y", "x"), coords={"depth": depths})
-    s_da = xr.DataArray(s_arr, dims=("time", "depth", "y", "x"), coords={"depth": depths})
+    t_da = xr.DataArray(
+        t_arr, dims=("time", "depth", "y", "x"), coords={"depth": depths}
+    )
+    s_da = xr.DataArray(
+        s_arr, dims=("time", "depth", "y", "x"), coords={"depth": depths}
+    )
     for tgt, levs, kw in (
         ("depth", [15.0, 100.0, 300.0], {}),
         ("depth", [15.0, 100.0, 300.0], {"method": "conservative"}),
         ("isopycnal", [24.5, 25.5], {"temperature": t_da, "salinity": s_da}),
     ):
-        o_ref = fp.ocean_vertical_interpolate(t_da, target=tgt, levels=levs, auto_stream=False, **kw)
-        o_str = fp.ocean_vertical_interpolate(t_da, target=tgt, levels=levs, chunk_size=2, auto_stream=True, **kw)
-        np.testing.assert_allclose(o_str.values, o_ref.values, rtol=rtol, atol=atol, equal_nan=True)
+        o_ref = fp.ocean_vertical_interpolate(
+            t_da, target=tgt, levels=levs, auto_stream=False, **kw
+        )
+        o_str = fp.ocean_vertical_interpolate(
+            t_da, target=tgt, levels=levs, chunk_size=2, auto_stream=True, **kw
+        )
+        np.testing.assert_allclose(
+            o_str.values, o_ref.values, rtol=rtol, atol=atol, equal_nan=True
+        )
 
     cg = _make_simple_cgrid(ny, nx)
-    u = np.where(cg.umask, rng.normal(0.4, 0.2, size=(nt, nz, ny, nx)), 1e4).astype(dtype)
-    v = np.where(cg.vmask, rng.normal(-0.3, 0.2, size=(nt, nz, ny, nx)), 1e4).astype(dtype)
+    u = np.where(cg.umask, rng.normal(0.4, 0.2, size=(nt, nz, ny, nx)), 1e4).astype(
+        dtype
+    )
+    v = np.where(cg.vmask, rng.normal(-0.3, 0.2, size=(nt, nz, ny, nx)), 1e4).astype(
+        dtype
+    )
     ua_ref, va_ref = fp.cgrid_to_agrid(u, v, cg, chunk_size=None)
     ua_chk, va_chk = fp.cgrid_to_agrid(u, v, cg, chunk_size=1)
     np.testing.assert_allclose(ua_chk, ua_ref, rtol=rtol, atol=atol, equal_nan=True)
@@ -469,7 +842,21 @@ def test_ocean_vertical_and_cgrid_parity_matrix(dtype) -> None:
     vort_chk = fp.cgrid_vorticity(u, v, cg, chunk_size=1)
     np.testing.assert_allclose(vort_chk, vort_ref, rtol=rtol, atol=atol, equal_nan=True)
 
-    rs_u0, rs_v0 = fp.regrid_staggered_vector(u[:, :2], v[:, :2], source_grid=cg, target_grid="LL45.0", method="conservative", chunk_size=None)
-    rs_u1, rs_v1 = fp.regrid_staggered_vector(u[:, :2], v[:, :2], source_grid=cg, target_grid="LL45.0", method="conservative", chunk_size=1)
+    rs_u0, rs_v0 = fp.regrid_staggered_vector(
+        u[:, :2],
+        v[:, :2],
+        source_grid=cg,
+        target_grid="LL45.0",
+        method="conservative",
+        chunk_size=None,
+    )
+    rs_u1, rs_v1 = fp.regrid_staggered_vector(
+        u[:, :2],
+        v[:, :2],
+        source_grid=cg,
+        target_grid="LL45.0",
+        method="conservative",
+        chunk_size=1,
+    )
     np.testing.assert_allclose(rs_u1, rs_u0, rtol=rtol, atol=atol, equal_nan=True)
     np.testing.assert_allclose(rs_v1, rs_v0, rtol=rtol, atol=atol, equal_nan=True)

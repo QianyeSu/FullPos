@@ -48,7 +48,9 @@ def validate_golden_fixture(payload: Any, label: str) -> list[str]:
 
     cases = payload.get("cases")
     if not isinstance(cases, (dict, list)) or len(cases) == 0:
-        errors.append(f"golden fixture {label}: 'cases' must be a non-empty dict or list")
+        errors.append(
+            f"golden fixture {label}: 'cases' must be a non-empty dict or list"
+        )
     return errors
 
 

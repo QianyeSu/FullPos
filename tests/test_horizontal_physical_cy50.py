@@ -38,7 +38,7 @@ def test_lazy_import_and_reflectivity_configs() -> None:
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
-    from fullpos import SimRefMaxConfig, SimReflectivityConfig
+    from fullpos import SimReflectivityConfig, SimRefMaxConfig
 
     cfg_max = SimRefMaxConfig()
     assert cfg_max.max_height_m == 3000.0
@@ -81,7 +81,9 @@ def test_clip_physical_fields_reflectivity_and_pbl_presets(
         [[-1.25, 0.0, 4.5, np.nan], [-0.01, 2.0, 18.0, 0.5]],
         dtype=dt,
     )
-    expected = np.where(np.isnan(vals), np.nan, np.maximum(vals, np.array(0.0, dtype=dt)))
+    expected = np.where(
+        np.isnan(vals), np.nan, np.maximum(vals, np.array(0.0, dtype=dt))
+    )
 
     for kind in ("srex", "sim_ref_max", "xclph", "xclphmf", "xvein", "xvmaxth"):
         out = clip_physical_fields(vals, kind)
@@ -97,9 +99,7 @@ def test_clip_physical_fields_reflectivity_and_pbl_presets(
             "xvmaxth": (("y", "x"), vals),
         }
     )
-    clipped_ds = ds.fp.clip_physical_fields(
-        chunk_size=1, budget=budget, policy=policy
-    )
+    clipped_ds = ds.fp.clip_physical_fields(chunk_size=1, budget=budget, policy=policy)
     for var in ("srex", "xclphmf", "xvmaxth"):
         assert clipped_ds[var].dtype == dt
         np.testing.assert_array_equal(clipped_ds[var].values, expected)
@@ -131,7 +131,11 @@ def test_diagnose_sim_ref_max_parity_layouts_dask_and_slabbing(
     rg = 9.80665
     # Shape (time=2, level=4, lat=2, lon=2)
     h_base = np.array([5000.0, 4000.0, 2000.0, 600.0], dtype=np.float64)
-    geo = np.broadcast_to((h_base * rg)[None, :, None, None], (2, 4, 2, 2)).copy().astype(dt)
+    geo = (
+        np.broadcast_to((h_base * rg)[None, :, None, None], (2, 4, 2, 2))
+        .copy()
+        .astype(dt)
+    )
     orog = np.array([[500.0 * rg, 0.0], [200.0 * rg, 100.0 * rg]], dtype=dt)
 
     refl = np.zeros((2, 4, 2, 2), dtype=dt)
@@ -171,13 +175,17 @@ def test_diagnose_sim_ref_max_parity_layouts_dask_and_slabbing(
         orography_is_geopotential=False,
         axis=-1,
     )
-    np.testing.assert_allclose(out_last, out_ax1, rtol=1e-5 if dt == np.float32 else 1e-12)
+    np.testing.assert_allclose(
+        out_last, out_ax1, rtol=1e-5 if dt == np.float32 else 1e-12
+    )
 
     # Non-suffix broadcastable orography + transposed DataArray dims
     out_bcast = diagnose_sim_ref_max(
         refl_last,
         geopotential=geo_last_m,
-        orography=np.broadcast_to(orog_m[None, :, :], (2, 2, 2))[:, :, 0:1].copy()[:, :, :1],
+        orography=np.broadcast_to(orog_m[None, :, :], (2, 2, 2))[:, :, 0:1].copy()[
+            :, :, :1
+        ],
         geopotential_is_geopotential=False,
         orography_is_geopotential=False,
         axis=-1,
@@ -185,14 +193,21 @@ def test_diagnose_sim_ref_max_parity_layouts_dask_and_slabbing(
     assert out_bcast.shape == (2, 2, 2)
 
     # Trailing-suffix 2D orography when axis splits spatial dims: (2, 3, 4, 5) axis=2 with (3, 5) orography
-    r_split = np.broadcast_to(refl_last[:, :1, :, :], (2, 3, 2, 4)).transpose(0, 1, 3, 2)
+    r_split = np.broadcast_to(refl_last[:, :1, :, :], (2, 3, 2, 4)).transpose(
+        0, 1, 3, 2
+    )
     r_split = np.concatenate([r_split, r_split, r_split[..., :1]], axis=-1).copy()
     g_split = np.broadcast_to(
-        np.array([600.0, 2000.0, 4000.0, 5000.0], dtype=dt)[None, None, :, None] * dt.type(rg),
+        np.array([600.0, 2000.0, 4000.0, 5000.0], dtype=dt)[None, None, :, None]
+        * dt.type(rg),
         (2, 3, 4, 5),
     ).copy()
-    o_split = np.broadcast_to(np.array([500.0, 0.0, 200.0], dtype=dt)[:, None] * dt.type(rg), (3, 5)).copy()
-    out_split = diagnose_sim_ref_max(r_split, geopotential=g_split, orography=o_split, axis=2)
+    o_split = np.broadcast_to(
+        np.array([500.0, 0.0, 200.0], dtype=dt)[:, None] * dt.type(rg), (3, 5)
+    ).copy()
+    out_split = diagnose_sim_ref_max(
+        r_split, geopotential=g_split, orography=o_split, axis=2
+    )
     out_split_full = diagnose_sim_ref_max(
         r_split,
         geopotential=g_split,
@@ -240,7 +255,12 @@ def test_diagnose_sim_ref_max_parity_layouts_dask_and_slabbing(
     refl_da = xr.DataArray(
         da_mod.from_array(refl, chunks=(1, 2, 2, 2)),
         dims=("time", "level", "lat", "lon"),
-        coords={"time": [0, 1], "level": [1, 2, 3, 4], "lat": [10.0, 20.0], "lon": [0.0, 1.0]},
+        coords={
+            "time": [0, 1],
+            "level": [1, 2, 3, 4],
+            "lat": [10.0, 20.0],
+            "lon": [0.0, 1.0],
+        },
         name="simr",
     )
     geo_da = xr.DataArray(
@@ -344,7 +364,9 @@ def test_diagnose_simulated_reflectivity_and_end_to_end_pipeline(
 
     dt = np.dtype(dtype)
     t = np.array([[260.0, 282.0, 290.0], [270.0, 273.16, 285.0]], dtype=dt)
-    p = np.array([[50_000.0, 85_000.0, 98_000.0], [65_000.0, 75_000.0, 92_000.0]], dtype=dt)
+    p = np.array(
+        [[50_000.0, 85_000.0, 98_000.0], [65_000.0, 75_000.0, 92_000.0]], dtype=dt
+    )
     q = np.array([[0.003, 0.010, 0.012], [0.005, 0.008, 0.011]], dtype=dt)
     qr = np.array([[1.0e-4, 4.0e-4, 0.0], [0.0, 2.0e-4, 1.5e-4]], dtype=dt)
     qi = np.array([[4.0e-5, 0.0, 0.0], [3.0e-5, 1.0e-5, 0.0]], dtype=dt)
@@ -413,7 +435,11 @@ def test_diagnose_simulated_reflectivity_and_end_to_end_pipeline(
         config=rx_cfg,
     )
     rho_pt = float(p[0, 1]) / (
-        (rx_cfg.rd + (rx_cfg.rv - rx_cfg.rd) * float(q[0, 1]) - rx_cfg.rd * float(qr[0, 1]))
+        (
+            rx_cfg.rd
+            + (rx_cfg.rv - rx_cfg.rd) * float(q[0, 1])
+            - rx_cfg.rd * float(qr[0, 1])
+        )
         * float(t[0, 1])
     )
     rxlbexr = 1.0 / (rx_cfg.rain_exp_x - rx_cfg.rain_b)
@@ -421,7 +447,9 @@ def test_diagnose_simulated_reflectivity_and_end_to_end_pipeline(
     zlbda = rxlbr * (float(qr[0, 1]) * rho_pt) ** rxlbexr
     zrefl = rx_cfg.rain_c0 * (zlbda ** (rx_cfg.rain_exp_x - 6.0)) * 720.0
     exp_rx = (rx_cfg.mmh_scale * rx_cfg.ze_scale_mm6 * zrefl) ** rx_cfg.mmh_exp
-    np.testing.assert_allclose(rx_mmh, np.array([[exp_rx]], dtype=dt), rtol=rtol, atol=atol)
+    np.testing.assert_allclose(
+        rx_mmh, np.array([[exp_rx]], dtype=dt), rtol=rtol, atol=atol
+    )
 
     # Dask + xarray + .fp + ResourceBudget + PlannerPolicy + GPPSIMRX end-to-end
     budget = ResourceBudget(max_mem="64MiB", threads_per_worker=1)
@@ -444,9 +472,13 @@ def test_diagnose_simulated_reflectivity_and_end_to_end_pipeline(
         policy=policy,
     )
     assert hasattr(refl_ds["simr"].data, "dask")
-    np.testing.assert_allclose(refl_ds["simr"].compute().values, out["simr"], rtol=rtol, atol=atol)
+    np.testing.assert_allclose(
+        refl_ds["simr"].compute().values, out["simr"], rtol=rtol, atol=atol
+    )
 
-    geo = np.array([[4500.0, 2000.0, 500.0], [4200.0, 2500.0, 600.0]], dtype=dt) * dt.type(9.80665)
+    geo = np.array(
+        [[4500.0, 2000.0, 500.0], [4200.0, 2500.0, 600.0]], dtype=dt
+    ) * dt.type(9.80665)
     srex = diagnose_sim_ref_max(refl_ds["simr"], geopotential=geo, vertical_dim="level")
     assert hasattr(srex.data, "dask")
     srex_eager = diagnose_sim_ref_max(out["simr"], geopotential=geo, axis=-1)
@@ -466,5 +498,9 @@ def test_diagnose_simulated_reflectivity_and_end_to_end_pipeline(
         graupel=qg,
     )
     assert hasattr(refl_trans["simr"].data, "dask")
-    np.testing.assert_allclose(refl_trans["simr"].compute().values, out["simr"], rtol=rtol, atol=atol)
-    np.testing.assert_allclose(refl_trans["sredb"].compute().values, out["sredb"], rtol=rtol, atol=atol)
+    np.testing.assert_allclose(
+        refl_trans["simr"].compute().values, out["simr"], rtol=rtol, atol=atol
+    )
+    np.testing.assert_allclose(
+        refl_trans["sredb"].compute().values, out["sredb"], rtol=rtol, atol=atol
+    )

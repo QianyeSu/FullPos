@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -45,7 +45,9 @@ def test_mass_streamfunction_transposed_square_grid_matches_canonical():
     ref = fp.mass_streamfunction(da_canon, grid=grid, pressure=p)
     got = fp.mass_streamfunction(da_transposed, grid=grid, pressure=p)
 
-    np.testing.assert_allclose(got.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
     assert got.dims == ref.dims
 
 
@@ -67,8 +69,12 @@ def test_mass_streamfunction_cubic_grid_avoids_vertical_dim_collision():
     got_cubic = fp.mass_streamfunction(da_cubic, grid=grid, pressure=p)
     got_cubic_t = fp.mass_streamfunction(da_cubic_transposed, grid=grid, pressure=p)
 
-    np.testing.assert_allclose(got_cubic.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(got_cubic_t.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_cubic.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        got_cubic_t.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 def test_mass_streamfunction_transposed_cell_area_curvilinear_and_projected():
@@ -89,8 +95,12 @@ def test_mass_streamfunction_transposed_cell_area_curvilinear_and_projected():
     area_da_transposed = area_da_canon.transpose("x", "y")
 
     ref = fp.mass_streamfunction(da_v, grid=curv, pressure=p, cell_area=area_da_canon)
-    got = fp.mass_streamfunction(da_v, grid=curv, pressure=p, cell_area=area_da_transposed)
-    np.testing.assert_allclose(got.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    got = fp.mass_streamfunction(
+        da_v, grid=curv, pressure=p, cell_area=area_da_transposed
+    )
+    np.testing.assert_allclose(
+        got.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     proj = fp.rotated_latlon_grid(
         nx=n,
@@ -103,8 +113,12 @@ def test_mass_streamfunction_transposed_cell_area_curvilinear_and_projected():
         rlon_start=-15.0,
     )
     ref_p = fp.mass_streamfunction(da_v, grid=proj, pressure=p, cell_area=area_da_canon)
-    got_p = fp.mass_streamfunction(da_v, grid=proj, pressure=p, cell_area=area_da_transposed)
-    np.testing.assert_allclose(got_p.values, ref_p.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    got_p = fp.mass_streamfunction(
+        da_v, grid=proj, pressure=p, cell_area=area_da_transposed
+    )
+    np.testing.assert_allclose(
+        got_p.values, ref_p.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 def test_mass_streamfunction_transposed_cell_area_cubed_sphere():
@@ -120,7 +134,9 @@ def test_mass_streamfunction_transposed_cell_area_cubed_sphere():
 
     ref = fp.mass_streamfunction(da_v, grid=cs, pressure=p, cell_area=area_canon)
     got = fp.mass_streamfunction(da_v, grid=cs, pressure=p, cell_area=area_transposed)
-    np.testing.assert_allclose(got.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 def test_mass_streamfunction_alias_transposed_surface_pressure_and_dask_lazy():
@@ -149,21 +165,39 @@ def test_mass_streamfunction_alias_transposed_surface_pressure_and_dask_lazy():
     )
 
     ref = fp.mass_streamfunction(da_v, grid=grid, pressure=p, surface_pressure=ps_canon)
-    got = fp.mass_streamfunction(da_v, grid=grid, pressure=p, surface_pressure=ps_alias_t)
-    np.testing.assert_allclose(got.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    got = fp.mass_streamfunction(
+        da_v, grid=grid, pressure=p, surface_pressure=ps_alias_t
+    )
+    np.testing.assert_allclose(
+        got.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # Dask-backed lazy surface_pressure + wind
     da_v_lazy = da_v.chunk({"time": 1, "level": 2})
-    ps_alias_lazy = ps_alias_t.copy(data=dask_array.from_array(ps_alias_t.values, chunks=(1, 4, 4)))
-    got_lazy = fp.mass_streamfunction(
-        da_v_lazy, grid=grid, pressure=p, surface_pressure=ps_alias_lazy, chunks={"time": 1}
+    ps_alias_lazy = ps_alias_t.copy(
+        data=dask_array.from_array(ps_alias_t.values, chunks=(1, 4, 4))
     )
-    np.testing.assert_allclose(got_lazy.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    got_lazy = fp.mass_streamfunction(
+        da_v_lazy,
+        grid=grid,
+        pressure=p,
+        surface_pressure=ps_alias_lazy,
+        chunks={"time": 1},
+    )
+    np.testing.assert_allclose(
+        got_lazy.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # Mixed NumPy wind + transposed DataArray surface_pressure
-    ref_np, _ = fp.mass_streamfunction(v_vals, grid=grid, pressure=p, surface_pressure=ps_vals, vertical_axis=1)
-    got_mixed, _ = fp.mass_streamfunction(v_vals, grid=grid, pressure=p, surface_pressure=ps_alias_t, vertical_axis=1)
-    np.testing.assert_allclose(got_mixed, ref_np, rtol=1e-12, atol=1e-12, equal_nan=True)
+    ref_np, _ = fp.mass_streamfunction(
+        v_vals, grid=grid, pressure=p, surface_pressure=ps_vals, vertical_axis=1
+    )
+    got_mixed, _ = fp.mass_streamfunction(
+        v_vals, grid=grid, pressure=p, surface_pressure=ps_alias_t, vertical_axis=1
+    )
+    np.testing.assert_allclose(
+        got_mixed, ref_np, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 def test_find_horiz_dims_da_prefers_standard_names_over_trailing_time():
@@ -199,7 +233,9 @@ def test_column_cumsum_numpy_with_transposed_auxiliary_dataarrays():
     p_top_2d = np.linspace(15000.0, 35000.0, nlat * nlon).reshape(nlat, nlon)
     p_bot_2d = np.linspace(75000.0, 95000.0, nlat * nlon).reshape(nlat, nlon)
 
-    p_nd_da_t = xr.DataArray(np.transpose(p_nd, (0, 2, 1)), dims=("level", "lon", "lat"))
+    p_nd_da_t = xr.DataArray(
+        np.transpose(p_nd, (0, 2, 1)), dims=("level", "lon", "lat")
+    )
     p_top_da_t = xr.DataArray(p_top_2d.T, dims=("lon", "lat"))
     p_bot_da_t = xr.DataArray(p_bot_2d.T, dims=("lon", "lat"))
 
@@ -235,9 +271,16 @@ def test_column_cumsum_numpy_with_transposed_auxiliary_dataarrays():
 
     # 1D pressure streaming path with transposed DataArray p_top/p_bottom
     p_1d = _sample_pressures(nlev)
-    ref_1d = fp.column_cumsum(vals, pressure=p_1d, p_top=p_top_2d, p_bottom=p_bot_2d, axis=0)
+    ref_1d = fp.column_cumsum(
+        vals, pressure=p_1d, p_top=p_top_2d, p_bottom=p_bot_2d, axis=0
+    )
     got_1d = fp.column_cumsum(
-        vals, pressure=p_1d, p_top=p_top_da_t, p_bottom=p_bot_da_t, axis=0, auto_stream=True
+        vals,
+        pressure=p_1d,
+        p_top=p_top_da_t,
+        p_bottom=p_bot_da_t,
+        axis=0,
+        auto_stream=True,
     )
     np.testing.assert_allclose(got_1d, ref_1d, rtol=1e-12, atol=1e-12, equal_nan=True)
 
@@ -252,7 +295,9 @@ def test_vertical_velocity_numpy_with_transposed_auxiliary_dataarrays():
     ps_2d = np.linspace(92000.0, 102000.0, nlat * nlon).reshape(nlat, nlon)
     dlnps_dt_2d = np.linspace(-1e-6, 1e-6, nlat * nlon).reshape(nlat, nlon)
 
-    p_nd_da_t = xr.DataArray(np.transpose(p_nd, (0, 2, 1)), dims=("level", "lon", "lat"))
+    p_nd_da_t = xr.DataArray(
+        np.transpose(p_nd, (0, 2, 1)), dims=("level", "lon", "lat")
+    )
     ps_da_t = xr.DataArray(ps_2d.T, dims=("lon", "lat"))
     dt_da_t = xr.DataArray(dlnps_dt_2d.T, dims=("lon", "lat"))
 

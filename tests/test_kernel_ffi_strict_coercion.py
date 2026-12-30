@@ -127,9 +127,13 @@ def test_fpint4_and_fpint12_reject_lossy_kl0_and_control_arrays(
         fpint12_kernel(np.arange(1.0, 20.0), kl0=bad_arr, pwxx=pwxx12)
 
     with pytest.raises(FullposTypeError):
-        fpint4_kernel(args["pbuf"], kl0=args["kl0"], pwxx=args["pwxx"], ldmask=np.array([1.5]))
+        fpint4_kernel(
+            args["pbuf"], kl0=args["kl0"], pwxx=args["pwxx"], ldmask=np.array([1.5])
+        )
     with pytest.raises(FullposTypeError):
-        fpint4_kernel(args["pbuf"], kl0=args["kl0"], pwxx=args["pwxx"], kbox=np.array([True]))
+        fpint4_kernel(
+            args["pbuf"], kl0=args["kl0"], pwxx=args["pwxx"], kbox=np.array([True])
+        )
     with pytest.raises(FullposArgumentError):
         fpint12_kernel(
             np.arange(1.0, 20.0),
@@ -172,13 +176,17 @@ def test_horizontal_kernels_reject_lossy_source_pl(
     tgt_lons = np.array([[20.0]], dtype=np.float64)
 
     with pytest.raises(exc_cls):
-        horizontal_regular_kernel(vals, source_pl=bad_pl, target_lats=tgt_lats, target_lons=tgt_lons)
+        horizontal_regular_kernel(
+            vals, source_pl=bad_pl, target_lats=tgt_lats, target_lons=tgt_lons
+        )
     with pytest.raises(exc_cls):
         horizontal_masked_regular_kernel(
             vals, source_pl=bad_pl, target_lats=tgt_lats, target_lons=tgt_lons
         )
     with pytest.raises(exc_cls):
-        horizontal_halo_kernel(vals, source_pl=bad_pl, target_lats=tgt_lats, target_lons=tgt_lons)
+        horizontal_halo_kernel(
+            vals, source_pl=bad_pl, target_lats=tgt_lats, target_lons=tgt_lons
+        )
 
 
 @pytest.mark.parametrize(
@@ -211,18 +219,31 @@ def test_strict_boolean_flag_extraction_in_python_and_rust(
     with pytest.raises(exc_cls):
         horizontal_regular_kernel(**reg, method="quadratic12", monotonic=bad_flag)  # type: ignore[arg-type]
     with pytest.raises(exc_cls):
-        horizontal_masked_regular_kernel(**reg, method="quadratic12", monotonic=bad_flag)  # type: ignore[arg-type]
+        horizontal_masked_regular_kernel(
+            **reg, method="quadratic12", monotonic=bad_flag
+        )  # type: ignore[arg-type]
 
     # Direct native calls exercise Rust extract_truthy directly without Python pre-filtering.
     lats_rad = np.ascontiguousarray(np.deg2rad(reg["source_lats"]), dtype=np.float64)
     nloen = np.full(lats_rad.size, 18, dtype=np.int32)
     flat_vals = np.ascontiguousarray(reg["values"]).reshape(-1)
-    tgt_lats_rad = np.ascontiguousarray(np.deg2rad(reg["target_lats"]).reshape(-1), dtype=np.float64)
-    tgt_lons_rad = np.ascontiguousarray(np.deg2rad(reg["target_lons"]).reshape(-1), dtype=np.float64)
+    tgt_lats_rad = np.ascontiguousarray(
+        np.deg2rad(reg["target_lats"]).reshape(-1), dtype=np.float64
+    )
+    tgt_lons_rad = np.ascontiguousarray(
+        np.deg2rad(reg["target_lons"]).reshape(-1), dtype=np.float64
+    )
 
     with pytest.raises(exc_cls):
         rs.horizontal_regular_kernel(
-            flat_vals, nloen, lats_rad, tgt_lats_rad, tgt_lons_rad, "quadratic12", bad_flag, "legacy"
+            flat_vals,
+            nloen,
+            lats_rad,
+            tgt_lats_rad,
+            tgt_lons_rad,
+            "quadratic12",
+            bad_flag,
+            "legacy",
         )
     with pytest.raises(exc_cls):
         rs.horizontal_masked_regular_kernel(
@@ -278,16 +299,33 @@ def test_strict_boolean_flag_accepts_valid_bool_and_binary_scalars(
     expected_bool: bool,
 ) -> None:
     reg = _valid_regular_grid_args()
-    out_py = horizontal_regular_kernel(**reg, method="quadratic12", monotonic=valid_flag)  # type: ignore[arg-type]
-    out_ref = horizontal_regular_kernel(**reg, method="quadratic12", monotonic=expected_bool)
+    out_py = horizontal_regular_kernel(
+        **reg, method="quadratic12", monotonic=valid_flag
+    )  # type: ignore[arg-type]
+    out_ref = horizontal_regular_kernel(
+        **reg, method="quadratic12", monotonic=expected_bool
+    )
     np.testing.assert_allclose(out_py, out_ref, rtol=0.0, atol=0.0)
 
     lats_rad = np.ascontiguousarray(np.deg2rad(reg["source_lats"]), dtype=np.float64)
     nloen = np.full(lats_rad.size, 18, dtype=np.int32)
     flat_vals = np.ascontiguousarray(reg["values"]).reshape(-1)
-    tgt_lats_rad = np.ascontiguousarray(np.deg2rad(reg["target_lats"]).reshape(-1), dtype=np.float64)
-    tgt_lons_rad = np.ascontiguousarray(np.deg2rad(reg["target_lons"]).reshape(-1), dtype=np.float64)
-    out_rs = rs.horizontal_regular_kernel(
-        flat_vals, nloen, lats_rad, tgt_lats_rad, tgt_lons_rad, "quadratic12", valid_flag, "legacy"
+    tgt_lats_rad = np.ascontiguousarray(
+        np.deg2rad(reg["target_lats"]).reshape(-1), dtype=np.float64
     )
-    np.testing.assert_allclose(out_rs.reshape(out_ref.shape), out_ref, rtol=0.0, atol=0.0)
+    tgt_lons_rad = np.ascontiguousarray(
+        np.deg2rad(reg["target_lons"]).reshape(-1), dtype=np.float64
+    )
+    out_rs = rs.horizontal_regular_kernel(
+        flat_vals,
+        nloen,
+        lats_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        "quadratic12",
+        valid_flag,
+        "legacy",
+    )
+    np.testing.assert_allclose(
+        out_rs.reshape(out_ref.shape), out_ref, rtol=0.0, atol=0.0
+    )

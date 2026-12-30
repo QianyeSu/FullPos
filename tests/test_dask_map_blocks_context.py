@@ -68,7 +68,11 @@ def test_diagnose_satur_lazy_propagates_budget_and_threads(
     def _spy_exec(*args: Any, **kwargs: Any) -> Any:
         with lock:
             observed.append(
-                (active_num_threads(), get_active_resource_budget(), active_rayon_threads())
+                (
+                    active_num_threads(),
+                    get_active_resource_budget(),
+                    active_rayon_threads(),
+                )
             )
         return orig_exec(*args, **kwargs)
 
@@ -121,7 +125,9 @@ def test_xarray_accessor_diagnose_satur_propagates_explicit_budget_and_threads(
         {
             "p": (
                 ("time", "x"),
-                da.from_array(np.full((4, 6), 85000.0, dtype=np.float64), chunks=(2, 6)),
+                da.from_array(
+                    np.full((4, 6), 85000.0, dtype=np.float64), chunks=(2, 6)
+                ),
             ),
             "t": (
                 ("time", "x"),
@@ -130,7 +136,9 @@ def test_xarray_accessor_diagnose_satur_propagates_explicit_budget_and_threads(
         }
     )
 
-    lazy_out = ds.fp.diagnose_satur(pressure="p", temperature="t", max_mem="64KB", num_threads=1)
+    lazy_out = ds.fp.diagnose_satur(
+        pressure="p", temperature="t", max_mem="64KB", num_threads=1
+    )
     assert get_active_resource_budget() is None
 
     with dask.config.set(scheduler=scheduler):
@@ -157,7 +165,11 @@ def test_regrid_data_array_lazy_propagates_budget_and_threads(
     def _spy_regrid(*args: Any, **kwargs: Any) -> Any:
         with lock:
             observed.append(
-                (active_num_threads(), get_active_resource_budget(), kwargs.get("num_threads"))
+                (
+                    active_num_threads(),
+                    get_active_resource_budget(),
+                    kwargs.get("num_threads"),
+                )
             )
         return orig_regrid(*args, **kwargs)
 
@@ -224,7 +236,11 @@ def test_nabla_divergence_lazy_propagates_budget_and_threads(
     def _spy_slabs(*args: Any, **kwargs: Any) -> Any:
         with lock:
             observed.append(
-                (active_num_threads(), get_active_resource_budget(), kwargs.get("num_threads"))
+                (
+                    active_num_threads(),
+                    get_active_resource_budget(),
+                    kwargs.get("num_threads"),
+                )
             )
         return orig_slabs(*args, **kwargs)
 
@@ -232,8 +248,12 @@ def test_nabla_divergence_lazy_propagates_budget_and_threads(
 
     grid = parse_grid("LL30")
     shape = (4, grid.nlat, grid.nlon)
-    u = da.from_array(np.ones(shape, dtype=np.float64), chunks=(2, grid.nlat, grid.nlon))
-    v = da.from_array(np.zeros(shape, dtype=np.float64), chunks=(2, grid.nlat, grid.nlon))
+    u = da.from_array(
+        np.ones(shape, dtype=np.float64), chunks=(2, grid.nlat, grid.nlon)
+    )
+    v = da.from_array(
+        np.zeros(shape, dtype=np.float64), chunks=(2, grid.nlat, grid.nlon)
+    )
 
     with resource_budget(max_mem="64KB", num_threads=1):
         lazy_out = fp.nabla_divergence(u, v, grid=grid)
@@ -272,7 +292,9 @@ def test_spectral_filter_lazy_propagates_budget_and_threads(
     grid = parse_grid("F4")
     assert isinstance(grid, GaussianGrid)
     shape = (4, grid.nlat, grid.work_nlon)
-    arr = da.from_array(np.ones(shape, dtype=np.float64), chunks=(2, grid.nlat, grid.work_nlon))
+    arr = da.from_array(
+        np.ones(shape, dtype=np.float64), chunks=(2, grid.nlat, grid.work_nlon)
+    )
 
     with resource_budget(max_mem="64KB", num_threads=1):
         lazy_out = fp.spectral_filter(arr, grid=grid, ntrunc=3)
@@ -303,7 +325,11 @@ def test_regridder_regrid_values_lazy_propagates_budget_and_threads(
     def _spy_block(*args: Any, **kwargs: Any) -> Any:
         with lock:
             observed.append(
-                (active_num_threads(), get_active_resource_budget(), kwargs.get("num_threads"))
+                (
+                    active_num_threads(),
+                    get_active_resource_budget(),
+                    kwargs.get("num_threads"),
+                )
             )
         return orig_block(*args, **kwargs)
 
@@ -370,12 +396,18 @@ def test_wrapped_callable_and_context_pickle_and_cloudpickle_roundtrip() -> None
 
 
 @pytest.mark.parametrize("scheduler", SCHEDULERS)
-def test_worker_contextvar_restored_after_compute_and_on_exception(scheduler: str) -> None:
+def test_worker_contextvar_restored_after_compute_and_on_exception(
+    scheduler: str,
+) -> None:
     x = da.from_array(np.ones((4,), dtype=np.float64), chunks=(2,))
 
     with resource_budget(max_mem="64KB", num_threads=1):
-        ok_graph = map_blocks_with_context(_top_level_identity_block, x, dtype=np.float64)
-        err_graph = map_blocks_with_context(_top_level_raising_block, x, dtype=np.float64)
+        ok_graph = map_blocks_with_context(
+            _top_level_identity_block, x, dtype=np.float64
+        )
+        err_graph = map_blocks_with_context(
+            _top_level_raising_block, x, dtype=np.float64
+        )
 
     # Prior state is None.
     assert get_active_resource_budget() is None

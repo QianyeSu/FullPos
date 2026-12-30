@@ -86,11 +86,14 @@ def _pick_netcdf_engine(
 
 def _has_any_netcdf_engine() -> bool:
     return any(
-        importlib.util.find_spec(m) is not None for m in ("netCDF4", "h5netcdf", "scipy")
+        importlib.util.find_spec(m) is not None
+        for m in ("netCDF4", "h5netcdf", "scipy")
     )
 
 
-def _open_weights_dataset(source: str | os.PathLike[str] | Any) -> tuple[xr.Dataset, bool]:
+def _open_weights_dataset(
+    source: str | os.PathLike[str] | Any,
+) -> tuple[xr.Dataset, bool]:
     if is_dataset(source):
         return source, False
     if isinstance(source, (str, os.PathLike)):
@@ -157,20 +160,16 @@ def _to_degrees(var: Any, *, name: str) -> np.ndarray:
     units = str(raw_units).strip().lower()
     if units in {"rad", "radian", "radians"} or units.startswith("rad"):
         return np.rad2deg(arr)
-    if (
-        units
-        in {
-            "",
-            "deg",
-            "degree",
-            "degrees",
-            "degrees_north",
-            "degrees_east",
-            "degree_north",
-            "degree_east",
-        }
-        or units.startswith("deg")
-    ):
+    if units in {
+        "",
+        "deg",
+        "degree",
+        "degrees",
+        "degrees_north",
+        "degrees_east",
+        "degree_north",
+        "degree_east",
+    } or units.startswith("deg"):
         return arr
     raise ValueError(
         f"unsupported coordinate units {raw_units!r} on {name!r}; expected radians or degrees"
@@ -262,7 +261,13 @@ def _resolve_side_size(
 ) -> tuple[Any | None, int]:
     parsed_explicit = parse_grid(explicit_grid) if explicit_grid is not None else None
     explicit_size = (
-        int(getattr(parsed_explicit, "size", int(np.prod(_horizontal_shape(parsed_explicit)))))
+        int(
+            getattr(
+                parsed_explicit,
+                "size",
+                int(np.prod(_horizontal_shape(parsed_explicit))),
+            )
+        )
         if parsed_explicit is not None
         else None
     )
@@ -321,7 +326,9 @@ def _extract_aux_metadata(ds: xr.Dataset, *, n_src: int, n_tgt: int) -> dict[str
                 .reshape(-1)
             )
         else:
-            arr = np.ascontiguousarray(np.asarray(ds[vname].values, dtype=dtype).reshape(-1))
+            arr = np.ascontiguousarray(
+                np.asarray(ds[vname].values, dtype=dtype).reshape(-1)
+            )
         if arr.size != expected_n:
             raise ValueError(
                 f"auxiliary variable {vname!r} length {arr.size} does not match expected size {expected_n}"
@@ -351,7 +358,9 @@ def _infer_grid_from_weights_ds(
         )
         if dims_vals.size > 0:
             if np.any(dims_vals <= 0):
-                raise ValueError(f"{dims_var_name} must contain positive dimensions, got {dims_vals.tolist()}")
+                raise ValueError(
+                    f"{dims_var_name} must contain positive dimensions, got {dims_vals.tolist()}"
+                )
             if int(np.prod(dims_vals)) != n_pts:
                 raise ValueError(
                     f"{dims_var_name}={dims_vals.tolist()} product {int(np.prod(dims_vals))} "
@@ -438,7 +447,12 @@ def _infer_grid_from_weights_ds(
             name=f"{role}_unstructured",
         )
 
-    if grid_dims is not None and len(grid_dims) == 2 and grid_dims[1] >= 2 and grid_dims[0] >= 2:
+    if (
+        grid_dims is not None
+        and len(grid_dims) == 2
+        and grid_dims[1] >= 2
+        and grid_dims[0] >= 2
+    ):
         nx, ny = grid_dims[0], grid_dims[1]
         areas_2d = (
             np.ascontiguousarray(area_arr.reshape((ny, nx)), dtype=np.float64)
@@ -479,7 +493,9 @@ def _resolve_coo_stream_chunk_links(
     if link_chunk_size is not None:
         val = int(link_chunk_size)
         if val <= 0:
-            raise ValueError(f"link_chunk_size must be positive, got {link_chunk_size!r}")
+            raise ValueError(
+                f"link_chunk_size must be positive, got {link_chunk_size!r}"
+            )
         return min(n_links, val)
     eff_budget = budget if budget is not None else get_active_resource_budget()
     n_units = (n_links + _COO_STREAM_UNIT_LINKS - 1) // _COO_STREAM_UNIT_LINKS
@@ -562,7 +578,9 @@ def _stream_coo_1based_to_csr(
     row_counts = np.zeros(n_tgt, dtype=np.int64)
     for s in range(0, n_links, chunk_links):
         e = min(n_links, s + chunk_links)
-        r_chunk = _coerce_int_index_array(row_var, name=row_var_name, values=row_var[s:e].values)
+        r_chunk = _coerce_int_index_array(
+            row_var, name=row_var_name, values=row_var[s:e].values
+        )
         r_i64 = r_chunk.astype(np.int64, copy=False)
         if r_i64.size > 0 and (int(np.min(r_i64)) < 1 or int(np.max(r_i64)) > n_tgt):
             raise ValueError(
@@ -590,8 +608,9 @@ def _stream_coo_1based_to_csr(
     for s in range(0, n_links, chunk_links):
         e = min(n_links, s + chunk_links)
         r0 = (
-            _coerce_int_index_array(row_var, name=row_var_name, values=row_var[s:e].values)
-            .astype(np.int64, copy=False)
+            _coerce_int_index_array(
+                row_var, name=row_var_name, values=row_var[s:e].values
+            ).astype(np.int64, copy=False)
             - 1
         )
         c_i64 = _coerce_int_index_array(
@@ -661,7 +680,11 @@ def _build_regridder_from_sparse_ds(
             src_lat_name, src_lon_name = "yc_a", "xc_a"
             tgt_lat_name, tgt_lon_name = "yc_b", "xc_b"
         else:
-            row_var, col_var, w_var = ds["dst_address"], ds["src_address"], ds["remap_matrix"]
+            row_var, col_var, w_var = (
+                ds["dst_address"],
+                ds["src_address"],
+                ds["remap_matrix"],
+            )
             if row_var.ndim != 1 or col_var.ndim != 1:
                 raise ValueError(
                     f"SCRIP ('dst_address', 'src_address') must be 1D, got {row_var.shape}, {col_var.shape}"
@@ -777,14 +800,18 @@ def _build_regridder_from_sparse_ds(
 
         raw_map_method = ds.attrs.get("map_method", ds.attrs.get("regrid_method"))
         inferred_method = (
-            str(method) if method is not None else _normalize_map_method(raw_map_method, fallback=fmt)
+            str(method)
+            if method is not None
+            else _normalize_map_method(raw_map_method, fallback=fmt)
         )
         resolved_nl = resolve_optional_nonlinear_policy(
             nonlinear=nonlinear,
             missing_policy=missing_policy,
             allow_spectral_default=True,
         )
-        eff_mp = resolved_nl if resolved_nl is not None else str(missing_policy or "error")
+        eff_mp = (
+            resolved_nl if resolved_nl is not None else str(missing_policy or "error")
+        )
     finally:
         if should_close:
             ds.close()
@@ -864,7 +891,9 @@ def _write_netcdf_dataset(
     chosen_engine = _pick_netcdf_engine(engine)
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=f".{dest.name}.") as staging_dir:
+    with tempfile.TemporaryDirectory(
+        dir=dest.parent, prefix=f".{dest.name}."
+    ) as staging_dir:
         tmp = Path(staging_dir) / dest.name
         ds.to_netcdf(tmp, engine=chosen_engine)
         _atomic_replace_file(tmp, dest, replace_fn=os.replace)
@@ -877,7 +906,9 @@ def _grid_cell_areas_1d(grid: Any) -> np.ndarray | None:
         if sr_attr is not None:
             raw = sr_attr() if callable(sr_attr) else sr_attr
             if raw is not None:
-                return np.ascontiguousarray(np.asarray(raw, dtype=np.float64).reshape(-1))
+                return np.ascontiguousarray(
+                    np.asarray(raw, dtype=np.float64).reshape(-1)
+                )
     areas_attr = getattr(grid, "cell_areas", None)
     if areas_attr is not None:
         raw = areas_attr() if callable(areas_attr) else areas_attr
@@ -886,12 +917,16 @@ def _grid_cell_areas_1d(grid: Any) -> np.ndarray | None:
     return None
 
 
-def _collect_export_aux(regridder: Any, *, n_src: int, n_tgt: int) -> dict[str, np.ndarray]:
+def _collect_export_aux(
+    regridder: Any, *, n_src: int, n_tgt: int
+) -> dict[str, np.ndarray]:
     meta = getattr(regridder, "_weight_metadata", None) or {}
     out: dict[str, np.ndarray] = {}
     for canonical, _, _, dtype in _AUX_FIELDS:
         if canonical in meta and meta[canonical] is not None:
-            arr = np.ascontiguousarray(np.asarray(meta[canonical], dtype=dtype).reshape(-1))
+            arr = np.ascontiguousarray(
+                np.asarray(meta[canonical], dtype=dtype).reshape(-1)
+            )
             expected = n_src if canonical.endswith("_a") else n_tgt
             if arr.size == expected:
                 out[canonical] = arr
@@ -923,8 +958,16 @@ def export_esmf_weights(
 
     xr = import_xarray()
     data_vars: dict[str, Any] = {
-        "row": ("n_s", np.asarray(row_1), {"long_name": "destination grid cell indices (1-based)"}),
-        "col": ("n_s", np.asarray(col_1), {"long_name": "source grid cell indices (1-based)"}),
+        "row": (
+            "n_s",
+            np.asarray(row_1),
+            {"long_name": "destination grid cell indices (1-based)"},
+        ),
+        "col": (
+            "n_s",
+            np.asarray(col_1),
+            {"long_name": "source grid cell indices (1-based)"},
+        ),
         "S": (
             "n_s",
             np.ascontiguousarray(weights, dtype=np.float64),
@@ -935,7 +978,9 @@ def export_esmf_weights(
     }
 
     if include_coords:
-        u_norm = "radians" if str(units).strip().lower().startswith("rad") else "degrees"
+        u_norm = (
+            "radians" if str(units).strip().lower().startswith("rad") else "degrees"
+        )
         src_lat, src_lon = _grid_coords_1d(regridder.source_grid, units=units)
         tgt_lat, tgt_lon = _grid_coords_1d(regridder.target_grid, units=units)
         data_vars["yc_a"] = ("n_a", src_lat, {"units": u_norm})
@@ -990,7 +1035,9 @@ def export_scrip_weights(
     }
 
     if include_coords:
-        u_norm = "radians" if str(units).strip().lower().startswith("rad") else "degrees"
+        u_norm = (
+            "radians" if str(units).strip().lower().startswith("rad") else "degrees"
+        )
         src_lat, src_lon = _grid_coords_1d(regridder.source_grid, units=units)
         tgt_lat, tgt_lon = _grid_coords_1d(regridder.target_grid, units=units)
         data_vars["src_grid_center_lat"] = ("src_grid_size", src_lat, {"units": u_norm})

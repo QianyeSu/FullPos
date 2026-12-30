@@ -86,7 +86,8 @@ def test_analytical_hydrostatic_isothermal_energy_and_gpgeo_parity() -> None:
     # Analytical integral: (1/g) * [ (c_p*T0 + orog)*(p_s - p_top) + R_d*T0*((p_s - p_top) - p_top*ln(p_s/p_top)) ]
     dp_tot = p_sfc - p_top
     expected_dse = (
-        (_RCPD * t0 + orog) * dp_tot + _RD * t0 * (dp_tot - p_top * np.log(p_sfc / p_top))
+        (_RCPD * t0 + orog) * dp_tot
+        + _RD * t0 * (dp_tot - p_top * np.log(p_sfc / p_top))
     ) / _RG
     np.testing.assert_allclose(dse, expected_dse, rtol=1.0e-13, atol=1.0e-6)
     np.testing.assert_allclose(mse, dse, rtol=1.0e-15, atol=1.0e-8)
@@ -99,9 +100,15 @@ def test_analytical_hydrostatic_isothermal_energy_and_gpgeo_parity() -> None:
     ncol = 6
     nlev_h = ak.size - 1
     ps = rng.uniform(78_000.0, 102_000.0, size=ncol)
-    t_h = 220.0 + 70.0 * np.linspace(0.0, 1.0, nlev_h)[None, :] + rng.normal(0.0, 2.0, (ncol, nlev_h))
-    q_h = 1.5e-2 * np.exp(-3.0 * (1.0 - np.linspace(0.0, 1.0, nlev_h)))[None, :] * (
-        0.8 + 0.4 * rng.random((ncol, 1))
+    t_h = (
+        220.0
+        + 70.0 * np.linspace(0.0, 1.0, nlev_h)[None, :]
+        + rng.normal(0.0, 2.0, (ncol, nlev_h))
+    )
+    q_h = (
+        1.5e-2
+        * np.exp(-3.0 * (1.0 - np.linspace(0.0, 1.0, nlev_h)))[None, :]
+        * (0.8 + 0.4 * rng.random((ncol, 1)))
     )
     u_h = rng.normal(10.0, 8.0, (ncol, nlev_h))
     v_h = rng.normal(-3.0, 6.0, (ncol, nlev_h))
@@ -149,7 +156,9 @@ def test_analytical_hydrostatic_isothermal_energy_and_gpgeo_parity() -> None:
 
     # Exact thermodynamic identity: MSE == DSE + L_v * TCWV
     tcwv = diagnose_tcwv(q_h, hybrid_coefficients=(ak, bk), surface_pressure=ps)
-    np.testing.assert_allclose(mse_hyb, dse_hyb + _RLVTT * tcwv, rtol=1.0e-13, atol=1.0e-6)
+    np.testing.assert_allclose(
+        mse_hyb, dse_hyb + _RLVTT * tcwv, rtol=1.0e-13, atol=1.0e-6
+    )
 
 
 def test_ascending_descending_1d_nd_and_partial_bounds() -> None:
@@ -158,9 +167,32 @@ def test_ascending_descending_1d_nd_and_partial_bounds() -> None:
     rng = np.random.default_rng(19)
     ncol = 5
     nlev = 8
-    p_full_asc = np.array([10_000.0, 20_000.0, 30_000.0, 50_000.0, 70_000.0, 85_000.0, 92_500.0, 100_000.0])
+    p_full_asc = np.array(
+        [
+            10_000.0,
+            20_000.0,
+            30_000.0,
+            50_000.0,
+            70_000.0,
+            85_000.0,
+            92_500.0,
+            100_000.0,
+        ]
+    )
     p_full_desc = p_full_asc[::-1].copy()
-    p_half_asc = np.array([5_000.0, 15_000.0, 25_000.0, 40_000.0, 60_000.0, 77_500.0, 88_750.0, 96_250.0, 103_750.0])
+    p_half_asc = np.array(
+        [
+            5_000.0,
+            15_000.0,
+            25_000.0,
+            40_000.0,
+            60_000.0,
+            77_500.0,
+            88_750.0,
+            96_250.0,
+            103_750.0,
+        ]
+    )
     p_half_desc = p_half_asc[::-1].copy()
 
     q_asc = rng.uniform(1e-4, 2e-2, (ncol, nlev))
@@ -185,20 +217,35 @@ def test_ascending_descending_1d_nd_and_partial_bounds() -> None:
     ones = np.ones((ncol, nlev), dtype=np.float64)
     pt_col = np.array([12_000.0, 18_000.0, 25_000.0, 35_000.0, 42_000.0])
     pb_col = np.array([82_000.0, 75_000.0, 90_000.0, 68_000.0, 95_000.0])
-    mass_part = column_integral(ones, half_pressures=p_half_asc, p_top=pt_col, p_bottom=pb_col)
-    np.testing.assert_allclose(mass_part, (pb_col - pt_col) / _RG, rtol=1.0e-13, atol=1.0e-12)
+    mass_part = column_integral(
+        ones, half_pressures=p_half_asc, p_top=pt_col, p_bottom=pb_col
+    )
+    np.testing.assert_allclose(
+        mass_part, (pb_col - pt_col) / _RG, rtol=1.0e-13, atol=1.0e-12
+    )
 
     # Surface pressure bottom clipping & extension on p_full
     sp = np.array([75_000.0, 88_000.0, 101_325.0, 60_000.0, 105_000.0])
     mass_sp = column_integral(ones, pressure=p_full_asc, surface_pressure=sp)
-    np.testing.assert_allclose(mass_sp, (sp - p_half_asc[0]) / _RG, rtol=1.0e-13, atol=1.0e-12)
+    np.testing.assert_allclose(
+        mass_sp, (sp - p_half_asc[0]) / _RG, rtol=1.0e-13, atol=1.0e-12
+    )
 
     # IVT fused identity & partial bounds parity
     iu, iv, imag = diagnose_ivt(
-        q_asc, u_asc, v_asc, half_pressures=p_half_asc, p_top=20_000.0, p_bottom=85_000.0
+        q_asc,
+        u_asc,
+        v_asc,
+        half_pressures=p_half_asc,
+        p_top=20_000.0,
+        p_bottom=85_000.0,
     )
-    iu_ref = column_integral(q_asc * u_asc, half_pressures=p_half_asc, p_top=20_000.0, p_bottom=85_000.0)
-    iv_ref = column_integral(q_asc * v_asc, half_pressures=p_half_asc, p_top=20_000.0, p_bottom=85_000.0)
+    iu_ref = column_integral(
+        q_asc * u_asc, half_pressures=p_half_asc, p_top=20_000.0, p_bottom=85_000.0
+    )
+    iv_ref = column_integral(
+        q_asc * v_asc, half_pressures=p_half_asc, p_top=20_000.0, p_bottom=85_000.0
+    )
     np.testing.assert_allclose(iu, iu_ref, rtol=1.0e-14, atol=1.0e-14)
     np.testing.assert_allclose(iv, iv_ref, rtol=1.0e-14, atol=1.0e-14)
     np.testing.assert_allclose(imag, np.hypot(iu, iv), rtol=1.0e-14, atol=1.0e-14)
@@ -224,14 +271,25 @@ def test_strided_axis0_axis1_and_1d_column_parity() -> None:
     u_last = np.ascontiguousarray(np.moveaxis(u, 1, -1))
     v_last = np.ascontiguousarray(np.moveaxis(v, 1, -1))
 
-    tcwv_ax1 = diagnose_tcwv(q, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=1)
-    tcwv_last = diagnose_tcwv(q_last, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=-1)
+    tcwv_ax1 = diagnose_tcwv(
+        q, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=1
+    )
+    tcwv_last = diagnose_tcwv(
+        q_last, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=-1
+    )
     assert tcwv_ax1.shape == (nt, ny, nx)
     np.testing.assert_allclose(tcwv_ax1, tcwv_last, rtol=1.0e-14, atol=1.0e-14)
 
-    iu1, iv1, im1 = diagnose_ivt(q, u, v, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=1)
+    iu1, iv1, im1 = diagnose_ivt(
+        q, u, v, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=1
+    )
     iul, ivl, iml = diagnose_ivt(
-        q_last, u_last, v_last, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=-1
+        q_last,
+        u_last,
+        v_last,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=sp,
+        axis=-1,
     )
     np.testing.assert_allclose(iu1, iul, rtol=1.0e-14, atol=1.0e-14)
     np.testing.assert_allclose(iv1, ivl, rtol=1.0e-14, atol=1.0e-14)
@@ -241,7 +299,13 @@ def test_strided_axis0_axis1_and_1d_column_parity() -> None:
         t, q, u=u, v=v, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=1
     )
     dl, ml, kl = diagnose_column_energy(
-        t_last, q_last, u=u_last, v=v_last, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=-1
+        t_last,
+        q_last,
+        u=u_last,
+        v=v_last,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=sp,
+        axis=-1,
     )
     np.testing.assert_allclose(d1, dl, rtol=1.0e-14, atol=1.0e-6)
     np.testing.assert_allclose(m1, ml, rtol=1.0e-14, atol=1.0e-6)
@@ -252,14 +316,20 @@ def test_strided_axis0_axis1_and_1d_column_parity() -> None:
     tcwv_ax0 = diagnose_tcwv(
         q_ax0, hybrid_coefficients=(ak, bk), surface_pressure=sp[0].reshape(-1), axis=0
     )
-    np.testing.assert_allclose(tcwv_ax0.reshape(ny, nx), tcwv_ax1[0], rtol=1.0e-14, atol=1.0e-14)
+    np.testing.assert_allclose(
+        tcwv_ax0.reshape(ny, nx), tcwv_ax1[0], rtol=1.0e-14, atol=1.0e-14
+    )
 
     # 1D column parity
     col_1d = column_integral(
-        q_last[0, 0, 0], hybrid_coefficients=(ak, bk), surface_pressure=float(sp[0, 0, 0])
+        q_last[0, 0, 0],
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=float(sp[0, 0, 0]),
     )
     assert col_1d.shape == ()
-    np.testing.assert_allclose(float(col_1d), tcwv_ax1[0, 0, 0], rtol=1.0e-14, atol=1.0e-14)
+    np.testing.assert_allclose(
+        float(col_1d), tcwv_ax1[0, 0, 0], rtol=1.0e-14, atol=1.0e-14
+    )
 
 
 def test_terrain_masked_nan_endpoints_and_skipna() -> None:
@@ -302,11 +372,15 @@ def test_terrain_masked_nan_endpoints_and_skipna() -> None:
     u = np.full((2, 6), 5.0, dtype=np.float64)
     v = np.full((2, 6), -2.0, dtype=np.float64)
     q[0, -1] = np.nan
-    iu_p, iv_p, im_p = diagnose_ivt(q, u, v, hybrid_coefficients=(ak, bk), surface_pressure=ps, skipna=False)
+    iu_p, iv_p, im_p = diagnose_ivt(
+        q, u, v, hybrid_coefficients=(ak, bk), surface_pressure=ps, skipna=False
+    )
     assert np.isnan(iu_p[0]) and np.isnan(iv_p[0]) and np.isnan(im_p[0])
     assert np.isfinite(im_p[1])
 
-    iu_s, iv_s, im_s = diagnose_ivt(q, u, v, hybrid_coefficients=(ak, bk), surface_pressure=ps, skipna=True)
+    iu_s, iv_s, im_s = diagnose_ivt(
+        q, u, v, hybrid_coefficients=(ak, bk), surface_pressure=ps, skipna=True
+    )
     assert np.isfinite(iu_s[0]) and iu_s[0] < iu_s[1]
 
 
@@ -329,12 +403,20 @@ def test_xarray_cf_metadata_grid_mapping_hpa_and_chunks() -> None:
             "t": (
                 ("time", "hybrid", "latitude", "longitude"),
                 230.0 + 50.0 * rng.random((nt, nlev, ny, nx)),
-                {"units": "K", "grid_mapping": "crs", "GRIB_pv": np.concatenate([ak, bk])},
+                {
+                    "units": "K",
+                    "grid_mapping": "crs",
+                    "GRIB_pv": np.concatenate([ak, bk]),
+                },
             ),
             "q": (
                 ("time", "hybrid", "latitude", "longitude"),
                 1.0e-2 * rng.random((nt, nlev, ny, nx)),
-                {"units": "kg kg-1", "grid_mapping": "crs", "GRIB_pv": np.concatenate([ak, bk])},
+                {
+                    "units": "kg kg-1",
+                    "grid_mapping": "crs",
+                    "GRIB_pv": np.concatenate([ak, bk]),
+                },
             ),
             "u": (
                 ("time", "hybrid", "latitude", "longitude"),
@@ -383,7 +465,9 @@ def test_xarray_cf_metadata_grid_mapping_hpa_and_chunks() -> None:
     assert "crs" in ivt_ds.coords
     assert "diagnose_ivt" in ivt_ds.attrs["history"]
 
-    energy_ds = diagnose_column_energy(ds_hyb, hybrid_coefficients=(ak, bk), chunks={"time": 1})
+    energy_ds = diagnose_column_energy(
+        ds_hyb, hybrid_coefficients=(ak, bk), chunks={"time": 1}
+    )
     assert set(energy_ds.data_vars) == {"dse", "mse", "ke"}
     for vname in ("dse", "mse", "ke"):
         assert energy_ds[vname].attrs["units"] == "J m-2"
@@ -402,12 +486,20 @@ def test_xarray_cf_metadata_grid_mapping_hpa_and_chunks() -> None:
     da_hpa = xr.DataArray(
         np.ones((6, 2, 3), dtype=np.float64),
         dims=("isobaricInhPa", "latitude", "longitude"),
-        coords={"isobaricInhPa": plev_hpa, "latitude": [0.0, 10.0], "longitude": [10.0, 20.0, 30.0]},
+        coords={
+            "isobaricInhPa": plev_hpa,
+            "latitude": [0.0, 10.0],
+            "longitude": [10.0, 20.0, 30.0],
+        },
     )
     da_pa = xr.DataArray(
         np.ones((6, 2, 3), dtype=np.float64),
         dims=("pressure", "latitude", "longitude"),
-        coords={"pressure": plev_hpa * 100.0, "latitude": [0.0, 10.0], "longitude": [10.0, 20.0, 30.0]},
+        coords={
+            "pressure": plev_hpa * 100.0,
+            "latitude": [0.0, 10.0],
+            "longitude": [10.0, 20.0, 30.0],
+        },
     )
     np.testing.assert_allclose(
         column_integral(da_hpa).values, column_integral(da_pa).values, rtol=1.0e-14
@@ -425,7 +517,12 @@ def test_validation_errors() -> None:
     with pytest.raises(ValueError, match="non-negative"):
         column_integral(q, half_pressures=p_half, p_top=-100.0)
     with pytest.raises(ValueError, match="monotonic"):
-        column_integral(q, half_pressures=np.array([0.0, 50_000.0, 25_000.0, 75_000.0, 90_000.0, 100_000.0]))
+        column_integral(
+            q,
+            half_pressures=np.array(
+                [0.0, 50_000.0, 25_000.0, 75_000.0, 90_000.0, 100_000.0]
+            ),
+        )
     with pytest.raises(ValueError, match="both be provided"):
         diagnose_column_energy(q, q, u=q, half_pressures=p_half)
 
@@ -439,7 +536,9 @@ def test_pep562_lazy_import_and_zero_xarray_numpy_path() -> None:
         "    assert sym in fullpos.__all__\n"
         "    assert sym in fullpos.vertical.__all__\n"
     )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
     assert proc.returncode == 0, proc.stderr
 
     if _HAS_NATIVE:
@@ -478,9 +577,21 @@ def test_zero_length_batch_dims_clean() -> None:
         u = np.empty(shp, dtype=np.float64)
         v = np.empty(shp, dtype=np.float64)
         sp = np.empty(sp_shp, dtype=np.float64)
-        assert column_integral(q, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=ax).shape == sp_shp
-        assert diagnose_tcwv(q, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=ax).shape == sp_shp
-        iu, iv, im = diagnose_ivt(q, u, v, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=ax)
+        assert (
+            column_integral(
+                q, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=ax
+            ).shape
+            == sp_shp
+        )
+        assert (
+            diagnose_tcwv(
+                q, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=ax
+            ).shape
+            == sp_shp
+        )
+        iu, iv, im = diagnose_ivt(
+            q, u, v, hybrid_coefficients=(ak, bk), surface_pressure=sp, axis=ax
+        )
         assert iu.shape == sp_shp and iv.shape == sp_shp and im.shape == sp_shp
         dse, mse, ke = diagnose_column_energy(
             t,
@@ -518,16 +629,26 @@ def test_column_integral_edge_case_regressions() -> None:
     for pt, pb in [(50_000.0, 50_000.0), (pt_per, pb_per), (120_000.0, 130_000.0)]:
         for kw, kw_0 in [
             ({"half_pressures": p_half_1d}, {"half_pressures": p_half_1d}),
-            ({"pressure": p_full_1d, "surface_pressure": ps}, {"pressure": p_full_1d, "surface_pressure": ps}),
+            (
+                {"pressure": p_full_1d, "surface_pressure": ps},
+                {"pressure": p_full_1d, "surface_pressure": ps},
+            ),
             ({"half_pressures": p_half_nd}, {"half_pressures": p_half_nd.T}),
             ({"pressure": p_full_nd}, {"pressure": p_full_nd.T}),
-            ({"hybrid_coefficients": (ak, bk), "surface_pressure": ps}, {"hybrid_coefficients": (ak, bk), "surface_pressure": ps}),
+            (
+                {"hybrid_coefficients": (ak, bk), "surface_pressure": ps},
+                {"hybrid_coefficients": (ak, bk), "surface_pressure": ps},
+            ),
         ]:
             ci_1 = column_integral(q, **kw, p_top=pt, p_bottom=pb, skipna=True, axis=-1)
-            ci_0 = column_integral(q.T, **kw_0, p_top=pt, p_bottom=pb, skipna=True, axis=0)
+            ci_0 = column_integral(
+                q.T, **kw_0, p_top=pt, p_bottom=pb, skipna=True, axis=0
+            )
             np.testing.assert_array_equal(ci_1, np.zeros(2))
             np.testing.assert_array_equal(ci_0, np.zeros(2))
-            iu1, iv1, im1 = diagnose_ivt(q, u, v, **kw, p_top=pt, p_bottom=pb, skipna=True, axis=-1)
+            iu1, iv1, im1 = diagnose_ivt(
+                q, u, v, **kw, p_top=pt, p_bottom=pb, skipna=True, axis=-1
+            )
             iu0, iv0, im0 = diagnose_ivt(
                 q.T, u.T, v.T, **kw_0, p_top=pt, p_bottom=pb, skipna=True, axis=0
             )
@@ -536,7 +657,15 @@ def test_column_integral_edge_case_regressions() -> None:
             np.testing.assert_array_equal(im1, np.zeros(2))
             np.testing.assert_array_equal(im0, np.zeros(2))
             dse1, mse1, ke1 = diagnose_column_energy(
-                t, specific_humidity=q, u=u, v=v, **kw, p_top=pt, p_bottom=pb, skipna=True, axis=-1
+                t,
+                specific_humidity=q,
+                u=u,
+                v=v,
+                **kw,
+                p_top=pt,
+                p_bottom=pb,
+                skipna=True,
+                axis=-1,
             )
             dse0, mse0, ke0 = diagnose_column_energy(
                 t.T,
@@ -557,7 +686,17 @@ def test_column_integral_edge_case_regressions() -> None:
             np.testing.assert_array_equal(ke0, np.zeros(2))
 
     # Positive overlap on all-NaN column with skipna=True must return NaN
-    assert np.all(np.isnan(column_integral(q, half_pressures=p_half_nd, p_top=40_000.0, p_bottom=70_000.0, skipna=True)))
+    assert np.all(
+        np.isnan(
+            column_integral(
+                q,
+                half_pressures=p_half_nd,
+                p_top=40_000.0,
+                p_bottom=70_000.0,
+                skipna=True,
+            )
+        )
+    )
 
     # 2. Hybrid hydrostatic diagnose_column_energy + skipna=True parity across ax=-1, ax=0, and N-D p_half
     nlev_h = 8
@@ -565,7 +704,11 @@ def test_column_integral_edge_case_regressions() -> None:
     rng = np.random.default_rng(99)
     ncol = 5
     ps_h = rng.uniform(85_000.0, 101_000.0, ncol)
-    t_h = 220.0 + 70.0 * np.linspace(0.0, 1.0, nlev_h)[None, :] + rng.normal(0.0, 1.5, (ncol, nlev_h))
+    t_h = (
+        220.0
+        + 70.0 * np.linspace(0.0, 1.0, nlev_h)[None, :]
+        + rng.normal(0.0, 1.5, (ncol, nlev_h))
+    )
     q_h = 1.0e-2 * rng.random((ncol, nlev_h))
     u_h = rng.normal(4.0, 3.0, (ncol, nlev_h))
     v_h = rng.normal(-2.0, 3.0, (ncol, nlev_h))
@@ -610,7 +753,7 @@ def test_column_integral_edge_case_regressions() -> None:
         skipna=True,
         axis=-1,
     )
-    for a, b, c in zip(e_hyb_m1, e_hyb_ax0, e_phalf):
+    for a, b, c in zip(e_hyb_m1, e_hyb_ax0, e_phalf, strict=False):
         np.testing.assert_allclose(a, b.reshape(-1), rtol=1.0e-12, atol=1.0e-6)
         np.testing.assert_allclose(a, c, rtol=1.0e-12, atol=1.0e-6)
 
@@ -658,7 +801,7 @@ def test_column_integral_edge_case_regressions() -> None:
                 skipna=sk,
                 axis=-1,
             )
-            for a, b, c in zip(e_1d_m1, e_1d_ax0, e_nd_ref):
+            for a, b, c in zip(e_1d_m1, e_1d_ax0, e_nd_ref, strict=False):
                 np.testing.assert_allclose(a, b.reshape(-1), rtol=1.0e-13, atol=1.0e-6)
                 np.testing.assert_allclose(a, c, rtol=1.0e-13, atol=1.0e-6)
 
@@ -673,12 +816,22 @@ def test_column_integral_edge_case_regressions() -> None:
             "t": (("latitude", "longitude", "hybrid"), t_hyb),
             "sp": (("latitude", "longitude"), sp_2d),
         },
-        coords={"hybrid": np.arange(1, nlev_h + 1), "latitude": [0.0, 10.0], "longitude": [10.0, 20.0, 30.0]},
+        coords={
+            "hybrid": np.arange(1, nlev_h + 1),
+            "latitude": [0.0, 10.0],
+            "longitude": [10.0, 20.0, 30.0],
+        },
     )
-    res_mix_hyb = column_integral(ds_mix_hyb, variables=["q", "t"], hybrid_coefficients=(akh, bkh))
+    res_mix_hyb = column_integral(
+        ds_mix_hyb, variables=["q", "t"], hybrid_coefficients=(akh, bkh)
+    )
     np.testing.assert_allclose(
         res_mix_hyb["t"].values,
-        column_integral(ds_mix_hyb["t"], hybrid_coefficients=(akh, bkh), surface_pressure=ds_mix_hyb["sp"]).values,
+        column_integral(
+            ds_mix_hyb["t"],
+            hybrid_coefficients=(akh, bkh),
+            surface_pressure=ds_mix_hyb["sp"],
+        ).values,
         rtol=1.0e-14,
     )
 
@@ -686,7 +839,10 @@ def test_column_integral_edge_case_regressions() -> None:
     ds_mix_p = xr.Dataset(
         {
             "q": (("level", "latitude", "longitude"), rng.random((nlev, ny, nx))),
-            "t": (("latitude", "longitude", "level"), 250.0 + rng.random((ny, nx, nlev))),
+            "t": (
+                ("latitude", "longitude", "level"),
+                250.0 + rng.random((ny, nx, nlev)),
+            ),
         },
         coords={
             "level": np.arange(nlev),
@@ -733,10 +889,24 @@ def test_column_integral_edge_case_regressions() -> None:
     }
     ds_cf = xr.Dataset(
         {
-            "t": (("hybrid", "latitude", "longitude"), 250.0 + rng.random((nlev_h, ny, nx)), grib_t_attrs),
-            "q": (("hybrid", "latitude", "longitude"), 1.0e-2 * rng.random((nlev_h, ny, nx)), grib_q_attrs),
-            "u": (("hybrid", "latitude", "longitude"), rng.normal(5.0, 2.0, (nlev_h, ny, nx))),
-            "v": (("hybrid", "latitude", "longitude"), rng.normal(-1.0, 2.0, (nlev_h, ny, nx))),
+            "t": (
+                ("hybrid", "latitude", "longitude"),
+                250.0 + rng.random((nlev_h, ny, nx)),
+                grib_t_attrs,
+            ),
+            "q": (
+                ("hybrid", "latitude", "longitude"),
+                1.0e-2 * rng.random((nlev_h, ny, nx)),
+                grib_q_attrs,
+            ),
+            "u": (
+                ("hybrid", "latitude", "longitude"),
+                rng.normal(5.0, 2.0, (nlev_h, ny, nx)),
+            ),
+            "v": (
+                ("hybrid", "latitude", "longitude"),
+                rng.normal(-1.0, 2.0, (nlev_h, ny, nx)),
+            ),
             "sp": (("latitude", "longitude"), sp_2d),
         },
         coords={

@@ -8,16 +8,20 @@ import pytest
 import xarray as xr
 
 import fullpos as fp
-from fullpos.interpolation._grid_utils import _gaussian_latitudes_ecmwf_ro
 from fullpos.grids import GaussianGrid, RegularLatLonGrid, parse_grid
+from fullpos.interpolation._grid_utils import _gaussian_latitudes_ecmwf_ro
 from fullpos.interpolation.xarray import regrid_data_array
 from fullpos.surface import masked_regrid_values
 
 
 def _square_ll_grid(n: int = 4) -> RegularLatLonGrid:
     lats = tuple(float(x) for x in np.linspace(60.0, -60.0, n, dtype=np.float64))
-    lons = tuple(float(x) for x in np.linspace(0.0, 360.0 - 360.0 / n, n, dtype=np.float64))
-    return RegularLatLonGrid(name=f"LL_SQ{n}", nlat=n, nlon=n, latitudes=lats, longitudes=lons)
+    lons = tuple(
+        float(x) for x in np.linspace(0.0, 360.0 - 360.0 / n, n, dtype=np.float64)
+    )
+    return RegularLatLonGrid(
+        name=f"LL_SQ{n}", nlat=n, nlon=n, latitudes=lats, longitudes=lons
+    )
 
 
 def test_sl3d_query_coord_alignment_transposed_and_orthogonal_1d() -> None:
@@ -43,17 +47,26 @@ def test_sl3d_query_coord_alignment_transposed_and_orthogonal_1d() -> None:
     lon_trans = xr.DataArray(q_lon_2d.T, dims=("x", "y"))
 
     ref = fp.interpolate_3d_points(field, lat=lat_canon, lon=lon_canon, level=500.0)
-    got_trans = fp.interpolate_3d_points(field, lat=lat_canon, lon=lon_trans, level=500.0)
+    got_trans = fp.interpolate_3d_points(
+        field, lat=lat_canon, lon=lon_trans, level=500.0
+    )
 
     assert got_trans.dims == ("y", "x")
     np.testing.assert_allclose(got_trans.values, ref.values, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(
-        got_trans.coords["longitude"].values, ref.coords["longitude"].values, rtol=1e-12, atol=1e-12
+        got_trans.coords["longitude"].values,
+        ref.coords["longitude"].values,
+        rtol=1e-12,
+        atol=1e-12,
     )
 
     lat_1d_da = xr.DataArray(q_lat_1d, dims=("q_lat",), coords={"q_lat": np.arange(4)})
-    lon_1d_da = xr.DataArray(q_lon_1d, dims=("q_lon",), coords={"q_lon": np.arange(10, 14)})
-    got_ortho = fp.interpolate_3d_points(field, lat=lat_1d_da, lon=lon_1d_da, level=500.0)
+    lon_1d_da = xr.DataArray(
+        q_lon_1d, dims=("q_lon",), coords={"q_lon": np.arange(10, 14)}
+    )
+    got_ortho = fp.interpolate_3d_points(
+        field, lat=lat_1d_da, lon=lon_1d_da, level=500.0
+    )
 
     assert got_ortho.dims == ("q_lat", "q_lon")
     assert got_ortho.shape == (4, 4)
@@ -116,7 +129,9 @@ def test_knn_interpolate_consistent_xy_and_yx_dataarray_coords() -> None:
 
 
 @pytest.mark.parametrize("use_dask", [False, True])
-def test_rotate_vector_and_tensor_non_trailing_spatial_dims_and_mixed_inputs(use_dask: bool) -> None:
+def test_rotate_vector_and_tensor_non_trailing_spatial_dims_and_mixed_inputs(
+    use_dask: bool,
+) -> None:
     """rotate_vector_field and rotate_tensor_field align 2D factors onto non-trailing spatial dims."""
     rng = np.random.default_rng(42)
     shape = (4, 4, 4)  # Square & equal-length so trailing broadcast corrupts silently.
@@ -177,9 +192,15 @@ def test_rotate_vector_and_tensor_non_trailing_spatial_dims_and_mixed_inputs(use
         cos_np,
         sin_np,
     )
-    np.testing.assert_allclose(r11.values, ref11.transpose(1, 2, 0), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(r12.values, ref12.transpose(1, 2, 0), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(r22.values, ref22.transpose(1, 2, 0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        r11.values, ref11.transpose(1, 2, 0), rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        r12.values, ref12.transpose(1, 2, 0), rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        r22.values, ref22.transpose(1, 2, 0), rtol=1e-12, atol=1e-12
+    )
 
 
 def test_mass_weighted_conservative_surface_pressure_alignment_2d_and_nd() -> None:
@@ -245,7 +266,11 @@ def test_mass_weighted_conservative_surface_pressure_alignment_2d_and_nd() -> No
 
     # Eager & Dask DataArray paths
     out_da_2d = fp.mass_weighted_conservative_interpolate(
-        q_da, source_grid=src_grid, target_grid=tgt_grid, surface_pressure=sp_2d_trans, hybrid_coefficients=(ak, bk)
+        q_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_2d_trans,
+        hybrid_coefficients=(ak, bk),
     )
     out_da_2d_dask = fp.mass_weighted_conservative_interpolate(
         q_da.chunk({"time": 1}),
@@ -255,7 +280,11 @@ def test_mass_weighted_conservative_surface_pressure_alignment_2d_and_nd() -> No
         hybrid_coefficients=(ak, bk),
     ).compute()
     out_da_3d = fp.mass_weighted_conservative_interpolate(
-        q_da, source_grid=src_grid, target_grid=tgt_grid, surface_pressure=sp_3d_trans, hybrid_coefficients=(ak, bk)
+        q_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_3d_trans,
+        hybrid_coefficients=(ak, bk),
     )
     out_da_3d_dask = fp.mass_weighted_conservative_interpolate(
         q_da.chunk({"time": 1}),
@@ -312,7 +341,9 @@ def test_mass_weighted_conservative_surface_pressure_alignment_2d_and_nd() -> No
 
 
 @pytest.mark.parametrize("use_dask", [False, True])
-def test_regrid_data_array_normalizes_ascending_lat_and_shifted_lon(use_dask: bool) -> None:
+def test_regrid_data_array_normalizes_ascending_lat_and_shifted_lon(
+    use_dask: bool,
+) -> None:
     """regrid_data_array produces identical output for ascending lat and [-180, 180) lon."""
     src = parse_grid("F8")
     tgt = parse_grid("F6")
@@ -386,7 +417,9 @@ def test_regrid_data_array_normalizes_ascending_lat_and_shifted_lon(use_dask: bo
     np.testing.assert_allclose(out_both.values, ref.values, rtol=1e-12, atol=1e-12)
 
 
-def test_masked_regrid_values_eager_numpy_matches_dask_with_transposed_da_mask() -> None:
+def test_masked_regrid_values_eager_numpy_matches_dask_with_transposed_da_mask() -> (
+    None
+):
     """masked_regrid_values aligns transposed DataArray source_mask on eager NumPy identically to Dask."""
     src_grid = _square_ll_grid(4)
     tgt_grid = _square_ll_grid(3)
@@ -423,8 +456,12 @@ def test_masked_regrid_values_eager_numpy_matches_dask_with_transposed_da_mask()
         source_mask=mask_trans_da,
     ).compute()
 
-    np.testing.assert_allclose(got_eager_2d, ref_2d, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(got_dask_2d, ref_2d, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_eager_2d, ref_2d, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        got_dask_2d, ref_2d, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 3D with per-timestep transposed DataArray mask
     vals_3d = rng.uniform(260.0, 300.0, size=(2, 4, 4))
@@ -448,8 +485,12 @@ def test_masked_regrid_values_eager_numpy_matches_dask_with_transposed_da_mask()
         source_mask=mask_3d_trans,
     ).compute()
 
-    np.testing.assert_allclose(got_eager_3d, ref_3d, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(got_dask_3d, ref_3d, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_eager_3d, ref_3d, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        got_dask_3d, ref_3d, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 def test_rotate_vector_and_tensor_non_trailing_lazy_dask_factors_zero_compute() -> None:
@@ -513,10 +554,16 @@ def test_rotate_vector_and_tensor_non_trailing_lazy_dask_factors_zero_compute() 
     # 1. Dask fields + non-trailing lazy Dask DataArray cos/sin (with transposed sin)
     tracker = _LazyTracker()
     with tracker:
-        u_da = xr.DataArray(tracker.make_array(u_np, (4, 5, 2)), dims=("lat", "lon", "time"))
-        v_da = xr.DataArray(tracker.make_array(v_np, (4, 5, 2)), dims=("lat", "lon", "time"))
+        u_da = xr.DataArray(
+            tracker.make_array(u_np, (4, 5, 2)), dims=("lat", "lon", "time")
+        )
+        v_da = xr.DataArray(
+            tracker.make_array(v_np, (4, 5, 2)), dims=("lat", "lon", "time")
+        )
         cos_da = xr.DataArray(tracker.make_array(cos_np, (2, 5)), dims=("lat", "lon"))
-        sin_da_t = xr.DataArray(tracker.make_array(sin_np.T, (5, 2)), dims=("lon", "lat"))
+        sin_da_t = xr.DataArray(
+            tracker.make_array(sin_np.T, (5, 2)), dims=("lon", "lat")
+        )
 
         u_out, v_out = fp.rotate_vector_field(u_da, v_da, cos_da, sin_da_t)
         assert is_dask_xarray(u_out) and is_dask_xarray(v_out)
@@ -540,10 +587,14 @@ def test_rotate_vector_and_tensor_non_trailing_lazy_dask_factors_zero_compute() 
         t12_eager = xr.DataArray(t12_np, dims=("lat", "lon", "time"))
         t22_eager = xr.DataArray(t22_np, dims=("lat", "lon", "time"))
         cos_da2 = xr.DataArray(tracker2.make_array(cos_np, (2, 5)), dims=("lat", "lon"))
-        sin_da2 = xr.DataArray(tracker2.make_array(sin_np.T, (5, 2)), dims=("lon", "lat"))
+        sin_da2 = xr.DataArray(
+            tracker2.make_array(sin_np.T, (5, 2)), dims=("lon", "lat")
+        )
 
         lu2, lv2 = fp.rotate_vector_field(u_eager, v_eager, cos_da2, sin_da2)
-        l11, l12, l22 = fp.rotate_tensor_field(t11_eager, t12_eager, t22_eager, cos_da2, sin_da2)
+        l11, l12, l22 = fp.rotate_tensor_field(
+            t11_eager, t12_eager, t22_eager, cos_da2, sin_da2
+        )
         assert is_dask_xarray(lu2) and is_dask_xarray(lv2)
         assert is_dask_xarray(l11) and is_dask_xarray(l12) and is_dask_xarray(l22)
         assert tracker2.scheduler_starts == 0
@@ -552,9 +603,15 @@ def test_rotate_vector_and_tensor_non_trailing_lazy_dask_factors_zero_compute() 
     ru2, rv2, r11, r12, r22 = dask.compute(lu2, lv2, l11, l12, l22)
     np.testing.assert_allclose(ru2.values, u_ref, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(rv2.values, v_ref, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(r11.values, ref11.transpose(1, 2, 0), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(r12.values, ref12.transpose(1, 2, 0), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(r22.values, ref22.transpose(1, 2, 0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        r11.values, ref11.transpose(1, 2, 0), rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        r12.values, ref12.transpose(1, 2, 0), rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        r22.values, ref22.transpose(1, 2, 0), rtol=1e-12, atol=1e-12
+    )
 
     # 3. 1D intermediate-dim lazy Dask DataArray factors on ("time", "lat", "lon")
     ang_1d = rng.uniform(0.0, 2.0 * np.pi, size=(4,))
@@ -566,8 +623,12 @@ def test_rotate_vector_and_tensor_non_trailing_lazy_dask_factors_zero_compute() 
 
     tracker3 = _LazyTracker()
     with tracker3:
-        u_3 = xr.DataArray(tracker3.make_array(u_tlx, (2, 4, 5)), dims=("time", "lat", "lon"))
-        v_3 = xr.DataArray(tracker3.make_array(v_tlx, (2, 4, 5)), dims=("time", "lat", "lon"))
+        u_3 = xr.DataArray(
+            tracker3.make_array(u_tlx, (2, 4, 5)), dims=("time", "lat", "lon")
+        )
+        v_3 = xr.DataArray(
+            tracker3.make_array(v_tlx, (2, 4, 5)), dims=("time", "lat", "lon")
+        )
         c_3 = xr.DataArray(tracker3.make_array(c1d, (2,)), dims=("lat",))
         s_3 = xr.DataArray(tracker3.make_array(s1d, (2,)), dims=("lat",))
         lu3, lv3 = fp.rotate_vector_field(u_3, v_3, c_3, s_3)
@@ -581,11 +642,15 @@ def test_rotate_vector_and_tensor_non_trailing_lazy_dask_factors_zero_compute() 
 
 
 @pytest.mark.parametrize("ntime", [2, 4])
-def test_mass_weighted_conservative_noncanonical_dask_eager_sp_parity(ntime: int) -> None:
+def test_mass_weighted_conservative_noncanonical_dask_eager_sp_parity(
+    ntime: int,
+) -> None:
     """Non-canonical (lat, time, lev, lon) Dask and eager NumPy match canonical for ntime!=nlat and ntime==nlat."""
     src_grid = parse_grid("LL45.0")
     tgt_grid = parse_grid("LL90.0")
-    assert isinstance(src_grid, RegularLatLonGrid) and isinstance(tgt_grid, RegularLatLonGrid)
+    assert isinstance(src_grid, RegularLatLonGrid) and isinstance(
+        tgt_grid, RegularLatLonGrid
+    )
     nlat, nlon = src_grid.nlat, src_grid.nlon
     nlev = 3
     rng = np.random.default_rng(193 + ntime)
@@ -640,7 +705,9 @@ def test_mass_weighted_conservative_noncanonical_dask_eager_sp_parity(ntime: int
 
 
 @pytest.mark.parametrize("square_grid", [False, True])
-def test_mass_weighted_conservative_eager_and_dask_transposed_da_dp_parity(square_grid: bool) -> None:
+def test_mass_weighted_conservative_eager_and_dask_transposed_da_dp_parity(
+    square_grid: bool,
+) -> None:
     """Eager NumPy and raw Dask both align transposed DataArray dp (rectangular and square grids)."""
     if square_grid:
         src_grid = _square_ll_grid(4)
@@ -648,7 +715,9 @@ def test_mass_weighted_conservative_eager_and_dask_transposed_da_dp_parity(squar
     else:
         src_grid = parse_grid("LL45.0")
         tgt_grid = parse_grid("LL90.0")
-    assert isinstance(src_grid, RegularLatLonGrid) and isinstance(tgt_grid, RegularLatLonGrid)
+    assert isinstance(src_grid, RegularLatLonGrid) and isinstance(
+        tgt_grid, RegularLatLonGrid
+    )
     nlat, nlon = src_grid.nlat, src_grid.nlon
     ntime, nlev = 2, 3
     rng = np.random.default_rng(211 + int(square_grid))
@@ -661,7 +730,12 @@ def test_mass_weighted_conservative_eager_and_dask_transposed_da_dp_parity(squar
     dp_da_trans = xr.DataArray(
         np.transpose(dp_np, (0, 1, 3, 2)).copy(),
         dims=("time", "level", "longitude", "latitude"),
-        coords={"time": [0, 1], "level": [0, 1, 2], "longitude": lons, "latitude": lats},
+        coords={
+            "time": [0, 1],
+            "level": [0, 1, 2],
+            "longitude": lons,
+            "latitude": lats,
+        },
     )
 
     ref = fp.mass_weighted_conservative_interpolate(
@@ -682,14 +756,18 @@ def test_mass_weighted_conservative_eager_and_dask_transposed_da_dp_parity(squar
     np.testing.assert_allclose(got_dask, got_eager, rtol=0.0, atol=0.0)
 
 
-def test_mass_weighted_conservative_raw_dask_rejects_lazy_sp_dp_mask_without_compute() -> None:
+def test_mass_weighted_conservative_raw_dask_rejects_lazy_sp_dp_mask_without_compute() -> (
+    None
+):
     """Raw Dask mass_weighted_conservative_interpolate rejects Dask sp/dp/mask without computing."""
     dask = pytest.importorskip("dask")
     src_grid = _square_ll_grid(4)
     tgt_grid = _square_ll_grid(3)
     ak = np.array([0.0, 20000.0, 0.0], dtype=np.float64)
     bk = np.array([0.0, 0.4, 1.0], dtype=np.float64)
-    q_d = da.from_array(np.ones((2, 2, 4, 4), dtype=np.float64) * 280.0, chunks=(1, 2, 4, 4))
+    q_d = da.from_array(
+        np.ones((2, 2, 4, 4), dtype=np.float64) * 280.0, chunks=(1, 2, 4, 4)
+    )
 
     calls = {"n": 0}
 

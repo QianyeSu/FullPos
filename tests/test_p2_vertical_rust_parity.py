@@ -67,7 +67,11 @@ def test_mass_streamfunction_1d_pressure_partial_layer_and_zero_nan_209() -> Non
     grid = fp.regular_latlon_grid(latitudes=lat, longitudes=lon)
     v = np.broadcast_to(np.array([1.0, 2.0, 4.0])[:, None, None], (3, 4, 4)).copy()
     ps = np.full((4, 4), 80_000.0, dtype=np.float64)
-    da = xr.DataArray(v, dims=("level", "lat", "lon"), coords={"level": p_full, "lat": lat, "lon": lon})
+    da = xr.DataArray(
+        v,
+        dims=("level", "lat", "lon"),
+        coords={"level": p_full, "lat": lat, "lon": lon},
+    )
 
     psi_default = fp.mass_streamfunction(
         da,
@@ -88,7 +92,9 @@ def test_mass_streamfunction_1d_pressure_partial_layer_and_zero_nan_209() -> Non
         below_surface="mask",
         auto_stream=False,
     )
-    np.testing.assert_allclose(psi_default.values, psi_explicit.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        psi_default.values, psi_explicit.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
     # Last level (900 hPa) is below ps=800 hPa, but middle level (500 hPa) is finite and includes upper half.
     assert np.all(np.isfinite(psi_default.values[1]))
     assert np.all(np.isnan(psi_default.values[2]))
@@ -114,14 +120,23 @@ def test_mass_streamfunction_1d_pressure_partial_layer_and_zero_nan_209() -> Non
         auto_stream=False,
     )
     np.testing.assert_allclose(
-        psi_clamp_default.values[2], psi_clamp_explicit.values[2], rtol=1e-12, atol=1e-12
+        psi_clamp_default.values[2],
+        psi_clamp_explicit.values[2],
+        rtol=1e-12,
+        atol=1e-12,
     )
-    assert np.all(np.abs(psi_clamp_default.values[2]) > np.abs(psi_clamp_default.values[1]))
+    assert np.all(
+        np.abs(psi_clamp_default.values[2]) > np.abs(psi_clamp_default.values[1])
+    )
 
     # With NaN in partial layer above ps and below_surface="zero", skipna=False must stay NaN (not 0.0).
     v_nan = v.copy()
     v_nan[2, :, :] = np.nan
-    da_nan = xr.DataArray(v_nan, dims=("level", "lat", "lon"), coords={"level": p_full, "lat": lat, "lon": lon})
+    da_nan = xr.DataArray(
+        v_nan,
+        dims=("level", "lat", "lon"),
+        coords={"level": p_full, "lat": lat, "lon": lon},
+    )
     psi_zero_nan = fp.mass_streamfunction(
         da_nan,
         grid=grid,
@@ -165,14 +180,26 @@ def test_wmo_tropopause_batch_streaming_parity_and_2km_check_211() -> None:
     acc.update(0, 6, t[:6].T.copy())
     streamed = acc.finalize()
 
-    np.testing.assert_allclose(streamed["pressure"], batch["pressure"].values, rtol=1e-12, atol=1e-12, equal_nan=True)
     np.testing.assert_allclose(
-        streamed["temperature"], batch["temperature"].values, rtol=1e-12, atol=1e-12, equal_nan=True
+        streamed["pressure"],
+        batch["pressure"].values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        streamed["temperature"],
+        batch["temperature"].values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
     )
 
     # Coarse-layer WMO 2 km check where z_cand < z[k+1] and z[k+1] - z_cand > 2000 m:
     # z_top = z_cand + 2000 falls inside (k+1, k+2) so satisfies_2km_check must start at k+1.
-    ak_c = np.array([1_000.0, 5_000.0, 12_000.0, 22_000.0, 45_000.0, 45_000.0], dtype=np.float64)
+    ak_c = np.array(
+        [1_000.0, 5_000.0, 12_000.0, 22_000.0, 45_000.0, 45_000.0], dtype=np.float64
+    )
     bk_c = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.55], dtype=np.float64)
     ps_c = np.array([100_000.0], dtype=np.float64)
     # Level k+2 is surface layer (~4.5 km), k+1 is ~10.8 km, k is ~14.5 km.
@@ -181,16 +208,28 @@ def test_wmo_tropopause_batch_streaming_parity_and_2km_check_211() -> None:
     t_c_da = xr.DataArray(t_c, dims=("level", "col"), coords={"level": np.arange(5)})
     ps_c_da = xr.DataArray(ps_c, dims=("col",))
     batch_c = fp.diagnose_tropopause(
-        t_c_da, surface_pressure=ps_c_da, hybrid_coefficients=(ak_c, bk_c), method="wmo", auto_stream=False
+        t_c_da,
+        surface_pressure=ps_c_da,
+        hybrid_coefficients=(ak_c, bk_c),
+        method="wmo",
+        auto_stream=False,
     )
     acc_c = rs.StreamingTropopauseAccumulator.hybrid(ak_c, bk_c, ps_c, mode=2)
     acc_c.update(0, 5, t_c.T.copy())
     streamed_c = acc_c.finalize()
     np.testing.assert_allclose(
-        streamed_c["pressure"], batch_c["pressure"].values, rtol=1e-12, atol=1e-12, equal_nan=True
+        streamed_c["pressure"],
+        batch_c["pressure"].values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
     )
     np.testing.assert_allclose(
-        streamed_c["temperature"], batch_c["temperature"].values, rtol=1e-12, atol=1e-12, equal_nan=True
+        streamed_c["temperature"],
+        batch_c["temperature"].values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
     )
 
 
@@ -201,8 +240,12 @@ def test_cape_cin_nan_propagation_across_modes_and_streaming_211() -> None:
     ps = np.array([100_000.0, 100_000.0], dtype=np.float64)
     p_h = ak[:, None] + bk[:, None] * ps[None, :]
     p_f = 0.5 * (p_h[:-1] + p_h[1:])
-    t = np.broadcast_to((205.0 + 95.0 * (p_f[:, 0] / 100_000.0) ** 0.3)[:, None], (nlev, 2)).copy()
-    q = np.broadcast_to((0.0005 + 0.018 * (p_f[:, 0] / 100_000.0) ** 2)[:, None], (nlev, 2)).copy()
+    t = np.broadcast_to(
+        (205.0 + 95.0 * (p_f[:, 0] / 100_000.0) ** 0.3)[:, None], (nlev, 2)
+    ).copy()
+    q = np.broadcast_to(
+        (0.0005 + 0.018 * (p_f[:, 0] / 100_000.0) ** 2)[:, None], (nlev, 2)
+    ).copy()
     t[4, 1] = np.nan
 
     t_da = xr.DataArray(t, dims=("level", "col"), coords={"level": np.arange(nlev)})
@@ -228,13 +271,22 @@ def test_cape_cin_nan_propagation_across_modes_and_streaming_211() -> None:
     acc.update(0, 5, t[:5].T.copy(), q[:5].T.copy())
     res = acc.finalize()
     batch_sb = fp.diagnose_cape_cin(
-        t_da, q_da, surface_pressure=ps_da, hybrid_coefficients=(ak, bk), cape_type=1, auto_stream=False
+        t_da,
+        q_da,
+        surface_pressure=ps_da,
+        hybrid_coefficients=(ak, bk),
+        cape_type=1,
+        auto_stream=False,
     )
     assert np.isfinite(res["cape"][0])
     assert np.isnan(res["cape"][1])
     assert np.isnan(res["cin"][1])
-    np.testing.assert_allclose(res["cape"], batch_sb["cape"].values, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(res["cin"], batch_sb["cin"].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        res["cape"], batch_sb["cape"].values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        res["cin"], batch_sb["cin"].values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 def test_troplev_low_top_fallback_level_bounds_211() -> None:
@@ -260,11 +312,15 @@ def test_troplev_low_top_fallback_level_bounds_211() -> None:
             assert 1 <= idx <= nlev
 
     # StreamingTropopauseAccumulator.hybrid low-top (all presf > 45000 Pa) clamps level_index to 1 across 0/1/3/4
-    ak_low = np.array([48_000.0, 62_000.0, 76_000.0, 90_000.0, 100_000.0], dtype=np.float64)
+    ak_low = np.array(
+        [48_000.0, 62_000.0, 76_000.0, 90_000.0, 100_000.0], dtype=np.float64
+    )
     bk_low = np.zeros_like(ak_low)
     ps_low = np.array([100_000.0], dtype=np.float64)
     for mode in (0, 1, 3, 4):
-        acc_low = rs.StreamingTropopauseAccumulator.hybrid(ak_low, bk_low, ps_low, mode=mode)
+        acc_low = rs.StreamingTropopauseAccumulator.hybrid(
+            ak_low, bk_low, ps_low, mode=mode
+        )
         acc_low.update(0, nlev, t.T.copy(), q.T.copy())
         res_low = acc_low.finalize()
         assert 1 <= int(res_low["level_index"][0]) <= nlev
@@ -278,24 +334,41 @@ def test_streaming_weather_constructor_validation_and_cloud_agl_211_255() -> Non
 
     # CloudBase invalid thresholds
     with pytest.raises(ValueError):
-        rs.StreamingCloudBaseAccumulator.hybrid(ak, bk, ps, base_threshold=1.2, ceiling_threshold=0.5)
+        rs.StreamingCloudBaseAccumulator.hybrid(
+            ak, bk, ps, base_threshold=1.2, ceiling_threshold=0.5
+        )
     with pytest.raises(ValueError):
-        rs.StreamingCloudBaseAccumulator.hybrid(ak, bk, ps, base_threshold=-0.1, ceiling_threshold=0.5)
+        rs.StreamingCloudBaseAccumulator.hybrid(
+            ak, bk, ps, base_threshold=-0.1, ceiling_threshold=0.5
+        )
     with pytest.raises(ValueError):
-        rs.StreamingCloudBaseAccumulator.hybrid(ak, bk, ps, base_threshold=0.1, ceiling_threshold=np.nan)
+        rs.StreamingCloudBaseAccumulator.hybrid(
+            ak, bk, ps, base_threshold=0.1, ceiling_threshold=np.nan
+        )
 
     # SRH invalid top_height_m
     with pytest.raises(ValueError):
-        rs.StreamingSrhAccumulator.hybrid(ak, bk, ps, np.zeros(1), np.zeros(1), top_height_m=0.0)
+        rs.StreamingSrhAccumulator.hybrid(
+            ak, bk, ps, np.zeros(1), np.zeros(1), top_height_m=0.0
+        )
     with pytest.raises(ValueError):
-        rs.StreamingSrhAccumulator.hybrid(ak, bk, ps, np.zeros(1), np.zeros(1), top_height_m=-500.0)
+        rs.StreamingSrhAccumulator.hybrid(
+            ak, bk, ps, np.zeros(1), np.zeros(1), top_height_m=-500.0
+        )
 
     # Reversed hybrid levels are accepted, while non-monotonic hybrid profiles are rejected
     # across Gust / PType / Tropopause
     ak_rev = ak[::-1].copy()
     bk_rev = bk[::-1].copy()
-    assert rs.StreamingWindGustAccumulator.hybrid(ak_rev, bk_rev, ps, np.zeros(1), np.zeros(1)) is not None
-    assert rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_rev, bk_rev, ps) is not None
+    assert (
+        rs.StreamingWindGustAccumulator.hybrid(
+            ak_rev, bk_rev, ps, np.zeros(1), np.zeros(1)
+        )
+        is not None
+    )
+    assert (
+        rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_rev, bk_rev, ps) is not None
+    )
     assert rs.StreamingTropopauseAccumulator.hybrid(ak_rev, bk_rev, ps) is not None
 
     ak_nonmono = ak.copy()
@@ -303,7 +376,9 @@ def test_streaming_weather_constructor_validation_and_cloud_agl_211_255() -> Non
     ak_nonmono[2], ak_nonmono[3] = ak_nonmono[3], ak_nonmono[2]
     bk_nonmono[2], bk_nonmono[3] = bk_nonmono[3], bk_nonmono[2]
     with pytest.raises(ValueError):
-        rs.StreamingWindGustAccumulator.hybrid(ak_nonmono, bk_nonmono, ps, np.zeros(1), np.zeros(1))
+        rs.StreamingWindGustAccumulator.hybrid(
+            ak_nonmono, bk_nonmono, ps, np.zeros(1), np.zeros(1)
+        )
     with pytest.raises(ValueError):
         rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_nonmono, bk_nonmono, ps)
     for masked_ps in (
@@ -311,19 +386,27 @@ def test_streaming_weather_constructor_validation_and_cloud_agl_211_255() -> Non
         np.array([np.nan], dtype=np.float64),
     ):
         with pytest.raises(ValueError):
-            rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_nonmono, bk_nonmono, masked_ps)
+            rs.StreamingPrecipitationTypeAccumulator.hybrid(
+                ak_nonmono, bk_nonmono, masked_ps
+            )
         for ak_case, bk_case, rev_levels in (
             (ak, bk, False),
             (ak_rev, bk_rev, True),
         ):
-            acc_pt = rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_case, bk_case, masked_ps)
+            acc_pt = rs.StreamingPrecipitationTypeAccumulator.hybrid(
+                ak_case, bk_case, masked_ps
+            )
             t_col = np.array([[220.0, 235.0, 250.0, 270.0, 285.0]], dtype=np.float64)
             if rev_levels:
                 t_col = t_col[:, ::-1].copy()
             acc_pt.update(0, 5, t_col)
             pt_stream = acc_pt.finalize()
             pt_batch = rs.diagnose_precipitation_type(
-                t_col.T.copy(), ak=ak_case, bk=bk_case, surface_pressure=masked_ps, axis=0
+                t_col.T.copy(),
+                ak=ak_case,
+                bk=bk_case,
+                surface_pressure=masked_ps,
+                axis=0,
             )
             np.testing.assert_array_equal(pt_stream, pt_batch)
             assert int(pt_stream[0]) == 0
@@ -340,9 +423,15 @@ def test_streaming_weather_constructor_validation_and_cloud_agl_211_255() -> Non
     cb_batch = rs.diagnose_cloud_base(
         cc, ak=ak, bk=bk, surface_pressure=ps, temperature=t, z_sfc=z_sfc, axis=0
     )
-    np.testing.assert_allclose(cb_stream["cloud_base_above_orography"], cb_batch[2], rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(cb_stream["ceiling_above_orography"], cb_batch[3], rtol=1e-12, atol=1e-12)
-    h_explicit = np.array([[10_000.0], [5_000.0], [2_000.0], [500.0], [100.0]], dtype=np.float64)
+    np.testing.assert_allclose(
+        cb_stream["cloud_base_above_orography"], cb_batch[2], rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        cb_stream["ceiling_above_orography"], cb_batch[3], rtol=1e-12, atol=1e-12
+    )
+    h_explicit = np.array(
+        [[10_000.0], [5_000.0], [2_000.0], [500.0], [100.0]], dtype=np.float64
+    )
     cb_h = rs.diagnose_cloud_base(cc, height=h_explicit, z_sfc=z_sfc, axis=0)
     assert cb_h[2][0] < 0.0 and cb_h[3][0] < 0.0
 
@@ -357,7 +446,9 @@ def test_ocean_positive_up_zero_bathy_and_sigma_seafloor_ulp_255() -> None:
     s = np.array([-1.0, -0.5, 0.0], dtype=np.float64)
     bathy = np.array([0.0, 100.0], dtype=np.float64)
     z_up = fp.ocean_sigma_to_depth(s, bathy, positive="up")
-    assert np.all(np.isnan(z_up[:, 0])), "bathymetry==0 must be masked as land when positive='up'"
+    assert np.all(np.isnan(z_up[:, 0])), (
+        "bathymetry==0 must be masked as land when positive='up'"
+    )
     np.testing.assert_allclose(z_up[:, 1], [-100.0, -50.0, 0.0], rtol=1e-12, atol=1e-12)
 
     # ROMS stretched s=-1.0 can land 1 ULP below bathymetry without clamp/tolerance
@@ -380,7 +471,9 @@ def test_ocean_positive_up_zero_bathy_and_sigma_seafloor_ulp_255() -> None:
         axis=0,
         auto_stream=False,
     )
-    assert np.isfinite(out[0, 0]), "sigma=-1.0 at seafloor must not be masked by ULP rounding"
+    assert np.isfinite(out[0, 0]), (
+        "sigma=-1.0 at seafloor must not be masked by ULP rounding"
+    )
 
     # #255 item 1 & 2 exact MREs: h=7.0, zeta=1.3 seafloor 1-ULP overshoot under clamp + positive="up" h=0
     bathy_ulp = np.array([7.0], dtype=np.float64)
@@ -459,17 +552,31 @@ def test_budget_and_column_integral_phi_atomicity_and_skipna_255_283() -> None:
     u_nan[2, 0] = np.nan
 
     b_ref = rs.StreamingBudgetAccumulator.hybrid(ak_pos, bk, ps, skipna=True)
-    b_ref.update(0, nlev, u_nan.T.copy(), v_full.T.copy(), q_full.T.copy(), t_full.T.copy(), phi=phi_explicit.T.copy())
+    b_ref.update(
+        0,
+        nlev,
+        u_nan.T.copy(),
+        v_full.T.copy(),
+        q_full.T.copy(),
+        t_full.T.copy(),
+        phi=phi_explicit.T.copy(),
+    )
     res_ref = b_ref.finalize()
 
     b_nan = rs.StreamingBudgetAccumulator.hybrid(ak_pos, bk, ps, skipna=True)
-    b_nan.update(0, nlev, u_nan.T.copy(), v_full.T.copy(), q_full.T.copy(), t_full.T.copy())
+    b_nan.update(
+        0, nlev, u_nan.T.copy(), v_full.T.copy(), q_full.T.copy(), t_full.T.copy()
+    )
     res_nan = b_nan.finalize()
     np.testing.assert_allclose(res_nan["m_h"], res_ref["m_h"], rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(res_nan["f_h_u"], res_ref["f_h_u"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        res_nan["f_h_u"], res_ref["f_h_u"], rtol=1e-12, atol=1e-12
+    )
 
     # ColumnIntegral: failed update_energy does not poison has_explicit_phi (bottom-up chunks)
-    acc_c = rs.StreamingColumnIntegralAccumulator.hybrid("column_energy", ak, bk, ps, has_q=True)
+    acc_c = rs.StreamingColumnIntegralAccumulator.hybrid(
+        "column_energy", ak, bk, ps, has_q=True
+    )
     with pytest.raises(ValueError):
         acc_c.update_energy(2, 4, bad, q=q_good, phi=good)
     acc_c.update_energy(2, 4, t_good, q=q_good, phi=None)
@@ -482,7 +589,9 @@ def test_budget_and_column_integral_phi_atomicity_and_skipna_255_283() -> None:
 def test_conservative_remap_mixed_2d_target_orientation_255() -> None:
     """Per-column descending vs ascending target interfaces match reversed outputs cleanly."""
     src_p = np.array([0.0, 25_000.0, 50_000.0, 75_000.0, 100_000.0], dtype=np.float64)
-    vals = np.array([[10.0, 20.0, 30.0, 40.0], [10.0, 20.0, 30.0, 40.0]], dtype=np.float64)
+    vals = np.array(
+        [[10.0, 20.0, 30.0, 40.0], [10.0, 20.0, 30.0, 40.0]], dtype=np.float64
+    )
     tgt_mixed = np.array(
         [
             [0.0, 50_000.0, 100_000.0],
@@ -520,7 +629,11 @@ def test_column_tracer_negative_delp_atomic_283() -> None:
     good_delp = np.full((2, 4), 1000.0, dtype=np.float64)
     good_tracer = np.full((2, 4), 2.0, dtype=np.float64)
     acc.update(0, 4, good_tracer, delp=good_delp)
-    np.testing.assert_allclose(acc.finalize(), np.full(2, 8000.0 / float(fp.ThermodynamicConstants().g)), rtol=1e-12)
+    np.testing.assert_allclose(
+        acc.finalize(),
+        np.full(2, 8000.0 / float(fp.ThermodynamicConstants().g)),
+        rtol=1e-12,
+    )
 
 
 def test_cloud_base_ceiling_distinct_from_base_and_nan_lcl_283() -> None:
@@ -559,7 +672,9 @@ def test_cloud_base_ceiling_distinct_from_base_and_nan_lcl_283() -> None:
     assert np.isnan(base_agl[1])
 
     # Pressure mode with base_threshold > ceiling_threshold keeps scanning until k_base is found.
-    p_lev = np.array([20_000.0, 40_000.0, 60_000.0, 80_000.0, 95_000.0], dtype=np.float64)
+    p_lev = np.array(
+        [20_000.0, 40_000.0, 60_000.0, 80_000.0, 95_000.0], dtype=np.float64
+    )
     cc_rev = np.array([[0.0], [0.0], [0.7], [0.4], [0.0]], dtype=np.float64)
     _, _, b_inv, c_inv, _, _ = rs.diagnose_cloud_base(
         cc_rev,
@@ -581,8 +696,12 @@ def test_cape_foew_tmin_above_tref_batch_streaming_parity_283() -> None:
     t_warm = np.full((nlev, 1), 280.0, dtype=np.float64)
     q_warm = np.array([[0.001], [0.001], [0.001], [0.0063]], dtype=np.float64)
 
-    t_warm_da = xr.DataArray(t_warm, dims=("level", "col"), coords={"level": np.arange(nlev)})
-    q_warm_da = xr.DataArray(q_warm, dims=("level", "col"), coords={"level": np.arange(nlev)})
+    t_warm_da = xr.DataArray(
+        t_warm, dims=("level", "col"), coords={"level": np.arange(nlev)}
+    )
+    q_warm_da = xr.DataArray(
+        q_warm, dims=("level", "col"), coords={"level": np.arange(nlev)}
+    )
     ps_da = xr.DataArray(ps, dims=("col",))
 
     # t_min=280.0 hits foew_tmin early-return; liquid delta=0.0 matches t_min=280-1e-7 closely,
@@ -605,7 +724,9 @@ def test_cape_foew_tmin_above_tref_batch_streaming_parity_283() -> None:
         bounds={"t_min": 280.0 - 1.0e-7},
         auto_stream=False,
     )
-    np.testing.assert_allclose(out_above["cape"].values, out_liq_ref["cape"].values, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(
+        out_above["cape"].values, out_liq_ref["cape"].values, rtol=1e-4, atol=1e-3
+    )
 
     # Exact t_min == thermo.t_ref() parity check
     tc = fp.ThermodynamicConstants()
@@ -642,7 +763,9 @@ def test_cape_foew_tmin_above_tref_batch_streaming_parity_283() -> None:
         cape_type=1,
         auto_stream=False,
     )
-    np.testing.assert_allclose(out_stream["cape"], out_batch["cape"].values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_stream["cape"], out_batch["cape"].values, rtol=1e-12, atol=1e-12
+    )
 
 
 def test_streaming_srh_prev_phi_nan_propagates_283() -> None:
@@ -662,7 +785,9 @@ def test_streaming_srh_prev_phi_nan_propagates_283() -> None:
         xr.DataArray(u, dims=("level", "col"), coords={"level": np.arange(nlev)}),
         xr.DataArray(v, dims=("level", "col"), coords={"level": np.arange(nlev)}),
         orography_geopotential=xr.DataArray(np.zeros(ncol), dims=("col",)),
-        temperature=xr.DataArray(t, dims=("level", "col"), coords={"level": np.arange(nlev)}),
+        temperature=xr.DataArray(
+            t, dims=("level", "col"), coords={"level": np.arange(nlev)}
+        ),
         surface_pressure=xr.DataArray(ps, dims=("col",)),
         hybrid_coefficients=(ak, bk),
         storm_u=0.0,
@@ -671,7 +796,9 @@ def test_streaming_srh_prev_phi_nan_propagates_283() -> None:
     )
     assert np.isfinite(res["srh"][0])
     assert np.isnan(res["srh"][1])
-    np.testing.assert_allclose(res["srh"], batch_srh["srh"].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        res["srh"], batch_srh["srh"].values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -689,7 +816,12 @@ def test_mixed_f32_f64_pyo3_dispatch_promotion_255_283() -> None:
     z64 = np.array([100.0], dtype=np.float64)
 
     # weather.rs entry points
-    assert rs.diagnose_freezing_level(t32, ak=ak, bk=bk, surface_pressure=ps32, specific_humidity=q64, axis=0)[0].dtype == np.float64
+    assert (
+        rs.diagnose_freezing_level(
+            t32, ak=ak, bk=bk, surface_pressure=ps32, specific_humidity=q64, axis=0
+        )[0].dtype
+        == np.float64
+    )
     assert (
         rs.diagnose_wind_gust(
             np.array([5.0], dtype=np.float32),
@@ -698,13 +830,25 @@ def test_mixed_f32_f64_pyo3_dispatch_promotion_255_283() -> None:
         ).dtype
         == np.float64
     )
-    ptype_mix = rs.diagnose_precipitation_type(t32, ak=ak, bk=bk, surface_pressure=ps32, specific_humidity=q64, axis=0)
+    ptype_mix = rs.diagnose_precipitation_type(
+        t32, ak=ak, bk=bk, surface_pressure=ps32, specific_humidity=q64, axis=0
+    )
     ptype_f64 = rs.diagnose_precipitation_type(
-        t32.astype(np.float64), ak=ak, bk=bk, surface_pressure=ps32.astype(np.float64), specific_humidity=q64, axis=0
+        t32.astype(np.float64),
+        ak=ak,
+        bk=bk,
+        surface_pressure=ps32.astype(np.float64),
+        specific_humidity=q64,
+        axis=0,
     )
     assert ptype_mix.dtype == np.int32
     np.testing.assert_array_equal(ptype_mix, ptype_f64)
-    assert rs.diagnose_cloud_base(cc32, ak=ak, bk=bk, surface_pressure=ps32, z_sfc=z64, axis=0)[0].dtype == np.float64
+    assert (
+        rs.diagnose_cloud_base(
+            cc32, ak=ak, bk=bk, surface_pressure=ps32, z_sfc=z64, axis=0
+        )[0].dtype
+        == np.float64
+    )
 
     # ocean.rs entry points: 1D f64 coordinate vectors preserve f32 values;
     # ND f64 coordinates, bottom_depth, and ssh promote to f64.
@@ -717,16 +861,32 @@ def test_mixed_f32_f64_pyo3_dispatch_promotion_255_283() -> None:
     src_e2d_64 = np.array([[0.0], [30.0], [70.0], [100.0]], dtype=np.float64)
     dst_e1d_64 = np.array([0.0, 50.0, 100.0], dtype=np.float64)
 
-    assert rs.ocean_vertical_interp_depth(vals32, src_z1d_64, dst_z1d_64, axis=0).dtype == np.float32
-    assert rs.ocean_vertical_interp_depth(vals32, src_z2d_64, dst_z1d_64, axis=0).dtype == np.float64
+    assert (
+        rs.ocean_vertical_interp_depth(vals32, src_z1d_64, dst_z1d_64, axis=0).dtype
+        == np.float32
+    )
+    assert (
+        rs.ocean_vertical_interp_depth(vals32, src_z2d_64, dst_z1d_64, axis=0).dtype
+        == np.float64
+    )
     assert (
         rs.ocean_vertical_interp_depth(
-            vals32, src_z32, dst_z1d_64, axis=0, bottom_depth=np.array([100.0], dtype=np.float64)
+            vals32,
+            src_z32,
+            dst_z1d_64,
+            axis=0,
+            bottom_depth=np.array([100.0], dtype=np.float64),
         ).dtype
         == np.float64
     )
-    assert rs.ocean_conservative_remap_depth(vals32, src_e1d_64, dst_e1d_64, axis=0).dtype == np.float32
-    assert rs.ocean_conservative_remap_depth(vals32, src_e2d_64, dst_e1d_64, axis=0).dtype == np.float64
+    assert (
+        rs.ocean_conservative_remap_depth(vals32, src_e1d_64, dst_e1d_64, axis=0).dtype
+        == np.float32
+    )
+    assert (
+        rs.ocean_conservative_remap_depth(vals32, src_e2d_64, dst_e1d_64, axis=0).dtype
+        == np.float64
+    )
     assert (
         rs.ocean_conservative_remap_depth(
             vals32,
@@ -775,7 +935,9 @@ def test_mixed_f32_f64_pyo3_dispatch_promotion_255_283() -> None:
     )
     assert iso_1d.dtype == np.float32
     tgt_iso_nd64 = np.array([[25.0], [26.0]], dtype=np.float64)
-    iso_nd_mix = rs.ocean_vertical_interp_isopycnal(vals32, dens32, tgt_iso_nd64, axis=0)
+    iso_nd_mix = rs.ocean_vertical_interp_isopycnal(
+        vals32, dens32, tgt_iso_nd64, axis=0
+    )
     iso_nd_ref = rs.ocean_vertical_interp_isopycnal(
         vals32.astype(np.float64), dens32.astype(np.float64), tgt_iso_nd64, axis=0
     )
@@ -783,7 +945,9 @@ def test_mixed_f32_f64_pyo3_dispatch_promotion_255_283() -> None:
     np.testing.assert_allclose(iso_nd_mix, iso_nd_ref, rtol=1e-6, atol=1e-6)
 
     # sl3d_many & sl3d_hybrid mixed dtypes
-    grid = fp.regular_latlon_grid(latitudes=np.linspace(-60.0, 60.0, 4), longitudes=np.linspace(0.0, 270.0, 4))
+    grid = fp.regular_latlon_grid(
+        latitudes=np.linspace(-60.0, 60.0, 4), longitudes=np.linspace(0.0, 270.0, 4)
+    )
     nloen = np.full(grid.nlat, grid.nlon, dtype=np.int32)
     lats_rad = np.deg2rad(np.linspace(60.0, -60.0, grid.nlat))
     p_lev = np.array([20_000.0, 50_000.0, 80_000.0, 95_000.0], dtype=np.float64)

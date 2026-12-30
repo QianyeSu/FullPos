@@ -234,7 +234,9 @@ Every vertical kernel and streaming accumulator accepts `constants=` (accepting 
 
 - **Primary local verification entry point**: Run `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py` (add `--plan-only` to inspect the diff-aware plan without executing, `--skip-rust --no-pytest` for static-only lint/type/guardrail checks without compiling Rust or running `pytest`, `--ramdisk` on macOS to route `cargo` commands through `./tools/with_ramdisk.sh` in RAM, or `--base-ref origin/main` to compare against a specific ref). Offload heavy Rust `--release` builds, `maturin` wheel builds, and `pytest`/numerical suites to a remote compute node or CI when avoiding local SSD/swap pressure.
 - **Pure-Python / Docs checks**: Always invoke Python with `PYTHONDONTWRITEBYTECODE=1 python3 -B ...` to avoid writing `__pycache__` / `.pyc` files.
-- **Python static lint (`ruff`)**: `ruff check --no-cache src/fullpos tests tools docs/conf.py`
+- **Python lint & format (pinned `ruff==0.17.6`, matching CI `hygiene-check`)**:
+  - `ruff check --no-cache src/fullpos tests tools docs/conf.py`
+  - `ruff format --check --no-cache src/fullpos tests tools docs/conf.py`
 - **Static typing (`mypy`, Python 3.10 & 3.12)**:
   - `PYTHONDONTWRITEBYTECODE=1 python3 -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/fullpos tools`
   - `PYTHONDONTWRITEBYTECODE=1 python3 -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/fullpos tools`

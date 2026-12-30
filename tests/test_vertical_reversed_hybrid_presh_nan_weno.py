@@ -6,7 +6,6 @@ import warnings
 from typing import Any
 
 import numpy as np
-import pytest
 import xarray as xr
 
 import fullpos as fp
@@ -16,7 +15,10 @@ TOL_F64: dict[str, float] = {"rtol": 1e-11, "atol": 1e-12}
 
 
 def _sample_hybrid_l8() -> tuple[np.ndarray, np.ndarray]:
-    ak = np.array([0.0, 2000.0, 6000.0, 12000.0, 16000.0, 12000.0, 6000.0, 2000.0, 0.0], dtype=np.float64)
+    ak = np.array(
+        [0.0, 2000.0, 6000.0, 12000.0, 16000.0, 12000.0, 6000.0, 2000.0, 0.0],
+        dtype=np.float64,
+    )
     bk = np.array([0.0, 0.0, 0.02, 0.10, 0.25, 0.45, 0.70, 0.88, 1.0], dtype=np.float64)
     return ak, bk
 
@@ -41,7 +43,9 @@ def _make_hybrid_dataset(
         ps[:, 1, :] = 97_200.0
     if nlon > 2:
         ps[:, :, 2] = 101_800.0
-    orog = np.broadcast_to(np.linspace(0.0, 3500.0, nlon)[None, None, :], (n_time, nlat, nlon)).copy()
+    orog = np.broadcast_to(
+        np.linspace(0.0, 3500.0, nlon)[None, None, :], (n_time, nlat, nlon)
+    ).copy()
 
     # Smooth monotonic profiles so theta/T/PV/height targets are well-bracketed.
     t_1d = 212.0 + 82.0 * eta
@@ -53,8 +57,14 @@ def _make_hybrid_dataset(
     shape = (n_time, nlev, nlat, nlon)
     lat_rad = np.deg2rad(lat)[None, None, :, None]
     lon_rad = np.deg2rad(lon)[None, None, None, :]
-    t_arr = np.broadcast_to(t_1d[None, :, None, None], shape) + 2.5 * np.cos(lat_rad) + 1.0 * np.sin(lon_rad)
-    q_arr = np.broadcast_to(q_1d[None, :, None, None], shape) * (1.0 + 0.05 * np.sin(lon_rad))
+    t_arr = (
+        np.broadcast_to(t_1d[None, :, None, None], shape)
+        + 2.5 * np.cos(lat_rad)
+        + 1.0 * np.sin(lon_rad)
+    )
+    q_arr = np.broadcast_to(q_1d[None, :, None, None], shape) * (
+        1.0 + 0.05 * np.sin(lon_rad)
+    )
     u_arr = np.broadcast_to(u_1d[None, :, None, None], shape) + 2.0 * np.sin(lat_rad)
     v_arr = np.broadcast_to(v_1d[None, :, None, None], shape) + 1.5 * np.cos(lon_rad)
     o3_arr = np.broadcast_to(o3_1d[None, :, None, None], shape)
@@ -99,15 +109,54 @@ def test_group1_all_9_vertical_interpolate_targets_and_msl_reversed_hybrid() -> 
         ak_tgt, bk_tgt = ak_top.copy(), bk_top.copy()
 
     target_cases: list[tuple[str, dict[str, Any], list[str]]] = [
-        ("pressure", {"levels": [30_000.0, 70_000.0], "variables": ["t", "u", "v", "q", "o3"]}, ["t", "u", "v", "q", "o3"]),
-        ("potential_temperature", {"levels": [310.0, 340.0], "variables": ["t", "u", "v", "q", "o3"]}, ["t", "u", "v", "q", "o3"]),
-        ("potential_vorticity", {"levels": [2.0, 4.0], "variables": ["t", "u", "v", "q"]}, ["t", "u", "v", "q"]),
-        ("temperature", {"levels": [240.0, 270.0], "variables": ["u", "v", "q"]}, ["u", "v", "q"]),
-        ("height_above_orography", {"levels": [1500.0, 4500.0], "variables": ["t", "u", "v", "q"]}, ["t", "u", "v", "q"]),
-        ("height_above_sea", {"levels": [2000.0, 5000.0], "variables": ["t", "u", "v", "q"]}, ["t", "u", "v", "q"]),
-        ("flight_level", {"levels": [50.0, 180.0], "variables": ["t", "u", "v", "q"]}, ["t", "u", "v", "q"]),
-        ("eta", {"levels": [2, 6], "variables": ["t", "u", "v", "q"]}, ["t", "u", "v", "q"]),
-        ("model_level", {"target_hybrid_coefficients": (ak_tgt, bk_tgt), "variables": ["t", "u", "v", "q"]}, ["t", "u", "v", "q"]),
+        (
+            "pressure",
+            {"levels": [30_000.0, 70_000.0], "variables": ["t", "u", "v", "q", "o3"]},
+            ["t", "u", "v", "q", "o3"],
+        ),
+        (
+            "potential_temperature",
+            {"levels": [310.0, 340.0], "variables": ["t", "u", "v", "q", "o3"]},
+            ["t", "u", "v", "q", "o3"],
+        ),
+        (
+            "potential_vorticity",
+            {"levels": [2.0, 4.0], "variables": ["t", "u", "v", "q"]},
+            ["t", "u", "v", "q"],
+        ),
+        (
+            "temperature",
+            {"levels": [240.0, 270.0], "variables": ["u", "v", "q"]},
+            ["u", "v", "q"],
+        ),
+        (
+            "height_above_orography",
+            {"levels": [1500.0, 4500.0], "variables": ["t", "u", "v", "q"]},
+            ["t", "u", "v", "q"],
+        ),
+        (
+            "height_above_sea",
+            {"levels": [2000.0, 5000.0], "variables": ["t", "u", "v", "q"]},
+            ["t", "u", "v", "q"],
+        ),
+        (
+            "flight_level",
+            {"levels": [50.0, 180.0], "variables": ["t", "u", "v", "q"]},
+            ["t", "u", "v", "q"],
+        ),
+        (
+            "eta",
+            {"levels": [2, 6], "variables": ["t", "u", "v", "q"]},
+            ["t", "u", "v", "q"],
+        ),
+        (
+            "model_level",
+            {
+                "target_hybrid_coefficients": (ak_tgt, bk_tgt),
+                "variables": ["t", "u", "v", "q"],
+            },
+            ["t", "u", "v", "q"],
+        ),
     ]
 
     for target, extra_kw, check_vars in target_cases:
@@ -184,7 +233,9 @@ def test_group1_all_9_vertical_interpolate_targets_and_msl_reversed_hybrid() -> 
         auto_stream=False,
     )
     for var in ("t", "q"):
-        np.testing.assert_allclose(got_budget[var].values, ref_p[var].values, equal_nan=True, **TOL_F64)
+        np.testing.assert_allclose(
+            got_budget[var].values, ref_p[var].values, equal_nan=True, **TOL_F64
+        )
 
     # diagnose_msl reversed hybrid parity (monolithic + chunked)
     msl_ref = fp.diagnose_msl(
@@ -201,7 +252,9 @@ def test_group1_all_9_vertical_interpolate_targets_and_msl_reversed_hybrid() -> 
             hybrid_coefficients=(ak_rev, bk_rev),
             **msl_kw,
         )
-        np.testing.assert_allclose(msl_rev.values, msl_ref.values, equal_nan=True, **TOL_F64)
+        np.testing.assert_allclose(
+            msl_rev.values, msl_ref.values, equal_nan=True, **TOL_F64
+        )
 
 
 def test_group2_presh_nlev_preserved_across_all_6_python_apis() -> None:
@@ -209,8 +262,12 @@ def test_group2_presh_nlev_preserved_across_all_6_python_apis() -> None:
     ak = np.array([1000.0, 5000.0, 9000.0, 12_000.0], dtype=np.float64)
     bk = np.array([0.0, 0.2, 0.45, 0.7], dtype=np.float64)
     ps_arr = np.array([[100_000.0, 95_000.0]], dtype=np.float64)
-    t_arr = np.broadcast_to(np.array([220.0, 245.0, 270.0])[:, None, None], (3, 1, 2)).copy()
-    q_arr = np.broadcast_to(np.array([1.0e-4, 1.0e-3, 5.0e-3])[:, None, None], (3, 1, 2)).copy()
+    t_arr = np.broadcast_to(
+        np.array([220.0, 245.0, 270.0])[:, None, None], (3, 1, 2)
+    ).copy()
+    q_arr = np.broadcast_to(
+        np.array([1.0e-4, 1.0e-3, 5.0e-3])[:, None, None], (3, 1, 2)
+    ).copy()
 
     ps_da = xr.DataArray(ps_arr, dims=("y", "x"))
     t_da = xr.DataArray(t_arr, dims=("hybrid", "y", "x"))
@@ -218,20 +275,33 @@ def test_group2_presh_nlev_preserved_across_all_6_python_apis() -> None:
 
     expected_presh_bot = ak[-1] + bk[-1] * ps_arr
     expected_presf = np.stack(
-        [0.5 * ((ak[k] + bk[k] * ps_arr) + (ak[k + 1] + bk[k + 1] * ps_arr)) for k in range(3)],
+        [
+            0.5 * ((ak[k] + bk[k] * ps_arr) + (ak[k + 1] + bk[k + 1] * ps_arr))
+            for k in range(3)
+        ],
         axis=0,
     )
 
     # 1. diagnose_gphpre_extended
     ge = fp.diagnose_gphpre_extended(ps_da, ak=ak, bk=bk)
-    np.testing.assert_allclose(ge["presh"].isel(level_half=-1).values, expected_presh_bot, **TOL_F64)
-    np.testing.assert_allclose(ge["presf"].values, np.moveaxis(expected_presf, 0, -1), **TOL_F64)
+    np.testing.assert_allclose(
+        ge["presh"].isel(level_half=-1).values, expected_presh_bot, **TOL_F64
+    )
+    np.testing.assert_allclose(
+        ge["presf"].values, np.moveaxis(expected_presf, 0, -1), **TOL_F64
+    )
 
     # 2. diagnose_relative_humidity (mono & slabbed streaming)
     rh_pres = fp.diagnose_relative_humidity(
-        t_da, q_da, pressure=xr.DataArray(expected_presf, dims=("hybrid", "y", "x")), auto_stream=False
+        t_da,
+        q_da,
+        pressure=xr.DataArray(expected_presf, dims=("hybrid", "y", "x")),
+        auto_stream=False,
     )
-    for rh_kw in ({"auto_stream": False}, {"auto_stream": True, "chunks": {"hybrid": 1}}):
+    for rh_kw in (
+        {"auto_stream": False},
+        {"auto_stream": True, "chunks": {"hybrid": 1}},
+    ):
         rh_hyb = fp.diagnose_relative_humidity(
             t_da, q_da, surface_pressure=ps_da, hybrid_coefficients=(ak, bk), **rh_kw
         )
@@ -246,24 +316,36 @@ def test_group2_presh_nlev_preserved_across_all_6_python_apis() -> None:
     # 4. diagnose_seapre (target below subset bottom must clamp cleanly without ps overwrite)
     ak_sea = np.array([1000.0, 5000.0, 9000.0, 10_000.0], dtype=np.float64)
     bk_sea = np.array([0.0, 0.1, 0.2, 0.3], dtype=np.float64)
-    idx_sea = fp.diagnose_seapre([20_000.0, 40_000.0], hybrid_coefficients=(ak_sea, bk_sea), reference_surface_pressure=100_000.0)
+    idx_sea = fp.diagnose_seapre(
+        [20_000.0, 40_000.0],
+        hybrid_coefficients=(ak_sea, bk_sea),
+        reference_surface_pressure=100_000.0,
+    )
     np.testing.assert_array_equal(idx_sea, np.array([2, 3], dtype=np.int32))
 
     # 5. diagnose_gppwc & diagnose_gptco3 (exact column integral matches explicit presh)
     presh_exp = np.stack([ak[k] + bk[k] * ps_arr for k in range(4)], axis=0)
     presh_da = xr.DataArray(presh_exp, dims=("half_level", "y", "x"))
-    gppwc_hyb = fp.diagnose_gppwc(q_da, hybrid_coefficients=(ak, bk), surface_pressure=ps_da)
+    gppwc_hyb = fp.diagnose_gppwc(
+        q_da, hybrid_coefficients=(ak, bk), surface_pressure=ps_da
+    )
     gppwc_ref = fp.diagnose_gppwc(q_da, presh=presh_da)
     np.testing.assert_allclose(gppwc_hyb.values, gppwc_ref.values, **TOL_F64)
 
     delp_da = xr.DataArray(np.diff(presh_exp, axis=0), dims=("hybrid", "y", "x"))
-    gptco3_hyb = fp.diagnose_gptco3(q_da, hybrid_coefficients=(ak, bk), surface_pressure=ps_da)
+    gptco3_hyb = fp.diagnose_gptco3(
+        q_da, hybrid_coefficients=(ak, bk), surface_pressure=ps_da
+    )
     gptco3_ref = fp.diagnose_gptco3(q_da, delp=delp_da)
     np.testing.assert_allclose(gptco3_hyb.values, gptco3_ref.values, **TOL_F64)
 
     # 6. diagnose_precipitation_type (hybrid bk[-1] < 1.0 matches explicit presf)
     pt_hyb = fp.diagnose_precipitation_type(
-        t_da, specific_humidity=q_da, hybrid_coefficients=(ak, bk), surface_pressure=ps_da, auto_stream=False
+        t_da,
+        specific_humidity=q_da,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_da,
+        auto_stream=False,
     )
     pt_pres = fp.diagnose_precipitation_type(
         t_da,
@@ -284,14 +366,23 @@ def test_group3_thin_layer_hydrostatic_and_omega_stability() -> None:
     exact_alph = 0.5 * eps - (eps**2) / 3.0 + (eps**3) / 4.0
 
     for ndlnpr in (0, 1, 2):
-        res = fp.diagnose_gphpre_extended(ps, ak=ak, bk=bk, hd_constants={"ndlnpr": ndlnpr})
+        res = fp.diagnose_gphpre_extended(
+            ps, ak=ak, bk=bk, hd_constants={"ndlnpr": ndlnpr}
+        )
         assert np.isfinite(res["lnpr"].values[0, 1]) and res["lnpr"].values[0, 1] > 0.0
         assert np.isfinite(res["alph"].values[0, 1]) and res["alph"].values[0, 1] > 0.0
         if ndlnpr == 0:
-            np.testing.assert_allclose(res["lnpr"].values[0, 1], exact_lnpr, rtol=1e-12, atol=0.0)
-            np.testing.assert_allclose(res["alph"].values[0, 1], exact_alph, rtol=1e-11, atol=0.0)
+            np.testing.assert_allclose(
+                res["lnpr"].values[0, 1], exact_lnpr, rtol=1e-12, atol=0.0
+            )
+            np.testing.assert_allclose(
+                res["alph"].values[0, 1], exact_alph, rtol=1e-11, atol=0.0
+            )
 
-    div = xr.DataArray(np.array([[1.0e-5], [2.0e-5], [-1.0e-5]], dtype=np.float64), dims=("hybrid", "col"))
+    div = xr.DataArray(
+        np.array([[1.0e-5], [2.0e-5], [-1.0e-5]], dtype=np.float64),
+        dims=("hybrid", "col"),
+    )
     omega = fp.vertical_velocity(
         div=div,
         hybrid_coefficients=(ak, bk),
@@ -312,7 +403,10 @@ def test_group4_nan_and_weno_regressions_python() -> None:
 
     # 4a. diagnose_tropopause all 5 modes: all-NaN columns return (-1, NaN, NaN) in mono & streaming
     for mode in ("troplev", "humidity", "wmo", "troplev_layer", "troplev_wmo"):
-        for tr_kw in ({"auto_stream": False}, {"auto_stream": True, "chunks": {"hybrid": 2}}):
+        for tr_kw in (
+            {"auto_stream": False},
+            {"auto_stream": True, "chunks": {"hybrid": 2}},
+        ):
             out = fp.diagnose_tropopause(
                 t_nan,
                 specific_humidity=q_nan,
@@ -330,20 +424,35 @@ def test_group4_nan_and_weno_regressions_python() -> None:
     u_toa = ds["u"].copy(deep=True)
     v_toa = ds["v"].copy(deep=True)
     srh_ref = fp.diagnose_srh(
-        u_toa, v_toa, orography_geopotential=ds["z"], temperature=t_toa, hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"]
+        u_toa,
+        v_toa,
+        orography_geopotential=ds["z"],
+        temperature=t_toa,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ds["sp"],
     )
     t_toa.values[:, 0, :, :] = np.nan
     u_toa.values[:, 0, :, :] = np.nan
     v_toa.values[:, 0, :, :] = np.nan
     srh_got = fp.diagnose_srh(
-        u_toa, v_toa, orography_geopotential=ds["z"], temperature=t_toa, hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"]
+        u_toa,
+        v_toa,
+        orography_geopotential=ds["z"],
+        temperature=t_toa,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ds["sp"],
     )
-    np.testing.assert_allclose(srh_got["srh"].values, srh_ref["srh"].values, equal_nan=True, **TOL_F64)
+    np.testing.assert_allclose(
+        srh_got["srh"].values, srh_ref["srh"].values, equal_nan=True, **TOL_F64
+    )
 
     # 4c. potential_temperature partial NaN in T or q -> NaN in mono & streaming
     t_pnan = ds["t"].copy(deep=True)
     t_pnan.values[:, 3, 0, 0] = np.nan
-    for pt_kw in ({"auto_stream": False}, {"auto_stream": True, "chunks": {"hybrid": 2}}):
+    for pt_kw in (
+        {"auto_stream": False},
+        {"auto_stream": True, "chunks": {"hybrid": 2}},
+    ):
         pt_out = fp.vertical_interpolate(
             t_pnan,
             target="potential_temperature",
@@ -357,7 +466,10 @@ def test_group4_nan_and_weno_regressions_python() -> None:
 
     ds_qnan = ds[["t", "q", "sp"]].copy(deep=True)
     ds_qnan["q"].values[:, 2, 0, 1] = np.nan
-    for pt_kw in ({"auto_stream": False}, {"auto_stream": True, "chunks": {"hybrid": 2}}):
+    for pt_kw in (
+        {"auto_stream": False},
+        {"auto_stream": True, "chunks": {"hybrid": 2}},
+    ):
         pt_qout = fp.vertical_interpolate(
             ds_qnan,
             target="potential_temperature",
@@ -381,7 +493,10 @@ def test_group4_nan_and_weno_regressions_python() -> None:
     t_pt = np.full((3, 1, 1), 273.5, dtype=np.float64)
     q_pt = np.full((3, 1, 1), np.nan, dtype=np.float64)
     p_pt = np.array([50_000.0, 85_000.0, 100_000.0], dtype=np.float64)
-    for pt_kw in ({"auto_stream": False}, {"auto_stream": True, "chunks": {"pressure": 1}}):
+    for pt_kw in (
+        {"auto_stream": False},
+        {"auto_stream": True, "chunks": {"pressure": 1}},
+    ):
         pt_nan = fp.diagnose_precipitation_type(
             xr.DataArray(t_pt, dims=("pressure", "y", "x")),
             specific_humidity=xr.DataArray(q_pt, dims=("pressure", "y", "x")),
@@ -394,28 +509,62 @@ def test_group4_nan_and_weno_regressions_python() -> None:
     # 4e. sl3d WENO constant-offset precision via interpolate_3d_points
     lat = np.linspace(30.0, -30.0, 6, dtype=np.float64)
     lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
-    p = np.array([10_000.0, 20_000.0, 30_000.0, 40_000.0, 50_000.0, 60_000.0], dtype=np.float64)
-    kk, jj, ii = np.meshgrid(np.arange(p.size), np.arange(lat.size), np.arange(lon.size), indexing="ij")
+    p = np.array(
+        [10_000.0, 20_000.0, 30_000.0, 40_000.0, 50_000.0, 60_000.0], dtype=np.float64
+    )
+    kk, jj, ii = np.meshgrid(
+        np.arange(p.size), np.arange(lat.size), np.arange(lon.size), indexing="ij"
+    )
     fld = 1.0e-3 * np.sin(0.3 * (kk + 1) + 0.1 * (jj + 1) + 0.2 * ii)
-    da_base = xr.DataArray(fld, dims=("pressure", "lat", "lon"), coords={"pressure": p, "lat": lat, "lon": lon})
+    da_base = xr.DataArray(
+        fld,
+        dims=("pressure", "lat", "lon"),
+        coords={"pressure": p, "lat": lat, "lon": lon},
+    )
     offset = 1.0e5
-    da_shift = xr.DataArray(offset + fld, dims=("pressure", "lat", "lon"), coords={"pressure": p, "lat": lat, "lon": lon})
+    da_shift = xr.DataArray(
+        offset + fld,
+        dims=("pressure", "lat", "lon"),
+        coords={"pressure": p, "lat": lat, "lon": lon},
+    )
     t_lat = np.array([5.0])
     t_lon = np.array([120.0])
     t_lvl = np.array([34_000.0])
-    out_b = fp.interpolate_3d_points(da_base, t_lat, t_lon, t_lvl, method="weno", stencil="compact")
-    out_s = fp.interpolate_3d_points(da_shift, t_lat, t_lon, t_lvl, method="weno", stencil="compact")
-    np.testing.assert_allclose(float(out_s.values[0]) - offset, float(out_b.values[0]), rtol=1e-9, atol=1e-9)
+    out_b = fp.interpolate_3d_points(
+        da_base, t_lat, t_lon, t_lvl, method="weno", stencil="compact"
+    )
+    out_s = fp.interpolate_3d_points(
+        da_shift, t_lat, t_lon, t_lvl, method="weno", stencil="compact"
+    )
+    np.testing.assert_allclose(
+        float(out_s.values[0]) - offset, float(out_b.values[0]), rtol=1e-9, atol=1e-9
+    )
 
 
 def test_group5_p2_fixes_python() -> None:
-    ds_top, ak_top, bk_top = _make_hybrid_dataset(reversed_order=False, n_time=1, nlat=4, nlon=8)
-    ds_rev, ak_rev, bk_rev = _make_hybrid_dataset(reversed_order=True, n_time=1, nlat=4, nlon=8)
+    ds_top, ak_top, bk_top = _make_hybrid_dataset(
+        reversed_order=False, n_time=1, nlat=4, nlon=8
+    )
+    ds_rev, ak_rev, bk_rev = _make_hybrid_dataset(
+        reversed_order=True, n_time=1, nlat=4, nlon=8
+    )
     nlev = ak_top.size - 1
 
     # 5a. CAPE reversed hybrid level remapping
-    cape_top = fp.diagnose_cape_cin(ds_top["t"], ds_top["q"], hybrid_coefficients=(ak_top, bk_top), surface_pressure=ds_top["sp"], parcel="surface")
-    cape_rev = fp.diagnose_cape_cin(ds_rev["t"], ds_rev["q"], hybrid_coefficients=(ak_rev, bk_rev), surface_pressure=ds_rev["sp"], parcel="surface")
+    cape_top = fp.diagnose_cape_cin(
+        ds_top["t"],
+        ds_top["q"],
+        hybrid_coefficients=(ak_top, bk_top),
+        surface_pressure=ds_top["sp"],
+        parcel="surface",
+    )
+    cape_rev = fp.diagnose_cape_cin(
+        ds_rev["t"],
+        ds_rev["q"],
+        hybrid_coefficients=(ak_rev, bk_rev),
+        surface_pressure=ds_rev["sp"],
+        parcel="surface",
+    )
     for k in ("lcl_level", "lfc_level", "el_level"):
         ref_lvl = cape_top[k].values
         exp_lvl = np.where(ref_lvl >= 1, nlev + 1 - ref_lvl, -1)
@@ -457,7 +606,9 @@ def test_group5_p2_fixes_python() -> None:
         auto_stream=True,
         chunks={"hybrid": 2},
     )
-    np.testing.assert_allclose(vv_stream.values, vv_mono.values, equal_nan=True, **TOL_F64)
+    np.testing.assert_allclose(
+        vv_stream.values, vv_mono.values, equal_nan=True, **TOL_F64
+    )
 
     # 5d. _level_order.pressure_levels_reversed handles NaN endpoints
     assert pressure_levels_reversed(np.array([np.nan, 900.0, 700.0, 500.0, np.nan]))
@@ -505,5 +656,9 @@ def test_group5_p2_fixes_python() -> None:
     np.testing.assert_allclose(res_cs_stream.values, res_cs_mono.values, **TOL_F64)
     assert np.all(np.isfinite(res_ci_stream.values))
     np.testing.assert_allclose(res_ci_stream.values, res_ci_mono.values, **TOL_F64)
-    dep_msgs = [str(w.message) for w in rec if issubclass(w.category, DeprecationWarning)]
-    assert not any("ndim > 0" in m for m in dep_msgs), f"Unexpected DeprecationWarning: {dep_msgs}"
+    dep_msgs = [
+        str(w.message) for w in rec if issubclass(w.category, DeprecationWarning)
+    ]
+    assert not any("ndim > 0" in m for m in dep_msgs), (
+        f"Unexpected DeprecationWarning: {dep_msgs}"
+    )

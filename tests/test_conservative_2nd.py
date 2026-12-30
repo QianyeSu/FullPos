@@ -69,7 +69,9 @@ def test_lazy_imports_and_public_exports() -> None:
     ],
 )
 @pytest.mark.parametrize("limiter", ["barth_jespersen", "none"])
-def test_conservative_2nd_conservation_constant_and_dtype(src_name, tgt_name, dtype, limiter) -> None:
+def test_conservative_2nd_conservation_constant_and_dtype(
+    src_name, tgt_name, dtype, limiter
+) -> None:
     src_areas = grid_cell_areas(src_name)
     tgt_areas = grid_cell_areas(tgt_name)
     la_deg, lo_deg, src_shape = _grid_latlon_deg(src_name)
@@ -108,7 +110,11 @@ def test_conservative_2nd_convergence_order_and_positivity() -> None:
     def field_fn(lat_deg, lon_deg):
         la = np.deg2rad(lat_deg)
         lo = np.deg2rad(lon_deg)
-        return 2.0 + (np.cos(la) ** 2) * np.cos(2.0 * lo) + 0.8 * np.sin(la) * np.cos(la) * np.sin(lo)
+        return (
+            2.0
+            + (np.cos(la) ** 2) * np.cos(2.0 * lo)
+            + 0.8 * np.sin(la) * np.cos(la) * np.sin(lo)
+        )
 
     tgt_name = "LL1.0"
     t_la, t_lo, _ = _grid_latlon_deg(tgt_name)
@@ -124,7 +130,9 @@ def test_conservative_2nd_convergence_order_and_positivity() -> None:
     for src_name in ("LL10.0", "LL5.0"):
         s_la, s_lo, _ = _grid_latlon_deg(src_name)
         src_vals = field_fn(s_la, s_lo)
-        o1 = regrid_values(src_vals, source_grid=src_name, target_grid=tgt_name, method="conservative")
+        o1 = regrid_values(
+            src_vals, source_grid=src_name, target_grid=tgt_name, method="conservative"
+        )
         o2_bj = regrid_values(
             src_vals,
             source_grid=src_name,
@@ -179,18 +187,30 @@ def test_conservative_2nd_dispatch_xarray_regridder_and_missing_policies() -> No
         attrs={"units": "K"},
     )
 
-    out_regrid = regrid(da, source_grid="LL10.0", target_grid="F16", method="conservative_2nd")
-    out_direct = conservative_interpolate(da, source_grid="LL10.0", target_grid="F16", order=2)
+    out_regrid = regrid(
+        da, source_grid="LL10.0", target_grid="F16", method="conservative_2nd"
+    )
+    out_direct = conservative_interpolate(
+        da, source_grid="LL10.0", target_grid="F16", order=2
+    )
     out_reg = Regridder("LL10.0", "F16", method="conservative_2nd").apply(da)
     assert out_regrid.attrs["fullpos_regrid_method"] == "conservative_2nd"
-    np.testing.assert_allclose(out_regrid.values, out_direct.values, rtol=1e-14, atol=1e-14)
-    np.testing.assert_allclose(out_reg.values, out_direct.values, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(
+        out_regrid.values, out_direct.values, rtol=1e-14, atol=1e-14
+    )
+    np.testing.assert_allclose(
+        out_reg.values, out_direct.values, rtol=1e-14, atol=1e-14
+    )
 
     # HEALPix dispatch with method="conservative_2nd"
     h8_la, h8_lo, _ = _grid_latlon_deg("H8")
     hp_vals = 1.0 + np.cos(np.deg2rad(h8_la)) * np.cos(np.deg2rad(h8_lo))
-    hp_out_a = healpix_interpolate(hp_vals, source_grid="H8", target_grid="LL10.0", method="conservative_2nd")
-    hp_out_b = conservative_interpolate(hp_vals, source_grid="H8", target_grid="LL10.0", order=2)
+    hp_out_a = healpix_interpolate(
+        hp_vals, source_grid="H8", target_grid="LL10.0", method="conservative_2nd"
+    )
+    hp_out_b = conservative_interpolate(
+        hp_vals, source_grid="H8", target_grid="LL10.0", order=2
+    )
     np.testing.assert_array_equal(hp_out_a, hp_out_b)
 
     # MissingValueMode policies with masked cell
@@ -224,14 +244,24 @@ def test_conservative_2nd_dispatch_xarray_regridder_and_missing_policies() -> No
     with pytest.raises(ValueError, match="order must be 1 or 2"):
         conservative_interpolate(vals, source_grid="LL10.0", target_grid="F16", order=3)
     with pytest.raises(ValueError, match="limiter"):
-        conservative_interpolate(vals, source_grid="LL10.0", target_grid="F16", order=2, limiter="bad")
+        conservative_interpolate(
+            vals, source_grid="LL10.0", target_grid="F16", order=2, limiter="bad"
+        )
     with pytest.raises(ValueError, match="requires order=2"):
-        regrid(da, source_grid="LL10.0", target_grid="F16", method="conservative_2nd", order=1)
+        regrid(
+            da,
+            source_grid="LL10.0",
+            target_grid="F16",
+            method="conservative_2nd",
+            order=1,
+        )
 
 
 @pytest.mark.parametrize("order", [1, 2])
 @pytest.mark.parametrize("src_name,tgt_name", [("O16", "LL10.0"), ("F16", "H8")])
-def test_mass_weighted_conservative_conservation_and_hybrid_dp(order: int, src_name: str, tgt_name: str) -> None:
+def test_mass_weighted_conservative_conservation_and_hybrid_dp(
+    order: int, src_name: str, tgt_name: str
+) -> None:
     la_deg, lo_deg, src_shape = _grid_latlon_deg(src_name)
     la = np.deg2rad(la_deg)
     lo = np.deg2rad(lo_deg)
@@ -288,10 +318,18 @@ def test_mass_weighted_conservative_conservation_and_hybrid_dp(order: int, src_n
 
     # Per-level AND total 3D column tracer mass conserved to < 1e-13
     src_col_mass = np.sum((q_src * dp_src).reshape(4, -1) * src_areas[None, :], axis=1)
-    tgt_col_mass = np.sum((q_out_dp * dp_out).reshape(4, -1) * tgt_areas[None, :], axis=1)
+    tgt_col_mass = np.sum(
+        (q_out_dp * dp_out).reshape(4, -1) * tgt_areas[None, :], axis=1
+    )
     rel_per_level = np.max(np.abs(tgt_col_mass - src_col_mass) / np.abs(src_col_mass))
-    assert rel_per_level < 1.0e-13, f"order={order} {src_name}->{tgt_name}: rel={rel_per_level}"
-    assert abs(float(np.sum(tgt_col_mass) - np.sum(src_col_mass))) / float(np.sum(src_col_mass)) < 1.0e-13
+    assert rel_per_level < 1.0e-13, (
+        f"order={order} {src_name}->{tgt_name}: rel={rel_per_level}"
+    )
+    assert (
+        abs(float(np.sum(tgt_col_mass) - np.sum(src_col_mass)))
+        / float(np.sum(src_col_mass))
+        < 1.0e-13
+    )
 
 
 def test_mass_weighted_xarray_dataset_lnsp_and_empty_dp() -> None:
@@ -339,7 +377,9 @@ def test_mass_weighted_xarray_dataset_lnsp_and_empty_dp() -> None:
         return_dp=True,
     )
     assert "q" in out_ds and "sp" in out_ds
-    assert out_ds["q"].attrs["fullpos_regrid_method"] == "mass_weighted_conservative_2nd"
+    assert (
+        out_ds["q"].attrs["fullpos_regrid_method"] == "mass_weighted_conservative_2nd"
+    )
     assert out_dp.dims == ("hybrid", "latitude", "longitude")
 
     # lnsp DataArray support
@@ -350,7 +390,9 @@ def test_mass_weighted_xarray_dataset_lnsp_and_empty_dp() -> None:
         surface_pressure=lnsp,
         order=2,
     )
-    np.testing.assert_allclose(q_from_lnsp.values, out_ds["q"].values, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(
+        q_from_lnsp.values, out_ds["q"].values, rtol=1e-13, atol=1e-14
+    )
 
     # Empty dp handling (dp == 0 everywhere)
     zero_dp = np.zeros_like(q_vals)
@@ -400,7 +442,9 @@ def test_optional_xesmf_parity_if_available() -> None:
         {"lat": (["lat"], lats_t), "lon": (["lon"], lons_t)},
     )
     da = xr.DataArray(field, dims=("lat", "lon"), coords={"lat": lats_s, "lon": lons_s})
-    regridder_esmf = xesmf.Regridder(ds_in, ds_out, "conservative_second_order", periodic=True)
+    regridder_esmf = xesmf.Regridder(
+        ds_in, ds_out, "conservative_second_order", periodic=True
+    )
     esmf_out = regridder_esmf(da).values
 
     fp_out = conservative_interpolate(

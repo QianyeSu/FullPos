@@ -23,11 +23,11 @@ from .constants import (
     coerce_constants,
 )
 from .pressure import (
-    _TargetPressureCache,
     _find_hybrid_dim,
     _flatten_surface_columns,
     _get_vertical_native,
     _leading_chunk_selections,
+    _TargetPressureCache,
 )
 
 _ETA_EXTRA_ATTRS = {
@@ -221,7 +221,9 @@ def _interpolate_data_array(
         operator_prefix="eta",
         extra_attrs=_ETA_EXTRA_ATTRS,
         history_line=_eta_history_line(request.levels),
-        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(
+            *a, **kw
+        ),
         lazy_spec=TargetPressureSpec(kind="eta", levels=request.levels),
     )
 
@@ -259,7 +261,9 @@ def _interpolate_wind_pair(
         operator_name="eta_ppuv",
         extra_attrs=_ETA_EXTRA_ATTRS,
         history_line=_eta_history_line(request.levels),
-        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(
+            *a, **kw
+        ),
         lazy_spec=TargetPressureSpec(kind="eta", levels=request.levels),
     )
 

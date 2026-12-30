@@ -176,7 +176,9 @@ def _compile_shared(
             raise FileNotFoundError(f"Missing pinned CY50R1 upstream file: {p}")
 
     shim_text = SHIM_PATH.read_text(encoding="utf-8")
-    early_part, rest = shim_text.split("! === SPLIT_CY50R1_LS_MID_STUBS ===", maxsplit=1)
+    early_part, rest = shim_text.split(
+        "! === SPLIT_CY50R1_LS_MID_STUBS ===", maxsplit=1
+    )
     mid_part, wrap_part = rest.split("! === SPLIT_CY50R1_LS_WRAPPERS ===", maxsplit=1)
 
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -188,15 +190,15 @@ def _compile_shared(
     wrap_src.write_text(wrap_part, encoding="utf-8")
 
     inc_dirs = list(
-        {
-            _resolve_upstream(openifs_root, h).parent.resolve()
-            for h in UPSTREAM_HEADERS
-        }
+        {_resolve_upstream(openifs_root, h).parent.resolve() for h in UPSTREAM_HEADERS}
     )
     mod_dir = build_dir / "mod"
     mod_dir.mkdir(parents=True, exist_ok=True)
 
-    ordered_srcs: list[pathlib.Path] = [_resolve_upstream(openifs_root, UPSTREAM_PARKIND), early_src]
+    ordered_srcs: list[pathlib.Path] = [
+        _resolve_upstream(openifs_root, UPSTREAM_PARKIND),
+        early_src,
+    ]
     ordered_srcs.extend(_resolve_upstream(openifs_root, r) for r in UPSTREAM_YOS_SRCS)
     ordered_srcs.append(mid_src)
     ordered_srcs.extend(_resolve_upstream(openifs_root, r) for r in UPSTREAM_SURF_SRCS)
@@ -430,7 +432,9 @@ def _build_surfseb_case(lib: ctypes.CDLL) -> dict[str, Any]:
     ncol = 3
     rcpd = 1004.7088578330674
     tskm1m = np.full((ntiles, ncol), 286.0, dtype=np.float64)
-    tskm1m += np.linspace(-3.0, 5.0, ntiles)[:, None] + np.array([0.0, -6.0, 4.0])[None, :]
+    tskm1m += (
+        np.linspace(-3.0, 5.0, ntiles)[:, None] + np.array([0.0, -6.0, 4.0])[None, :]
+    )
     sskm1m = rcpd * tskm1m
     qskm1m = np.full((ntiles, ncol), 0.010, dtype=np.float64)
     dqsdt = np.full((ntiles, ncol), 6.5e-4, dtype=np.float64)
@@ -438,7 +442,9 @@ def _build_surfseb_case(lib: ctypes.CDLL) -> dict[str, Any]:
     rhocqu = np.full((ntiles, ncol), 0.021, dtype=np.float64)
     alphal = np.full((ntiles, ncol), 0.92, dtype=np.float64)
     alphas = np.full((ntiles, ncol), 0.85, dtype=np.float64)
-    ssrfl = np.linspace(120.0, 480.0, ntiles * ncol, dtype=np.float64).reshape(ntiles, ncol)
+    ssrfl = np.linspace(120.0, 480.0, ntiles * ncol, dtype=np.float64).reshape(
+        ntiles, ncol
+    )
     frti = np.zeros((ntiles, ncol), dtype=np.float64)
     frti[:, 0] = np.array([0.0, 0.0, 0.05, 0.45, 0.0, 0.25, 0.0, 0.15, 0.0, 0.10])
     frti[:, 1] = np.array([0.0, 0.0, 0.0, 0.0, 0.4, 0.0, 0.4, 0.0, 0.2, 0.0])
@@ -817,7 +823,9 @@ def _build_sppgust_case(lib: ctypes.CDLL) -> dict[str, Any]:
 
 
 def _compiler_id(fc: str) -> str:
-    proc = subprocess.run([fc, "--version"], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [fc, "--version"], capture_output=True, text=True, check=False
+    )
     first_line = (proc.stdout or proc.stderr or "").splitlines()[0:1]
     return first_line[0].strip() if first_line else "gfortran"
 
@@ -850,7 +858,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--openifs-dir", type=pathlib.Path, default=None)
     parser.add_argument("--out-dir", type=pathlib.Path, default=DEFAULT_OUT_DIR)
-    parser.add_argument("--fc", type=str, default=shutil.which("gfortran") or "gfortran")
+    parser.add_argument(
+        "--fc", type=str, default=shutil.which("gfortran") or "gfortran"
+    )
     args = parser.parse_args(argv)
 
     with tempfile.TemporaryDirectory(

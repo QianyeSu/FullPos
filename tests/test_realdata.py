@@ -152,7 +152,9 @@ def test_real_o96_sst_masked_regridding_has_finite_sea_points() -> None:
     assert np.isnan(out.values).any()
 
 
-def test_real_o96_sst_land_sea_masked_average_to_f160_preserves_sea_only_output() -> None:
+def test_real_o96_sst_land_sea_masked_average_to_f160_preserves_sea_only_output() -> (
+    None
+):
     surface_path = _require_optional_path(
         "FULLPOS_ERA5_SURFACE_FILE",
         "era5_o96_surface.grib",
@@ -172,7 +174,9 @@ def test_real_o96_sst_land_sea_masked_average_to_f160_preserves_sea_only_output(
         lsm_path,
         filter_by_keys={"shortName": "lsm"},
     )
-    field = surface["sst"].isel(time=0) if "time" in surface["sst"].dims else surface["sst"]
+    field = (
+        surface["sst"].isel(time=0) if "time" in surface["sst"].dims else surface["sst"]
+    )
     land_sea_mask = lsm["lsm"].isel(time=0) if "time" in lsm["lsm"].dims else lsm["lsm"]
 
     out = masked_surface_interpolate(
@@ -218,7 +222,9 @@ def test_real_o96_temperature_spectral_filter_has_finite_output() -> None:
     assert 0.0 < float(np.nanmean(np.abs(diff))) < 10.0
 
 
-def test_real_f96_temperature_fullpos_horizontal_interpolation_matches_grid_points() -> None:
+def test_real_f96_temperature_fullpos_horizontal_interpolation_matches_grid_points() -> (
+    None
+):
     model_path = _require_optional_path(
         "FULLPOS_ERA5_F96_MODEL_FILE",
         "era5_f96_model_level.grib2",
@@ -295,15 +301,23 @@ def test_real_o96_pressure_interpolation_uses_native_fullpos_backend() -> None:
 def test_real_era5_pressure_vertical_dataset_smoke_uses_apache_for_tuvq() -> None:
     model_path, surface_path = _optional_real_era5_pressure_paths()
 
-    model = _open_grib_dataset(
-        model_path,
-        filter_by_keys={"typeOfLevel": "hybrid"},
-        read_keys=["pv"],
-    )[["t", "u", "v", "q"]].isel(time=slice(0, 1)).load()
-    surface = _open_grib_dataset(
-        surface_path,
-        filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
-    )["sp"].sel(time=model["time"]).load()
+    model = (
+        _open_grib_dataset(
+            model_path,
+            filter_by_keys={"typeOfLevel": "hybrid"},
+            read_keys=["pv"],
+        )[["t", "u", "v", "q"]]
+        .isel(time=slice(0, 1))
+        .load()
+    )
+    surface = (
+        _open_grib_dataset(
+            surface_path,
+            filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
+        )["sp"]
+        .sel(time=model["time"])
+        .load()
+    )
 
     levels = [20000.0, 30000.0, 50000.0]
     out = vertical_interpolate(
@@ -335,7 +349,9 @@ def test_real_era5_pressure_vertical_dataset_smoke_uses_apache_for_tuvq() -> Non
         assert finite_fraction > 0.99
 
     for name in ("t", "u", "v", "q"):
-        metrics = pressure_metric_summary(chunked[name], out[name], level_dim="pressure")
+        metrics = pressure_metric_summary(
+            chunked[name], out[name], level_dim="pressure"
+        )
         assert metrics["overall"]["count"] == out[name].size
         assert metrics["overall"]["rmse"] <= 1.0e-8
         assert metrics["overall"]["max_abs"] <= 1.0e-8
@@ -343,15 +359,23 @@ def test_real_era5_pressure_vertical_dataset_smoke_uses_apache_for_tuvq() -> Non
 
 def test_real_o96_pressure_dataset_uses_apache_lescale() -> None:
     model_path, surface_path = _optional_real_era5_pressure_paths()
-    model = _open_grib_dataset(
-        model_path,
-        filter_by_keys={"typeOfLevel": "hybrid"},
-        read_keys=["pv"],
-    )[["t", "u", "v", "q"]].isel(time=slice(0, 1)).load()
-    surface = _open_grib_dataset(
-        surface_path,
-        filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
-    )["sp"].sel(time=model["time"]).load()
+    model = (
+        _open_grib_dataset(
+            model_path,
+            filter_by_keys={"typeOfLevel": "hybrid"},
+            read_keys=["pv"],
+        )[["t", "u", "v", "q"]]
+        .isel(time=slice(0, 1))
+        .load()
+    )
+    surface = (
+        _open_grib_dataset(
+            surface_path,
+            filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
+        )["sp"]
+        .sel(time=model["time"])
+        .load()
+    )
     target_surface = surface * 0.95
 
     out = vertical_interpolate(
@@ -382,7 +406,9 @@ def test_real_o96_pressure_dataset_uses_apache_lescale() -> None:
         assert out[name].attrs["vertical_native_path"] == "APACHE"
         assert out[name].attrs["vertical_lescale"] == "enabled"
         assert np.isfinite(out[name].values).all()
-        metrics = pressure_metric_summary(chunked[name], out[name], level_dim="pressure")
+        metrics = pressure_metric_summary(
+            chunked[name], out[name], level_dim="pressure"
+        )
         assert metrics["overall"]["count"] == out[name].size
         assert metrics["overall"]["rmse"] <= 1.0e-8
         assert metrics["overall"]["max_abs"] <= 1.0e-8
@@ -395,15 +421,23 @@ def test_real_o96_flight_level_matches_equivalent_height_above_sea() -> None:
         "era5_o96_orography.grib",
         "ERA5 O96 orography",
     )
-    model = _open_grib_dataset(
-        model_path,
-        filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
-        read_keys=["pv"],
-    )["t"].isel(time=slice(0, 1)).load()
-    surface = _open_grib_dataset(
-        surface_path,
-        filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
-    )["sp"].sel(time=model["time"]).load()
+    model = (
+        _open_grib_dataset(
+            model_path,
+            filter_by_keys={"shortName": "t", "typeOfLevel": "hybrid"},
+            read_keys=["pv"],
+        )["t"]
+        .isel(time=slice(0, 1))
+        .load()
+    )
+    surface = (
+        _open_grib_dataset(
+            surface_path,
+            filter_by_keys={"shortName": "sp", "typeOfLevel": "surface"},
+        )["sp"]
+        .sel(time=model["time"])
+        .load()
+    )
     orography = _open_grib_dataset(
         orography_path,
         filter_by_keys={"shortName": "z", "typeOfLevel": "surface"},
@@ -434,5 +468,7 @@ def test_real_o96_flight_level_matches_equivalent_height_above_sea() -> None:
     assert flight.attrs["vertical_target"] == "flight_level"
     assert flight.attrs["flight_level_units"] == "hundreds of feet"
     assert np.isfinite(flight.values).all()
-    np.testing.assert_allclose(flight["flight_level"].values, [100.0, 200.0, 300.0, 350.0])
+    np.testing.assert_allclose(
+        flight["flight_level"].values, [100.0, 200.0, 300.0, 350.0]
+    )
     np.testing.assert_allclose(flight.values, height.values)

@@ -66,8 +66,12 @@ def test_mass_streamfunction_reversed_hybrid_matches_top_down(
             "longitude": np.linspace(0.0, 360.0, grid.nlon, endpoint=False),
         }
         coords_bu = dict(coords_td, hybrid=np.arange(nlev, 0, -1))
-        w_td_in: Any = xr.DataArray(wind_td, dims=("time", "hybrid", "latitude", "longitude"), coords=coords_td)
-        w_bu_in: Any = xr.DataArray(wind_bu, dims=("time", "hybrid", "latitude", "longitude"), coords=coords_bu)
+        w_td_in: Any = xr.DataArray(
+            wind_td, dims=("time", "hybrid", "latitude", "longitude"), coords=coords_td
+        )
+        w_bu_in: Any = xr.DataArray(
+            wind_bu, dims=("time", "hybrid", "latitude", "longitude"), coords=coords_bu
+        )
         ps_in: Any = xr.DataArray(ps, dims=("time", "latitude", "longitude"))
         bw_in: Any = xr.DataArray(bw, dims=("time", "latitude", "longitude"))
         ref = mass_streamfunction(
@@ -91,8 +95,12 @@ def test_mass_streamfunction_reversed_hybrid_matches_top_down(
             chunks=chunks,
             auto_stream=auto_stream,
         )
-        np.testing.assert_allclose(got.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(got.coords["pressure"].values, ref.coords["pressure"].values)
+        np.testing.assert_allclose(
+            got.values, ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            got.coords["pressure"].values, ref.coords["pressure"].values
+        )
     else:
         ref_psi, ref_ax = mass_streamfunction(
             wind_td,
@@ -117,7 +125,9 @@ def test_mass_streamfunction_reversed_hybrid_matches_top_down(
             chunks=chunks,
             auto_stream=auto_stream,
         )
-        np.testing.assert_allclose(got_psi, ref_psi, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_psi, ref_psi, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
         np.testing.assert_allclose(got_ax, ref_ax, rtol=1e-12, atol=1e-12)
 
 
@@ -198,7 +208,11 @@ def test_vertical_velocity_reversed_hybrid_matches_top_down(
         output=output,
         level_location=level_location,
         chunks=chunks,
-        auto_stream=(True if stream_mode == "streaming" else (None if stream_mode == "budget" else False)),
+        auto_stream=(
+            True
+            if stream_mode == "streaming"
+            else (None if stream_mode == "budget" else False)
+        ),
         **loc_kw,
     )
     if stream_mode == "budget":
@@ -217,7 +231,9 @@ def test_vertical_velocity_reversed_hybrid_matches_top_down(
         equal_nan=True,
     )
     if use_xarray and level_location == "full":
-        np.testing.assert_array_equal(got.coords["hybrid"].values, np.arange(nlev, 0, -1))
+        np.testing.assert_array_equal(
+            got.coords["hybrid"].values, np.arange(nlev, 0, -1)
+        )
 
 
 @pytest.mark.parametrize("use_xarray", [False, True])
@@ -382,7 +398,9 @@ def test_lazy_dask_surface_pressure_not_eagerly_probed(
     )
     assert len(probe_events) == 1
     assert probe_events[0] == (None, 0)
-    np.testing.assert_allclose(got_msf.values, ref_msf.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_msf.values, ref_msf.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 2. mass_streamfunction with raw dask.array surface_pressure
     ps_calls[0] = 0
@@ -396,7 +414,9 @@ def test_lazy_dask_surface_pressure_not_eagerly_probed(
     )
     assert len(probe_events) == 1
     assert probe_events[0] == (None, 0)
-    np.testing.assert_allclose(got_msf_raw.values, ref_msf.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_msf_raw.values, ref_msf.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     ref_vv = vertical_velocity(
         xr.DataArray(w_np, dims=("hybrid", "latitude", "longitude")),
@@ -416,7 +436,9 @@ def test_lazy_dask_surface_pressure_not_eagerly_probed(
     )
     assert len(probe_events) == 1
     assert probe_events[0] == (None, 0)
-    np.testing.assert_allclose(np.flip(got_vv.values, axis=0), ref_vv.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        np.flip(got_vv.values, axis=0), ref_vv.values, rtol=1e-12, atol=1e-12
+    )
 
     # 4. vertical_velocity with raw dask.array surface_pressure
     ps_calls[0] = 0
@@ -429,7 +451,9 @@ def test_lazy_dask_surface_pressure_not_eagerly_probed(
     )
     assert len(probe_events) == 1
     assert probe_events[0] == (None, 0)
-    np.testing.assert_allclose(np.flip(got_vv_raw.values, axis=0), ref_vv.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        np.flip(got_vv_raw.values, axis=0), ref_vv.values, rtol=1e-12, atol=1e-12
+    )
 
     # 5. NumPy _stream_vertical_velocity with DataArray(dask) and raw dask.array surface_pressure
     for ps_input in (

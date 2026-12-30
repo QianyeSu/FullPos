@@ -9,12 +9,12 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._vertical.config import (
-    _ConfigMixin,
     _check_bool,
     _check_int,
     _check_nonneg,
     _check_pos,
     _coerce_config_obj,
+    _ConfigMixin,
     resolve_config_fields,
 )
 from .._vertical.constants import (
@@ -114,7 +114,10 @@ class MoninObukhovFluxConfig(_ConfigMixin):
         _check_pos(self.accum_seconds, "MoninObukhovFluxConfig.accum_seconds")
         if self.pbl_height_m is not None:
             _check_nonneg(self.pbl_height_m, "MoninObukhovFluxConfig.pbl_height_m")
-        _check_bool(self.include_wstar_gustiness, "MoninObukhovFluxConfig.include_wstar_gustiness")
+        _check_bool(
+            self.include_wstar_gustiness,
+            "MoninObukhovFluxConfig.include_wstar_gustiness",
+        )
         if self.charnock is not None:
             _check_nonneg(self.charnock, "MoninObukhovFluxConfig.charnock")
 
@@ -148,9 +151,11 @@ class OceanSkinConfig(_ConfigMixin):
         _check_bool(self.langmuir, "OceanSkinConfig.langmuir")
 
 
-MoninObukhovFluxConfigLike = Union[MoninObukhovFluxConfig, Mapping[str, Any], str, None]
-MoninObukhovProfileConfigLike = Union[MoninObukhovProfileConfig, Mapping[str, Any], str, None]
-OceanSkinConfigLike = Union[OceanSkinConfig, Mapping[str, Any], str, None]
+MoninObukhovFluxConfigLike = MoninObukhovFluxConfig | Mapping[str, Any] | str | None
+MoninObukhovProfileConfigLike = (
+    MoninObukhovProfileConfig | Mapping[str, Any] | str | None
+)
+OceanSkinConfigLike = OceanSkinConfig | Mapping[str, Any] | str | None
 
 _DEFAULT_MO_FLUX_CONFIG = MoninObukhovFluxConfig()
 _DEFAULT_MO_PROFILE_CONFIG = MoninObukhovProfileConfig()
@@ -244,9 +249,18 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
     "cd": {"units": "1", "long_name": "Momentum drag coefficient"},
     "ch": {"units": "1", "long_name": "Heat exchange coefficient"},
     "cq": {"units": "1", "long_name": "Moisture exchange coefficient"},
-    "cfm": {"units": "kg m-2 s-1", "long_name": "Momentum exchange coefficient rho * |U| * CD"},
-    "cfh": {"units": "kg m-2 s-1", "long_name": "Heat exchange coefficient rho * |U| * CH"},
-    "cfq": {"units": "kg m-2 s-1", "long_name": "Moisture exchange coefficient rho * |U| * CQ"},
+    "cfm": {
+        "units": "kg m-2 s-1",
+        "long_name": "Momentum exchange coefficient rho * |U| * CD",
+    },
+    "cfh": {
+        "units": "kg m-2 s-1",
+        "long_name": "Heat exchange coefficient rho * |U| * CH",
+    },
+    "cfq": {
+        "units": "kg m-2 s-1",
+        "long_name": "Moisture exchange coefficient rho * |U| * CQ",
+    },
     "kh": {"units": "m s-1", "long_name": "Surface heat transfer velocity |U| * CH"},
     "kc": {"units": "m s-1", "long_name": "Surface tracer transfer velocity |U| * CC"},
     "psi_m": {"units": "1", "long_name": "Integrated momentum stability function"},
@@ -267,7 +281,9 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
 
 def _normalize_positive_int(value: int, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise TypeError(f"{name} must be a positive integer, got {type(value).__name__!r}")
+        raise TypeError(
+            f"{name} must be a positive integer, got {type(value).__name__!r}"
+        )
     ival = int(value)
     if ival < 1:
         raise ValueError(f"{name} must be >= 1, got {ival}")
@@ -293,7 +309,9 @@ def _run_surface_dict_op(
     input_names: Sequence[str] | None = None,
 ) -> Any:
     resolved_constants = coerce_constants(constants)
-    eff_history = _append_domain_history(history_op, "surface_constants", surface_constants)
+    eff_history = _append_domain_history(
+        history_op, "surface_constants", surface_constants
+    )
     prim, prepared_extras = _prepare_pointwise_inputs(primary, extras)
     out_units = tuple(_FIELD_ATTRS.get(n, {}).get("units") for n in field_names)
     outputs = run_pointwise_slabbed(
@@ -317,17 +335,19 @@ def _run_surface_dict_op(
     if is_dataarray(outputs[0]):
         xr_mod = import_xarray()
         data_vars = {}
-        for name, da in zip(field_names, outputs):
+        for name, da in zip(field_names, outputs, strict=False):
             if keep_attrs and name in _FIELD_ATTRS:
                 _set_da_attrs(da, _FIELD_ATTRS[name])
             data_vars[name] = da
         ds_attrs = (
-            append_history({}, format_history_with_constants(eff_history, resolved_constants))
+            append_history(
+                {}, format_history_with_constants(eff_history, resolved_constants)
+            )
             if keep_attrs
             else {}
         )
         return xr_mod.Dataset(data_vars, attrs=ds_attrs)
-    return dict(zip(field_names, outputs))
+    return dict(zip(field_names, outputs, strict=False))
 
 
 def diagnose_monin_obukhov_from_fluxes(
@@ -361,7 +381,12 @@ def diagnose_monin_obukhov_from_fluxes(
     vals = resolve_config_fields(
         cfg,
         (
-            ("flux_sign", _normalize_flux_sign(flux_sign), "ecmwf_downward", "flux_sign"),
+            (
+                "flux_sign",
+                _normalize_flux_sign(flux_sign),
+                "ecmwf_downward",
+                "flux_sign",
+            ),
             ("accum_seconds", float(accum_seconds), 1.0, "accum_seconds"),
             ("pbl_height_m", pbl_arg, None, "pbl_height_m"),
             (
@@ -611,7 +636,7 @@ def diagnose_sea_roughness(
         output_units=("m", "m", "m"),
     )
     if keep_attrs:
-        for name, out in zip(("z0m", "z0h", "z0q"), (z0m, z0h, z0q)):
+        for name, out in zip(("z0m", "z0h", "z0q"), (z0m, z0h, z0q), strict=False):
             _set_da_attrs(out, _FIELD_ATTRS[name])
     return z0m, z0h, z0q
 
