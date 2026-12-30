@@ -549,12 +549,33 @@ def test_fpps_terrain_ps_and_remap_927_propagate_nan_columns_across_paths(
         assert np.isfinite(out_2d[4]) and out_2d[4] > 0.0
         assert out_2d[5] == ps_1d[5]
 
-    # Invalid finite temperature (0.0 K column) must still raise FullposNumericalError (ValueError).
+    # Invalid finite/infinite bottom temperature must still raise FullposNumericalError,
+    # even on downward extrapolation alongside an unused upper-level NaN T or NaN q.
     t_zero = np.zeros_like(t_2d[:1])
     with pytest.raises(fp.FullposNumericalError):
         rs.fpps_terrain_ps(
             t_zero, ak, bk, ps_1d[:1], oro1_up[:1], oro2_up[:1], q=q_2d[:1]
         )
+
+    bot_idx = 0 if reversed_levels else nlev - 1
+    top_idx = nlev - 1 if reversed_levels else 0
+    for bad_t in (np.inf, -np.inf):
+        t_inf_top_nan = t_2d[:1].copy()
+        t_inf_top_nan[0, top_idx] = np.nan
+        t_inf_top_nan[0, bot_idx] = bad_t
+        with pytest.raises(fp.FullposNumericalError):
+            rs.fpps_terrain_ps(
+                t_inf_top_nan, ak, bk, ps_1d[:1], oro1_dn[:1], oro2_dn[:1], q=q_2d[:1]
+            )
+
+        t_inf_q_nan = t_2d[:1].copy()
+        t_inf_q_nan[0, bot_idx] = bad_t
+        q_bot_nan = q_2d[:1].copy()
+        q_bot_nan[0, bot_idx] = np.nan
+        with pytest.raises(fp.FullposNumericalError):
+            rs.fpps_terrain_ps(
+                t_inf_q_nan, ak, bk, ps_1d[:1], oro1_dn[:1], oro2_dn[:1], q=q_bot_nan
+            )
 
     # 2. Full remap_model_levels_3d parity: monolithic vs tight max_mem vs Dask lazy vs corphy mask
     ds_masked = ds.assign(

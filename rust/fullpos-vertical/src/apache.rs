@@ -509,12 +509,17 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat>(
             thermo,
             &crate::pp_chain::PpExtrapConfig::default(),
         );
-        let col_has_nan = s.t_col.iter().any(|v| v.is_nan())
-            || (q.is_some() && s.rgas.iter().any(|v| v.is_nan()));
-        if (o1 > o2 && ptstar.is_nan()) || (p_out[0].is_nan() && col_has_nan) {
+        if o1 > o2 && ptstar.is_nan() {
             return Ok(f64::NAN);
         }
         if !p_out[0].is_finite() || p_out[0] <= 0.0 {
+            if o1 < o2
+                && p_out[0].is_nan()
+                && (s.t_col.iter().any(|v| v.is_nan())
+                    || (q.is_some() && s.rgas.iter().any(|v| v.is_nan())))
+            {
+                return Ok(f64::NAN);
+            }
             return Err(FullposError::NumericalError(format!(
                 "fpps_terrain_ps: non-positive target surface pressure {} at col {j}",
                 p_out[0]
@@ -2630,6 +2635,50 @@ mod tests {
             )
             .expect_err("non-NaN infinite temperature must raise NumericalError");
             assert!(matches!(err_inf, FullposError::NumericalError(_)));
+
+            // Downward extrapolation (`o1 > o2`) with `t_bot = +-inf` must still raise
+            // `NumericalError` even when unused upper `t` levels or `q` contain `NaN`.
+            let top_idx = if reversed { nlev - 1 } else { 0 };
+            for bad_t in [f64::INFINITY, f64::NEG_INFINITY] {
+                let mut t_inf_top_nan = t_2d[..nlev].to_vec();
+                t_inf_top_nan[top_idx] = f64::NAN;
+                t_inf_top_nan[bot_idx] = bad_t;
+                let err_top = fpps_terrain_ps_strided(
+                    &t_inf_top_nan,
+                    Some(&q_2d[..nlev]),
+                    1,
+                    nlev,
+                    1,
+                    &ak,
+                    &bk,
+                    &ps[..1],
+                    &oro1_dn[..1],
+                    &oro2_dn[..1],
+                )
+                .expect_err(
+                    "downward infinite t_bot alongside upper NaN must raise NumericalError",
+                );
+                assert!(matches!(err_top, FullposError::NumericalError(_)));
+
+                let mut t_inf_q_nan = t_2d[..nlev].to_vec();
+                t_inf_q_nan[bot_idx] = bad_t;
+                let mut q_bot_nan = q_2d[..nlev].to_vec();
+                q_bot_nan[bot_idx] = f64::NAN;
+                let err_q = fpps_terrain_ps_strided(
+                    &t_inf_q_nan,
+                    Some(&q_bot_nan),
+                    1,
+                    nlev,
+                    1,
+                    &ak,
+                    &bk,
+                    &ps[..1],
+                    &oro1_dn[..1],
+                    &oro2_dn[..1],
+                )
+                .expect_err("downward infinite t_bot alongside NaN q must raise NumericalError");
+                assert!(matches!(err_q, FullposError::NumericalError(_)));
+            }
         }
     }
 
