@@ -1592,3 +1592,222 @@ fn lightning_interior_zero_p_half_rejected_monolithic_and_streaming() {
         res_stream.flash_total[0].to_bits()
     );
 }
+
+#[test]
+fn lightning_nox_poisons_negative_half_pressure_and_rejects_interior_zero() {
+    let nlev = 12usize;
+    let ncol = 2usize;
+    let mut p_half_clean = vec![0.0_f64; (nlev + 1) * ncol];
+    let mut geoh = vec![0.0_f64; (nlev + 1) * ncol];
+    let mut geof = vec![0.0_f64; nlev * ncol];
+    let mut t = vec![0.0_f64; nlev * ncol];
+    let mut p = vec![0.0_f64; nlev * ncol];
+    let plu = vec![1.5e-3_f64; nlev * ncol];
+    let pmfu = vec![0.15_f64; nlev * ncol];
+    let mut pfplcl = vec![0.0_f64; (nlev + 1) * ncol];
+    let mut pfplcn = vec![0.0_f64; (nlev + 1) * ncol];
+
+    for k in 0..=nlev {
+        let frac = (k as f64) / (nlev as f64);
+        let ph = frac * 100_000.0;
+        let gh = (1.0 - frac) * 20_000.0 * RG;
+        for j in 0..ncol {
+            p_half_clean[k * ncol + j] = ph;
+            geoh[k * ncol + j] = gh;
+            pfplcl[k * ncol + j] = frac * 3.0e-4;
+            pfplcn[k * ncol + j] = frac * 1.5e-4;
+        }
+    }
+    for k in 0..nlev {
+        let frac = (k as f64) / ((nlev - 1) as f64);
+        let tk = 210.0 + frac * 85.0;
+        for j in 0..ncol {
+            geof[k * ncol + j] = 0.5 * (geoh[k * ncol + j] + geoh[(k + 1) * ncol + j]);
+            p[k * ncol + j] = 0.5 * (p_half_clean[k * ncol + j] + p_half_clean[(k + 1) * ncol + j]);
+            t[k * ncol + j] = tk;
+        }
+    }
+
+    let lat = [0.5_f64, 0.5];
+    let ldland = [true, true];
+    let ldlinox = [true, true];
+    let ldcum = [true, true];
+    let kctop = [1_u32, 1];
+    let kcbot = [(nlev - 1) as u32, (nlev - 1) as u32];
+    let ftot = [10.0_f64, 10.0];
+    let fctg = [3.0_f64, 3.0];
+    let pgaw = [1.0e-5_f64, 1.0e-5];
+    let cape = [1500.0_f64, 1500.0];
+
+    for ligh_cshape in [true, false] {
+        let mut cc = ConvectionConstants::default();
+        cc.ligh_cshape = ligh_cshape;
+
+        // Clean profile with valid TOA p_half[0] == 0.0 succeeds with non-negative emissions.
+        let clean = diagnose_lightning_nox_batch_with_constants(
+            &lat,
+            &p_half_clean,
+            &geoh,
+            &geof,
+            &t,
+            &ldland,
+            &ldlinox,
+            &kctop,
+            &ftot,
+            &fctg,
+            nlev,
+            ncol,
+            None,
+            Some(&cc),
+        )
+        .unwrap();
+        assert!(clean.no_emission_2d[0].is_finite() && clean.no_emission_2d[0] > 0.0);
+        for k in 0..nlev {
+            let v0 = clean.no_emission_3d[k * ncol];
+            assert!(v0.is_finite() && v0 >= 0.0);
+        }
+
+        // Negative interior half-level pressure in col 1 poisons col 1 to NaN and preserves col 0.
+        let mut ph_neg_int = p_half_clean.clone();
+        ph_neg_int[3 * ncol + 1] = -500.0;
+        let out_neg_int = diagnose_lightning_nox_batch_with_constants(
+            &lat,
+            &ph_neg_int,
+            &geoh,
+            &geof,
+            &t,
+            &ldland,
+            &ldlinox,
+            &kctop,
+            &ftot,
+            &fctg,
+            nlev,
+            ncol,
+            None,
+            Some(&cc),
+        )
+        .unwrap();
+        assert_eq!(
+            out_neg_int.no_emission_2d[0].to_bits(),
+            clean.no_emission_2d[0].to_bits()
+        );
+        assert!(out_neg_int.no_emission_2d[1].is_nan());
+        for k in 0..nlev {
+            assert_eq!(
+                out_neg_int.no_emission_3d[k * ncol].to_bits(),
+                clean.no_emission_3d[k * ncol].to_bits()
+            );
+            assert!(out_neg_int.no_emission_3d[k * ncol + 1].is_nan());
+        }
+
+        // Negative surface half-level pressure in col 1 poisons col 1 to NaN and preserves col 0.
+        let mut ph_neg_sfc = p_half_clean.clone();
+        ph_neg_sfc[nlev * ncol + 1] = -500.0;
+        let out_neg_sfc = diagnose_lightning_nox_batch_with_constants(
+            &lat,
+            &ph_neg_sfc,
+            &geoh,
+            &geof,
+            &t,
+            &ldland,
+            &ldlinox,
+            &kctop,
+            &ftot,
+            &fctg,
+            nlev,
+            ncol,
+            None,
+            Some(&cc),
+        )
+        .unwrap();
+        assert_eq!(
+            out_neg_sfc.no_emission_2d[0].to_bits(),
+            clean.no_emission_2d[0].to_bits()
+        );
+        assert!(out_neg_sfc.no_emission_2d[1].is_nan());
+        for k in 0..nlev {
+            assert!(out_neg_sfc.no_emission_3d[k * ncol + 1].is_nan());
+        }
+
+        // Coupled diagnose_lightning_and_nox poisons col 1 consistently on negative interior p_half.
+        let coupled_neg = diagnose_lightning_and_nox_batch_with_constants(
+            &p,
+            &ph_neg_int,
+            &geoh,
+            &geof,
+            &t,
+            &plu,
+            &pmfu,
+            &pfplcl,
+            &pfplcn,
+            None,
+            &pgaw,
+            &lat,
+            &cape,
+            &ldcum,
+            &ldland,
+            &kcbot,
+            &kctop,
+            nlev,
+            ncol,
+            LightningMode::Lopez2005V1,
+            None,
+            Some(&cc),
+        )
+        .unwrap();
+        assert!(coupled_neg.lightning.flash_total[0].is_finite());
+        assert!(coupled_neg.lightning.flash_total[1].is_nan());
+        assert!(coupled_neg.nox.no_emission_2d[0].is_finite());
+        assert!(coupled_neg.nox.no_emission_2d[1].is_nan());
+        for k in 0..nlev {
+            assert!(coupled_neg.nox.no_emission_3d[k * ncol + 1].is_nan());
+        }
+
+        // Interior 0.0 Pa is rejected consistently by both standalone NOx and coupled lightning+NOx.
+        let mut ph_zero_int = p_half_clean.clone();
+        ph_zero_int[3 * ncol + 1] = 0.0;
+        let err_nox = diagnose_lightning_nox_batch_with_constants(
+            &lat,
+            &ph_zero_int,
+            &geoh,
+            &geof,
+            &t,
+            &ldland,
+            &ldlinox,
+            &kctop,
+            &ftot,
+            &fctg,
+            nlev,
+            ncol,
+            None,
+            Some(&cc),
+        );
+        assert!(matches!(err_nox, Err(FullposError::InvalidArgument(_))));
+
+        let err_coupled = diagnose_lightning_and_nox_batch_with_constants(
+            &p,
+            &ph_zero_int,
+            &geoh,
+            &geof,
+            &t,
+            &plu,
+            &pmfu,
+            &pfplcl,
+            &pfplcn,
+            None,
+            &pgaw,
+            &lat,
+            &cape,
+            &ldcum,
+            &ldland,
+            &kcbot,
+            &kctop,
+            nlev,
+            ncol,
+            LightningMode::Lopez2005V1,
+            None,
+            Some(&cc),
+        );
+        assert!(matches!(err_coupled, Err(FullposError::InvalidArgument(_))));
+    }
+}

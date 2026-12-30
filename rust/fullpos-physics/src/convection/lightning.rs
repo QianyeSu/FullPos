@@ -712,14 +712,13 @@ fn feed_lightning_mode<
                     || !tk.is_finite()
                     || !pluk.is_finite()
                     || !pmfuk.is_finite()
-                    || !ph_top.is_finite()
+                    || !(ph_top >= 0.0 && ph_top <= c.prev_p_half && c.prev_p_half < f64::INFINITY)
                     || !gh_top.is_finite()
                     || !gf.is_finite()
                     || !pr_bot.is_finite()
                     || !ps_bot.is_finite()
                     || !qpf_k.is_finite()
                     || pk <= 0.0
-                    || ph_top < 0.0
                     || tk <= 0.0
                 {
                     c.flags |= FLAG_POISONED;
@@ -729,12 +728,6 @@ fn feed_lightning_mode<
                 }
 
                 let dp = c.prev_p_half - ph_top;
-                if !dp.is_finite() || dp < 0.0 {
-                    c.flags |= FLAG_POISONED;
-                    c.done = 1;
-                    tile_done += 1;
-                    continue;
-                }
                 let gh_bot = c.prev_geoh;
                 let dz_geo = gh_top - gh_bot;
 
@@ -1272,26 +1265,35 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
             }
 
             let k_top = kctop[j] as usize;
-            let mut finite_col =
-                geoh[nlev * ncol + j].is_finite() && p_half[nlev * ncol + j].is_finite();
+            let ph_sfc = p_half[nlev * ncol + j].to_f64();
+            let mut valid_col =
+                geoh[nlev * ncol + j].is_finite() && ph_sfc >= 0.0 && ph_sfc < f64::INFINITY;
+            let mut ph_below = ph_sfc;
             let mut ifreez15: Option<usize> = None;
-            for k in (0..nlev).rev() {
-                let idx = k * ncol + j;
-                let (tk, ph, gh, gf) = (
-                    t[idx].to_f64(),
-                    p_half[idx].to_f64(),
-                    geoh[idx].to_f64(),
-                    geof[idx].to_f64(),
-                );
-                if !tk.is_finite() || !ph.is_finite() || !gh.is_finite() || !gf.is_finite() {
-                    finite_col = false;
-                    break;
-                }
-                if ifreez15.is_none() && tk <= t_m15 {
-                    ifreez15 = Some(k);
+            if valid_col {
+                for k in (0..nlev).rev() {
+                    let idx = k * ncol + j;
+                    let (tk, ph, gh, gf) = (
+                        t[idx].to_f64(),
+                        p_half[idx].to_f64(),
+                        geoh[idx].to_f64(),
+                        geof[idx].to_f64(),
+                    );
+                    if !tk.is_finite()
+                        || !(ph >= 0.0 && ph <= ph_below)
+                        || !gh.is_finite()
+                        || !gf.is_finite()
+                    {
+                        valid_col = false;
+                        break;
+                    }
+                    ph_below = ph;
+                    if ifreez15.is_none() && tk <= t_m15 {
+                        ifreez15 = Some(k);
+                    }
                 }
             }
-            if !finite_col {
+            if !valid_col {
                 slice_2d[lj] = nan;
                 tile_3d.fill_col(lj, nan);
                 continue;
@@ -1325,7 +1327,7 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
                     ),
                 ];
                 for &(k_lo, k_hi, zno_reg, zdelpc) in &regions {
-                    if zdelpc != 0.0 {
+                    if zdelpc > 0.0 {
                         for k in (k_lo..=k_hi).rev() {
                             let dp =
                                 p_half[(k + 1) * ncol + j].to_f64() - p_half[k * ncol + j].to_f64();

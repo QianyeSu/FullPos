@@ -171,24 +171,6 @@ fn top_down_order_err(
     ))
 }
 
-#[inline(always)]
-fn is_ordered_sample(order: VerticalOrder, v: f64) -> bool {
-    v.is_finite()
-        && match order {
-            VerticalOrder::Pressure => v > 0.0,
-            VerticalOrder::HalfLevelPressure => v >= 0.0,
-            VerticalOrder::Geopotential => true,
-        }
-}
-
-#[inline(always)]
-fn violates_top_down(order: VerticalOrder, cur: f64, prev_upper: f64) -> bool {
-    match order {
-        VerticalOrder::Pressure | VerticalOrder::HalfLevelPressure => cur < prev_upper,
-        VerticalOrder::Geopotential => cur > prev_upper,
-    }
-}
-
 #[inline]
 pub(crate) fn validate_top_down_field<T: FullposFloat>(
     caller: &str,
@@ -206,25 +188,72 @@ pub(crate) fn validate_top_down_field<T: FullposFloat>(
     let check_tile = |tile_idx: usize| -> Result<()> {
         let start = tile_idx * tile_cols;
         let w = (ncol - start).min(tile_cols);
-        let mut prev = [f64::NAN; STREAM_TILE_COLS];
-        for k in 0..nlev {
-            let row = &slice[k * ncol + start..k * ncol + start + w];
-            for (lj, v) in row.iter().enumerate() {
-                let cur = v.to_f64();
-                if is_ordered_sample(order, cur) {
-                    let upper = prev[lj];
-                    if violates_top_down(order, cur, upper) {
-                        return Err(top_down_order_err(
-                            caller,
-                            k,
-                            start + lj,
-                            field,
-                            "upper level",
-                            cur,
-                            upper,
-                        ));
+        match order {
+            VerticalOrder::HalfLevelPressure => {
+                let mut prev = [0.0_f64; STREAM_TILE_COLS];
+                for k in 0..nlev {
+                    let row = &slice[k * ncol + start..k * ncol + start + w];
+                    for (lj, (v, slot)) in row.iter().zip(prev[..w].iter_mut()).enumerate() {
+                        let cur = v.to_f64();
+                        if cur >= *slot && cur < f64::INFINITY {
+                            *slot = cur;
+                        } else if cur >= 0.0 && cur < f64::INFINITY {
+                            return Err(top_down_order_err(
+                                caller,
+                                k,
+                                start + lj,
+                                field,
+                                "upper level",
+                                cur,
+                                *slot,
+                            ));
+                        }
                     }
-                    prev[lj] = cur;
+                }
+            }
+            VerticalOrder::Pressure => {
+                let min_pos = f64::from_bits(1);
+                let mut prev = [min_pos; STREAM_TILE_COLS];
+                for k in 0..nlev {
+                    let row = &slice[k * ncol + start..k * ncol + start + w];
+                    for (lj, (v, slot)) in row.iter().zip(prev[..w].iter_mut()).enumerate() {
+                        let cur = v.to_f64();
+                        if cur >= *slot && cur < f64::INFINITY {
+                            *slot = cur;
+                        } else if cur > 0.0 && cur < f64::INFINITY {
+                            return Err(top_down_order_err(
+                                caller,
+                                k,
+                                start + lj,
+                                field,
+                                "upper level",
+                                cur,
+                                *slot,
+                            ));
+                        }
+                    }
+                }
+            }
+            VerticalOrder::Geopotential => {
+                let mut prev = [f64::MAX; STREAM_TILE_COLS];
+                for k in 0..nlev {
+                    let row = &slice[k * ncol + start..k * ncol + start + w];
+                    for (lj, (v, slot)) in row.iter().zip(prev[..w].iter_mut()).enumerate() {
+                        let cur = v.to_f64();
+                        if cur <= *slot && cur > f64::NEG_INFINITY {
+                            *slot = cur;
+                        } else if cur.is_finite() {
+                            return Err(top_down_order_err(
+                                caller,
+                                k,
+                                start + lj,
+                                field,
+                                "upper level",
+                                cur,
+                                *slot,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -257,7 +286,7 @@ pub(crate) struct BottomUpOrderField<'a, T> {
     pub(crate) order: VerticalOrder,
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn check_bottom_up_tile<T: FullposFloat>(
     caller: &str,
@@ -279,27 +308,25 @@ fn check_bottom_up_tile<T: FullposFloat>(
         VerticalOrder::Geopotential => {
             for slot in prev.iter_mut() {
                 if !slot.is_finite() {
-                    *slot = f64::NAN;
+                    *slot = f64::MIN;
                 }
             }
             for lk in (0..chunk_levels).rev() {
                 let row = &slice[lk * ncol + start..lk * ncol + start + w];
                 for (lj, (v, slot)) in row.iter().zip(prev.iter_mut()).enumerate() {
                     let cur = v.to_f64();
-                    if cur.is_finite() {
-                        let lower = *slot;
-                        if cur < lower {
-                            return Err(top_down_order_err(
-                                caller,
-                                k_start + lk,
-                                start + lj,
-                                field,
-                                "lower level",
-                                cur,
-                                lower,
-                            ));
-                        }
+                    if cur >= *slot && cur < f64::INFINITY {
                         *slot = cur;
+                    } else if cur.is_finite() {
+                        return Err(top_down_order_err(
+                            caller,
+                            k_start + lk,
+                            start + lj,
+                            field,
+                            "lower level",
+                            cur,
+                            *slot,
+                        ));
                     } else {
                         tile_invalid = true;
                     }
@@ -311,28 +338,26 @@ fn check_bottom_up_tile<T: FullposFloat>(
         }
         VerticalOrder::Pressure => {
             for slot in prev.iter_mut() {
-                if !(*slot > 0.0 && slot.is_finite()) {
-                    *slot = f64::NAN;
+                if !(*slot > 0.0 && *slot < f64::INFINITY) {
+                    *slot = f64::MAX;
                 }
             }
             for lk in (0..chunk_levels).rev() {
                 let row = &slice[lk * ncol + start..lk * ncol + start + w];
                 for (lj, (v, slot)) in row.iter().zip(prev.iter_mut()).enumerate() {
                     let cur = v.to_f64();
-                    if cur > 0.0 && cur.is_finite() {
-                        let lower = *slot;
-                        if cur > lower {
-                            return Err(top_down_order_err(
-                                caller,
-                                k_start + lk,
-                                start + lj,
-                                field,
-                                "lower level",
-                                cur,
-                                lower,
-                            ));
-                        }
+                    if cur > 0.0 && cur <= *slot {
                         *slot = cur;
+                    } else if cur > 0.0 && cur < f64::INFINITY {
+                        return Err(top_down_order_err(
+                            caller,
+                            k_start + lk,
+                            start + lj,
+                            field,
+                            "lower level",
+                            cur,
+                            *slot,
+                        ));
                     } else {
                         tile_invalid = true;
                     }
@@ -344,28 +369,26 @@ fn check_bottom_up_tile<T: FullposFloat>(
         }
         VerticalOrder::HalfLevelPressure => {
             for slot in prev.iter_mut() {
-                if !(*slot >= 0.0 && slot.is_finite()) {
-                    *slot = f64::NAN;
+                if !(*slot >= 0.0 && *slot < f64::INFINITY) {
+                    *slot = f64::MAX;
                 }
             }
             for lk in (0..chunk_levels).rev() {
                 let row = &slice[lk * ncol + start..lk * ncol + start + w];
                 for (lj, (v, slot)) in row.iter().zip(prev.iter_mut()).enumerate() {
                     let cur = v.to_f64();
-                    if cur >= 0.0 && cur.is_finite() {
-                        let lower = *slot;
-                        if cur > lower {
-                            return Err(top_down_order_err(
-                                caller,
-                                k_start + lk,
-                                start + lj,
-                                field,
-                                "lower level",
-                                cur,
-                                lower,
-                            ));
-                        }
+                    if cur >= 0.0 && cur <= *slot {
                         *slot = cur;
+                    } else if cur >= 0.0 && cur < f64::INFINITY {
+                        return Err(top_down_order_err(
+                            caller,
+                            k_start + lk,
+                            start + lj,
+                            field,
+                            "lower level",
+                            cur,
+                            *slot,
+                        ));
                     } else {
                         tile_invalid = true;
                     }

@@ -2307,6 +2307,32 @@ fn sea_fog_half_p_rejects_interior_zero_and_poisons_negative_half_pressure() {
     .unwrap();
     assert!(out_neg.fog_lwp_kg_m2[0].is_nan());
 
+    // Negative interior half-level pressure (producing negative adjacent dp) poisons column to NaN.
+    let ph_neg_interior = [10_000.0_f64, 90_000.0, -500.0, 95_000.0];
+    let out_neg_interior = diagnose_sea_fog_batch_with_constants(
+        &t,
+        &q,
+        &p,
+        &geom,
+        &ql,
+        &z,
+        &z,
+        &z,
+        &cc,
+        nlev,
+        ncol,
+        Some(&ph_neg_interior),
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(out_neg_interior.fog_lwp_kg_m2[0].is_nan());
+
     // Valid hybrid half-level pressure with p_half[0] == 0.0 succeeds.
     let ph_valid = [0.0_f64, 70_000.0, 90_000.0, 95_000.0];
     let out_valid = diagnose_sea_fog_batch_with_constants(
