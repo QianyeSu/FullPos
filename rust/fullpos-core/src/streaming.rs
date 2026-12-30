@@ -198,25 +198,27 @@ impl<'a, T> DisjointMutSlice<'a, T> {
 /// Write-once uninitialized output buffer allowing disjoint `[start, end)` initialization
 /// without pre-allocating `Option<T>` tags or zeroed values.
 ///
-/// Tracks per-tile or per-slot ownership carefully: every element in `0..len` must be initialized
-/// before `assume_init_vec` is called; if `Drop` runs before handoff (e.g., on panic or early
-/// `Err`), only slots already initialized by completed workers need care—therefore the safe
-/// `par_map_collect*` wrappers store a tiny initialized bitset (`AtomicU64` words) or track
-/// `MaybeUninit<Option<T>>` / `Vec<MaybeUninit<T>>` only where drop-safety is upheld.
+/// Uses `UnsafeCell<MaybeUninit<T>>` per slot so concurrent writes to disjoint indices
+/// through `&self` satisfy Stacked/Tree Borrows aliasing rules. Tracks per-slot initialization
+/// via `init_mask: Vec<AtomicU8>` when `core::mem::needs_drop::<T>()` so early `Err` returns or
+/// worker panics drop initialized slots cleanly, while callers invoke `unsafe { out.into_vec() }`
+/// only after every index in `0..len` has been written.
 struct UninitVecGuard<T> {
-    buf: Vec<core::mem::MaybeUninit<T>>,
+    buf: Vec<core::cell::UnsafeCell<core::mem::MaybeUninit<T>>>,
     init_mask: Vec<core::sync::atomic::AtomicU8>,
 }
 
-// SAFETY: `UninitVecGuard<T>` only hands out disjoint `&mut [MaybeUninit<T>]` ranges and sets
-// `init_mask[idx]` after writing `buf[idx]` when `T: Send`.
+// SAFETY: `UninitVecGuard<T>` grants exclusive per-slot write access only to strictly disjoint
+// worker indices `idx` when `T: Send`, backed by `UnsafeCell<MaybeUninit<T>>`, and synchronizes
+// slot visibility before `into_vec` across the Rayon fork-join barrier.
 unsafe impl<T: Send> Sync for UninitVecGuard<T> {}
 
 impl<T: Send> UninitVecGuard<T> {
     #[inline]
     fn with_len(len: usize) -> Self {
-        let mut buf = Vec::with_capacity(len);
-        // SAFETY: `MaybeUninit<T>` does not require initialization; capacity is `len`.
+        let mut buf: Vec<core::cell::UnsafeCell<core::mem::MaybeUninit<T>>> =
+            Vec::with_capacity(len);
+        // SAFETY: `UnsafeCell<MaybeUninit<T>>` requires no initialization; capacity is `len`.
         unsafe {
             buf.set_len(len);
         }
@@ -233,25 +235,31 @@ impl<T: Send> UninitVecGuard<T> {
     #[inline]
     unsafe fn write_slot(&self, idx: usize, val: T) {
         debug_assert!(idx < self.buf.len());
-        // SAFETY: Caller guarantees exclusive access to `idx < self.buf.len()`.
+        // SAFETY: Caller guarantees exclusive access to `idx < self.buf.len()`; writing via
+        // `UnsafeCell::get()` preserves interior-mutability provenance under Stacked/Tree Borrows.
         unsafe {
-            (*self.buf.as_ptr().add(idx).cast_mut()).write(val);
+            (*self.buf.get_unchecked(idx).get()).write(val);
         }
         if let Some(flag) = self.init_mask.get(idx) {
             flag.store(1, core::sync::atomic::Ordering::Release);
         }
     }
 
+    /// Reinterpret the fully initialized buffer as `Vec<T>`.
+    ///
+    /// # Safety
+    /// Every index in `0..self.buf.len()` must have been initialized exactly once via `write_slot`
+    /// and all concurrent worker borrows must have finished.
     #[inline]
-    fn into_vec(mut self) -> Vec<T> {
+    unsafe fn into_vec(mut self) -> Vec<T> {
         let mut raw = core::mem::take(&mut self.buf);
         self.init_mask.clear();
         let len = raw.len();
         let cap = raw.capacity();
         let ptr = raw.as_mut_ptr().cast::<T>();
         core::mem::forget(raw);
-        // SAFETY: Caller verified all `0..len` slots were initialized; layout of `MaybeUninit<T>`
-        // matches `T` identically.
+        // SAFETY: Caller guarantees all `0..len` slots are initialized; `UnsafeCell<MaybeUninit<T>>`
+        // is `#[repr(transparent)]` with identical size and alignment to `T`.
         unsafe { Vec::from_raw_parts(ptr, len, cap) }
     }
 }
@@ -264,7 +272,7 @@ impl<T> Drop for UninitVecGuard<T> {
                 if *flag.get_mut() != 0 {
                     // SAFETY: `flag` is only set to `1` after `slot` was written.
                     unsafe {
-                        slot.assume_init_drop();
+                        slot.get_mut().assume_init_drop();
                     }
                 }
             }
@@ -274,24 +282,30 @@ impl<T> Drop for UninitVecGuard<T> {
 
 /// Panic- and early-error-safe move-out buffer for consuming `Vec<T>` tiles in parallel without
 /// wrapping every element in `Option<T>`.
+///
+/// Wraps each element in `UnsafeCell<MaybeUninit<T>>` so moved-out slots retain no validity
+/// invariant or aliasing claim across concurrent `take` calls on disjoint indices.
 struct TakeVecGuard<T> {
-    buf: Vec<core::mem::ManuallyDrop<T>>,
+    buf: Vec<core::cell::UnsafeCell<core::mem::MaybeUninit<T>>>,
     taken_mask: Vec<core::sync::atomic::AtomicU8>,
 }
 
 // SAFETY: `TakeVecGuard<T>` transfers unique ownership of disjoint indices `idx` across worker
-// threads when `T: Send`.
+// threads via `UnsafeCell::get()` when `T: Send`, synchronized across workers by the Rayon
+// fork-join barrier.
 unsafe impl<T: Send> Sync for TakeVecGuard<T> {}
 
 impl<T: Send> TakeVecGuard<T> {
     #[inline]
     fn from_vec(tiles: Vec<T>) -> Self {
-        let len = tiles.len();
-        let cap = tiles.capacity();
-        let mut raw = tiles;
-        let ptr = raw.as_mut_ptr().cast::<core::mem::ManuallyDrop<T>>();
-        core::mem::forget(raw);
-        // SAFETY: `ManuallyDrop<T>` is `#[repr(transparent)]` over `T`.
+        let mut raw = core::mem::ManuallyDrop::new(tiles);
+        let len = raw.len();
+        let cap = raw.capacity();
+        let ptr = raw
+            .as_mut_ptr()
+            .cast::<core::cell::UnsafeCell<core::mem::MaybeUninit<T>>>();
+        // SAFETY: `UnsafeCell<MaybeUninit<T>>` is `#[repr(transparent)]` with identical size,
+        // alignment, and ABI to `T`; original `tiles` ownership transfers into `buf` via `ManuallyDrop`.
         let buf = unsafe { Vec::from_raw_parts(ptr, len, cap) };
         let taken_mask = if core::mem::needs_drop::<T>() {
             let mut m = Vec::with_capacity(len);
@@ -307,10 +321,12 @@ impl<T: Send> TakeVecGuard<T> {
     unsafe fn take(&self, idx: usize) -> T {
         debug_assert!(idx < self.buf.len());
         if let Some(flag) = self.taken_mask.get(idx) {
+            // Mark taken before reading so any subsequent drop on unwind skips this slot.
             flag.store(1, core::sync::atomic::Ordering::Release);
         }
-        // SAFETY: Caller guarantees each `idx` is taken at most once across threads.
-        unsafe { core::ptr::read(self.buf.as_ptr().add(idx).cast::<T>()) }
+        // SAFETY: Caller guarantees each `idx` is read at most once across threads; `UnsafeCell`
+        // permits shared access while `MaybeUninit<T>` leaves moved-out slots valid as uninit.
+        unsafe { (*self.buf.get_unchecked(idx).get()).assume_init_read() }
     }
 }
 
@@ -322,7 +338,7 @@ impl<T> Drop for TakeVecGuard<T> {
                 if *flag.get_mut() == 0 {
                     // SAFETY: `flag == 0` guarantees `slot` was never moved out by `take`.
                     unsafe {
-                        core::mem::ManuallyDrop::drop(slot);
+                        slot.get_mut().assume_init_drop();
                     }
                 }
             }
@@ -943,7 +959,8 @@ pub fn par_map_collect<R: Send, F: Fn(usize) -> R + Sync>(
                 }
             }
         });
-        out.into_vec()
+        // SAFETY: Every slot `0..total` was written exactly once above before returning.
+        unsafe { out.into_vec() }
     } else {
         (0..total).map(f).collect()
     }
@@ -973,7 +990,8 @@ pub fn try_par_map_collect<R: Send, F: Fn(usize) -> Result<R> + Sync>(
             }
             Ok(())
         })?;
-        Ok(out.into_vec())
+        // SAFETY: `try_par_for_each_range` succeeded, so every slot `0..total` was written once.
+        Ok(unsafe { out.into_vec() })
     } else {
         (0..total).map(f).collect()
     }
@@ -1009,7 +1027,8 @@ where
                 }
             }
         });
-        out.into_vec()
+        // SAFETY: Every slot `0..total` was written exactly once above before returning.
+        unsafe { out.into_vec() }
     } else {
         let mut scratch = init();
         (0..total).map(|i| f(i, &mut scratch)).collect()
@@ -1047,7 +1066,8 @@ where
             }
             Ok(())
         })?;
-        Ok(out.into_vec())
+        // SAFETY: `try_par_for_each_range_with_scratch` succeeded, so every slot `0..total` was written once.
+        Ok(unsafe { out.into_vec() })
     } else {
         let mut scratch = init();
         (0..total).map(|i| f(i, &mut scratch)).collect()
@@ -1784,5 +1804,63 @@ mod tests {
         assert_eq!(opt_res[1], None);
         assert_eq!(opt_res[30], Some(30));
         assert_eq!(opt_res[31], None);
+
+        // ZST (`()` without Drop and `PureZstDrop` with `needs_drop == true`) across map_collect and for_each_vec + Send+!Sync scratch + &mut [usize] tiles.
+        assert_eq!(core::mem::size_of::<()>(), 0);
+        let unit_hits = AtomicUsize::new(0);
+        let unit_mapped: Vec<()> = par_map_collect(32, 4, true, |_| {
+            unit_hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(unit_mapped.len(), 32);
+        assert_eq!(unit_hits.load(Ordering::Relaxed), 32);
+        par_for_each_vec(unit_mapped, true, |()| {
+            unit_hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(unit_hits.load(Ordering::Relaxed), 64);
+
+        static ZST_DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct PureZstDrop;
+        impl Drop for PureZstDrop {
+            fn drop(&mut self) {
+                ZST_DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        assert_eq!(core::mem::size_of::<PureZstDrop>(), 0);
+        ZST_DROPS.store(0, Ordering::Relaxed);
+        let zst_vec: Vec<PureZstDrop> = (0..64).map(|_| PureZstDrop).collect();
+        let err_zst = try_par_for_each_vec_with_scratch(
+            zst_vec,
+            true,
+            || core::cell::Cell::new(0usize),
+            |_item, cell| {
+                let c = cell.get() + 1;
+                cell.set(c);
+                if c == 3 {
+                    return Err(FullposError::InvalidArgument("zst stop".to_string()));
+                }
+                Ok(())
+            },
+        );
+        assert!(err_zst.is_err());
+        assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 64);
+
+        let mapped_zst: Vec<PureZstDrop> = par_map_collect(32, 4, true, |_| PureZstDrop);
+        assert_eq!(mapped_zst.len(), 32);
+        drop(mapped_zst);
+        assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 96);
+
+        // Concurrent `Vec<&mut [usize]>` writes mixed with early error.
+        let mut backing: Vec<usize> = vec![0; 128];
+        let slices: Vec<&mut [usize]> = backing.chunks_mut(2).collect();
+        par_for_each_vec_with_scratch(
+            slices,
+            true,
+            || vec![1usize; 2],
+            |dst, s| {
+                dst[0] = s[0];
+                dst[1] = 2;
+            },
+        );
+        assert!(backing.chunks_exact(2).all(|c| c == [1, 2]));
     }
 }
