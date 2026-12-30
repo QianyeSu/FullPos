@@ -347,7 +347,7 @@ def test_accessor_forwards_budget_chunks_and_threads_without_dropping(
         "plan_stream_regrid",
         _make_spy(
             "plan_stream",
-            "(source, *, target_grid=None, regridder=None, source_grid=None, method='linear', ntrunc=None, chunk_size='auto', missing_policy='error', nonlinear=None, polar_mode='legacy', missing_value=None, chunks=None, batch_size='auto', max_mem='auto', variables=None, vector_pairs=None, vertical_fn=None, output_store=None, zarr_format=3, mode='w', overwrite=False, consolidated=None, commit_message=None, keep_attrs=True, skip_non_horizontal=True, rotate_from_grid=False, rotate_to_grid=False, src_mask=None, group=None, source_group=None, target_group=None, encoding=None, temp_store=None, num_workers=None, num_threads=None, extra_private_bytes=0, shared_mmap_bytes=None, total_levels=None, per_level_bytes=None, storage_chunk_levels=None, prefetch_buffers=1, clamp_low_ram=None, memory_estimate=None, accumulator=None, policy=None, **kw)",
+            "(source, *, target_grid=None, regridder=None, source_grid=None, method='linear', ntrunc=None, chunk_size='auto', missing_policy='error', nonlinear=None, polar_mode='legacy', missing_value=None, chunks=None, batch_size='auto', max_mem='auto', variables=None, vector_pairs=None, vertical_fn=None, output_store=None, zarr_format=3, mode='w', overwrite=False, consolidated=None, commit_message=None, keep_attrs=True, skip_non_horizontal=True, rotate_from_grid=False, rotate_to_grid=False, src_mask=None, group=None, source_group=None, target_group=None, encoding=None, temp_store=None, num_workers=None, num_threads=None, extra_private_bytes=None, shared_mmap_bytes=None, total_levels=None, per_level_bytes=None, storage_chunk_levels=None, prefetch_buffers=None, clamp_low_ram=None, memory_estimate=None, accumulator=None, policy=None, **kw)",
         ),
     )
     monkeypatch.setattr(
@@ -355,7 +355,7 @@ def test_accessor_forwards_budget_chunks_and_threads_without_dropping(
         "regrid_zarr",
         _make_spy(
             "regrid_zarr",
-            "(source_store, target_store, *, target_grid=None, regridder=None, source_grid=None, method='linear', ntrunc=None, chunk_size='auto', missing_policy='error', nonlinear=None, polar_mode='legacy', missing_value=None, chunks=None, batch_size='auto', max_mem='auto', variables=None, vector_pairs=None, vertical_fn=None, zarr_format=3, mode='w', overwrite=False, consolidated=None, commit_message=None, keep_attrs=True, skip_non_horizontal=True, rotate_from_grid=False, rotate_to_grid=False, src_mask=None, source_group=None, target_group=None, encoding=None, temp_store=None, num_workers=None, num_threads=None, extra_private_bytes=0, shared_mmap_bytes=None, total_levels=None, per_level_bytes=None, storage_chunk_levels=None, prefetch_buffers=1, clamp_low_ram=None, memory_estimate=None, accumulator=None, policy=None, **kw)",
+            "(source_store, target_store, *, target_grid=None, regridder=None, source_grid=None, method='linear', ntrunc=None, chunk_size='auto', missing_policy='error', nonlinear=None, polar_mode='legacy', missing_value=None, chunks=None, batch_size='auto', max_mem='auto', variables=None, vector_pairs=None, vertical_fn=None, zarr_format=3, mode='w', overwrite=False, consolidated=None, commit_message=None, keep_attrs=True, skip_non_horizontal=True, rotate_from_grid=False, rotate_to_grid=False, src_mask=None, source_group=None, target_group=None, encoding=None, temp_store=None, num_workers=None, num_threads=None, extra_private_bytes=None, shared_mmap_bytes=None, total_levels=None, per_level_bytes=None, storage_chunk_levels=None, prefetch_buffers=None, clamp_low_ram=None, memory_estimate=None, accumulator=None, policy=None, **kw)",
         ),
     )
 
@@ -456,6 +456,17 @@ def test_accessor_forwards_budget_chunks_and_threads_without_dropping(
     assert recorded[-1][1]["target_store"] == "out.zarr"
     assert recorded[-1][1]["shared_mmap_bytes"] == 512
     assert recorded[-1][1]["prefetch_buffers"] == 2
+
+    # Omitted prefetch_buffers / extra_private_bytes forward None; explicit 1 / 0 forward verbatim
+    ds.fp.plan_stream_regrid("F4")
+    assert recorded[-1][1]["prefetch_buffers"] is None
+    assert recorded[-1][1]["extra_private_bytes"] is None
+
+    da.fp.regrid_zarr(
+        "out.zarr", target_grid="F4", prefetch_buffers=1, extra_private_bytes=0
+    )
+    assert recorded[-1][1]["prefetch_buffers"] == 1
+    assert recorded[-1][1]["extra_private_bytes"] == 0
 
 
 @pytest.mark.skipif(

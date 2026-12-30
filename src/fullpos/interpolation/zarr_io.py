@@ -1540,26 +1540,14 @@ def plan_worker_pool(
         if task_count is None
         else _parse_positive_int_opt(task_count, "task_count")
     )
-    eff_base = (
-        0
-        if per_worker_base_bytes == 0
-        else _parse_nonneg_int(per_worker_base_bytes, "per_worker_base_bytes")
-    )
+    eff_base = _parse_nonneg_int(per_worker_base_bytes, "per_worker_base_bytes")
     raw_extra = resolve_budget_value(
         extra_private_bytes, budget, "extra_private_bytes", 0
     )
-    eff_extra = (
-        0 if raw_extra == 0 else _parse_nonneg_int(raw_extra, "extra_private_bytes")
-    )
+    eff_extra = _parse_nonneg_int(raw_extra, "extra_private_bytes")
     raw_shared = resolve_budget_value(shared_mmap_bytes, budget, "shared_mmap_bytes", 0)
-    eff_shared_mmap = (
-        0 if raw_shared == 0 else _parse_nonneg_int(raw_shared, "shared_mmap_bytes")
-    )
-    eff_per_task = (
-        0
-        if per_task_bytes == 0
-        else _parse_nonneg_int(per_task_bytes, "per_task_bytes")
-    )
+    eff_shared_mmap = _parse_nonneg_int(raw_shared, "shared_mmap_bytes")
+    eff_per_task = _parse_nonneg_int(per_task_bytes, "per_task_bytes")
     eff_min_budget = (
         None
         if min_worker_budget_bytes is None
@@ -3687,12 +3675,12 @@ def _compute_stream_plan(
     zarr_format: int | None,
     zarr_v3_sharding_available: bool,
     num_workers: int | None = None,
-    extra_private_bytes: int = 0,
+    extra_private_bytes: int | None = None,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
+    prefetch_buffers: int | None = None,
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
@@ -3774,7 +3762,6 @@ def _compute_stream_plan(
         budget,
         "extra_private_bytes",
         0,
-        is_default=(not extra_private_bytes),
     )
     eff_extra_private = _parse_nonneg_int(raw_extra_p, "extra_private_bytes")
     fpw = getattr(rg, "_fpw", None)
@@ -3793,7 +3780,6 @@ def _compute_stream_plan(
         budget,
         "prefetch_buffers",
         1,
-        is_default=(prefetch_buffers == 1),
     )
     eff_prefetch = _parse_positive_int_opt(raw_pf, "prefetch_buffers") or 1
     eff_clamp_low_ram = bool(
@@ -5037,12 +5023,12 @@ def plan_stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     num_threads: int | None = None,
-    extra_private_bytes: int = 0,
+    extra_private_bytes: int | None = None,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
+    prefetch_buffers: int | None = None,
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
@@ -5219,12 +5205,12 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     num_threads: int | None = None,
-    extra_private_bytes: int = 0,
+    extra_private_bytes: int | None = None,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
+    prefetch_buffers: int | None = None,
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
@@ -5271,12 +5257,12 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     num_threads: int | None = None,
-    extra_private_bytes: int = 0,
+    extra_private_bytes: int | None = None,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
+    prefetch_buffers: int | None = None,
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
@@ -5323,12 +5309,12 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     num_threads: int | None = None,
-    extra_private_bytes: int = 0,
+    extra_private_bytes: int | None = None,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
+    prefetch_buffers: int | None = None,
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
@@ -5375,12 +5361,12 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     num_threads: int | None = None,
-    extra_private_bytes: int = 0,
+    extra_private_bytes: int | None = None,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
+    prefetch_buffers: int | None = None,
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
@@ -5426,12 +5412,12 @@ def stream_regrid(
     temp_store: Any = None,
     num_workers: int | None = None,
     num_threads: int | None = None,
-    extra_private_bytes: int = 0,
+    extra_private_bytes: int | None = None,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
+    prefetch_buffers: int | None = None,
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
@@ -5649,12 +5635,12 @@ def regrid_zarr(
     temp_store: Any = None,
     num_workers: int | None = None,
     num_threads: int | None = None,
-    extra_private_bytes: int = 0,
+    extra_private_bytes: int | None = None,
     shared_mmap_bytes: int | None = None,
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1,
+    prefetch_buffers: int | None = None,
     clamp_low_ram: bool | None = None,
     memory_estimate: Any = None,
     accumulator: Any = None,
