@@ -325,7 +325,7 @@ def resolve_numpy_column_slab_size(
         name=name,
         scratch_bytes_per_unit=(
             max(1, int(nlev))
-            * max(1, int(scratch_per_col_level))
+            * max(0, int(scratch_per_col_level))
             * max(1, int(n_fields))
         ),
         output_state_bytes=max(0, int(state_bytes_per_col)),
