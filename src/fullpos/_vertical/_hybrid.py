@@ -787,6 +787,41 @@ def validate_hybrid_ab_tolerant(
     return invalid
 
 
+def validate_half_levels_1d(values: np.ndarray, label: str, kind: str) -> bool:
+    """Validate one half-level pressure profile; return ``True`` if strictly descending."""
+    v = np.asarray(values, dtype=np.float64).reshape(-1)
+    if v.size < 2:
+        raise ValueError(f"{label}: {kind} must contain at least two half levels")
+    first = float(v[0])
+    last = float(v[-1])
+    if not (np.isfinite(first) and np.isfinite(last)) or first < 0.0 or last < 0.0:
+        raise ValueError(f"{label}: {kind} must be finite and non-negative")
+    if last == first:
+        raise ValueError(
+            f"{label}: {kind} must be strictly monotonic (endpoints equal: {first})"
+        )
+    descending = last < first
+    d = np.diff(v)
+    bad = ~np.isfinite(v[1:]) | ((d >= 0.0) if descending else (d <= 0.0))
+    if descending:
+        bad |= v[1:] < 0.0
+    if bad.any():
+        k = int(np.argmax(bad)) + 1
+        raise ValueError(
+            f"{label}: {kind} must be strictly monotonic (failed at index {k}: {v[k - 1]} -> {v[k]})"
+        )
+    return descending
+
+
+def validate_positive_finite_1d(values: np.ndarray, *, label: str) -> None:
+    """Validate a 1D pressure-level array contains finite positive values."""
+    vals = np.asarray(values, dtype=np.float64).reshape(-1)
+    if vals.size == 0:
+        raise ValueError(f"{label} must contain at least one level")
+    if not np.isfinite(vals).all() or np.any(vals <= 0.0):
+        raise ValueError(f"{label} must be finite and positive")
+
+
 def compute_target_full_level_pressures_tolerant(
     target_ak: np.ndarray,
     target_bk: np.ndarray,
@@ -849,5 +884,7 @@ __all__ = [
     "_select_hybrid_coefficients_for_levels",
     "_select_hybrid_subset",
     "compute_target_full_level_pressures_tolerant",
+    "validate_half_levels_1d",
     "validate_hybrid_ab_tolerant",
+    "validate_positive_finite_1d",
 ]

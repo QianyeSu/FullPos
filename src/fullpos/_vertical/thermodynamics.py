@@ -28,6 +28,8 @@ from ._hybrid import (
     _find_hybrid_dim,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
+    validate_hybrid_ab_tolerant,
+    validate_positive_finite_1d,
 )
 from ._lazy_blocks import (
     has_lazy_input,
@@ -1156,22 +1158,42 @@ def diagnose_vertical_velocity(
                         else vertical_velocity
                     )
                     ps_block = slice_aligned(ps, selection)
-                    native = ppvvel_fn(
-                        _flatten_vertical_columns_typed(block, hybrid_dim, out_dtype),
-                        ak,
-                        bk,
-                        flatten_surface_columns(ps_block),
-                        norm_levels,
-                        bool(omega_over_p),
-                    )
-                    unflat = _unflatten_vertical_columns_typed(
-                        native,
-                        block,
-                        hybrid_dim,
-                        "pressure",
-                        norm_levels.size,
-                        out_dtype,
-                    )
+                    ps_flat = flatten_surface_columns(ps_block)
+                    if block.size == 0:
+                        if block.sizes[hybrid_dim] < 2:
+                            raise ValueError(
+                                f"diagnose_vertical_velocity requires nlev >= 2, got {block.sizes[hybrid_dim]}"
+                            )
+                        validate_positive_finite_1d(
+                            norm_levels, label="target pressure levels"
+                        )
+                        validate_hybrid_ab_tolerant(ak, bk, ps_flat)
+                        unflat = np.empty(
+                            tuple(
+                                norm_levels.size if d == hybrid_dim else block.sizes[d]
+                                for d in block.dims
+                            ),
+                            dtype=out_dtype,
+                        )
+                    else:
+                        native = ppvvel_fn(
+                            _flatten_vertical_columns_typed(
+                                block, hybrid_dim, out_dtype
+                            ),
+                            ak,
+                            bk,
+                            ps_flat,
+                            norm_levels,
+                            bool(omega_over_p),
+                        )
+                        unflat = _unflatten_vertical_columns_typed(
+                            native,
+                            block,
+                            hybrid_dim,
+                            "pressure",
+                            norm_levels.size,
+                            out_dtype,
+                        )
                     if single_chunk:
                         out_vals = unflat
                     else:
@@ -1353,51 +1375,68 @@ def diagnose_vertical_velocity(
                 )
                 t_block = temperature.isel(selection) if selection else temperature
                 q_block = slice_aligned(specific_humidity, selection)
-                v_flat = _flatten_vertical_columns_typed(v_block, vert_dim, out_dtype)
-                t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
-                q_flat = (
-                    None
-                    if q_block is None
-                    else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
-                )
-
-                if coord_mode == "hybrid":
-                    assert ps is not None
-                    ps_block = slice_aligned(ps, selection)
-                    native = conv_fn(
-                        v_flat,
-                        t_flat,
-                        q_flat,
-                        None,
-                        ak,
-                        bk,
-                        flatten_surface_columns(ps_block),
-                        to_w,
-                        constants=tc,
-                    )
+                if v_block.size == 0:
+                    if coord_mode == "hybrid":
+                        assert ps is not None and ak is not None and bk is not None
+                        ps_block = slice_aligned(ps, selection)
+                        validate_hybrid_ab_tolerant(
+                            ak, bk, flatten_surface_columns(ps_block)
+                        )
+                    elif coord_mode == "pressure_1d" and p_resolved is not None:
+                        validate_positive_finite_1d(p_resolved, label="pressure levels")
+                    unflat = np.empty(v_block.shape, dtype=out_dtype)
                 else:
-                    p_arg = _resolve_pressure_arg(
-                        coord_mode, p_resolved, selection, vert_dim
+                    v_flat = _flatten_vertical_columns_typed(
+                        v_block, vert_dim, out_dtype
                     )
-                    native = conv_fn(
-                        v_flat,
-                        t_flat,
-                        q_flat,
-                        p_arg,
-                        None,
-                        None,
-                        None,
-                        to_w,
-                        constants=tc,
+                    t_flat = _flatten_vertical_columns_typed(
+                        t_block, vert_dim, out_dtype
                     )
-                unflat = _unflatten_vertical_columns_typed(
-                    native,
-                    v_block,
-                    vert_dim,
-                    vert_dim,
-                    vertical_velocity.sizes[vert_dim],
-                    out_dtype,
-                )
+                    q_flat = (
+                        None
+                        if q_block is None
+                        else _flatten_vertical_columns_typed(
+                            q_block, vert_dim, out_dtype
+                        )
+                    )
+
+                    if coord_mode == "hybrid":
+                        assert ps is not None
+                        ps_block = slice_aligned(ps, selection)
+                        native = conv_fn(
+                            v_flat,
+                            t_flat,
+                            q_flat,
+                            None,
+                            ak,
+                            bk,
+                            flatten_surface_columns(ps_block),
+                            to_w,
+                            constants=tc,
+                        )
+                    else:
+                        p_arg = _resolve_pressure_arg(
+                            coord_mode, p_resolved, selection, vert_dim
+                        )
+                        native = conv_fn(
+                            v_flat,
+                            t_flat,
+                            q_flat,
+                            p_arg,
+                            None,
+                            None,
+                            None,
+                            to_w,
+                            constants=tc,
+                        )
+                    unflat = _unflatten_vertical_columns_typed(
+                        native,
+                        v_block,
+                        vert_dim,
+                        vert_dim,
+                        vertical_velocity.sizes[vert_dim],
+                        out_dtype,
+                    )
                 if single_chunk:
                     out_vals_b = unflat
                 else:
@@ -2310,6 +2349,20 @@ def diagnose_srh(
             u_block: xr.DataArray,
             block_surf_shape: tuple[int, ...],
         ) -> dict[str, np.ndarray]:
+            if int(u_block.sizes[vert_dim]) < 2:
+                raise ValueError(
+                    f"diagnose_srh requires nlev >= 2, got {u_block.sizes[vert_dim]}"
+                )
+            if not use_geop:
+                assert ak is not None and bk is not None and ps is not None
+                ps_flat_chk = flatten_surface_columns(slice_aligned(ps, selection))
+                validate_hybrid_ab_tolerant(ak, bk, ps_flat_chk)
+            if u_block.size == 0:
+                return {
+                    "srh": np.empty(block_surf_shape, dtype=out_dtype),
+                    "storm_u": np.empty(block_surf_shape, dtype=out_dtype),
+                    "storm_v": np.empty(block_surf_shape, dtype=out_dtype),
+                }
             v_block = slice_aligned(v, selection)
             orog_flat = flatten_surface_columns(slice_aligned(orog, selection))
             su_flat = (
@@ -2929,20 +2982,40 @@ def pressure_pp2dint(
                     for selection in selections:
                         v_b = values.isel(selection) if selection else values
                         ps_b = slice_aligned(ps, selection)
-                        res = fn(
-                            _flatten_vertical_columns_typed(v_b, vert_dim, out_dtype),
-                            ak,
-                            bk,
-                            flatten_surface_columns(ps_b),
-                            lv,
-                            bool(log_pressure),
-                        )
-                        lead_shape = tuple(v_b.sizes[d] for d in lead_dims)
-                        arr_b = np.asarray(res, dtype=out_dtype).reshape(
-                            lead_shape + (nout,)
-                        )
-                        if vert_axis != len(lead_dims):
-                            arr_b = np.moveaxis(arr_b, -1, vert_axis)
+                        ps_flat = flatten_surface_columns(ps_b)
+                        if v_b.size == 0:
+                            if v_b.sizes[vert_dim] < 2:
+                                raise ValueError(
+                                    f"pressure_pp2dint requires nlev >= 2, got {v_b.sizes[vert_dim]}"
+                                )
+                            validate_positive_finite_1d(
+                                lv, label="target pressure levels"
+                            )
+                            validate_hybrid_ab_tolerant(ak, bk, ps_flat)
+                            arr_b = np.empty(
+                                tuple(
+                                    nout if i == vert_axis else s
+                                    for i, s in enumerate(v_b.shape)
+                                ),
+                                dtype=out_dtype,
+                            )
+                        else:
+                            res = fn(
+                                _flatten_vertical_columns_typed(
+                                    v_b, vert_dim, out_dtype
+                                ),
+                                ak,
+                                bk,
+                                ps_flat,
+                                lv,
+                                bool(log_pressure),
+                            )
+                            lead_shape = tuple(v_b.sizes[d] for d in lead_dims)
+                            arr_b = np.asarray(res, dtype=out_dtype).reshape(
+                                lead_shape + (nout,)
+                            )
+                            if vert_axis != len(lead_dims):
+                                arr_b = np.moveaxis(arr_b, -1, vert_axis)
                         if single_chunk:
                             out = arr_b
                         else:
@@ -3070,20 +3143,33 @@ def pressure_pp2dint(
                     v_b = values.isel(selection) if selection else values
                     t_b = slice_aligned(tgt_da, selection)
                     ps_b = slice_aligned(ps, selection)
-                    res = fn(
-                        _flatten_vertical_columns_typed(v_b, vert_dim, out_dtype),
-                        ak,
-                        bk,
-                        flatten_surface_columns(ps_b),
-                        _flatten_vertical_columns_typed(
-                            t_b, tgt_vert_dim, np.dtype(np.float64)
-                        ),
-                        bool(log_pressure),
-                    )
+                    ps_flat = flatten_surface_columns(ps_b)
                     block_lead = tuple(v_b.sizes[d] for d in lead_dims)
-                    arr_b = np.asarray(res, dtype=out_dtype).reshape(
-                        block_lead + (nout,)
-                    )
+                    if v_b.size == 0 or t_b.size == 0:
+                        if v_b.sizes[vert_dim] < 2:
+                            raise ValueError(
+                                f"pressure_pp2dint requires nlev >= 2, got {v_b.sizes[vert_dim]}"
+                            )
+                        if nout < 1:
+                            raise ValueError(
+                                f"pressure_pp2dint requires nout >= 1, got {nout}"
+                            )
+                        validate_hybrid_ab_tolerant(ak, bk, ps_flat)
+                        arr_b = np.empty(block_lead + (nout,), dtype=out_dtype)
+                    else:
+                        res = fn(
+                            _flatten_vertical_columns_typed(v_b, vert_dim, out_dtype),
+                            ak,
+                            bk,
+                            ps_flat,
+                            _flatten_vertical_columns_typed(
+                                t_b, tgt_vert_dim, np.dtype(np.float64)
+                            ),
+                            bool(log_pressure),
+                        )
+                        arr_b = np.asarray(res, dtype=out_dtype).reshape(
+                            block_lead + (nout,)
+                        )
                     if single_chunk:
                         out_col = arr_b
                     else:
@@ -3203,6 +3289,12 @@ def pressure_pp2dint(
         if levels is not None:
             lv = pressure_array_in_pa(levels, ravel=True)
             nout = int(lv.size)
+            if ncol == 0:
+                if nlev < 2:
+                    raise ValueError(f"pressure_pp2dint requires nlev >= 2, got {nlev}")
+                validate_positive_finite_1d(lv, label="target pressure levels")
+                validate_hybrid_ab_tolerant(ak_1d, bk_1d, ps_1d)
+                return np.empty(lead_shape + (nout,), dtype=out_dtype)
             batch_cols = resolve_numpy_column_slab_size(
                 ncol,
                 max(nlev, nout),
@@ -3231,6 +3323,13 @@ def pressure_pp2dint(
                 f"pressure_pp2dint target_pressures shape {tgt.shape} must have leading shape {lead_shape}"
             )
         nout = tgt.shape[-1]
+        if ncol == 0 or nout == 0:
+            if nlev < 2:
+                raise ValueError(f"pressure_pp2dint requires nlev >= 2, got {nlev}")
+            if nout < 1:
+                raise ValueError(f"pressure_pp2dint requires nout >= 1, got {nout}")
+            validate_hybrid_ab_tolerant(ak_1d, bk_1d, ps_1d)
+            return np.empty(lead_shape + (nout,), dtype=out_dtype)
         batch_cols = resolve_numpy_column_slab_size(
             ncol,
             max(nlev, nout),
