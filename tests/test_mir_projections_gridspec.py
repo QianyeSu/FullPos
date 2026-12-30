@@ -1062,3 +1062,36 @@ def test_grid_predicates_and_regrid_accept_json_and_dict_specs() -> None:
         da_hp, source_grid=hp_json, target_grid={"grid": [10.0, 10.0]}, method="nearest"
     )
     assert out.shape == (18, 36)
+
+
+def test_lfric_cubed_sphere_deterministic_across_heap_alignments() -> None:
+    from fullpos.grids import _parse_grid_str
+
+    perturbers: list[np.ndarray] = []
+    for arr in ("C", "V", "E"):
+        grid_name = f"CS-LFR-16-{arr}"
+        _parse_grid_str.cache_clear()
+        ref = parse_grid(grid_name)
+        ref_rot = lfric_cubed_sphere_grid(
+            8,
+            arrangement=arr,
+            equatorial_latitude=30.0,
+            target_north_pole=[15.0, 50.0],
+        )
+        for step in range(40):
+            perturbers.append(np.empty(1 + step * 17, dtype=np.uint8))
+            _parse_grid_str.cache_clear()
+            cur = parse_grid(grid_name)
+            rt = from_grid_spec(json.dumps(to_grid_spec(cur)))
+            assert cur == ref
+            assert rt == ref
+
+            cur_rot = lfric_cubed_sphere_grid(
+                8,
+                arrangement=arr,
+                equatorial_latitude=30.0,
+                target_north_pole=[15.0, 50.0],
+            )
+            rt_rot = from_grid_spec(json.dumps(to_grid_spec(cur_rot)))
+            assert cur_rot == ref_rot
+            assert rt_rot == ref_rot
