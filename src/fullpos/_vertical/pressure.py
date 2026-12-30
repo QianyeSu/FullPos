@@ -25,6 +25,7 @@ from ._hybrid import (
     _resolve_core_tuvq_names,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
+    validate_hybrid_ab_tolerant,
 )
 from ._lazy_blocks import (
     TargetPressureSpec,
@@ -599,6 +600,12 @@ def _interpolate_pressure_coupled(
     for selection in selections:
         t_block = t.isel(selection) if selection else t
         ps_flat = _flatten_surface_columns(_surface_block(source_ps_da, selection))
+        if t_block.size == 0:
+            if t_block.sizes[hybrid_dim] < 2:
+                raise ValueError(
+                    f"APACHE pressure interpolation requires nlev >= 2, got {t_block.sizes[hybrid_dim]}"
+                )
+            validate_hybrid_ab_tolerant(request.ak, request.bk, ps_flat)
         target_ps_flat = (
             ps_flat
             if same_target_ps

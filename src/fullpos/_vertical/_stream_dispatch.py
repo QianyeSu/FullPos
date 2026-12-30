@@ -54,6 +54,7 @@ from ._hybrid import (
     _normalize_surface_pressure,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
+    validate_hybrid_ab_tolerant,
 )
 from ._lazy_blocks import (
     TargetPressureSpec,
@@ -1491,6 +1492,28 @@ def resolve_vertical_dataset_selection(
     return is_ds, reference, selected, vdim
 
 
+def _validate_empty_hybrid_dispatch_block(
+    ak: np.ndarray,
+    bk: np.ndarray,
+    ps_flat: np.ndarray,
+    *,
+    nlev: int,
+    nout: int,
+    lazy_spec: TargetPressureSpec | None = None,
+) -> None:
+    if nlev < 2:
+        raise ValueError(f"vertical PP interpolation requires nlev >= 2, got {nlev}")
+    if nout < 1:
+        raise ValueError(f"vertical PP interpolation requires nout >= 1, got {nout}")
+    validate_hybrid_ab_tolerant(ak, bk, ps_flat)
+    if lazy_spec is not None and lazy_spec.kind in {
+        "model_level_hybrid",
+        "model_level_column",
+    }:
+        assert lazy_spec.target_ak is not None and lazy_spec.target_bk is not None
+        validate_hybrid_ab_tolerant(lazy_spec.target_ak, lazy_spec.target_bk, ps_flat)
+
+
 def dispatch_scalar_interp(
     obj: xr.DataArray,
     *,
@@ -1569,24 +1592,41 @@ def dispatch_scalar_interp(
         block = obj.isel(selection) if selection else obj
         ps_block = slice_aligned(surface_pressure, selection)
         ps_flat = flatten_surface_columns(ps_block)
-        if plan.should_stream:
-            tgt_p = target_pressures_fn(selection, ps_block, ps_flat)
-            native = _stream_interp_block(
-                mode=mode,
-                ak=ak,
-                bk=bk,
-                ps_flat=ps_flat,
-                target_pressures=tgt_p,
-                f0_block=block,
-                f1_block=None,
-                hybrid_dim=hybrid_dim,
-                work_dtype=work_dtype,
-                plan=plan,
-                constants=constants,
+        if block.size == 0:
+            _validate_empty_hybrid_dispatch_block(
+                ak,
+                bk,
+                ps_flat,
+                nlev=int(block.sizes[hybrid_dim]),
+                nout=int(nout),
+                lazy_spec=lazy_spec,
+            )
+            unflat = np.empty(
+                tuple(
+                    nout if dim == hybrid_dim else block.sizes[dim]
+                    for dim in block.dims
+                ),
+                dtype=work_dtype,
             )
         else:
-            native = monolithic_fn(block, ps_block, selection, ps_flat, work_dtype)
-        unflat = unflatten_output_columns(native, block, hybrid_dim, nout)
+            if plan.should_stream:
+                tgt_p = target_pressures_fn(selection, ps_block, ps_flat)
+                native = _stream_interp_block(
+                    mode=mode,
+                    ak=ak,
+                    bk=bk,
+                    ps_flat=ps_flat,
+                    target_pressures=tgt_p,
+                    f0_block=block,
+                    f1_block=None,
+                    hybrid_dim=hybrid_dim,
+                    work_dtype=work_dtype,
+                    plan=plan,
+                    constants=constants,
+                )
+            else:
+                native = monolithic_fn(block, ps_block, selection, ps_flat, work_dtype)
+            unflat = unflatten_output_columns(native, block, hybrid_dim, nout)
         if single_chunk:
             out_values = unflat
         else:
@@ -1684,26 +1724,42 @@ def dispatch_wind_pair_interp(
         v_block = v.isel(selection) if selection else v
         ps_block = slice_aligned(surface_pressure, selection)
         ps_flat = flatten_surface_columns(ps_block)
-        if plan.should_stream:
-            tgt_p = target_pressures_fn(selection, ps_block, ps_flat)
-            u_native, v_native = _stream_interp_block(
-                mode="ppuv",
-                ak=ak,
-                bk=bk,
-                ps_flat=ps_flat,
-                target_pressures=tgt_p,
-                f0_block=u_block,
-                f1_block=v_block,
-                hybrid_dim=hybrid_dim,
-                work_dtype=work_dtype,
-                plan=plan,
+        if u_block.size == 0:
+            _validate_empty_hybrid_dispatch_block(
+                ak,
+                bk,
+                ps_flat,
+                nlev=int(u_block.sizes[hybrid_dim]),
+                nout=int(nout),
+                lazy_spec=lazy_spec,
             )
+            block_out_shape = tuple(
+                nout if dim == hybrid_dim else u_block.sizes[dim]
+                for dim in u_block.dims
+            )
+            u_unflat = np.empty(block_out_shape, dtype=work_dtype)
+            v_unflat = np.empty(block_out_shape, dtype=work_dtype)
         else:
-            u_native, v_native = monolithic_fn(
-                u_block, v_block, ps_block, selection, ps_flat, work_dtype
-            )
-        u_unflat = unflatten_output_columns(u_native, u_block, hybrid_dim, nout)
-        v_unflat = unflatten_output_columns(v_native, v_block, hybrid_dim, nout)
+            if plan.should_stream:
+                tgt_p = target_pressures_fn(selection, ps_block, ps_flat)
+                u_native, v_native = _stream_interp_block(
+                    mode="ppuv",
+                    ak=ak,
+                    bk=bk,
+                    ps_flat=ps_flat,
+                    target_pressures=tgt_p,
+                    f0_block=u_block,
+                    f1_block=v_block,
+                    hybrid_dim=hybrid_dim,
+                    work_dtype=work_dtype,
+                    plan=plan,
+                )
+            else:
+                u_native, v_native = monolithic_fn(
+                    u_block, v_block, ps_block, selection, ps_flat, work_dtype
+                )
+            u_unflat = unflatten_output_columns(u_native, u_block, hybrid_dim, nout)
+            v_unflat = unflatten_output_columns(v_native, v_block, hybrid_dim, nout)
         if single_chunk:
             u_values = u_unflat
             v_values = v_unflat
@@ -1826,33 +1882,52 @@ def dispatch_geopotential_interp(
         )
         ps_block = slice_aligned(surface_pressure, selection)
         orog_block = slice_aligned(orography_geopotential, selection)
-        if plan.should_stream:
-            tgt_p = target_pressures_fn(
-                selection, t_block, ps_block, q_block, orog_block
+        if t_block.size == 0:
+            _validate_empty_hybrid_dispatch_block(
+                ak,
+                bk,
+                flatten_surface_columns(ps_block),
+                nlev=int(t_block.sizes[hybrid_dim]),
+                nout=int(nout),
+                lazy_spec=lazy_spec,
             )
-            ps_flat = flatten_surface_columns(ps_block)
-            native = _stream_interp_block(
-                mode="ppgeop",
-                ak=ak,
-                bk=bk,
-                ps_flat=ps_flat,
-                target_pressures=tgt_p,
-                f0_block=t_block,
-                f1_block=q_block,
-                hybrid_dim=hybrid_dim,
-                work_dtype=out_dtype,
-                plan=plan,
-                orog_flat=flatten_surface_columns(orog_block),
-                constants=constants,
-                extrap_config=extrap_config,
+            unflat = np.empty(
+                tuple(
+                    nout if dim == hybrid_dim else t_block.sizes[dim]
+                    for dim in t_block.dims
+                ),
+                dtype=out_dtype,
             )
-            if height:
-                native = (np.asarray(native, dtype=np.float64) / g_val).astype(
-                    out_dtype, copy=False
-                )
         else:
-            native = monolithic_fn(t_block, q_block, ps_block, orog_block, selection)
-        unflat = unflatten_output_columns(native, t_block, hybrid_dim, nout)
+            if plan.should_stream:
+                tgt_p = target_pressures_fn(
+                    selection, t_block, ps_block, q_block, orog_block
+                )
+                ps_flat = flatten_surface_columns(ps_block)
+                native = _stream_interp_block(
+                    mode="ppgeop",
+                    ak=ak,
+                    bk=bk,
+                    ps_flat=ps_flat,
+                    target_pressures=tgt_p,
+                    f0_block=t_block,
+                    f1_block=q_block,
+                    hybrid_dim=hybrid_dim,
+                    work_dtype=out_dtype,
+                    plan=plan,
+                    orog_flat=flatten_surface_columns(orog_block),
+                    constants=constants,
+                    extrap_config=extrap_config,
+                )
+                if height:
+                    native = (np.asarray(native, dtype=np.float64) / g_val).astype(
+                        out_dtype, copy=False
+                    )
+            else:
+                native = monolithic_fn(
+                    t_block, q_block, ps_block, orog_block, selection
+                )
+            unflat = unflatten_output_columns(native, t_block, hybrid_dim, nout)
         if single_chunk:
             out_values = unflat
         else:

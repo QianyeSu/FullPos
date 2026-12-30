@@ -36,6 +36,8 @@ from ._hybrid import (
     _normalize_surface_pressure,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
+    validate_hybrid_ab_tolerant,
+    validate_positive_finite_1d,
 )
 from ._lazy_blocks import (
     TargetPressureSpec,
@@ -1524,6 +1526,27 @@ def _run_rh_slabbed(
         q_block = slice_aligned(specific_humidity, selection)
         p_nd_block = slice_aligned(p_nd, selection) if p_nd is not None else None
         ps_block = slice_aligned(ps, selection) if ps is not None else None
+
+        if t_block.size == 0:
+            if ak is not None and bk is not None:
+                ps_flat_empty = (
+                    np.empty(0, dtype=np.float64)
+                    if ps_block is None
+                    else flatten_surface_columns(ps_block)
+                )
+                validate_hybrid_ab_tolerant(ak, bk, ps_flat_empty)
+            elif p_1d is not None:
+                validate_positive_finite_1d(p_1d, label="pressure levels")
+            unflat = np.empty(t_block.shape, dtype=out_dtype)
+            if single_chunk:
+                out_values = unflat
+            else:
+                assert out_values is not None
+                target = output_selection(
+                    selection, temperature, hybrid_dim=vert_dim, nlevels=nlev
+                )
+                stitch_target_into(out_values, unflat, target)
+            continue
 
         if plan.should_stream:
             assert out_values is not None

@@ -36,6 +36,8 @@ from ._hybrid import (
     _parse_hybrid_coeffs,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_subset,
+    validate_half_levels_1d,
+    validate_hybrid_ab_tolerant,
 )
 from ._lazy_blocks import has_lazy_input, map_lazy_conservative_remap
 from ._shape_utils import (
@@ -280,31 +282,7 @@ def _prepare_half_pressures(
     return view_3d, int(n_if - 1)
 
 
-def _check_half_levels_1d(values: np.ndarray, label: str, kind: str) -> bool:
-    """Validate one half-level pressure profile; return ``True`` if it is strictly descending.
-
-    Mirrors the monolithic kernel: finite and non-negative endpoints, strictly monotonic.
-    """
-    v = np.asarray(values, dtype=np.float64).reshape(-1)
-    first = float(v[0])
-    last = float(v[-1])
-    if not (np.isfinite(first) and np.isfinite(last)) or first < 0.0 or last < 0.0:
-        raise ValueError(f"{label}: {kind} must be finite and non-negative")
-    if last == first:
-        raise ValueError(
-            f"{label}: {kind} must be strictly monotonic (endpoints equal: {first})"
-        )
-    descending = last < first
-    d = np.diff(v)
-    bad = ~np.isfinite(v[1:]) | ((d >= 0.0) if descending else (d <= 0.0))
-    if descending:
-        bad |= v[1:] < 0.0
-    if bad.any():
-        k = int(np.argmax(bad)) + 1
-        raise ValueError(
-            f"{label}: {kind} must be strictly monotonic (failed at index {k}: {v[k - 1]} -> {v[k]})"
-        )
-    return descending
+_check_half_levels_1d = validate_half_levels_1d
 
 
 def _check_hybrid_over_ps_range(
@@ -313,7 +291,10 @@ def _check_hybrid_over_ps_range(
     """Validate hybrid ``(ak, bk)`` ordering across the full surface-pressure range."""
     ps = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
     ps64 = np.asarray(ps, dtype=np.float64).reshape(-1)
+    a = np.asarray(ak, dtype=np.float64)
+    b = np.asarray(bk, dtype=np.float64)
     if ps64.size == 0:
+        validate_hybrid_ab_tolerant(a, b, ps64)
         return
     ok = np.isfinite(ps64) & (ps64 > 0.0)
     if not ok.all():
@@ -323,8 +304,6 @@ def _check_hybrid_over_ps_range(
         )
     ps_min = float(ps64.min())
     ps_max = float(ps64.max())
-    a = np.asarray(ak, dtype=np.float64)
-    b = np.asarray(bk, dtype=np.float64)
     kind = "hybrid half-level pressures"
     rev_min = _check_half_levels_1d(a + b * ps_min, label, kind)
     rev_max = _check_half_levels_1d(a + b * ps_max, label, kind)
@@ -332,6 +311,49 @@ def _check_hybrid_over_ps_range(
         raise ValueError(
             f"{label}: hybrid half-level ordering reverses across surface pressure range [{ps_min}, {ps_max}]"
         )
+
+
+def _validate_empty_conservative_block(
+    *,
+    nlev: int,
+    nout: int,
+    src_mode: str,
+    ak_src: np.ndarray | None,
+    bk_src: np.ndarray | None,
+    ps_s_flat: np.ndarray | None,
+    p_src_1d: bool,
+    p_s_in: Any,
+    tgt_mode: str,
+    ak_tgt: np.ndarray | None,
+    bk_tgt: np.ndarray | None,
+    ps_t_flat: np.ndarray | None,
+    p_tgt_1d: bool,
+    p_t_in: Any,
+) -> None:
+    if nlev < 1 or nout < 1:
+        raise ValueError(
+            f"conservative_remap requires positive dimensions, got nlev={nlev}, nout={nout}"
+        )
+    if src_mode == "hybrid":
+        assert ak_src is not None and bk_src is not None and ps_s_flat is not None
+        _check_hybrid_over_ps_range(
+            ak_src, bk_src, ps_s_flat, "source hybrid", "ps_src"
+        )
+    elif p_src_1d and p_s_in is not None:
+        _check_half_levels_1d(np.asarray(p_s_in), "p_half_src", "half-level pressures")
+    if tgt_mode == "hybrid":
+        assert ak_tgt is not None and bk_tgt is not None
+        eff_ps_t = ps_s_flat if ps_t_flat is None else ps_t_flat
+        if eff_ps_t is not None:
+            _check_hybrid_over_ps_range(
+                ak_tgt,
+                bk_tgt,
+                eff_ps_t,
+                "target hybrid",
+                "ps_src" if ps_t_flat is None else "ps_tgt",
+            )
+    elif p_tgt_1d and p_t_in is not None:
+        _check_half_levels_1d(np.asarray(p_t_in), "p_half_tgt", "half-level pressures")
 
 
 class _HalfPressureChunkValidator:
@@ -835,6 +857,27 @@ def _remap_array(
             )
         )
 
+    if ncol == 0:
+        _validate_empty_conservative_block(
+            nlev=nlev,
+            nout=nout,
+            src_mode=src_mode,
+            ak_src=ak_src,
+            bk_src=bk_src,
+            ps_s_flat=ps_src,
+            p_src_1d=p_src_is_1d,
+            p_s_in=p_src,
+            tgt_mode=tgt_mode,
+            ak_tgt=ak_tgt,
+            bk_tgt=bk_tgt,
+            ps_t_flat=ps_tgt,
+            p_tgt_1d=(p_tgt is not None and p_tgt.ndim == 1),
+            p_t_in=p_tgt,
+        )
+        return _rewrap_pint(
+            np.empty(outer_shape + (nout,) + inner_shape, dtype=work_dtype)
+        )
+
     plan = _resolve_remap_stream_plan(
         nlev=nlev,
         ncol=ncol,
@@ -1280,7 +1323,35 @@ def _remap_dataarray(
         outer_shape = block.shape[:v_axis]
         inner_shape = block.shape[v_axis + 1 :]
 
-        if plan.should_stream:
+        if block.size == 0:
+            ps_s_flat_empty = (
+                flatten_surface_columns(slice_aligned(ps_src, selection))
+                if (src_mode == "hybrid" and ps_src is not None)
+                else None
+            )
+            ps_t_flat_empty = (
+                None
+                if ps_tgt is None
+                else flatten_surface_columns(slice_aligned(ps_tgt, selection))
+            )
+            _validate_empty_conservative_block(
+                nlev=nlev,
+                nout=nout,
+                src_mode=src_mode,
+                ak_src=ak_src,
+                bk_src=bk_src,
+                ps_s_flat=ps_s_flat_empty,
+                p_src_1d=p_src_1d,
+                p_s_in=p_src_obj if p_src_1d else None,
+                tgt_mode=tgt_mode,
+                ak_tgt=ak_tgt,
+                bk_tgt=bk_tgt,
+                ps_t_flat=ps_t_flat_empty,
+                p_tgt_1d=p_tgt_1d,
+                p_t_in=p_tgt_obj if p_tgt_1d else None,
+            )
+            unflat = np.empty(outer_shape + (nout,) + inner_shape, dtype=out_dtype)
+        elif plan.should_stream:
             ps_s_flat = (
                 flatten_surface_columns(slice_aligned(ps_src, selection))
                 if (src_mode == "hybrid" and ps_src is not None)

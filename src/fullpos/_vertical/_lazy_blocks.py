@@ -25,7 +25,9 @@ from ..errors import FullposDimensionError
 from ..native import get_native_module, load_native_fn
 from ._hybrid import (
     compute_target_full_level_pressures_tolerant,
+    validate_half_levels_1d,
     validate_hybrid_ab_tolerant,
+    validate_positive_finite_1d,
 )
 from ._shape_utils import (
     axis_has_unknown_chunks,
@@ -409,6 +411,61 @@ def _compute_block_target_pressures(
     raise ValueError(f"unsupported lazy target pressure spec kind: {kind!r}")
 
 
+def _validate_lazy_hybrid_geometry(
+    ak: np.ndarray | None,
+    bk: np.ndarray | None,
+    ps_block: np.ndarray | None,
+    *,
+    nlev: int | None = None,
+    min_nlev: int = 2,
+    nout: int | None = None,
+    spec: TargetPressureSpec | None = None,
+    target_ak: np.ndarray | None = None,
+    target_bk: np.ndarray | None = None,
+    target_ps_block: np.ndarray | None = None,
+    pressure_levels: np.ndarray | None = None,
+    aux_blocks: tuple[np.ndarray, ...] = (),
+) -> None:
+    """Validate hybrid coefficients and level geometry even when a Dask chunk is empty."""
+    if nlev is not None and nlev < min_nlev:
+        raise ValueError(
+            f"vertical hybrid operation requires nlev >= {min_nlev}, got {nlev}"
+        )
+    if nout is not None and nout < 1:
+        raise ValueError(f"vertical hybrid operation requires nout >= 1, got {nout}")
+    ps_flat = (
+        np.empty(0, dtype=np.float64)
+        if ps_block is None
+        else _flatten_block_surface(ps_block)
+    )
+    if ak is not None and bk is not None:
+        validate_hybrid_ab_tolerant(ak, bk, ps_flat)
+    if spec is not None:
+        if spec.kind == "fixed" and spec.levels is not None:
+            validate_positive_finite_1d(spec.levels, label="target pressure levels")
+        elif spec.kind in {"model_level_hybrid", "model_level_column"}:
+            assert spec.target_ak is not None and spec.target_bk is not None
+            t_ps_flat = (
+                _flatten_block_surface(aux_blocks[0])
+                if (spec.kind == "model_level_column" and aux_blocks)
+                else ps_flat
+            )
+            validate_hybrid_ab_tolerant(spec.target_ak, spec.target_bk, t_ps_flat)
+    if target_ak is not None and target_bk is not None:
+        t_ps_flat = (
+            ps_flat
+            if target_ps_block is None
+            else _flatten_block_surface(target_ps_block)
+        )
+        validate_hybrid_ab_tolerant(target_ak, target_bk, t_ps_flat)
+    if pressure_levels is not None:
+        validate_positive_finite_1d(pressure_levels, label="target pressure levels")
+
+
+def _has_zero_chunk_axis(arr: Any) -> bool:
+    return any(len(ax) == 0 for ax in getattr(arr, "chunks", ()))
+
+
 def _lazy_scalar_block(
     val_block: np.ndarray,
     ps_block: np.ndarray,
@@ -425,7 +482,16 @@ def _lazy_scalar_block(
 ) -> np.ndarray:
     """Pure, pickleable block callback for scalar vertical interpolation."""
     out_shape = val_block.shape[:v_axis] + (nout,) + val_block.shape[v_axis + 1 :]
-    if val_block.size == 0:
+    if val_block.size == 0 or nout < 1:
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            ps_block,
+            nlev=val_block.shape[v_axis],
+            nout=nout,
+            spec=spec,
+            aux_blocks=aux_blocks,
+        )
         return np.empty(out_shape, dtype=work_dtype)
     with scoped_threads(num_threads):
         flat = _flatten_block_vertical(val_block, v_axis, work_dtype)
@@ -469,7 +535,16 @@ def _lazy_wind_pair_block(
 ) -> np.ndarray:
     """Pure, pickleable block callback evaluating coupled PPUV once per chunk."""
     out_shape = u_block.shape[:v_axis] + (nout,) + u_block.shape[v_axis + 1 :]
-    if u_block.size == 0:
+    if u_block.size == 0 or nout < 1:
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            ps_block,
+            nlev=u_block.shape[v_axis],
+            nout=nout,
+            spec=spec,
+            aux_blocks=aux_blocks,
+        )
         return np.empty((2, *out_shape), dtype=work_dtype)
     with scoped_threads(num_threads):
         u_flat = _flatten_block_vertical(u_block, v_axis, work_dtype)
@@ -510,11 +585,20 @@ def _lazy_geopotential_block(
     num_threads: int | None,
 ) -> np.ndarray:
     """Pure, pickleable block callback for PPGEOP vertical interpolation."""
-    out_shape = t_block.shape[:v_axis] + (nout,) + t_block.shape[v_axis + 1 :]
-    if t_block.size == 0:
-        return np.empty(out_shape, dtype=out_dtype)
     q_block = rest_blocks[0] if has_q else None
     aux_blocks = rest_blocks[1:] if has_q else rest_blocks
+    out_shape = t_block.shape[:v_axis] + (nout,) + t_block.shape[v_axis + 1 :]
+    if t_block.size == 0 or nout < 1:
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            ps_block,
+            nlev=t_block.shape[v_axis],
+            nout=nout,
+            spec=spec,
+            aux_blocks=aux_blocks,
+        )
+        return np.empty(out_shape, dtype=out_dtype)
     with scoped_threads(num_threads):
         t_flat = _flatten_block_vertical(t_block, v_axis, out_dtype)
         q_flat = (
@@ -570,11 +654,6 @@ def _lazy_apache_block(
     num_threads: int | None,
 ) -> np.ndarray:
     """Pure, pickleable block callback for coupled APACHE/927 interpolation."""
-    n_out = 1 + (2 if has_uv else 0) + (1 if has_q else 0) + n_tracers
-    out_shape = t_block.shape[:v_axis] + (nout,) + t_block.shape[v_axis + 1 :]
-    if t_block.size == 0:
-        return np.empty((n_out, *out_shape), dtype=work_dtype)
-
     idx = 0
     u_blk = rest_blocks[idx] if has_uv else None
     if has_uv:
@@ -594,6 +673,22 @@ def _lazy_apache_block(
     if has_oro1:
         idx += 1
     oro2_blk = rest_blocks[idx] if has_oro2 else None
+
+    n_out = 1 + (2 if has_uv else 0) + (1 if has_q else 0) + n_tracers
+    out_shape = t_block.shape[:v_axis] + (nout,) + t_block.shape[v_axis + 1 :]
+    if t_block.size == 0 or nout < 1:
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            ps_block,
+            nlev=t_block.shape[v_axis],
+            nout=nout,
+            target_ak=target_ak,
+            target_bk=target_bk,
+            target_ps_block=tps_blk,
+            pressure_levels=target_levels,
+        )
+        return np.empty((n_out, *out_shape), dtype=work_dtype)
 
     with scoped_threads(num_threads):
         t_flat = _flatten_block_vertical(t_block, v_axis, work_dtype)
@@ -696,6 +791,36 @@ def _view_block_strided_3d(
     return contig.reshape((n_outer, nlev, n_inner)), outer_shape, inner_shape
 
 
+def _validate_conservative_lazy_geometry(
+    *,
+    nlev: int,
+    nout: int,
+    src_mode: str,
+    ak_src: np.ndarray | None,
+    bk_src: np.ndarray | None,
+    ps_src_blk: np.ndarray | None,
+    p_src_1d: np.ndarray | None,
+    tgt_mode: str,
+    ak_tgt: np.ndarray | None,
+    bk_tgt: np.ndarray | None,
+    ps_tgt_blk: np.ndarray | None,
+    p_tgt_1d: np.ndarray | None,
+) -> None:
+    if nlev < 1 or nout < 1:
+        raise ValueError(
+            f"conservative_remap requires positive dimensions, got nlev={nlev}, nout={nout}"
+        )
+    if src_mode == "hybrid":
+        _validate_lazy_hybrid_geometry(ak_src, bk_src, ps_src_blk, min_nlev=1)
+    elif p_src_1d is not None:
+        validate_half_levels_1d(p_src_1d, "p_half_src", "half-level pressures")
+    if tgt_mode == "hybrid":
+        t_ps = ps_tgt_blk if ps_tgt_blk is not None else ps_src_blk
+        _validate_lazy_hybrid_geometry(ak_tgt, bk_tgt, t_ps, min_nlev=1)
+    elif p_tgt_1d is not None:
+        validate_half_levels_1d(p_tgt_1d, "p_half_tgt", "half-level pressures")
+
+
 def _lazy_conservative_block(
     val_block: np.ndarray,
     *aux_blocks: np.ndarray,
@@ -723,10 +848,6 @@ def _lazy_conservative_block(
     num_threads: int | None,
 ) -> np.ndarray:
     """Pure, pickleable block callback for conservative vertical remapping."""
-    out_shape = val_block.shape[:v_axis] + (nout,) + val_block.shape[v_axis + 1 :]
-    if val_block.size == 0:
-        return np.empty(out_shape, dtype=out_dtype)
-
     idx = 0
     ps_src_blk = aux_blocks[idx] if has_ps_src else None
     if has_ps_src:
@@ -744,6 +865,24 @@ def _lazy_conservative_block(
     if has_p_tgt_nd:
         idx += 1
     p_tgt_1d_blk = aux_blocks[idx] if has_p_tgt_1d_lazy else None
+
+    out_shape = val_block.shape[:v_axis] + (nout,) + val_block.shape[v_axis + 1 :]
+    if val_block.size == 0 or nout < 1:
+        _validate_conservative_lazy_geometry(
+            nlev=val_block.shape[v_axis],
+            nout=nout,
+            src_mode=src_mode,
+            ak_src=ak_src,
+            bk_src=bk_src,
+            ps_src_blk=ps_src_blk,
+            p_src_1d=p_src_1d,
+            tgt_mode=tgt_mode,
+            ak_tgt=ak_tgt,
+            bk_tgt=bk_tgt,
+            ps_tgt_blk=ps_tgt_blk,
+            p_tgt_1d=p_tgt_1d,
+        )
+        return np.empty(out_shape, dtype=out_dtype)
 
     with scoped_threads(num_threads):
         vals_3d, outer_shape, inner_shape = _view_block_strided_3d(
@@ -825,6 +964,15 @@ def map_lazy_scalar_interp(
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
         obj, v_axis, ((surface_pressure, False), *aux_items)
     )
+    if _has_zero_chunk_axis(primary):
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            None,
+            nlev=int(primary.shape[v_axis]),
+            nout=int(nout),
+            spec=spec,
+        )
     out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
     return map_blocks_with_context(
         _lazy_scalar_block,
@@ -863,6 +1011,15 @@ def map_lazy_wind_pair_interp(
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
         u, v_axis, ((v, True), (surface_pressure, False), *aux_items)
     )
+    if _has_zero_chunk_axis(primary):
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            None,
+            nlev=int(primary.shape[v_axis]),
+            nout=int(nout),
+            spec=spec,
+        )
     out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
     stacked = map_blocks_with_context(
         _lazy_wind_pair_block,
@@ -913,6 +1070,15 @@ def map_lazy_geopotential_interp(
     items.extend(aux_items)
 
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(temperature, v_axis, items)
+    if _has_zero_chunk_axis(primary):
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            None,
+            nlev=int(primary.shape[v_axis]),
+            nout=int(nout),
+            spec=spec,
+        )
     out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
     return map_blocks_with_context(
         _lazy_geopotential_block,
@@ -983,6 +1149,17 @@ def map_lazy_apache_coupled(
         items.append((target_orography, False))
 
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(t, v_axis, items)
+    if _has_zero_chunk_axis(primary):
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            None,
+            nlev=int(primary.shape[v_axis]),
+            nout=int(nout),
+            target_ak=target_ak,
+            target_bk=target_bk,
+            pressure_levels=target_levels,
+        )
     out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
     n_out = 1 + (2 if has_uv else 0) + (1 if has_q else 0) + len(tracers)
     stacked = map_blocks_with_context(
@@ -1028,6 +1205,8 @@ def map_lazy_model_level_identity(
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
         obj, v_axis, ((surface_pressure, False),)
     )
+    if _has_zero_chunk_axis(primary):
+        _validate_lazy_hybrid_geometry(ak, bk, None, min_nlev=1)
     out_chunks = (
         non_v_chunks[:v_axis] + (primary.chunks[v_axis],) + non_v_chunks[v_axis:]
     )
@@ -1125,6 +1304,29 @@ def map_lazy_conservative_remap(
         ordered_aux.append(_broadcast_1d_lazy(p_tgt_obj))
 
     out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
+    if _has_zero_chunk_axis(primary):
+        _validate_conservative_lazy_geometry(
+            nlev=int(primary.shape[v_axis]),
+            nout=int(nout),
+            src_mode=src_mode,
+            ak_src=ak_src,
+            bk_src=bk_src,
+            ps_src_blk=None,
+            p_src_1d=(
+                p_src_obj
+                if (src_mode == "pressures" and p_src_1d and not has_p_src_1d_lazy)
+                else None
+            ),
+            tgt_mode=tgt_mode,
+            ak_tgt=ak_tgt,
+            bk_tgt=bk_tgt,
+            ps_tgt_blk=None,
+            p_tgt_1d=(
+                p_tgt_obj
+                if (tgt_mode == "pressures" and p_tgt_1d and not has_p_tgt_1d_lazy)
+                else None
+            ),
+        )
     return map_blocks_with_context(
         _lazy_conservative_block,
         primary,
@@ -1185,6 +1387,12 @@ def _lazy_rh_block(
 ) -> np.ndarray:
     """Pure, pickleable block callback for ``GPRH`` relative humidity diagnostics."""
     if t_block.size == 0:
+        if has_ps:
+            _validate_lazy_hybrid_geometry(
+                ak, bk, aux_blocks[0], nlev=t_block.shape[v_axis], min_nlev=1
+            )
+        elif not has_p_nd and p_1d is not None:
+            validate_positive_finite_1d(p_1d, label="pressure levels")
         return np.empty(t_block.shape, dtype=out_dtype)
     nlev = t_block.shape[v_axis]
     with scoped_threads(num_threads):
@@ -1252,6 +1460,13 @@ def map_lazy_relative_humidity(
         items.append((ps, False))
 
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(temperature, v_axis, items)
+    if _has_zero_chunk_axis(primary):
+        if has_ps:
+            _validate_lazy_hybrid_geometry(
+                ak, bk, None, nlev=int(primary.shape[v_axis]), min_nlev=1
+            )
+        elif not has_p_nd and p_1d is not None:
+            validate_positive_finite_1d(p_1d, label="pressure levels")
     out_chunks = (
         non_v_chunks[:v_axis] + (primary.chunks[v_axis],) + non_v_chunks[v_axis:]
     )
@@ -1294,6 +1509,7 @@ def _lazy_fpps_terrain_ps_block(
     """Pure, pickleable block callback for ``fpps_terrain_ps`` target surface pressure."""
     out_shape = t_block.shape[:v_axis] + t_block.shape[v_axis + 1 :]
     if t_block.size == 0:
+        _validate_lazy_hybrid_geometry(ak, bk, ps_block, nlev=t_block.shape[v_axis])
         return np.empty(out_shape, dtype=np.float64)
     q_block = rest_blocks[0] if has_q else None
     with scoped_threads(num_threads):
@@ -1343,6 +1559,8 @@ def map_lazy_fpps_terrain_ps(
         items.append((q, True))
 
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(temperature, v_axis, items)
+    if _has_zero_chunk_axis(primary):
+        _validate_lazy_hybrid_geometry(ak, bk, None, nlev=int(primary.shape[v_axis]))
     return map_blocks_with_context(
         _lazy_fpps_terrain_ps_block,
         primary,
@@ -1386,7 +1604,15 @@ def _lazy_ppvvel_block(
 ) -> np.ndarray:
     """Pure, pickleable block callback for ``pressure_ppvvel``."""
     nout = int(norm_levels.size)
-    if vv_block.size == 0:
+    if vv_block.size == 0 or nout < 1:
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            ps_block,
+            nlev=vv_block.shape[v_axis],
+            nout=nout,
+            pressure_levels=norm_levels,
+        )
         out_shape = vv_block.shape[:v_axis] + (nout,) + vv_block.shape[v_axis + 1 :]
         return np.empty(out_shape, dtype=out_dtype)
     with scoped_threads(num_threads):
@@ -1415,6 +1641,15 @@ def map_lazy_ppvvel(
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
         vertical_velocity, v_axis, [(surface_pressure, False)]
     )
+    if _has_zero_chunk_axis(primary):
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            None,
+            nlev=int(primary.shape[v_axis]),
+            nout=int(norm_levels.size),
+            pressure_levels=norm_levels,
+        )
     out_chunks = (
         non_v_chunks[:v_axis] + ((int(norm_levels.size),),) + non_v_chunks[v_axis:]
     )
@@ -1451,14 +1686,20 @@ def _lazy_convert_vertical_velocity_block(
     num_threads: int | None,
 ) -> np.ndarray:
     """Pure, pickleable block callback for hydrostatic ``omega <-> w`` conversion."""
-    if v_block.size == 0:
-        return np.empty(v_block.shape, dtype=out_dtype)
     idx = 0
     q_block = rest_blocks[idx] if has_q else None
     if has_q:
         idx += 1
     ps_block = rest_blocks[idx] if mode == "hybrid" else None
     p_nd_block = rest_blocks[idx] if mode == "pressure_nd" else None
+    if v_block.size == 0:
+        if mode == "hybrid":
+            _validate_lazy_hybrid_geometry(
+                ak, bk, ps_block, nlev=v_block.shape[v_axis], min_nlev=1
+            )
+        elif mode == "pressure_1d" and p_1d is not None:
+            validate_positive_finite_1d(p_1d, label="pressure levels")
+        return np.empty(v_block.shape, dtype=out_dtype)
 
     with scoped_threads(num_threads):
         v_flat = _flatten_block_vertical(v_block, v_axis, out_dtype)
@@ -1547,6 +1788,13 @@ def map_lazy_convert_vertical_velocity(
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
         vertical_velocity, v_axis, items
     )
+    if _has_zero_chunk_axis(primary):
+        if mode == "hybrid":
+            _validate_lazy_hybrid_geometry(
+                ak, bk, None, nlev=int(primary.shape[v_axis]), min_nlev=1
+            )
+        elif mode == "pressure_1d" and p_1d is not None:
+            validate_positive_finite_1d(p_1d, label="pressure levels")
     out_chunks = (
         non_v_chunks[:v_axis] + (primary.chunks[v_axis],) + non_v_chunks[v_axis:]
     )
@@ -1584,7 +1832,15 @@ def _lazy_pp2dint_block(
 ) -> np.ndarray:
     """Pure, pickleable block callback for ``pressure_pp2dint`` constant levels."""
     nout = int(levels.size)
-    if v_block.size == 0:
+    if v_block.size == 0 or nout < 1:
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            ps_block,
+            nlev=v_block.shape[v_axis],
+            nout=nout,
+            pressure_levels=levels,
+        )
         out_shape = v_block.shape[:v_axis] + (nout,) + v_block.shape[v_axis + 1 :]
         return np.empty(out_shape, dtype=out_dtype)
     with scoped_threads(num_threads):
@@ -1613,6 +1869,15 @@ def map_lazy_pp2dint(
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
         values, v_axis, [(surface_pressure, False)]
     )
+    if _has_zero_chunk_axis(primary):
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            None,
+            nlev=int(primary.shape[v_axis]),
+            nout=int(levels.size),
+            pressure_levels=levels,
+        )
     out_chunks = non_v_chunks[:v_axis] + ((int(levels.size),),) + non_v_chunks[v_axis:]
     return _map_vertical_blocks(
         _lazy_pp2dint_block,
@@ -1645,7 +1910,14 @@ def _lazy_column_pp2dint_block(
     """Pure, pickleable block callback for ``column_pressure_pp2dint``."""
     nout = tgt_block.shape[-1]
     out_shape = v_block.shape[:-1] + (nout,)
-    if v_block.size == 0 or tgt_block.size == 0:
+    if v_block.size == 0 or tgt_block.size == 0 or nout < 1:
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            ps_block,
+            nlev=v_block.shape[-1],
+            nout=nout,
+        )
         return np.empty(out_shape, dtype=out_dtype)
     with scoped_threads(num_threads):
         v_flat = _flatten_block_vertical(v_block, v_block.ndim - 1, out_dtype)
@@ -1696,6 +1968,14 @@ def map_lazy_column_pp2dint(
         values_last, last_axis, [(surface_pressure, False), (target_pressures, True)]
     )
     ps_aligned, tgt_aligned = aligned_aux
+    if _has_zero_chunk_axis(primary) or _has_zero_chunk_axis(tgt_aligned):
+        _validate_lazy_hybrid_geometry(
+            ak,
+            bk,
+            None,
+            nlev=int(primary.shape[last_axis]),
+            nout=int(tgt_aligned.shape[-1]),
+        )
     out_chunks = non_v_chunks + (tgt_aligned.chunks[-1],)
     return _map_vertical_blocks(
         _lazy_column_pp2dint_block,
@@ -1737,9 +2017,6 @@ def _lazy_srh_block(
     num_threads: int | None,
 ) -> np.ndarray:
     """Pure, pickleable block callback for ``diagnose_srh``."""
-    out_shape = u_block.shape[:v_axis] + u_block.shape[v_axis + 1 :]
-    if u_block.size == 0:
-        return np.empty((3, *out_shape), dtype=out_dtype)
     idx = 0
     t_block = None
     q_block = None
@@ -1768,6 +2045,14 @@ def _lazy_srh_block(
     if has_su:
         idx += 1
     sv_block = rest_blocks[idx] if has_sv else None
+
+    out_shape = u_block.shape[:v_axis] + u_block.shape[v_axis + 1 :]
+    if u_block.size == 0:
+        if not use_geop:
+            _validate_lazy_hybrid_geometry(ak, bk, ps_block, nlev=u_block.shape[v_axis])
+        else:
+            _validate_lazy_hybrid_geometry(None, None, None, nlev=u_block.shape[v_axis])
+        return np.empty((3, *out_shape), dtype=out_dtype)
 
     with scoped_threads(num_threads):
         u_flat = _flatten_block_vertical(u_block, v_axis, out_dtype)
@@ -1890,6 +2175,13 @@ def map_lazy_srh(
         items.append((storm_v, False))
 
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(u, v_axis, items)
+    if _has_zero_chunk_axis(primary):
+        _validate_lazy_hybrid_geometry(
+            ak if not use_geop else None,
+            bk if not use_geop else None,
+            None,
+            nlev=int(primary.shape[v_axis]),
+        )
     stacked = map_blocks_with_context(
         _lazy_srh_block,
         primary,
