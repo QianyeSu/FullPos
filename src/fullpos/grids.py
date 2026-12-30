@@ -3622,8 +3622,13 @@ def lfric_cubed_sphere_grid(
         xyz = np.concatenate(eblocks, axis=0)
         xyz = xyz / np.linalg.norm(xyz, axis=1, keepdims=True)
 
-    lats = np.rad2deg(np.arctan2(xyz[:, 2], np.hypot(xyz[:, 0], xyz[:, 1])))
-    lons = np.mod(np.rad2deg(np.arctan2(xyz[:, 1], xyz[:, 0])), 360.0)
+    # Copy strided Cartesian columns into contiguous 1D buffers so SIMD hypot/arctan2
+    # kernels remain bitwise deterministic across heap alignments.
+    x = np.ascontiguousarray(xyz[:, 0], dtype=np.float64)
+    y = np.ascontiguousarray(xyz[:, 1], dtype=np.float64)
+    z = np.ascontiguousarray(xyz[:, 2], dtype=np.float64)
+    lats = np.rad2deg(np.arctan2(z, np.hypot(x, y)))
+    lons = np.mod(np.rad2deg(np.arctan2(y, x)), 360.0)
     lons[np.isclose(lons, 360.0, rtol=0.0, atol=1.0e-12)] = 0.0
     eff_name = name or f"CS-LFR-{n_int}-{arr}"
     return UnstructuredGrid(
