@@ -1604,6 +1604,7 @@ struct TropopauseHybridCtx<'a> {
     ps: &'a [f64],
     orography_geopotential: Option<&'a [f64]>,
     has_zero_top: bool,
+    reversed: bool,
     top_pressure: f64,
     prefix: &'a HybridTopPrefix,
     need_gpgeo: bool,
@@ -1753,6 +1754,12 @@ fn diagnose_tropopause_hybrid_tile(
     let mut rtgr = vec![0.0_f64; nlev];
     let mut t_buf = ColBuf::for_slice(ctx.temperature, nlev);
     let mut q_buf = ColBuf::for_opt_slice(ctx.specific_humidity, nlev);
+    let mut t_rev = Vec::with_capacity(if ctx.reversed { nlev } else { 0 });
+    let mut q_rev = Vec::with_capacity(if ctx.reversed && ctx.specific_humidity.is_some() {
+        nlev
+    } else {
+        0
+    });
     let mut z_buf = if matches!(ctx.mode, 2..=4) {
         ColBuf::for_f64(nlev)
     } else {
@@ -1783,10 +1790,18 @@ fn diagnose_tropopause_hybrid_tile(
             &mut rtgr,
         )?;
         let base = j * nlev;
-        let t_col = ctx.temperature.read_col_into(base, nlev, &mut t_buf);
-        let q_col = ctx
-            .specific_humidity
-            .map(|q| q.read_col_into(base, nlev, &mut q_buf));
+        let t_col = copy_ordered_slice(
+            ctx.temperature.read_col_into(base, nlev, &mut t_buf),
+            ctx.reversed,
+            &mut t_rev,
+        );
+        let q_col = ctx.specific_humidity.map(|q| {
+            copy_ordered_slice(
+                q.read_col_into(base, nlev, &mut q_buf),
+                ctx.reversed,
+                &mut q_rev,
+            )
+        });
         if let Some(qc) = q_col {
             if ctx.need_gpgeo {
                 for k in 0..nlev {
@@ -1814,6 +1829,9 @@ fn diagnose_tropopause_hybrid_tile(
             &mut t_c,
             &mut z_c,
         )?;
+        if ctx.reversed && lvl_c[local_j] >= 1 {
+            lvl_c[local_j] = nlev as i32 + 1 - lvl_c[local_j];
+        }
     }
     Ok(())
 }
@@ -1864,8 +1882,24 @@ fn diagnose_tropopause_hybrid_impl(
         }
     }
 
+    let core = prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
+    let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if core.reversed {
+        (
+            ak.iter().copied().rev().collect(),
+            bk.iter().copied().rev().collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (ak_eff, bk_eff): (&[f64], &[f64]) = if core.reversed {
+        (&ak_rev_buf, &bk_rev_buf)
+    } else {
+        (ak, bk)
+    };
+
     let top_pressure = thermo.top_pressure();
-    let (vdelb, vc, has_zero_top, prefix) = prepare_gphpre_batch(ak, bk, ps, true, top_pressure)?;
+    let (vdelb, vc, has_zero_top, prefix) =
+        prepare_gphpre_batch(ak_eff, bk_eff, ps, true, top_pressure)?;
     let want_geop = orography_geopotential.is_some();
     let need_gpgeo = want_geop || mode == 2;
 
@@ -1878,13 +1912,14 @@ fn diagnose_tropopause_hybrid_impl(
         temperature,
         specific_humidity,
         nlev,
-        ak,
-        bk,
+        ak: ak_eff,
+        bk: bk_eff,
         vdelb: &vdelb,
         vc: &vc,
         ps,
         orography_geopotential,
         has_zero_top,
+        reversed: core.reversed,
         top_pressure,
         prefix: &prefix,
         need_gpgeo,

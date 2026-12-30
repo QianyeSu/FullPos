@@ -407,18 +407,18 @@ def _single_pass_stream_supported(
     p_1d: Any,
     hybrid_reversed: bool = False,
 ) -> bool:
-    """Whether the top-down single-pass accumulator can reproduce the monolithic result.
+    """Whether the single-pass accumulator can reproduce the monolithic result.
 
-    The accumulator emits slabs from the model top downwards, which needs
-    ``dlnps_dt`` up front for ``sigma_dot``, top-to-bottom hybrid ordering, and
-    ascending 1-D pressure coordinates. Other inputs are routed to the
+    The accumulator emits slabs along the physical top-to-bottom column pass,
+    which needs ``dlnps_dt`` up front for ``sigma_dot`` and ascending 1-D
+    pressure coordinates (hybrid coordinates support both top-down and
+    reversed bottom-up ordering natively). Other inputs are routed to the
     column-wise monolithic kernel (NumPy: whole array; xarray: bounded
     leading-dimension chunks), so an explicit ``auto_stream=True`` is honoured
     only when the accumulator can reproduce it.
     """
+    _ = hybrid_reversed
     if output == "sigma_dot" and dlnps_dt is None:
-        return False
-    if hybrid_reversed:
         return False
     if p_1d is not None:
         if pressure_levels_reversed(p_1d):
@@ -669,9 +669,6 @@ def _vertical_velocity_impl(
             else:
                 ps_probe = np.asarray(ps, dtype=np.float64)
             is_rev_hybrid = hybrid_levels_reversed(ak, bk, ps_probe)
-            if is_rev_hybrid:
-                ak = ak[::-1].copy()
-                bk = bk[::-1].copy()
 
         can_stream = (
             should_stream
@@ -683,6 +680,10 @@ def _vertical_velocity_impl(
                 hybrid_reversed=is_rev_hybrid,
             )
         )
+        if is_rev_hybrid and not can_stream:
+            assert ak is not None and bk is not None
+            ak = ak[::-1].copy()
+            bk = bk[::-1].copy()
         need_stream_grid = (div is None) or (
             coord_mode == "hybrid" and u_grad_lnps is None and u is not None and v is not None
         )
@@ -807,11 +808,12 @@ def _vertical_velocity_impl(
                     if single_chunk
                     else out_arr[tuple(sel.get(str(d), slice(None)) for d in div_da.dims)]
                 )
-                v_cursor = 0
+                stream_dir = "bottom_up" if is_rev_hybrid else "top_down"
+                v_cursor = out_nlev if is_rev_hybrid else 0
                 for k_start, k_stop in _iter_adaptive_vertical_ranges(
                     acc,
                     nlev=int(sub_div.sizes[vdim]),
-                    direction="top_down",
+                    direction=stream_dir,
                     explicit_chunk_levels=v_chunk_explicit,
                     storage_chunk_levels=storage_chunk_levels,
                 ):
@@ -842,12 +844,17 @@ def _vertical_velocity_impl(
                             k_stop=k_stop,
                         )
                     p_len = int(piece.shape[block_v_axis])
+                    if stream_dir == "top_down":
+                        v_slice = slice(v_cursor, v_cursor + p_len)
+                        v_cursor += p_len
+                    else:
+                        v_slice = slice(v_cursor - p_len, v_cursor)
+                        v_cursor -= p_len
                     out_sl = tuple(
-                        slice(v_cursor, v_cursor + p_len) if i == block_v_axis else slice(None)
+                        v_slice if i == block_v_axis else slice(None)
                         for i in range(out_view.ndim)
                     )
                     np.copyto(out_view[out_sl], piece)
-                    v_cursor += p_len
                 continue
 
             div_3d, outer_s, inner_s = _view_da_strided_3d(sub_div, vdim, out_dtype)
@@ -1236,11 +1243,12 @@ def _stream_vertical_velocity(
             constants=constants,
         )
         out_arr = np.empty(out_shape, dtype=work_dtype)
-        v_cursor = 0
+        stream_dir_np = "bottom_up" if is_rev_hybrid_s else "top_down"
+        v_cursor = out_nlev if is_rev_hybrid_s else 0
         for k_start, k_stop in _iter_adaptive_vertical_ranges(
             acc,
             nlev=nlev,
-            direction="top_down",
+            direction=stream_dir_np,
             explicit_chunk_levels=v_chunk_explicit,
         ):
             v_sl = (slice(None),) * norm_axis + (slice(k_start, k_stop),)
@@ -1270,9 +1278,14 @@ def _stream_vertical_velocity(
                     k_stop=k_stop,
                 )
             p_len = int(piece.shape[norm_axis])
-            out_sl = tuple(slice(v_cursor, v_cursor + p_len) if i == norm_axis else slice(None) for i in range(out_arr.ndim))
+            if stream_dir_np == "top_down":
+                v_slice = slice(v_cursor, v_cursor + p_len)
+                v_cursor += p_len
+            else:
+                v_slice = slice(v_cursor - p_len, v_cursor)
+                v_cursor -= p_len
+            out_sl = tuple(v_slice if i == norm_axis else slice(None) for i in range(out_arr.ndim))
             np.copyto(out_arr[out_sl], piece)
-            v_cursor += p_len
         return out_arr
 
     if div is None:

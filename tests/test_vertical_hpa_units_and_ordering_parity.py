@@ -597,20 +597,62 @@ def test_reversed_hybrid_weather_and_thermo_monolithic_and_streaming_parity(
         for k in ("srh", "storm_u", "storm_v"):
             np.testing.assert_allclose(got_srh[k].values, ref_srh[k].values, equal_nan=True, **TOL_F64)
 
-    # Rejecting kernels must reject reversed/non-monotonic/NaN consistently in both mono & streaming
-    for auto_stream in (False, True):
-        with pytest.raises(ValueError, match="ascending"):
-            diagnose_precipitation_type(
-                t_r, hybrid_coefficients=(ak_r, bk_r), surface_pressure=ps_2d, axis=0, auto_stream=auto_stream, chunks=3
-            )
-        with pytest.raises(ValueError):
-            diagnose_tropopause(
-                t_da_r, hybrid_coefficients=(ak_r, bk_r), surface_pressure=ps_da, auto_stream=auto_stream, chunks={"hybrid": 3}
-            )
-    with pytest.raises(ValueError, match="ascending"):
-        diagnose_wind_gust(
-            np.zeros((ny, nx)), u=u_r, v=v_r, hybrid_coefficients=(ak_r, bk_r), surface_pressure=ps_2d, axis=0, auto_stream=True, chunks=3
+    # Both monolithic and streaming precip_type / tropopause / wind_gust match ascending natively
+    # on reversed hybrid, and reject non-monotonic hybrid consistently in both paths.
+    ak_nm = ak_f.copy()
+    bk_nm = bk_f.copy()
+    ak_nm[2], ak_nm[3] = ak_nm[3], ak_nm[2]
+    bk_nm[2], bk_nm[3] = bk_nm[3], bk_nm[2]
+
+    ref_pt = diagnose_precipitation_type(
+        t_f, hybrid_coefficients=(ak_f, bk_f), surface_pressure=ps_2d, axis=0, auto_stream=False
+    )
+    for auto_stream, kw in ((False, {}), (None, {}), (True, {"chunks": 3}), (True, {"max_mem": 128})):
+        got_pt = diagnose_precipitation_type(
+            t_r, hybrid_coefficients=(ak_r, bk_r), surface_pressure=ps_2d, axis=0, auto_stream=auto_stream, **kw
         )
+        np.testing.assert_array_equal(got_pt, ref_pt)
+        with pytest.raises(ValueError, match="monotonic"):
+            diagnose_precipitation_type(
+                t_f, hybrid_coefficients=(ak_nm, bk_nm), surface_pressure=ps_2d, axis=0, auto_stream=auto_stream, **kw
+            )
+
+    ref_tr = diagnose_tropopause(
+        t_da_f, hybrid_coefficients=(ak_f, bk_f), surface_pressure=ps_da, auto_stream=False
+    )
+    ref_lvl = ref_tr["level_index"].values
+    exp_lvl = np.where(ref_lvl >= 1, nlev + 1 - ref_lvl, ref_lvl)
+    for auto_stream, kw in (
+        (False, {}),
+        (None, {}),
+        (True, {"chunks": {"hybrid": 3}}),
+        (True, {"max_mem": 128}),
+    ):
+        got_tr = diagnose_tropopause(
+            t_da_r, hybrid_coefficients=(ak_r, bk_r), surface_pressure=ps_da, auto_stream=auto_stream, **kw
+        )
+        for k in ("pressure", "temperature"):
+            np.testing.assert_allclose(got_tr[k].values, ref_tr[k].values, equal_nan=True, **TOL_F64)
+        np.testing.assert_array_equal(got_tr["level_index"].values, exp_lvl)
+        with pytest.raises(ValueError, match="monotonic"):
+            diagnose_tropopause(
+                t_da_f, hybrid_coefficients=(ak_nm, bk_nm), surface_pressure=ps_da, auto_stream=auto_stream, **kw
+            )
+
+    u10_2d = np.full((ny, nx), 4.0, dtype=np.float64)
+    v10_2d = np.full((ny, nx), 2.0, dtype=np.float64)
+    ref_wg = diagnose_wind_gust(
+        u10_2d, v10_2d, u=u_f, v=v_f, hybrid_coefficients=(ak_f, bk_f), surface_pressure=ps_2d, axis=0, auto_stream=True, chunks=3
+    )
+    for auto_stream, kw in ((False, {}), (None, {}), (True, {"chunks": 3})):
+        got_wg = diagnose_wind_gust(
+            u10_2d, v10_2d, u=u_r, v=v_r, hybrid_coefficients=(ak_r, bk_r), surface_pressure=ps_2d, axis=0, auto_stream=auto_stream, **kw
+        )
+        np.testing.assert_allclose(got_wg, ref_wg, equal_nan=True, **TOL_F64)
+        with pytest.raises(ValueError, match="monotonic"):
+            diagnose_wind_gust(
+                u10_2d, v10_2d, u=u_f, v=v_f, hybrid_coefficients=(ak_nm, bk_nm), surface_pressure=ps_2d, axis=0, auto_stream=auto_stream, **kw
+            )
     ref_p_da = vertical_interpolate(
         t_da_f, target="pressure", levels=[50000.0], hybrid_coefficients=(ak_f, bk_f), surface_pressure=ps_da, auto_stream=False
     )

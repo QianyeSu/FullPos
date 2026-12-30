@@ -525,6 +525,7 @@ def _run_msf_da_branch(
     tc: Any,
     reverse_v: bool = False,
     reverse_native_v: bool = False,
+    stream_dir: str = "top_down",
 ) -> tuple[np.ndarray, np.ndarray]:
     if should_stream:
         da_stream = da_ord.isel({vdim: slice(None, None, -1)}) if reverse_v else da_ord
@@ -544,7 +545,7 @@ def _run_msf_da_branch(
             n_bins=eff_n_bins,
             bin_edges=eff_bin_edges,
             radius=float(radius),
-            direction="top_down",
+            direction=stream_dir,
             below_surface=eff_bs,
             skipna=bool(skipna),
             dtype=w_dtype,
@@ -553,7 +554,7 @@ def _run_msf_da_branch(
         for k_start, k_stop in _iter_adaptive_vertical_ranges(
             acc,
             nlev=nlev,
-            direction="top_down",
+            direction=stream_dir,
             explicit_chunk_levels=v_chunk_explicit,
             storage_chunk_levels=storage_chunk_levels,
         ):
@@ -819,12 +820,16 @@ def _mass_streamfunction_impl(
                     else np.asarray(norm_ps_probe, dtype=np.float64)
                 )
             if hybrid_levels_reversed(ak, bk, ps_probe):
-                ak = ak[::-1].copy()
-                bk = bk[::-1].copy()
-                reverse_stream_v = True
+                ak_native = ak[::-1].copy()
+                bk_native = bk[::-1].copy()
                 reverse_native_v = True
+                stream_dir_xr = "bottom_up"
+            else:
+                ak_native = ak
+                bk_native = bk
+                stream_dir_xr = "top_down"
             stream_coord_kw: dict[str, Any] = {"hybrid_coefficients": (ak, bk)}
-            native_coord_kw: dict[str, Any] = {"ak": ak, "bk": bk}
+            native_coord_kw: dict[str, Any] = {"ak": ak_native, "bk": bk_native}
             stream_targets = tgt_pa_hyb
             native_targets: np.ndarray | None = tgt_pa_hyb
             p_out_coord = tgt_pa_hyb
@@ -854,6 +859,7 @@ def _mass_streamfunction_impl(
             stream_targets = tgt_pa_opt if tgt_pa_opt is not None else default_stream_targets
             native_targets = tgt_pa_opt
             p_out_coord = tgt_pa_opt if tgt_pa_opt is not None else p_in_coord
+            stream_dir_xr = "top_down"
 
         selections = list(_leading_chunk_selections(da_ord, vertical_dim=vdim, chunks=lead_chunks))
         single_chunk = len(selections) == 1
@@ -901,6 +907,7 @@ def _mass_streamfunction_impl(
                 tc=tc,
                 reverse_v=reverse_stream_v,
                 reverse_native_v=reverse_native_v,
+                stream_dir=stream_dir_xr,
             )
             n_ax = int(np.asarray(ax_coords).size)
             sub_psi = np.asarray(psi_sub).reshape(sub_lead_shape + (p_out_coord.size, n_ax))
@@ -1011,14 +1018,13 @@ def _mass_streamfunction_impl(
                 "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
             )
         is_desc_np = False
+        stream_dir_np = "top_down"
         if hybrid_coefficients is not None:
             ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
             if tgt_pa_np is None:
                 raise ValueError("target_pressures is required for hybrid mass_streamfunction")
             if hybrid_levels_reversed(ak, bk, ps_flat):
-                ak = ak[::-1].copy()
-                bk = bk[::-1].copy()
-                is_desc_np = True
+                stream_dir_np = "bottom_up"
             stream_coord_kw_np: dict[str, Any] = {"hybrid_coefficients": (ak, bk)}
             stream_targets_np = tgt_pa_np
         else:
@@ -1047,7 +1053,7 @@ def _mass_streamfunction_impl(
             n_bins=eff_n_bins,
             bin_edges=eff_bin_edges,
             radius=float(radius),
-            direction="top_down",
+            direction=stream_dir_np,
             below_surface=eff_bs,
             skipna=bool(skipna),
             dtype=work_dtype,
@@ -1063,7 +1069,7 @@ def _mass_streamfunction_impl(
         for k_start, k_stop in _iter_adaptive_vertical_ranges(
             acc,
             nlev=nlev,
-            direction="top_down",
+            direction=stream_dir_np,
             explicit_chunk_levels=v_chunk_explicit,
         ):
             if is_desc_np:

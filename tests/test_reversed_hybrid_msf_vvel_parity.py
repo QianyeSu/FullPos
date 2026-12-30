@@ -282,9 +282,9 @@ def test_vertical_velocity_reversed_hybrid_from_uv_fused_grad_lnps(
     )
 
 
-def test_single_pass_stream_supported_disables_reversed_hybrid() -> None:
+def test_single_pass_stream_supported_allows_reversed_hybrid() -> None:
     assert _single_pass_stream_supported(output="omega", dlnps_dt=None, p_1d=None)
-    assert not _single_pass_stream_supported(
+    assert _single_pass_stream_supported(
         output="omega", dlnps_dt=None, p_1d=None, hybrid_reversed=True
     )
 
@@ -460,7 +460,9 @@ def test_lazy_dask_surface_pressure_not_eagerly_probed(
             v_chunk_explicit=4,
             constants=None,
         )
-        assert stream_res is None
+        assert stream_res is not None
         assert len(probe_events) == 1
         assert probe_events[0] == (None, 0)
-        assert ps_calls[0] == 0
+        np.testing.assert_allclose(
+            np.flip(stream_res, axis=0), ref_vv.values, rtol=1e-12, atol=1e-12
+        )
