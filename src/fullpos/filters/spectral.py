@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 import sys
@@ -7,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
+from .._dataset_dispatch import dispatch_dataset_variables
 from .._grid_utils import (
     _chunk_slices,
     _effective_dataset_var_source_grid,
@@ -540,6 +542,46 @@ def _filter_data_array_fused(
     )
 
 
+def _can_filter_dataset_var(
+    data_array: xr.DataArray,
+    explicit_grid: GaussianGrid | None,
+    ds_source_grid: GaussianGrid | None,
+    *,
+    allow_spectral_coeffs: bool = False,
+    axis: int | tuple[int, ...] = -1,
+    ntrunc: int | None = None,
+) -> bool:
+    """Return True if ``data_array`` is eligible for spectral filtering (or has invalid grid metadata)."""
+    if _is_invalid_grid_metadata(data_array):
+        return True
+    try:
+        eff_grid = _effective_dataset_var_source_grid(
+            data_array, explicit_grid, ds_source_grid
+        )
+        resolved_grid = (
+            eff_grid
+            if eff_grid is not None
+            else _ensure_grid(resolve_source_grid(data_array, None))
+        )
+        _extract_da_horiz_dims(data_array, resolved_grid)
+        return True
+    except ValueError:
+        pass
+    if allow_spectral_coeffs and explicit_grid is None and ds_source_grid is None:
+        if data_array.ndim >= 1 and isinstance(axis, int):
+            ax = axis + data_array.ndim if axis < 0 else axis
+            if 0 <= ax < data_array.ndim:
+                n_coeff = int(data_array.shape[ax])
+                if ntrunc is not None:
+                    return n_coeff == (int(ntrunc) + 1) * (int(ntrunc) + 2)
+                try:
+                    infer_ntrunc_from_nspec2(n_coeff)
+                    return True
+                except ValueError:
+                    return False
+    return False
+
+
 @overload
 def spectral_filter(
     obj: xr.DataArray,
@@ -624,47 +666,23 @@ def spectral_filter(
         )
 
     if is_dataset(obj):
-        xr = import_xarray()
-        selected = list(obj.data_vars) if variables is None else [str(v) for v in variables]
-        missing = [name for name in selected if name not in obj.data_vars]
-        if missing:
-            raise KeyError(f"variables not found in dataset: {missing}")
-        out = xr.Dataset(attrs=dict(obj.attrs) if keep_attrs else {})
         explicit_grid = _ensure_grid(grid) if grid is not None else None
         ds_source_grid = _infer_dataset_source_grid_fallback(
             obj, explicit_grid, parse_fn=_ensure_grid
         )
-        for name, data_array in obj.data_vars.items():
-            if name not in selected:
-                da_keep = data_array if keep_attrs else data_array.copy(deep=False)
-                if not keep_attrs:
-                    da_keep.attrs = {}
-                out[name] = da_keep
-                continue
-            try:
-                eff_grid = _effective_dataset_var_source_grid(
-                    data_array, explicit_grid, ds_source_grid
-                )
-                resolved_grid = (
-                    eff_grid
-                    if eff_grid is not None
-                    else _ensure_grid(resolve_source_grid(data_array, None))
-                )
-                _extract_da_horiz_dims(data_array, resolved_grid)
-            except ValueError:
-                if (
-                    variables is None
-                    and skip_non_horizontal
-                    and not _is_invalid_grid_metadata(data_array)
-                ):
-                    da_skip = data_array if keep_attrs else data_array.copy(deep=False)
-                    if not keep_attrs:
-                        da_skip.attrs = {}
-                    out[name] = da_skip
-                    continue
-                raise
+
+        def _transform_sf_var(_name: str, data_array: xr.DataArray) -> xr.DataArray:
+            eff_grid = _effective_dataset_var_source_grid(
+                data_array, explicit_grid, ds_source_grid
+            )
+            resolved_grid = (
+                eff_grid
+                if eff_grid is not None
+                else _ensure_grid(resolve_source_grid(data_array, None))
+            )
+            _extract_da_horiz_dims(data_array, resolved_grid)
             resolved_ntrunc = _default_ntrunc(resolved_grid, ntrunc)
-            out[name] = _filter_data_array_fused(
+            return _filter_data_array_fused(
                 data_array,
                 grid=resolved_grid,
                 ntrunc=resolved_ntrunc,
@@ -674,19 +692,27 @@ def spectral_filter(
                 keep_attrs=keep_attrs,
                 num_threads=num_threads,
             )
-        if keep_attrs:
-            out.attrs = append_history(
-                out.attrs,
-                format_regrid_history(
-                    source_grid=grid or "inferred",
-                    target_grid=grid or "inferred",
-                    method="spectral_filter",
-                    ntrunc=ntrunc,
-                    chunk_size=chunk_size,
-                    variables=selected,
-                ),
-            )
-        return out
+
+        return dispatch_dataset_variables(
+            obj,
+            transform_var=_transform_sf_var,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            keep_unselected=True,
+            should_transform=lambda _name, da: _can_filter_dataset_var(
+                da, explicit_grid, ds_source_grid
+            ),
+            skip_error_types=(),
+            keep_attrs=keep_attrs,
+            history_entry=lambda sel: format_regrid_history(
+                source_grid=grid or "inferred",
+                target_grid=grid or "inferred",
+                method="spectral_filter",
+                ntrunc=ntrunc,
+                chunk_size=chunk_size,
+                variables=sel,
+            ),
+        )
 
     if grid is None:
         raise ValueError("grid is required when filtering NumPy arrays")
@@ -886,7 +912,33 @@ def level_specific_spectral_filter(
     missing_policy: str = "error",
     keep_attrs: bool = True,
     num_threads: int | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
 ) -> xr.DataArray: ...
+
+
+@overload
+def level_specific_spectral_filter(
+    values: xr.Dataset,
+    *,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int | None = None,
+    profiles: Any = None,
+    cutoffs: Any = None,
+    filters: Any = None,
+    filter_kind: str = "gaussian",
+    selectivity: float | np.ndarray = 1.0,
+    low_pass_exponent: float = 1.0,
+    gaussian_exponent: float = 1.0,
+    level_axis: int | str = 0,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+    num_threads: int | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+) -> xr.Dataset: ...
 
 
 @overload
@@ -908,6 +960,8 @@ def level_specific_spectral_filter(
     missing_policy: str = "error",
     keep_attrs: bool = True,
     num_threads: int | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -929,6 +983,8 @@ def level_specific_spectral_filter(
     missing_policy: str = "error",
     keep_attrs: bool = True,
     num_threads: int | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
 ):
     """Apply per-level diagonal spectral filters across a multi-level field in ONE fused Rust pass.
 
@@ -937,12 +993,67 @@ def level_specific_spectral_filter(
     - ``cutoffs``: sequence of length ``nlevels`` (entries may be ``int`` or ``None`` for no damping)
     - ``filters``: sequence of length ``nlevels`` of :class:`SpectralFilter` or 1D profile arrays
 
-    Supports both NumPy arrays (with arbitrary outer leading dimensions such as
-    ``(time, level, lat, lon)``) and ``xarray.DataArray`` objects.
+    Supports NumPy arrays (with arbitrary outer leading dimensions such as
+    ``(time, level, lat, lon)``), ``xarray.DataArray``, and ``xarray.Dataset`` objects.
     """
     provided = sum(x is not None for x in (profiles, cutoffs, filters))
     if provided != 1:
         raise ValueError("provide exactly one of profiles, cutoffs, or filters")
+
+    if is_dataset(values):
+        explicit_grid = _ensure_grid(grid) if grid is not None else None
+        ds_source_grid = _infer_dataset_source_grid_fallback(
+            values, explicit_grid, parse_fn=_ensure_grid
+        )
+
+        def _transform_lvl_var(_name: str, data_array: xr.DataArray) -> xr.DataArray:
+            eff_grid = _effective_dataset_var_source_grid(
+                data_array, explicit_grid, ds_source_grid
+            )
+            resolved_grid = (
+                eff_grid
+                if eff_grid is not None
+                else _ensure_grid(resolve_source_grid(data_array, None))
+            )
+            return level_specific_spectral_filter(
+                data_array,
+                grid=resolved_grid,
+                ntrunc=ntrunc,
+                profiles=profiles,
+                cutoffs=cutoffs,
+                filters=filters,
+                filter_kind=filter_kind,
+                selectivity=selectivity,
+                low_pass_exponent=low_pass_exponent,
+                gaussian_exponent=gaussian_exponent,
+                level_axis=level_axis,
+                axis=axis,
+                chunk_size=chunk_size,
+                missing_policy=missing_policy,
+                keep_attrs=keep_attrs,
+                num_threads=num_threads,
+            )
+
+        return dispatch_dataset_variables(
+            values,
+            transform_var=_transform_lvl_var,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            keep_unselected=True,
+            should_transform=lambda _name, da: _can_filter_dataset_var(
+                da, explicit_grid, ds_source_grid
+            ),
+            skip_error_types=(),
+            keep_attrs=keep_attrs,
+            history_entry=lambda sel: format_regrid_history(
+                source_grid=grid or "inferred",
+                target_grid=grid or "inferred",
+                method="level_specific_spectral_filter",
+                ntrunc=ntrunc,
+                chunk_size=chunk_size,
+                variables=sel,
+            ),
+        )
 
     if is_dataarray(values):
         resolved_grid = _ensure_grid(resolve_source_grid(values, grid))
@@ -1941,7 +2052,27 @@ def cesaro_summation_filter(
     missing_policy: str = "error",
     keep_attrs: bool = True,
     num_threads: int | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
 ) -> xr.DataArray: ...
+
+
+@overload
+def cesaro_summation_filter(
+    values_or_coeffs: xr.Dataset,
+    *,
+    k: float = 2.0,
+    tmin: int = 1,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+    num_threads: int | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+) -> xr.Dataset: ...
 
 
 @overload
@@ -1957,6 +2088,8 @@ def cesaro_summation_filter(
     missing_policy: str = "error",
     keep_attrs: bool = True,
     num_threads: int | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -1972,6 +2105,8 @@ def cesaro_summation_filter(
     missing_policy: str = "error",
     keep_attrs: bool = True,
     num_threads: int | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
 ):
     """Apply the ECMWF MIR ``CesaroSummationFilter`` in spectral or fused grid-point space.
 
@@ -1986,6 +2121,59 @@ def cesaro_summation_filter(
       with zero intermediate full-3D spectral array returned to Python.
     """
     global _NATIVE_CESARO_SPECTRAL_FN
+
+    if is_dataset(values_or_coeffs):
+        explicit_grid = _ensure_grid(grid) if grid is not None else None
+        ds_source_grid = _infer_dataset_source_grid_fallback(
+            values_or_coeffs, explicit_grid, parse_fn=_ensure_grid
+        )
+
+        def _transform_cesaro_var(_name: str, data_array: xr.DataArray) -> xr.DataArray:
+            eff_grid = _effective_dataset_var_source_grid(
+                data_array, explicit_grid, ds_source_grid
+            )
+            return cesaro_summation_filter(
+                data_array,
+                k=k,
+                tmin=tmin,
+                grid=eff_grid if eff_grid is not None else grid,
+                ntrunc=ntrunc,
+                axis=axis,
+                chunk_size=chunk_size,
+                missing_policy=missing_policy,
+                keep_attrs=keep_attrs,
+                num_threads=num_threads,
+            )
+
+        return dispatch_dataset_variables(
+            values_or_coeffs,
+            transform_var=_transform_cesaro_var,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            keep_unselected=True,
+            should_transform=lambda _name, da: _can_filter_dataset_var(
+                da,
+                explicit_grid,
+                ds_source_grid,
+                allow_spectral_coeffs=True,
+                axis=axis,
+                ntrunc=ntrunc,
+            ),
+            skip_error_types=(),
+            keep_attrs=keep_attrs,
+            history_entry=lambda sel: (
+                format_regrid_history(
+                    source_grid=grid or ds_source_grid or "inferred",
+                    target_grid=grid or ds_source_grid or "inferred",
+                    method="cesaro_summation_filter",
+                    ntrunc=ntrunc,
+                    chunk_size=chunk_size,
+                    variables=sel,
+                )
+                if (grid is not None or ds_source_grid is not None)
+                else f"fullpos cesaro_summation_filter k={k:g} tmin={tmin}"
+            ),
+        )
 
     if is_dataarray(values_or_coeffs):
         resolved_grid = _try_infer_dataarray_grid(values_or_coeffs, grid)
@@ -2076,7 +2264,29 @@ def bandpass_spectral_filter(
     missing_policy: str = "error",
     keep_attrs: bool = True,
     num_threads: int | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
 ) -> xr.DataArray: ...
+
+
+@overload
+def bandpass_spectral_filter(
+    values_or_coeffs: xr.Dataset,
+    *,
+    min_m: int = 0,
+    max_m: int | None = None,
+    min_n: int = 0,
+    max_n: int | None = None,
+    grid: str | GaussianGrid | None = None,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+    num_threads: int | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
+) -> xr.Dataset: ...
 
 
 @overload
@@ -2094,6 +2304,8 @@ def bandpass_spectral_filter(
     missing_policy: str = "error",
     keep_attrs: bool = True,
     num_threads: int | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -2111,6 +2323,8 @@ def bandpass_spectral_filter(
     missing_policy: str = "error",
     keep_attrs: bool = True,
     num_threads: int | None = None,
+    variables: Sequence[str] | None = None,
+    skip_non_horizontal: bool = True,
 ):
     """Apply the ECMWF MIR spherical-harmonic ``Bandpass`` filter in spectral or fused grid space.
 
@@ -2125,6 +2339,61 @@ def bandpass_spectral_filter(
       reusing the cached Rust ``SpectralPlan``.
     """
     global _NATIVE_BANDPASS_SPECTRAL_FN
+
+    if is_dataset(values_or_coeffs):
+        explicit_grid = _ensure_grid(grid) if grid is not None else None
+        ds_source_grid = _infer_dataset_source_grid_fallback(
+            values_or_coeffs, explicit_grid, parse_fn=_ensure_grid
+        )
+
+        def _transform_bandpass_var(_name: str, data_array: xr.DataArray) -> xr.DataArray:
+            eff_grid = _effective_dataset_var_source_grid(
+                data_array, explicit_grid, ds_source_grid
+            )
+            return bandpass_spectral_filter(
+                data_array,
+                min_m=min_m,
+                max_m=max_m,
+                min_n=min_n,
+                max_n=max_n,
+                grid=eff_grid if eff_grid is not None else grid,
+                ntrunc=ntrunc,
+                axis=axis,
+                chunk_size=chunk_size,
+                missing_policy=missing_policy,
+                keep_attrs=keep_attrs,
+                num_threads=num_threads,
+            )
+
+        return dispatch_dataset_variables(
+            values_or_coeffs,
+            transform_var=_transform_bandpass_var,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            keep_unselected=True,
+            should_transform=lambda _name, da: _can_filter_dataset_var(
+                da,
+                explicit_grid,
+                ds_source_grid,
+                allow_spectral_coeffs=True,
+                axis=axis,
+                ntrunc=ntrunc,
+            ),
+            skip_error_types=(),
+            keep_attrs=keep_attrs,
+            history_entry=lambda sel: (
+                format_regrid_history(
+                    source_grid=grid or ds_source_grid or "inferred",
+                    target_grid=grid or ds_source_grid or "inferred",
+                    method="bandpass_spectral_filter",
+                    ntrunc=ntrunc,
+                    chunk_size=chunk_size,
+                    variables=sel,
+                )
+                if (grid is not None or ds_source_grid is not None)
+                else f"fullpos bandpass_spectral_filter m={min_m}..{max_m} n={min_n}..{max_n}"
+            ),
+        )
 
     if is_dataarray(values_or_coeffs):
         resolved_grid = _try_infer_dataarray_grid(values_or_coeffs, grid)

@@ -1287,6 +1287,343 @@ def map_lazy_fpps_terrain_ps(
     )
 
 
+def _map_vertical_blocks(func: Any, *args: Any, **kwargs: Any) -> Any:
+    """Invoke ``dask.array.map_blocks`` through centralized context capture when available."""
+    from .. import _resource_budget as rb
+
+    mapper = getattr(rb, "map_blocks_with_context", None)
+    if mapper is not None:
+        return mapper(func, *args, **kwargs)
+    import dask.array as da
+
+    return da.map_blocks(func, *args, **kwargs)
+
+
+def _lazy_ppvvel_block(
+    vv_block: np.ndarray,
+    ps_block: np.ndarray,
+    *,
+    v_axis: int,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    norm_levels: np.ndarray,
+    omega_over_p: bool,
+    out_dtype: np.dtype[Any],
+    num_threads: int | None,
+) -> np.ndarray:
+    """Pure, pickleable block callback for ``pressure_ppvvel``."""
+    nout = int(norm_levels.size)
+    if vv_block.size == 0:
+        out_shape = vv_block.shape[:v_axis] + (nout,) + vv_block.shape[v_axis + 1 :]
+        return np.empty(out_shape, dtype=out_dtype)
+    with scoped_threads(num_threads):
+        v_flat = _flatten_block_vertical(vv_block, v_axis, out_dtype)
+        ps_flat = _flatten_block_surface(ps_block)
+        native = get_native_module().pressure_ppvvel(
+            v_flat, ak, bk, ps_flat, norm_levels, bool(omega_over_p)
+        )
+    return _unflatten_block_vertical(
+        np.asarray(native, dtype=out_dtype), vv_block.shape, v_axis, nout
+    )
+
+
+def map_lazy_ppvvel(
+    vertical_velocity: Any,
+    *,
+    v_axis: int,
+    surface_pressure: Any,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    norm_levels: np.ndarray,
+    omega_over_p: bool,
+    out_dtype: np.dtype[Any],
+) -> Any:
+    """Build a lazy Dask array for ``diagnose_vertical_velocity`` PPVVEL interpolation."""
+    primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
+        vertical_velocity, v_axis, [(surface_pressure, False)]
+    )
+    out_chunks = non_v_chunks[:v_axis] + ((int(norm_levels.size),),) + non_v_chunks[v_axis:]
+    return _map_vertical_blocks(
+        _lazy_ppvvel_block,
+        primary,
+        aligned_aux[0],
+        v_axis=v_axis,
+        ak=ak,
+        bk=bk,
+        norm_levels=norm_levels,
+        omega_over_p=bool(omega_over_p),
+        out_dtype=out_dtype,
+        num_threads=active_num_threads(),
+        dtype=out_dtype,
+        chunks=out_chunks,
+        meta=np.empty((), dtype=out_dtype),
+    )
+
+
+def _lazy_convert_vertical_velocity_block(
+    v_block: np.ndarray,
+    t_block: np.ndarray,
+    *rest_blocks: np.ndarray,
+    v_axis: int,
+    has_q: bool,
+    mode: str,
+    p_1d: np.ndarray | None,
+    ak: np.ndarray | None,
+    bk: np.ndarray | None,
+    to_w: bool,
+    out_dtype: np.dtype[Any],
+    constants_dict: dict[str, float] | None,
+    num_threads: int | None,
+) -> np.ndarray:
+    """Pure, pickleable block callback for hydrostatic ``omega <-> w`` conversion."""
+    if v_block.size == 0:
+        return np.empty(v_block.shape, dtype=out_dtype)
+    idx = 0
+    q_block = rest_blocks[idx] if has_q else None
+    if has_q:
+        idx += 1
+    ps_block = rest_blocks[idx] if mode == "hybrid" else None
+    p_nd_block = rest_blocks[idx] if mode == "pressure_nd" else None
+
+    with scoped_threads(num_threads):
+        v_flat = _flatten_block_vertical(v_block, v_axis, out_dtype)
+        t_flat = _flatten_block_vertical(t_block, v_axis, out_dtype)
+        q_flat = (
+            None
+            if q_block is None
+            else _flatten_block_vertical(q_block, v_axis, out_dtype)
+        )
+        tc = coerce_constants(constants_dict) if constants_dict is not None else None
+        conv_fn = get_native_module().convert_vertical_velocity
+        if mode == "hybrid":
+            assert ps_block is not None
+            native = conv_fn(
+                v_flat,
+                t_flat,
+                q_flat,
+                None,
+                ak,
+                bk,
+                _flatten_block_surface(ps_block),
+                bool(to_w),
+                constants=tc,
+            )
+        else:
+            p_arg = (
+                p_1d
+                if mode == "pressure_1d"
+                else _flatten_block_vertical(
+                    p_nd_block,  # type: ignore[arg-type]
+                    v_axis,
+                    np.dtype(np.float64),
+                )
+            )
+            native = conv_fn(
+                v_flat, t_flat, q_flat, p_arg, None, None, None, bool(to_w), constants=tc
+            )
+    return _unflatten_block_vertical(
+        np.asarray(native, dtype=out_dtype),
+        v_block.shape,
+        v_axis,
+        v_block.shape[v_axis],
+    )
+
+
+def map_lazy_convert_vertical_velocity(
+    vertical_velocity: Any,
+    temperature: Any,
+    *,
+    v_axis: int,
+    out_dtype: np.dtype[Any],
+    to_w: bool,
+    specific_humidity: Any | None = None,
+    p_1d: np.ndarray | None = None,
+    p_nd: Any | None = None,
+    ak: np.ndarray | None = None,
+    bk: np.ndarray | None = None,
+    ps: Any | None = None,
+    constants: Any = None,
+) -> Any:
+    """Build a lazy Dask array for hydrostatic ``omega <-> w`` conversion."""
+    has_q = specific_humidity is not None
+    if ps is not None:
+        mode = "hybrid"
+    elif p_nd is not None:
+        mode = "pressure_nd"
+    else:
+        mode = "pressure_1d"
+
+    items: list[tuple[Any, bool]] = [(temperature, True)]
+    if has_q:
+        items.append((specific_humidity, True))
+    if mode == "hybrid":
+        items.append((ps, False))
+    elif mode == "pressure_nd":
+        items.append((p_nd, True))
+
+    primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
+        vertical_velocity, v_axis, items
+    )
+    out_chunks = non_v_chunks[:v_axis] + (primary.chunks[v_axis],) + non_v_chunks[v_axis:]
+    return _map_vertical_blocks(
+        _lazy_convert_vertical_velocity_block,
+        primary,
+        *aligned_aux,
+        v_axis=v_axis,
+        has_q=has_q,
+        mode=mode,
+        p_1d=p_1d,
+        ak=ak,
+        bk=bk,
+        to_w=bool(to_w),
+        out_dtype=out_dtype,
+        constants_dict=serialize_constants(constants),
+        num_threads=active_num_threads(),
+        dtype=out_dtype,
+        chunks=out_chunks,
+        meta=np.empty((), dtype=out_dtype),
+    )
+
+
+def _lazy_pp2dint_block(
+    v_block: np.ndarray,
+    ps_block: np.ndarray,
+    *,
+    v_axis: int,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    levels: np.ndarray,
+    log_pressure: bool,
+    out_dtype: np.dtype[Any],
+    num_threads: int | None,
+) -> np.ndarray:
+    """Pure, pickleable block callback for ``pressure_pp2dint`` constant levels."""
+    nout = int(levels.size)
+    if v_block.size == 0:
+        out_shape = v_block.shape[:v_axis] + (nout,) + v_block.shape[v_axis + 1 :]
+        return np.empty(out_shape, dtype=out_dtype)
+    with scoped_threads(num_threads):
+        v_flat = _flatten_block_vertical(v_block, v_axis, out_dtype)
+        ps_flat = _flatten_block_surface(ps_block)
+        native = get_native_module().pressure_pp2dint(
+            v_flat, ak, bk, ps_flat, levels, bool(log_pressure)
+        )
+    return _unflatten_block_vertical(
+        np.asarray(native, dtype=out_dtype), v_block.shape, v_axis, nout
+    )
+
+
+def map_lazy_pp2dint(
+    values: Any,
+    *,
+    v_axis: int,
+    surface_pressure: Any,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    levels: np.ndarray,
+    log_pressure: bool,
+    out_dtype: np.dtype[Any],
+) -> Any:
+    """Build a lazy Dask array for ``pressure_pp2dint`` with constant ``levels``."""
+    primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
+        values, v_axis, [(surface_pressure, False)]
+    )
+    out_chunks = non_v_chunks[:v_axis] + ((int(levels.size),),) + non_v_chunks[v_axis:]
+    return _map_vertical_blocks(
+        _lazy_pp2dint_block,
+        primary,
+        aligned_aux[0],
+        v_axis=v_axis,
+        ak=ak,
+        bk=bk,
+        levels=levels,
+        log_pressure=bool(log_pressure),
+        out_dtype=out_dtype,
+        num_threads=active_num_threads(),
+        dtype=out_dtype,
+        chunks=out_chunks,
+        meta=np.empty((), dtype=out_dtype),
+    )
+
+
+def _lazy_column_pp2dint_block(
+    v_block: np.ndarray,
+    ps_block: np.ndarray,
+    tgt_block: np.ndarray,
+    *,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    log_pressure: bool,
+    out_dtype: np.dtype[Any],
+    num_threads: int | None,
+) -> np.ndarray:
+    """Pure, pickleable block callback for ``column_pressure_pp2dint``."""
+    nout = tgt_block.shape[-1]
+    out_shape = v_block.shape[:-1] + (nout,)
+    if v_block.size == 0 or tgt_block.size == 0:
+        return np.empty(out_shape, dtype=out_dtype)
+    with scoped_threads(num_threads):
+        v_flat = _flatten_block_vertical(v_block, v_block.ndim - 1, out_dtype)
+        ps_flat = _flatten_block_surface(ps_block)
+        t_flat = _flatten_block_vertical(tgt_block, tgt_block.ndim - 1, np.dtype(np.float64))
+        native = get_native_module().column_pressure_pp2dint(
+            v_flat, ak, bk, ps_flat, t_flat, bool(log_pressure)
+        )
+    return np.asarray(native, dtype=out_dtype).reshape(out_shape)
+
+
+def map_lazy_column_pp2dint(
+    values: Any,
+    target_pressures: Any,
+    *,
+    v_axis: int,
+    surface_pressure: Any,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    log_pressure: bool,
+    out_dtype: np.dtype[Any],
+) -> Any:
+    """Build a lazy Dask array for ``pressure_pp2dint`` with per-column ``target_pressures``.
+
+    The returned array always places the target pressure dimension last (``lead + (nout,)``).
+    """
+    import dask.array as da
+
+    if is_dataarray(values):
+        v_dim = values.dims[v_axis]
+        lead_dims = tuple(d for d in values.dims if d != v_dim)
+        values_last = values if v_axis == values.ndim - 1 else values.transpose(*lead_dims, v_dim)
+    else:
+        raw_values = _extract_raw_data(values)
+        if v_axis == raw_values.ndim - 1:
+            values_last = raw_values
+        elif is_dask_array(raw_values):
+            values_last = da.moveaxis(raw_values, v_axis, -1)
+        else:
+            values_last = np.moveaxis(raw_values, v_axis, -1)
+
+    last_axis = values_last.ndim - 1
+    primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
+        values_last, last_axis, [(surface_pressure, False), (target_pressures, True)]
+    )
+    ps_aligned, tgt_aligned = aligned_aux
+    out_chunks = non_v_chunks + (tgt_aligned.chunks[-1],)
+    return _map_vertical_blocks(
+        _lazy_column_pp2dint_block,
+        primary,
+        ps_aligned,
+        tgt_aligned,
+        ak=ak,
+        bk=bk,
+        log_pressure=bool(log_pressure),
+        out_dtype=out_dtype,
+        num_threads=active_num_threads(),
+        dtype=out_dtype,
+        chunks=out_chunks,
+        meta=np.empty((), dtype=out_dtype),
+    )
+
+
 def _lazy_srh_block(
     u_block: np.ndarray,
     v_block: np.ndarray,
@@ -1492,10 +1829,14 @@ __all__ = [
     "TargetPressureSpec",
     "has_lazy_input",
     "map_lazy_apache_coupled",
+    "map_lazy_column_pp2dint",
     "map_lazy_conservative_remap",
+    "map_lazy_convert_vertical_velocity",
     "map_lazy_fpps_terrain_ps",
     "map_lazy_geopotential_interp",
     "map_lazy_model_level_identity",
+    "map_lazy_pp2dint",
+    "map_lazy_ppvvel",
     "map_lazy_relative_humidity",
     "map_lazy_scalar_interp",
     "map_lazy_srh",

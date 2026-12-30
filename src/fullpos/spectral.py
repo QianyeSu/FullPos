@@ -941,6 +941,7 @@ def _spectral_synthesis_core(
     target_grid: GaussianGrid,
     ntrunc: int | None,
     chunk_size: int | Literal["auto"] | None,
+    num_threads: int | None = None,
 ) -> np.ndarray:
     nfield = math.prod(leading_shape) if leading_shape else 1
     if nfield == 0:
@@ -963,7 +964,7 @@ def _spectral_synthesis_core(
             name="spectral_synthesis",
             n_active_fields=1,
         ),
-        num_threads=None,
+        num_threads=num_threads,
         rust_self_chunked=True,
         input_arrays=(moved,),
         work_dtype=work_dtype,
@@ -1006,6 +1007,7 @@ def spectral_synthesis(
             target_grid=target_grid,
             ntrunc=ntrunc,
             chunk_size=chunk_size,
+            num_threads=num_threads,
         )
         target_shape = _horizontal_shape(target_grid)
         return values.reshape(leading_shape + target_shape)
@@ -1217,6 +1219,7 @@ def spectral_synthesis_chunks(
     grid: str | GaussianGrid,
     ntrunc: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
 ) -> np.ndarray:
     """Synthesize a flattened ``(nfield, nspec2)`` batch in bounded ``chunk_size`` slices.
 
@@ -1235,6 +1238,7 @@ def spectral_synthesis_chunks(
         target_grid=target_grid,
         ntrunc=ntrunc,
         chunk_size=chunk_size,
+        num_threads=num_threads,
     )
 
 

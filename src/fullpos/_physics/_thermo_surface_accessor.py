@@ -29,6 +29,8 @@ class _ThermoSurfaceDataArrayMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
     ) -> xr.DataArray:
         """Compute saturation specific humidity via :func:`fullpos.physics.diagnose_satur`."""
         return self._call_physics(
@@ -42,6 +44,8 @@ class _ThermoSurfaceDataArrayMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
         )
 
     def diagnose_cuadjtq(
@@ -56,6 +60,8 @@ class _ThermoSurfaceDataArrayMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
     ) -> tuple[xr.DataArray, xr.DataArray]:
         """Compute ``CUADJTQ`` adjustment via :func:`fullpos.physics.diagnose_cuadjtq`."""
         return self._call_physics(
@@ -70,6 +76,8 @@ class _ThermoSurfaceDataArrayMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
         )
 
     def diagnose_wet_bulb_temperature(
@@ -82,6 +90,8 @@ class _ThermoSurfaceDataArrayMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
     ) -> xr.DataArray:
         """Compute wet-bulb temperature via :func:`fullpos.physics.diagnose_wet_bulb_temperature`."""
         return self._call_physics(
@@ -94,6 +104,8 @@ class _ThermoSurfaceDataArrayMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
         )
 
     def diagnose_lcl(
@@ -106,6 +118,8 @@ class _ThermoSurfaceDataArrayMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
     ) -> tuple[xr.DataArray, xr.DataArray]:
         """Compute Lifting Condensation Level via :func:`fullpos.physics.diagnose_lcl`."""
         return self._call_physics(
@@ -118,6 +132,8 @@ class _ThermoSurfaceDataArrayMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
         )
 
     def clip_supersaturation(
@@ -131,6 +147,8 @@ class _ThermoSurfaceDataArrayMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
     ) -> xr.DataArray:
         """Clip specific humidity to saturation via :func:`fullpos.physics.clip_supersaturation`."""
         return self._call_physics(
@@ -144,6 +162,8 @@ class _ThermoSurfaceDataArrayMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
         )
 
     def diagnose_monin_obukhov_from_fluxes(
@@ -437,6 +457,8 @@ class _ThermoSurfaceDatasetMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
     ) -> xr.DataArray:
         """Compute saturation specific humidity from variables in this ``Dataset``."""
         p_da, t_da = self._resolve_ds((
@@ -454,6 +476,8 @@ class _ThermoSurfaceDatasetMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
         )
 
     def diagnose_cuadjtq(
@@ -469,6 +493,8 @@ class _ThermoSurfaceDatasetMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
     ) -> tuple[xr.DataArray, xr.DataArray]:
         """Compute ``CUADJTQ`` adjustment from variables in this ``Dataset``."""
         p_da, t_da, q_da = self._resolve_ds((
@@ -488,6 +514,8 @@ class _ThermoSurfaceDatasetMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
         )
 
     def diagnose_wet_bulb_temperature(
@@ -501,6 +529,8 @@ class _ThermoSurfaceDatasetMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
     ) -> xr.DataArray:
         """Compute wet-bulb temperature from variables in this ``Dataset``."""
         p_da, t_da, q_da = self._resolve_ds((
@@ -518,6 +548,8 @@ class _ThermoSurfaceDatasetMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
         )
 
     def diagnose_lcl(
@@ -531,6 +563,8 @@ class _ThermoSurfaceDatasetMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
     ) -> tuple[xr.DataArray, xr.DataArray]:
         """Compute LCL ``(p_lcl, t_lcl)`` from variables in this ``Dataset``."""
         p_da, t_da, q_da = self._resolve_ds((
@@ -548,6 +582,8 @@ class _ThermoSurfaceDatasetMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
         )
 
     def clip_supersaturation(
@@ -562,6 +598,8 @@ class _ThermoSurfaceDatasetMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
     ) -> xr.DataArray:
         """Clip specific humidity to saturation from variables in this ``Dataset``."""
         p_da, t_da, q_da = self._resolve_ds((
@@ -580,6 +618,8 @@ class _ThermoSurfaceDatasetMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
         )
 
     def diagnose_monin_obukhov_from_fluxes(

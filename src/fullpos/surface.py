@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 import numpy as np
 
+from ._dataset_dispatch import dispatch_dataset_variables
 from ._physics._dispatch import _shapes_compatible, _validate_shared_dataarray_coords
 
 from ._grid_utils import (
@@ -100,8 +101,8 @@ def _resolve_surface_physics_constants(
     return resolved_tc, resolved_sc, resolved_mc, entry
 
 
-def _attach_history_if_da(obj: Any, hist_entry: str | None) -> Any:
-    if hist_entry is not None and is_dataarray(obj):
+def _attach_history_if_da(obj: Any, hist_entry: str | None, *, keep_attrs: bool = True) -> Any:
+    if keep_attrs and hist_entry is not None and is_dataarray(obj):
         obj.attrs = append_history(obj.attrs, hist_entry)
     return obj
 
@@ -1149,7 +1150,7 @@ def _as_raw(val: Any) -> Any:
     return _align_da_to_ref_raw(val, None)
 
 
-def _wrap_like(arr: Any, template, name: str | None = None):
+def _wrap_like(arr: Any, template, name: str | None = None, *, keep_attrs: bool = True):
     if is_dataarray(template):
         xr = import_xarray()
         return xr.DataArray(
@@ -1157,7 +1158,7 @@ def _wrap_like(arr: Any, template, name: str | None = None):
             dims=template.dims,
             coords=template.coords,
             name=name or template.name,
-            attrs=dict(template.attrs),
+            attrs=dict(template.attrs) if keep_attrs else {},
         )
     return arr
 
@@ -1170,6 +1171,7 @@ def _wrap_surface_output(
     ref_dims: tuple[str, ...] | None,
     broadcast_shape: tuple[Any, ...],
     name: str,
+    keep_attrs: bool = True,
 ) -> Any:
     if not is_dataarray(orig_template):
         return arr
@@ -1177,8 +1179,8 @@ def _wrap_surface_output(
         orig_dims = tuple(str(d) for d in orig_template.dims)
         if orig_dims != ref_dims:
             aligned_tmpl = orig_template.transpose(*ref_dims)
-            return _wrap_like(arr, aligned_tmpl, name=name).transpose(*orig_dims)
-        return _wrap_like(arr, orig_template, name=name)
+            return _wrap_like(arr, aligned_tmpl, name=name, keep_attrs=keep_attrs).transpose(*orig_dims)
+        return _wrap_like(arr, orig_template, name=name, keep_attrs=keep_attrs)
     if ref_da is not None and _shapes_compatible(tuple(ref_da.shape), broadcast_shape):
         xr = import_xarray()
         return xr.DataArray(
@@ -1186,7 +1188,7 @@ def _wrap_surface_output(
             dims=ref_da.dims,
             coords=ref_da.coords,
             name=name,
-            attrs=dict(orig_template.attrs),
+            attrs=dict(orig_template.attrs) if keep_attrs else {},
         )
     return arr
 
@@ -1446,6 +1448,8 @@ def correct_surface_orography(
     constants: ThermodynamicConstantsLike = None,
     surface_constants: SurfaceLayerConstantsLike = None,
     moist_constants: MoistThermoConstantsLike = None,
+    keep_attrs: bool = True,
+    num_threads: int | None = None,
 ):
     """Apply OpenIFS CY49R1 surface/screen-level orography-difference corrections.
 
@@ -1466,10 +1470,11 @@ def correct_surface_orography(
     )
 
     _validate_chunk_size_arg(chunk_size, 1)
+    eff_threads = num_threads if num_threads is not None else (budget.num_threads if budget is not None else None)
     opt_inputs = {"sp": sp, "t2m": t2m, "ts": ts, "q2m": q2m, "rh2m": rh2m}
     active_keys = [k for k, v in opt_inputs.items() if v is not None]
     if not active_keys:
-        with scoped_threads(budget.num_threads if budget is not None else None):
+        with scoped_threads(eff_threads):
             return {}
 
     da_candidates = [
@@ -1491,19 +1496,20 @@ def correct_surface_orography(
 
         def _blk_stack(b_so: np.ndarray, b_to: np.ndarray, *b_opts: np.ndarray) -> np.ndarray:
             kw: dict[str, Any] = {k: b_opts[i] for i, k in enumerate(active_keys)}
-            res = correct_surface_orography_kernel(
-                b_so,
-                b_to,
-                lapse_rate=lapse_rate,
-                orography_is_geopotential=orography_is_geopotential,
-                water_only=water_only,
-                clip_humidity=clip_humidity,
-                rh_percent=rh_percent,
-                constants=resolved_tc,
-                surface_constants=resolved_sc,
-                moist_constants=resolved_mc,
-                **kw,
-            )
+            with scoped_threads(eff_threads):
+                res = correct_surface_orography_kernel(
+                    b_so,
+                    b_to,
+                    lapse_rate=lapse_rate,
+                    orography_is_geopotential=orography_is_geopotential,
+                    water_only=water_only,
+                    clip_humidity=clip_humidity,
+                    rh_percent=rh_percent,
+                    constants=resolved_tc,
+                    surface_constants=resolved_sc,
+                    moist_constants=resolved_mc,
+                    **kw,
+                )
             return np.stack([res[k] for k in active_keys], axis=0)
 
         sample_dtype = np.dtype(np.float32) if np.dtype(first_active.dtype) == np.float32 else np.dtype(np.float64)
@@ -1524,8 +1530,10 @@ def correct_surface_orography(
                     ref_dims=ref_dims,
                     broadcast_shape=out_shape,
                     name=k,
+                    keep_attrs=keep_attrs,
                 ),
                 hist_entry,
+                keep_attrs=keep_attrs,
             )
             for i, k in enumerate(active_keys)
         }
@@ -1558,6 +1566,7 @@ def correct_surface_orography(
         chunk_size=chunk_size,
         budget=budget,
         policy=policy,
+        num_threads=num_threads,
     )
     return {
         k: _attach_history_if_da(
@@ -1568,8 +1577,10 @@ def correct_surface_orography(
                 ref_dims=ref_dims,
                 broadcast_shape=broadcast_shape,
                 name=k,
+                keep_attrs=keep_attrs,
             ),
             hist_entry,
+            keep_attrs=keep_attrs,
         )
         for k, v in raw.items()
     }
@@ -1589,6 +1600,8 @@ def clip_physical_fields(
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | None = None,
+    keep_attrs: bool = True,
+    num_threads: int | None = None,
 ):
     """Apply authentic OpenIFS CY49R1 physical bounds & land/sea consistency clipping.
 
@@ -1602,6 +1615,7 @@ def clip_physical_fields(
     from .interpolation.kernels import clip_physical_field_kernel
 
     _validate_chunk_size_arg(chunk_size, 1)
+    eff_threads = num_threads if num_threads is not None else (budget.num_threads if budget is not None else None)
 
     def _clip_one(val: Any, kind: str, template: Any) -> Any:
         ref_da = val if is_dataarray(val) else None
@@ -1629,16 +1643,17 @@ def clip_physical_fields(
                 if has_lsm:
                     idx += 1
                 b_ts = aux[idx] if has_ts else None
-                return clip_physical_field_kernel(
-                    b_val,
-                    kind,
-                    lsm=b_lsm,
-                    surface_temperature=b_ts,
-                    min_val=min_val,
-                    max_val=max_val,
-                    sea_val=sea_val,
-                    threshold=threshold,
-                )
+                with scoped_threads(eff_threads):
+                    return clip_physical_field_kernel(
+                        b_val,
+                        kind,
+                        lsm=b_lsm,
+                        surface_temperature=b_ts,
+                        min_val=min_val,
+                        max_val=max_val,
+                        sea_val=sea_val,
+                        threshold=threshold,
+                    )
 
             out_dtype = np.dtype(np.float32) if np.dtype(raw.dtype) == np.float32 else np.dtype(np.float64)
             out_d = _lazy_map_aligned_arrays(
@@ -1647,7 +1662,7 @@ def clip_physical_fields(
                 out_dtype=out_dtype,
                 broadcast_shape=broadcast_shape,
             )
-            return _wrap_like(out_d, template)
+            return _wrap_like(out_d, template, keep_attrs=keep_attrs)
 
         assert broadcast_shape is not None
         active_eager = [a for a in (raw, lsm_arr, ts_arr) if a is not None]
@@ -1662,7 +1677,7 @@ def clip_physical_fields(
             budget=budget,
             policy=policy,
         ):
-            with scoped_threads(budget.num_threads if budget is not None else None):
+            with scoped_threads(eff_threads):
                 clipped = clip_physical_field_kernel(
                     raw,
                     kind,
@@ -1698,17 +1713,18 @@ def clip_physical_fields(
                 chunk_size=chunk_size,
                 budget=budget,
                 policy=policy,
+                num_threads=num_threads,
             )["clipped"]
-        return _wrap_like(clipped, template)
+        return _wrap_like(clipped, template, keep_attrs=keep_attrs)
 
     if is_dataset(fields):
-        xr = import_xarray()
-        return xr.Dataset(
-            {
-                name: _clip_one(da, (field_kinds or {}).get(str(name), field_kind or str(name)), da)
-                for name, da in fields.data_vars.items()
-            },
-            attrs=dict(fields.attrs),
+        return dispatch_dataset_variables(
+            fields,
+            transform_var=lambda name, da: _clip_one(
+                da, (field_kinds or {}).get(name, field_kind or name), da
+            ),
+            skip_non_horizontal=False,
+            keep_attrs=keep_attrs,
         )
 
     if isinstance(fields, dict):
@@ -2072,31 +2088,55 @@ def modify_precipitation_field(
     / ``xarray.Dataset`` inputs while preserving native ``float32`` / ``float64`` dtype.
     """
     if is_dataset(values):
-        xr = import_xarray()
-        out = xr.Dataset(attrs=dict(values.attrs) if keep_attrs else {})
-        for name, da in values.data_vars.items():
-            out[name] = modify_precipitation_field(
+        return dispatch_dataset_variables(
+            values,
+            transform_var=lambda _name, da: modify_precipitation_field(
                 da,
                 source_grid=source_grid,
                 source_pl=source_pl,
+                axis=axis,
                 keep_attrs=keep_attrs,
                 chunk_size=chunk_size,
                 budget=budget,
                 policy=policy,
-            )
-        return out
+            ),
+            skip_non_horizontal=False,
+            keep_attrs=keep_attrs,
+        )
 
     if is_dataarray(values):
         pl_arr = _resolve_precip_pl(source_grid, source_pl, values_da=values)
 
+        hdims: tuple[Any, ...]
         if pl_arr is not None:
             npts = int(pl_arr.sum())
-            hdims = tuple(d for d in values.dims if values.sizes[d] == npts)[:1]
+            if axis is not None:
+                if isinstance(axis, tuple):
+                    if len(axis) != 1:
+                        raise ValueError(f"packed modify_precipitation_field expects a single axis, got {axis!r}")
+                    ax = int(axis[0])
+                else:
+                    ax = int(axis)
+                ax_norm = ax + values.ndim if ax < 0 else ax
+                if ax_norm < 0 or ax_norm >= values.ndim:
+                    raise ValueError(f"axis {axis!r} is out of bounds for {values.ndim}D DataArray")
+                if values.sizes[values.dims[ax_norm]] != npts:
+                    raise ValueError(
+                        f"packed axis size {values.sizes[values.dims[ax_norm]]} does not match sum(source_pl)={npts}"
+                    )
+                hdims = (values.dims[ax_norm],)
+            else:
+                hdims = tuple(d for d in values.dims if values.sizes[d] == npts)[:1]
             if not hdims:
                 raise ValueError(f"could not locate packed dimension of size {npts} in {values.dims}")
             tail_shape: tuple[int, ...] = (npts,)
         else:
-            if "latitude" in values.dims and "longitude" in values.dims:
+            if axis is not None:
+                if values.ndim < 2:
+                    raise ValueError("regular modify_precipitation_field requires at least 2D input")
+                axes_norm = _normalize_horizontal_axes(values.ndim, 2, axis)
+                hdims = (values.dims[axes_norm[0]], values.dims[axes_norm[1]])
+            elif "latitude" in values.dims and "longitude" in values.dims:
                 hdims = ("latitude", "longitude")
             elif "lat" in values.dims and "lon" in values.dims:
                 hdims = ("lat", "lon")
