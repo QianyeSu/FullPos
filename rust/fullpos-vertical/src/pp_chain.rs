@@ -36,7 +36,7 @@ use crate::hydrostatic::{
     HybridTopPrefix, LN_TOP_FLOOR,
 };
 use crate::stream_state::{
-    canonicalize_hybrid_ab, copy_ordered_f64, prepare_hybrid_geom_tolerant_checked,
+    copy_ordered_f64, orient_hybrid_ab, prepare_hybrid_geom_tolerant_checked,
 };
 use crate::targets::is_identity_hybrid_grid;
 
@@ -2444,6 +2444,7 @@ fn run_pp2dint_chunk(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
+    has_invalid_ps: bool,
     reversed: bool,
     prefix: &HybridTopPrefix,
     targets: &[f64],
@@ -2476,7 +2477,13 @@ fn run_pp2dint_chunk(
 
     for local_j in 0..tile_cols {
         let j = ncol_offset + local_j;
-        compute_pp_pressures_col_with_prefix(ak, bk, ps[j], prefix, &mut presh, &mut presf);
+        let ps_j = ps[j];
+        if has_invalid_ps && (!ps_j.is_finite() || ps_j <= 0.0) {
+            col_out.fill(f64::NAN);
+            out_chunk.write_f64(local_j * nout..(local_j + 1) * nout, &col_out);
+            continue;
+        }
+        compute_pp_pressures_col_with_prefix(ak, bk, ps_j, prefix, &mut presh, &mut presf);
         if log_pressure {
             tables.fill_ln_p_full_with_prefix(&presh, &presf, prefix);
         } else {
@@ -2552,7 +2559,9 @@ fn run_pp2dint_tiled(
         validate_per_column_levels(targets, &p_label)?;
     }
 
-    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
+    let (core, has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
+    let reversed = core.reversed;
+    let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
     let ak_eff = ak_c.as_ref();
     let bk_eff = bk_c.as_ref();
 
@@ -2580,6 +2589,7 @@ fn run_pp2dint_tiled(
             ak_eff,
             bk_eff,
             ps,
+            has_invalid_ps,
             reversed,
             &prefix,
             targets,
@@ -3185,19 +3195,9 @@ fn run_pp_tiled_scalar(
 ) -> Result<FloatOutBuf> {
     let (core, _) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
     let reversed = core.reversed;
-    let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if reversed {
-        (
-            ak.iter().copied().rev().collect(),
-            bk.iter().copied().rev().collect(),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let (ak_eff, bk_eff): (&[f64], &[f64]) = if reversed {
-        (&ak_rev_buf, &bk_rev_buf)
-    } else {
-        (ak, bk)
-    };
+    let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
+    let ak_eff = ak_c.as_ref();
+    let bk_eff = bk_c.as_ref();
     let prefix = HybridTopPrefix::build_pp(ak_eff, bk_eff);
     let mut out = FloatOutBuf::zeros(ncol * nout, values.is_f32());
     let par = should_parallelize(ncol * nlev.max(nout));
@@ -3339,19 +3339,9 @@ fn run_pp_tiled_uv(
 ) -> Result<(FloatOutBuf, FloatOutBuf)> {
     let (core, _) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
     let reversed = core.reversed;
-    let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if reversed {
-        (
-            ak.iter().copied().rev().collect(),
-            bk.iter().copied().rev().collect(),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let (ak_eff, bk_eff): (&[f64], &[f64]) = if reversed {
-        (&ak_rev_buf, &bk_rev_buf)
-    } else {
-        (ak, bk)
-    };
+    let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
+    let ak_eff = ak_c.as_ref();
+    let bk_eff = bk_c.as_ref();
     let prefix = HybridTopPrefix::build_pp(ak_eff, bk_eff);
     let mut u_out = FloatOutBuf::zeros(ncol * nout, u.is_f32());
     let mut v_out = FloatOutBuf::zeros(ncol * nout, v.is_f32());
@@ -3915,29 +3905,23 @@ fn fill_hybrid_target_pressures_col(
     Ok(())
 }
 
-fn validate_hybrid_target_pressures(
-    ps: &[f64],
-    target_ak: &[f64],
-    target_bk: &[f64],
-) -> Result<usize> {
-    let nout = validate_hybrid_ab(target_ak, target_bk, 1)?;
-    for (j, &ps_j) in ps.iter().enumerate() {
-        if !ps_j.is_finite() {
-            return Err(FullposError::InvalidArgument(format!(
-                "hybrid surface pressure must be finite at col {j}, got {ps_j}"
-            )));
+fn mask_invalid_ps_identity_buf(buf: &mut FloatOutBuf, ps: &[f64], nlev: usize) {
+    match buf {
+        FloatOutBuf::F32(v) => {
+            for (j, &ps_j) in ps.iter().enumerate() {
+                if !ps_j.is_finite() || ps_j <= 0.0 {
+                    v[j * nlev..(j + 1) * nlev].fill(f32::NAN);
+                }
+            }
         }
-        for k in 0..nout {
-            let p = 0.5
-                * (target_ak[k] + target_bk[k] * ps_j + target_ak[k + 1] + target_bk[k + 1] * ps_j);
-            if !p.is_finite() || p <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "hybrid target pressures must be positive and finite, got {p} at col {j}, level {k}"
-                )));
+        FloatOutBuf::F64(v) => {
+            for (j, &ps_j) in ps.iter().enumerate() {
+                if !ps_j.is_finite() || ps_j <= 0.0 {
+                    v[j * nlev..(j + 1) * nlev].fill(f64::NAN);
+                }
             }
         }
     }
-    Ok(nout)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3961,8 +3945,12 @@ fn hybrid_pressure_ppq_erased(
         ));
     }
     if is_identity_hybrid_grid(ak, bk, target_ak, target_bk) {
-        validate_hybrid_target_pressures(ps, target_ak, target_bk)?;
-        return Ok(values.to_out_buf());
+        let (_core, has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
+        let mut out = values.to_out_buf();
+        if has_invalid_ps {
+            mask_invalid_ps_identity_buf(&mut out, ps, nlev);
+        }
+        return Ok(out);
     }
     run_pp_tiled_scalar(
         values,
@@ -4122,8 +4110,12 @@ fn hybrid_pressure_ppt_erased(
         ));
     }
     if is_identity_hybrid_grid(ak, bk, target_ak, target_bk) {
-        validate_hybrid_target_pressures(ps, target_ak, target_bk)?;
-        return Ok(values.to_out_buf());
+        let (_core, has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
+        let mut out = values.to_out_buf();
+        if has_invalid_ps {
+            mask_invalid_ps_identity_buf(&mut out, ps, nlev);
+        }
+        return Ok(out);
     }
     run_pp_tiled_scalar(
         values,
@@ -4163,8 +4155,14 @@ fn hybrid_pressure_ppuv_erased(
         ));
     }
     if is_identity_hybrid_grid(ak, bk, target_ak, target_bk) {
-        validate_hybrid_target_pressures(ps, target_ak, target_bk)?;
-        return Ok((u.to_out_buf(), v.to_out_buf()));
+        let (_core, has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
+        let mut u_out = u.to_out_buf();
+        let mut v_out = v.to_out_buf();
+        if has_invalid_ps {
+            mask_invalid_ps_identity_buf(&mut u_out, ps, nlev);
+            mask_invalid_ps_identity_buf(&mut v_out, ps, nlev);
+        }
+        return Ok((u_out, v_out));
     }
     run_pp_tiled_uv(
         u,
@@ -4692,19 +4690,9 @@ fn ppgeop_tiled_impl(
     }
 
     let reversed = core.reversed;
-    let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if reversed {
-        (
-            ak.iter().copied().rev().collect(),
-            bk.iter().copied().rev().collect(),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let (ak_eff, bk_eff): (&[f64], &[f64]) = if reversed {
-        (&ak_rev_buf, &bk_rev_buf)
-    } else {
-        (ak, bk)
-    };
+    let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
+    let ak_eff = ak_c.as_ref();
+    let bk_eff = bk_c.as_ref();
 
     let mut vdelb = vec![0.0_f64; nlev];
     let mut vc = vec![0.0_f64; nlev];
@@ -6014,5 +6002,208 @@ mod tier1_parity_tests {
             pressure_ppt_with_config(&t3, 1, 3, &ak3, &bk3, &ps, &[105_000.0], None, &zero_low)
                 .unwrap();
         assert!((ppt_zero_low[0] - ppt_def[0]).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn test_hybrid_pressure_identity_masks_invalid_ps_and_validates_coeffs() {
+        let ak_asc = [0.0, 20_000.0, 10_000.0, 0.0];
+        let bk_asc = [0.0, 0.1, 0.5, 1.0];
+        let nlev = 3usize;
+        let ps_cases: &[&[f64]] = &[
+            &[
+                101_325.0,
+                f64::NAN,
+                0.0,
+                -500.0,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            &[f64::NAN, 0.0, -250.0, f64::INFINITY],
+        ];
+
+        for reversed in [false, true] {
+            let (ak, bk): (Vec<f64>, Vec<f64>) = if reversed {
+                (
+                    ak_asc.iter().copied().rev().collect(),
+                    bk_asc.iter().copied().rev().collect(),
+                )
+            } else {
+                (ak_asc.to_vec(), bk_asc.to_vec())
+            };
+
+            for &ps in ps_cases {
+                let ncol = ps.len();
+                let vals: Vec<f64> = (0..ncol * nlev).map(|i| 230.0 + (i as f64) * 1.7).collect();
+                let u: Vec<f64> = (0..ncol * nlev).map(|i| 5.0 + (i as f64) * 0.5).collect();
+                let v: Vec<f64> = (0..ncol * nlev).map(|i| -3.0 + (i as f64) * 0.25).collect();
+
+                let out_q = hybrid_pressure_ppq(&vals, ncol, nlev, &ak, &bk, ps, &ak, &bk).unwrap();
+                let out_t = hybrid_pressure_ppt(&vals, ncol, nlev, &ak, &bk, ps, &ak, &bk).unwrap();
+                let (out_u, out_v) =
+                    hybrid_pressure_ppuv(&u, &v, ncol, nlev, &ak, &bk, ps, &ak, &bk).unwrap();
+
+                let vals_f32: Vec<f32> = vals.iter().map(|&x| x as f32).collect();
+                let u_f32: Vec<f32> = u.iter().map(|&x| x as f32).collect();
+                let v_f32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+                let out_q32 =
+                    hybrid_pressure_ppq(&vals_f32, ncol, nlev, &ak, &bk, ps, &ak, &bk).unwrap();
+                let out_t32 =
+                    hybrid_pressure_ppt(&vals_f32, ncol, nlev, &ak, &bk, ps, &ak, &bk).unwrap();
+                let (out_u32, out_v32) =
+                    hybrid_pressure_ppuv(&u_f32, &v_f32, ncol, nlev, &ak, &bk, ps, &ak, &bk)
+                        .unwrap();
+
+                for (j, &ps_j) in ps.iter().enumerate() {
+                    let invalid = !ps_j.is_finite() || ps_j <= 0.0;
+                    for k in 0..nlev {
+                        let idx = j * nlev + k;
+                        if invalid {
+                            assert!(out_q[idx].is_nan());
+                            assert!(out_t[idx].is_nan());
+                            assert!(out_u[idx].is_nan());
+                            assert!(out_v[idx].is_nan());
+                            assert!(out_q32[idx].is_nan());
+                            assert!(out_t32[idx].is_nan());
+                            assert!(out_u32[idx].is_nan());
+                            assert!(out_v32[idx].is_nan());
+                        } else {
+                            assert_eq!(out_q[idx], vals[idx]);
+                            assert_eq!(out_t[idx], vals[idx]);
+                            assert_eq!(out_u[idx], u[idx]);
+                            assert_eq!(out_v[idx], v[idx]);
+                            assert_eq!(out_q32[idx], vals_f32[idx]);
+                            assert_eq!(out_t32[idx], vals_f32[idx]);
+                            assert_eq!(out_u32[idx], u_f32[idx]);
+                            assert_eq!(out_v32[idx], v_f32[idx]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Non-monotonic and negative hybrid coefficients must still fail on identity grids.
+        let ak_bad = [0.0, 60_000.0, 10_000.0, 0.0];
+        let bk_bad = [0.0, 0.0, 0.2, 1.0];
+        let ak_neg = [-100.0, 20_000.0, 10_000.0, 0.0];
+        let ps_bad = [f64::NAN, 0.0];
+        let v2 = vec![260.0_f64; 2 * nlev];
+        for (a_err, b_err) in [(&ak_bad[..], &bk_bad[..]), (&ak_neg[..], &bk_asc[..])] {
+            assert!(
+                hybrid_pressure_ppq(&v2, 2, nlev, a_err, b_err, &ps_bad, a_err, b_err).is_err()
+            );
+            assert!(
+                hybrid_pressure_ppt(&v2, 2, nlev, a_err, b_err, &ps_bad, a_err, b_err).is_err()
+            );
+            assert!(
+                hybrid_pressure_ppuv(&v2, &v2, 2, nlev, a_err, b_err, &ps_bad, a_err, b_err)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_pp2dint_masks_invalid_ps_and_validates_coeffs() {
+        let ak_asc = [0.0, 20_000.0, 10_000.0, 0.0];
+        let bk_asc = [0.0, 0.1, 0.5, 1.0];
+        let nlev = 3usize;
+        let levels = [30_000.0_f64, 65_000.0, 95_000.0];
+        let nout = levels.len();
+        let ps_mixed = [
+            101_325.0,
+            -500.0,
+            0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let ncol = ps_mixed.len();
+        let vals: Vec<f64> = (0..ncol * nlev).map(|i| 220.0 + (i as f64) * 3.5).collect();
+        let vals_f32: Vec<f32> = vals.iter().map(|&x| x as f32).collect();
+        let col_targets: Vec<f64> = (0..ncol).flat_map(|_| levels.iter().copied()).collect();
+
+        for reversed in [false, true] {
+            let (ak, bk): (Vec<f64>, Vec<f64>) = if reversed {
+                (
+                    ak_asc.iter().copied().rev().collect(),
+                    bk_asc.iter().copied().rev().collect(),
+                )
+            } else {
+                (ak_asc.to_vec(), bk_asc.to_vec())
+            };
+
+            for log_p in [false, true] {
+                let ref0 = pressure_pp2dint(
+                    &vals[..nlev],
+                    1,
+                    nlev,
+                    &ak,
+                    &bk,
+                    &[ps_mixed[0]],
+                    &levels,
+                    log_p,
+                )
+                .unwrap();
+                let out_1d =
+                    pressure_pp2dint(&vals, ncol, nlev, &ak, &bk, &ps_mixed, &levels, log_p)
+                        .unwrap();
+                let out_col = column_pressure_pp2dint(
+                    &vals,
+                    ncol,
+                    nlev,
+                    nout,
+                    &ak,
+                    &bk,
+                    &ps_mixed,
+                    &col_targets,
+                    log_p,
+                )
+                .unwrap();
+                let out_1d_f32 =
+                    pressure_pp2dint(&vals_f32, ncol, nlev, &ak, &bk, &ps_mixed, &levels, log_p)
+                        .unwrap();
+
+                for m in 0..nout {
+                    assert!((out_1d[m] - ref0[m]).abs() <= 1e-12);
+                    assert!((out_col[m] - ref0[m]).abs() <= 1e-12);
+                    assert!((f64::from(out_1d_f32[m]) - ref0[m]).abs() <= 1e-3);
+                }
+                for j in 1..ncol {
+                    for m in 0..nout {
+                        assert!(out_1d[j * nout + m].is_nan());
+                        assert!(out_col[j * nout + m].is_nan());
+                        assert!(out_1d_f32[j * nout + m].is_nan());
+                    }
+                }
+            }
+        }
+
+        // All-masked ps succeeds and outputs all-NaN; non-monotonic (ak, bk) still fails.
+        let ps_all = [f64::NAN, 0.0, -100.0];
+        let out_all = pressure_pp2dint(
+            &vals[..3 * nlev],
+            3,
+            nlev,
+            &ak_asc,
+            &bk_asc,
+            &ps_all,
+            &levels,
+            false,
+        )
+        .unwrap();
+        assert!(out_all.iter().all(|x| x.is_nan()));
+
+        let ak_bad = [0.0, 60_000.0, 10_000.0, 0.0];
+        let bk_bad = [0.0, 0.0, 0.2, 1.0];
+        assert!(pressure_pp2dint(
+            &vals[..3 * nlev],
+            3,
+            nlev,
+            &ak_bad,
+            &bk_bad,
+            &ps_all,
+            &levels,
+            false
+        )
+        .is_err());
     }
 }

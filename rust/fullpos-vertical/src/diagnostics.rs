@@ -35,7 +35,7 @@ use crate::pp_chain::{
     PpBracketPoint, PpColTables,
 };
 use crate::stream_state::{
-    canonicalize_hybrid_ab, copy_ordered_f64, prepare_hybrid_geom_tolerant_checked,
+    copy_ordered_f64, orient_hybrid_ab, prepare_hybrid_geom_tolerant_checked,
     tolerant_surface_pressure_bounds, validate_hybrid_coeffs, validate_hybrid_monotonicity_range,
     validate_surface_pressures,
 };
@@ -2267,6 +2267,7 @@ fn ppvvel_run_tile(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
+    has_invalid_ps: bool,
     reversed: bool,
     targets: &[f64],
     targets_are_1d: bool,
@@ -2292,7 +2293,14 @@ fn ppvvel_run_tile(
 
     for local_j in 0..tile_cols {
         let j = col_start + local_j;
-        compute_pp_pressures_col_with_prefix(ak, bk, ps[j], prefix, &mut presh, &mut presf);
+        let ps_j = ps[j];
+        if has_invalid_ps && (!ps_j.is_finite() || ps_j <= 0.0) {
+            let col_out = col_out_buf.as_mut_slice(nout);
+            col_out.fill(f64::NAN);
+            out_chunk.write_slice_from_f64(local_j * nout, col_out);
+            continue;
+        }
+        compute_pp_pressures_col_with_prefix(ak, bk, ps_j, prefix, &mut presh, &mut presf);
         tables.fill_linear_p_with_prefix(&presh, &presf, prefix);
         let tgt_p = if targets_are_1d {
             targets
@@ -2364,7 +2372,9 @@ fn ppvvel_tiled_impl(
         }
     }
 
-    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
+    let (core, has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
+    let reversed = core.reversed;
+    let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
     let ak_eff = ak_c.as_ref();
     let bk_eff = bk_c.as_ref();
 
@@ -2384,6 +2394,7 @@ fn ppvvel_tiled_impl(
                 ak_eff,
                 bk_eff,
                 ps,
+                has_invalid_ps,
                 reversed,
                 targets,
                 targets_are_1d,
@@ -11451,5 +11462,127 @@ mod tier1_parity_tests {
             (c0.cape[0] - c1.cape[0]).abs() > 1e-2
                 || (c0.lcl_pressure[0] - c1.lcl_pressure[0]).abs() > 1.0
         );
+    }
+
+    #[test]
+    fn test_ppvvel_masks_invalid_ps_and_validates_coeffs() {
+        let ak_asc = [0.0, 20_000.0, 10_000.0, 0.0];
+        let bk_asc = [0.0, 0.1, 0.5, 1.0];
+        let nlev = 3usize;
+        let levels = [30_000.0_f64, 65_000.0, 95_000.0];
+        let nout = levels.len();
+        let ps_mixed = [
+            101_325.0,
+            -500.0,
+            0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let ncol = ps_mixed.len();
+        let vvel: Vec<f64> = (0..ncol * nlev).map(|i| -0.4 + (i as f64) * 0.05).collect();
+        let vvel_f32: Vec<f32> = vvel.iter().map(|&x| x as f32).collect();
+        let col_targets: Vec<f64> = (0..ncol).flat_map(|_| levels.iter().copied()).collect();
+
+        for reversed in [false, true] {
+            let (ak, bk): (Vec<f64>, Vec<f64>) = if reversed {
+                (
+                    ak_asc.iter().copied().rev().collect(),
+                    bk_asc.iter().copied().rev().collect(),
+                )
+            } else {
+                (ak_asc.to_vec(), bk_asc.to_vec())
+            };
+
+            for omega_over_p in [false, true] {
+                let ref0 = pressure_ppvvel(
+                    &vvel[..nlev],
+                    1,
+                    nlev,
+                    &ak,
+                    &bk,
+                    &[ps_mixed[0]],
+                    &levels,
+                    omega_over_p,
+                )
+                .unwrap();
+                let out_1d = pressure_ppvvel(
+                    &vvel,
+                    ncol,
+                    nlev,
+                    &ak,
+                    &bk,
+                    &ps_mixed,
+                    &levels,
+                    omega_over_p,
+                )
+                .unwrap();
+                let out_col = column_pressure_ppvvel(
+                    &vvel,
+                    ncol,
+                    nlev,
+                    nout,
+                    &ak,
+                    &bk,
+                    &ps_mixed,
+                    &col_targets,
+                    omega_over_p,
+                )
+                .unwrap();
+                let out_1d_f32 = pressure_ppvvel(
+                    &vvel_f32,
+                    ncol,
+                    nlev,
+                    &ak,
+                    &bk,
+                    &ps_mixed,
+                    &levels,
+                    omega_over_p,
+                )
+                .unwrap();
+
+                for m in 0..nout {
+                    assert!((out_1d[m] - ref0[m]).abs() <= 1e-12);
+                    assert!((out_col[m] - ref0[m]).abs() <= 1e-12);
+                    let tol = if omega_over_p { 1.0 } else { 1e-4 };
+                    assert!((f64::from(out_1d_f32[m]) - ref0[m]).abs() <= tol);
+                }
+                for j in 1..ncol {
+                    for m in 0..nout {
+                        assert!(out_1d[j * nout + m].is_nan());
+                        assert!(out_col[j * nout + m].is_nan());
+                        assert!(out_1d_f32[j * nout + m].is_nan());
+                    }
+                }
+            }
+        }
+
+        let ps_all = [f64::NAN, 0.0, -100.0];
+        let out_all = pressure_ppvvel(
+            &vvel[..3 * nlev],
+            3,
+            nlev,
+            &ak_asc,
+            &bk_asc,
+            &ps_all,
+            &levels,
+            false,
+        )
+        .unwrap();
+        assert!(out_all.iter().all(|x| x.is_nan()));
+
+        let ak_bad = [0.0, 60_000.0, 10_000.0, 0.0];
+        let bk_bad = [0.0, 0.0, 0.2, 1.0];
+        assert!(pressure_ppvvel(
+            &vvel[..3 * nlev],
+            3,
+            nlev,
+            &ak_bad,
+            &bk_bad,
+            &ps_all,
+            &levels,
+            false,
+        )
+        .is_err());
     }
 }

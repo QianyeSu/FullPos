@@ -824,7 +824,7 @@ def _stream_interp_block(
     if (
         mode != "ppgeop"
         and ak_eff.size > 0
-        and float(ak_eff[0]) <= 0.0
+        and float(ak_eff[0]) == 0.0
         and float(bk_eff[0]) == 0.0
     ):
         # Match compute_pp_pressures_col's PP_PRESSURE_FLOOR (0.1 Pa) at top half-level.

@@ -49,6 +49,26 @@ pub(crate) fn copy_ordered_f64<'a>(
     }
 }
 
+/// Return `(ak, bk)` oriented top-down (`Borrowed` when `!reversed`, reversed `Owned` otherwise).
+#[inline]
+pub(crate) fn orient_hybrid_ab<'a>(
+    ak: &'a [f64],
+    bk: &'a [f64],
+    reversed: bool,
+) -> (std::borrow::Cow<'a, [f64]>, std::borrow::Cow<'a, [f64]>) {
+    if reversed {
+        (
+            std::borrow::Cow::Owned(ak.iter().copied().rev().collect()),
+            std::borrow::Cow::Owned(bk.iter().copied().rev().collect()),
+        )
+    } else {
+        (
+            std::borrow::Cow::Borrowed(ak),
+            std::borrow::Cow::Borrowed(bk),
+        )
+    }
+}
+
 #[inline(never)]
 pub(crate) fn canonicalize_hybrid_ab<'a>(
     ak: &'a [f64],
@@ -67,19 +87,9 @@ pub(crate) fn canonicalize_hybrid_ab<'a>(
         .unwrap_or(101_325.0);
     let first = ak[0] + bk[0] * ps_ref;
     let last = ak[nlev] + bk[nlev] * ps_ref;
-    if first.is_finite() && last.is_finite() && first > last {
-        (
-            true,
-            std::borrow::Cow::Owned(ak.iter().copied().rev().collect()),
-            std::borrow::Cow::Owned(bk.iter().copied().rev().collect()),
-        )
-    } else {
-        (
-            false,
-            std::borrow::Cow::Borrowed(ak),
-            std::borrow::Cow::Borrowed(bk),
-        )
-    }
+    let reversed = first.is_finite() && last.is_finite() && first > last;
+    let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
+    (reversed, ak_c, bk_c)
 }
 
 #[cold]
