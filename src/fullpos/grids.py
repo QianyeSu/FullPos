@@ -3804,6 +3804,13 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
     scan = spec.get("scanning") or {}
     i_neg = bool(scan.get("i_scans_negatively", False))
     j_pos = bool(scan.get("j_scans_positively", False))
+    j_consec = bool(scan.get("j_points_are_consecutive", False))
+    alt_row = bool(scan.get("alternative_row_scanning", False))
+    if j_consec or alt_row:
+        raise ValueError(
+            "unsupported gribx scanning mode: "
+            f"j_points_are_consecutive={j_consec}, alternative_row_scanning={alt_row}"
+        )
     earth_r, semi_a, semi_b = _parse_figure_spec(spec.get("earth"))
 
     if family == "regular_ll":
@@ -3932,9 +3939,19 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 f"regional regular_gg spec (number_of_points={npts} != {8 * n_val * n_val}) "
                 "cannot be represented as global F-grid"
             )
+        if i_neg or j_pos:
+            raise ValueError(
+                "unsupported gribx scanning mode for global regular_gg: "
+                f"i_scans_negatively={i_neg}, j_scans_positively={j_pos}"
+            )
         return _parse_grid_str(f"F{n_val}")
 
     if family == "reduced_gg":
+        if i_neg or j_pos:
+            raise ValueError(
+                "unsupported gribx scanning mode for global reduced_gg: "
+                f"i_scans_negatively={i_neg}, j_scans_positively={j_pos}"
+            )
         n_val = _get_int(spec, "N", "n")
         pl = spec.get("pl")
         if pl is not None:
@@ -4023,20 +4040,22 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 raise ValueError("gribx space_view spec requires positive dx and dy")
             dx_rad = earth_ang / grib_dx
             dy_rad = (eff_b / eff_a) * earth_ang / grib_dy
+            dx = -dx_rad if i_neg else dx_rad
+            dy = dy_rad if j_pos else -dy_rad
             xp_raw = _get_float(spec, "xp", default=0.5 * (ni - 1))
             yp_raw = _get_float(spec, "yp", default=0.5 * (nj - 1))
             xo = _get_float(spec, "xo", default=0.0)
             yo = _get_float(spec, "yo", default=0.0)
-            xp_eff = (xp_raw - xo) if not i_neg else ((ni - 1) - (xp_raw - xo))
-            yp_eff = (yp_raw - yo) if j_pos else ((nj - 1) - (yp_raw - yo))
+            x0 = -(xp_raw - xo) * dx
+            y0 = -(yp_raw - yo) * dy
             return ProjectedGrid(
                 projection="space_view",
                 nx=ni,
                 ny=nj,
-                dx=dx_rad,
-                dy=-dy_rad,
-                x0=-xp_eff * dx_rad,
-                y0=((nj - 1) - yp_eff) * dy_rad,
+                dx=dx,
+                dy=dy,
+                x0=x0,
+                y0=y0,
                 lat0=_get_float(spec, "lap", default=0.0),
                 lon0=_get_float(spec, "lop", default=0.0),
                 earth_radius=earth_r,
@@ -4120,18 +4139,16 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 "angle_of_rotation": _get_float(spec, "angle_of_rotation", default=0.0),
                 "earth_radius": earth_r,
             }
-            x_first, y_first = _resolve_projected_origin_from_first_latlon(
+            x0, y0 = _resolve_projected_origin_from_first_latlon(
                 projection=proj_name,
                 nx=ni,
                 ny=nj,
-                dx=dx_m,
-                dy=dy_m,
+                dx=dx,
+                dy=dy,
                 lat_first=lat_first,
                 lon_first=lon_first,
                 **kw,
             )
-            x0 = x_first + (ni - 1) * dx_m if i_neg else x_first
-            y0 = y_first + (nj - 1) * dy_m if not j_pos else y_first
             return ProjectedGrid(
                 projection=proj_name, nx=ni, ny=nj, dx=dx, dy=dy, x0=x0, y0=y0, **kw
             )
@@ -4145,18 +4162,16 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 ),
                 "earth_radius": earth_r,
             }
-            x_first, y_first = _resolve_projected_origin_from_first_latlon(
+            x0, y0 = _resolve_projected_origin_from_first_latlon(
                 projection="mercator",
                 nx=ni,
                 ny=nj,
-                dx=dx_m,
-                dy=dy_m,
+                dx=dx,
+                dy=dy,
                 lat_first=lat_first,
                 lon_first=lon_first,
                 **kw,
             )
-            x0 = x_first + (ni - 1) * dx_m if i_neg else x_first
-            y0 = y_first + (nj - 1) * dy_m if not j_pos else y_first
             return ProjectedGrid(
                 projection="mercator", nx=ni, ny=nj, dx=dx, dy=dy, x0=x0, y0=y0, **kw
             )
@@ -4173,18 +4188,16 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 ),
                 "earth_radius": earth_r,
             }
-            x_first, y_first = _resolve_projected_origin_from_first_latlon(
+            x0, y0 = _resolve_projected_origin_from_first_latlon(
                 projection="polar_stereographic",
                 nx=ni,
                 ny=nj,
-                dx=dx_m,
-                dy=dy_m,
+                dx=dx,
+                dy=dy,
                 lat_first=lat_first,
                 lon_first=lon_first,
                 **kw,
             )
-            x0 = x_first + (ni - 1) * dx_m if i_neg else x_first
-            y0 = y_first + (nj - 1) * dy_m if not j_pos else y_first
             return ProjectedGrid(
                 projection="polar_stereographic",
                 nx=ni,
