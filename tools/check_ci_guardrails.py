@@ -16,6 +16,15 @@ import sys
 import time
 import zlib
 from dataclasses import dataclass
+from typing import Any
+
+yaml: Any
+try:
+    import yaml as _yaml
+except ImportError:
+    yaml = None
+else:
+    yaml = _yaml
 
 sys.dont_write_bytecode = True
 
@@ -88,12 +97,24 @@ WORKFLOW_USES_RE = re.compile(r"^\s*(?:-\s+)?uses:\s*['\"]?([^'\"#\s]+)['\"]?")
 WORKFLOW_SHA_PIN_RE = re.compile(r"@[0-9a-f]{40}$")
 WORKFLOW_DOCKER_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 WORKFLOW_LATEST_IMAGE_RE = re.compile(r":latest(?=$|[\s'\"`,;)])")
+_WORKFLOW_SHELL_BIN_RE = r"(?:sudo\s+)?(?:/(?:usr/)?bin/)?(?:ba|da|z)?sh\b"
 WORKFLOW_CURL_PIPE_SH_RE = re.compile(
-    r"\bcurl\b[^|\n]*\|\s*(?:sudo\s+)?(?:/(?:usr/)?bin/)?(?:ba|da|z)?sh\b"
+    rf"(?:\b(?:curl|wget)\b[^|\n]*\|\s*{_WORKFLOW_SHELL_BIN_RE}"
+    r"|\b(?:sudo\s+)?(?:/(?:usr/)?bin/)?(?:(?:ba|da|z)?sh|source)\b"
+    r"[^\n]*<\(\s*(?:curl|wget)\b)"
 )
 WORKFLOW_GH_RELEASE_DOWNLOAD_RE = re.compile(r"\bgh\s+release\s+download\b")
-WORKFLOW_SHA256SUM_RE = re.compile(r"\bsha256sum\b")
+WORKFLOW_SHA256SUM_RE = re.compile(
+    r"(?:^|[|;&(]|\b(?:then|do|else)\b)\s*"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"
+    r"(?:"
+    r"(?:/(?:usr/)?bin/)?sha256sum(?:\s+-[^\s|;&)]+)*\s+(?:-[A-Za-z]*c[A-Za-z]*\b|--check\b)"
+    r"|(?:/(?:usr/)?bin/)?shasum(?:\s+-[^\s|;&)]+)*\s+(?:-a\s*256|--algorithm(?:=|\s+)256)(?:\s+-[^\s|;&)]+)*\s+(?:-[A-Za-z]*c[A-Za-z]*\b|--check\b)"
+    r"|(?:/(?:usr/)?bin/)?shasum(?:\s+-[^\s|;&)]+)*\s+(?:-[A-Za-z]*c[A-Za-z]*\b|--check\b)(?:\s+-[^\s|;&)]+)*\s+(?:-a\s*256|--algorithm(?:=|\s+)256)\b"
+    r")"
+)
 WORKFLOW_RUN_KEY_RE = re.compile(r"^(\s*(?:-\s+)?)run:\s*(.*)$")
+WORKFLOW_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*(?:\s*#.*)?$")
 WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS = frozenset(
     {
         "-R",
@@ -235,8 +256,8 @@ def scan_vertical_lazy_imports(root: pathlib.Path) -> list[str]:
     vertical_dir = root / "src" / "fullpos" / "_vertical"
     if not vertical_dir.exists():
         return errors
-    for path in sorted(vertical_dir.glob("*.py")):
-        if path.name == "_xarray_compat.py":
+    for path in sorted(vertical_dir.rglob("*.py")):
+        if path.relative_to(vertical_dir).as_posix() == "_xarray_compat.py":
             continue
         source = path.read_text(encoding="utf-8")
         rel = path.relative_to(root).as_posix()
@@ -250,8 +271,8 @@ def scan_unapproved_detach(root: pathlib.Path) -> list[str]:
     py_src = root / "rust" / "fullpos-py" / "src"
     if not py_src.exists():
         return errors
-    for path in sorted(py_src.glob("*.rs")):
-        if path.name in APPROVED_DETACH_FILES:
+    for path in sorted(py_src.rglob("*.rs")):
+        if path.relative_to(py_src).as_posix() in APPROVED_DETACH_FILES:
             continue
         text = path.read_text(encoding="utf-8")
         for lineno, line in enumerate(text.splitlines(), 1):
@@ -261,6 +282,123 @@ def scan_unapproved_detach(root: pathlib.Path) -> list[str]:
                 errors.append(
                     f"unapproved .detach(: {rel}:{lineno}: use crate::detach_scoped(...) or crate::detach_serial(...)"
                 )
+    return errors
+
+
+def _tokenize_rust_with_lines(source: str) -> list[tuple[int, str]]:
+    """Tokenize Rust source into (1-based lineno, token) pairs, skipping comments."""
+    tokens: list[tuple[int, str]] = []
+    lineno = 1
+    last_pos = 0
+    for match in RUST_TOKEN_RE.finditer(source):
+        start = match.start()
+        lineno += source.count("\n", last_pos, start)
+        last_pos = start
+        tok = match.group(0)
+        if tok.startswith("//") or tok.startswith("/*"):
+            continue
+        tokens.append((lineno, tok))
+    return tokens
+
+
+def _join_rust_tokens(tokens: list[str]) -> str:
+    """Join normalized Rust tokens without spaces around path separators or delimiters."""
+    out: list[str] = []
+    for tok in tokens:
+        if not out:
+            out.append(tok)
+        elif tok == "::" or out[-1] == "::" or tok in {",", ")"} or out[-1] == "(":
+            out.append(tok)
+        else:
+            out.append(" " + tok)
+    return "".join(out)
+
+
+def _iter_rust_allow_spans(
+    source: str,
+) -> list[tuple[int, int, int, list[tuple[int, str]]]]:
+    """Return (allow_line, open_line, close_line, inner_tokens) for #[allow(...)] / #![allow(...)]."""
+    tokens = _tokenize_rust_with_lines(source)
+    spans: list[tuple[int, int, int, list[tuple[int, str]]]] = []
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        if tokens[idx][1] == "#":
+            j = idx + 1
+            if j < n and tokens[j][1] == "!":
+                j += 1
+            if j < n and tokens[j][1] == "[":
+                bracket_depth = 1
+                k = j + 1
+                while k < n and bracket_depth > 0:
+                    tok_line, tok = tokens[k]
+                    if tok == "[":
+                        bracket_depth += 1
+                    elif tok == "]":
+                        bracket_depth -= 1
+                    elif tok == "allow" and k + 1 < n and tokens[k + 1][1] == "(":
+                        open_line = tokens[k + 1][0]
+                        paren_depth = 1
+                        m = k + 2
+                        inner: list[tuple[int, str]] = []
+                        close_line = open_line
+                        while m < n and paren_depth > 0:
+                            m_line, m_tok = tokens[m]
+                            if m_tok == "(":
+                                paren_depth += 1
+                                inner.append((m_line, m_tok))
+                            elif m_tok == ")":
+                                paren_depth -= 1
+                                if paren_depth == 0:
+                                    close_line = m_line
+                                else:
+                                    inner.append((m_line, m_tok))
+                            else:
+                                inner.append((m_line, m_tok))
+                            m += 1
+                        spans.append((tok_line, open_line, close_line, inner))
+                        k = m
+                        continue
+                    k += 1
+                idx = k
+                continue
+        idx += 1
+    return spans
+
+
+def _check_rust_diff_allow_spans(
+    path_str: str, source: str, added_lines: dict[int, str]
+) -> list[str]:
+    """Check multiline and single-line #[allow(...)] / #![allow(...)] spans touched by added_lines."""
+    errors: list[str] = []
+    for allow_line, open_line, close_line, inner_tokens in _iter_rust_allow_spans(
+        source
+    ):
+        span_added = [ln for ln in added_lines if allow_line <= ln <= close_line]
+        if not span_added:
+            continue
+        if allow_line in added_lines or open_line in added_lines:
+            tokens_to_check = [tok for _, tok in inner_tokens]
+            report_line = allow_line if allow_line in added_lines else span_added[0]
+        else:
+            tokens_to_check = [tok for ln, tok in inner_tokens if ln in added_lines]
+            report_line = min(
+                (ln for ln, _ in inner_tokens if ln in added_lines),
+                default=span_added[0],
+            )
+        if not tokens_to_check:
+            continue
+        normalized = f"allow({_join_rust_tokens(tokens_to_check)})"
+        if DEAD_CODE_RE.search(normalized):
+            errors.append(
+                f"new #[allow(dead_code)] in PR diff: {path_str}:{report_line}: {normalized}"
+            )
+        if ALLOW_SAFETY_CLIPPY_RE.search(normalized):
+            errors.append(
+                f"new bare #[allow(clippy::...)] safety suppression in PR diff "
+                f'(fix the site or use #[expect(clippy::..., reason = "...")]): '
+                f"{path_str}:{report_line}: {normalized}"
+            )
     return errors
 
 
@@ -297,6 +435,7 @@ def scan_pr_diff(root: pathlib.Path, base_ref: str) -> list[str]:
         errors="replace",
     )
     errors: list[str] = []
+    added_by_file: dict[str, dict[int, str]] = {}
     current_file: str | None = None
     line_num = 0
     hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -312,11 +451,27 @@ def scan_pr_diff(root: pathlib.Path, base_ref: str) -> list[str]:
             line_num = int(m.group(1))
             continue
         if raw.startswith("+") and current_file is not None:
-            added = raw[1:]
-            err = check_diff_added_line(current_file, str(line_num), added)
+            added_by_file.setdefault(current_file, {})[line_num] = raw[1:]
+            line_num += 1
+
+    for file_path, added_lines in added_by_file.items():
+        if file_path.startswith("rust/") and file_path.endswith(".rs"):
+            disk_path = root / file_path
+            if disk_path.is_file():
+                source = disk_path.read_text(encoding="utf-8", errors="replace")
+                errors.extend(
+                    _check_rust_diff_allow_spans(file_path, source, added_lines)
+                )
+                for ln, added in added_lines.items():
+                    if RUST_MILESTONE_TEST_RE.search(added):
+                        errors.append(
+                            f"milestone test name in PR diff: {file_path}:{ln}: {added.strip()}"
+                        )
+                continue
+        for ln, added in added_lines.items():
+            err = check_diff_added_line(file_path, str(ln), added)
             if err:
                 errors.append(err)
-            line_num += 1
     return errors
 
 
@@ -1301,8 +1456,159 @@ def _extract_gh_release_download_tag(command: str) -> str | None:
     return None
 
 
-def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
-    """Check one GitHub Actions workflow YAML for unpinned uses:, :latest images, curl|sh, or unverified gh downloads."""
+def _check_workflow_uses_ref(
+    ref: str, label: str, lineno: int, errors: list[str]
+) -> None:
+    """Validate one workflow job/step `uses:` reference."""
+    if ref.startswith("./"):
+        return
+    if ref.startswith("docker://"):
+        if not WORKFLOW_DOCKER_DIGEST_RE.search(ref):
+            errors.append(
+                f"unpinned workflow docker action: {label}:{lineno}: {ref} "
+                "(pin to an immutable @sha256:<digest>)"
+            )
+        return
+    if not WORKFLOW_SHA_PIN_RE.search(ref):
+        errors.append(
+            f"unpinned workflow action: {label}:{lineno}: {ref} "
+            "(pin to a 40-character commit SHA)"
+        )
+
+
+def _check_workflow_run_script(
+    script: str, start_lineno: int, label: str, errors: list[str]
+) -> None:
+    """Check one workflow `run:` script for download-to-shell pipes and unverified gh downloads."""
+    logical_start: int | None = None
+    logical_parts: list[str] = []
+    run_gh_downloads: list[tuple[int, str]] = []
+    run_has_sha256sum = False
+
+    def _flush_logical() -> None:
+        nonlocal logical_start, logical_parts, run_has_sha256sum
+        if logical_start is not None and logical_parts:
+            combined = " ".join(logical_parts)
+            if WORKFLOW_CURL_PIPE_SH_RE.search(combined):
+                errors.append(
+                    f"unverified curl-to-shell pipe in workflow: {label}:{logical_start}: "
+                    f"{combined.strip()}"
+                )
+            if WORKFLOW_SHA256SUM_RE.search(combined):
+                run_has_sha256sum = True
+            if WORKFLOW_GH_RELEASE_DOWNLOAD_RE.search(combined):
+                run_gh_downloads.append((logical_start, combined))
+        logical_start = None
+        logical_parts = []
+
+    for offset, line in enumerate(script.splitlines()):
+        lineno = start_lineno + offset
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            _flush_logical()
+            continue
+        code_line = re.sub(r"\s+#.*$", "", line)
+        if logical_start is None:
+            logical_start = lineno
+        if code_line.rstrip().endswith("\\"):
+            logical_parts.append(code_line.rstrip()[:-1].strip())
+        else:
+            logical_parts.append(code_line.strip())
+            _flush_logical()
+
+    _flush_logical()
+    for dl_lineno, dl_cmd in run_gh_downloads:
+        tag = _extract_gh_release_download_tag(dl_cmd)
+        if tag is None or tag.lower() == "latest":
+            errors.append(
+                f"unpinned gh release download in workflow: {label}:{dl_lineno}: "
+                f"{dl_cmd.strip()} (pin an explicit release tag)"
+            )
+        if not run_has_sha256sum:
+            errors.append(
+                f"unverified gh release download in workflow: {label}:{dl_lineno}: "
+                f"{dl_cmd.strip()} (verify downloaded artifacts with sha256sum)"
+            )
+
+
+def _check_workflow_latest_images(source: str, label: str, errors: list[str]) -> None:
+    """Flag mutable :latest container image references on non-comment workflow lines."""
+    for lineno, line in enumerate(source.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        code_line = re.sub(r"\s+#.*$", "", line)
+        if WORKFLOW_LATEST_IMAGE_RE.search(code_line):
+            errors.append(
+                f"mutable :latest container image in workflow: {label}:{lineno}: "
+                f"{code_line.strip()}"
+            )
+
+
+def _check_workflow_supply_chain_yaml(source: str, label: str) -> list[str] | None:
+    """YAML-aware workflow supply-chain check using PyYAML line marks, or None if unavailable."""
+    if yaml is None:
+        return None
+    try:
+        doc = yaml.compose(source, Loader=yaml.SafeLoader)
+    except Exception:
+        return None
+    if doc is None:
+        return []
+    if not isinstance(doc, yaml.MappingNode):
+        return None
+
+    errors: list[str] = []
+    _check_workflow_latest_images(source, label, errors)
+
+    def _mapping_get(node: Any, key_name: str) -> Any | None:
+        if not isinstance(node, yaml.MappingNode):
+            return None
+        for k_node, v_node in node.value:
+            if isinstance(k_node, yaml.ScalarNode) and k_node.value == key_name:
+                return v_node
+        return None
+
+    jobs_node = _mapping_get(doc, "jobs")
+    if isinstance(jobs_node, yaml.MappingNode):
+        for _job_key, job_node in jobs_node.value:
+            if not isinstance(job_node, yaml.MappingNode):
+                continue
+            job_uses = _mapping_get(job_node, "uses")
+            if isinstance(job_uses, yaml.ScalarNode) and job_uses.value.strip():
+                _check_workflow_uses_ref(
+                    job_uses.value.strip(),
+                    label,
+                    job_uses.start_mark.line + 1,
+                    errors,
+                )
+            steps_node = _mapping_get(job_node, "steps")
+            if not isinstance(steps_node, yaml.SequenceNode):
+                continue
+            for step_node in steps_node.value:
+                if not isinstance(step_node, yaml.MappingNode):
+                    continue
+                step_uses = _mapping_get(step_node, "uses")
+                if isinstance(step_uses, yaml.ScalarNode) and step_uses.value.strip():
+                    _check_workflow_uses_ref(
+                        step_uses.value.strip(),
+                        label,
+                        step_uses.start_mark.line + 1,
+                        errors,
+                    )
+                step_run = _mapping_get(step_node, "run")
+                if isinstance(step_run, yaml.ScalarNode) and step_run.value:
+                    start_lineno = step_run.start_mark.line + 1
+                    if step_run.style in {"|", ">"}:
+                        start_lineno += 1
+                    _check_workflow_run_script(
+                        step_run.value, start_lineno, label, errors
+                    )
+    return errors
+
+
+def _check_workflow_supply_chain_fallback(source: str, label: str) -> list[str]:
+    """Fallback line-based workflow supply-chain check with strict `run:` block skipping."""
     errors: list[str] = []
     logical_start: int | None = None
     logical_parts: list[str] = []
@@ -1357,22 +1663,10 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
             _flush_logical()
             _flush_run_block()
 
-        uses_match = WORKFLOW_USES_RE.match(line)
-        if uses_match:
-            ref = uses_match.group(1)
-            if ref.startswith("./"):
-                pass
-            elif ref.startswith("docker://"):
-                if not WORKFLOW_DOCKER_DIGEST_RE.search(ref):
-                    errors.append(
-                        f"unpinned workflow docker action: {label}:{lineno}: {ref} "
-                        "(pin to an immutable @sha256:<digest>)"
-                    )
-            elif not WORKFLOW_SHA_PIN_RE.search(ref):
-                errors.append(
-                    f"unpinned workflow action: {label}:{lineno}: {ref} "
-                    "(pin to a 40-character commit SHA)"
-                )
+        if run_indent is None:
+            uses_match = WORKFLOW_USES_RE.match(line)
+            if uses_match:
+                _check_workflow_uses_ref(uses_match.group(1), label, lineno, errors)
 
         code_line = re.sub(r"\s+#.*$", "", line)
         if WORKFLOW_LATEST_IMAGE_RE.search(code_line):
@@ -1387,7 +1681,7 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
             run_gh_downloads = []
             run_has_sha256sum = False
             inline = run_match.group(2).strip()
-            if inline in {"|", "|-", "|+", ">", ">-", ">+"}:
+            if WORKFLOW_BLOCK_SCALAR_RE.match(inline):
                 continue
             code_line = re.sub(r"\s+#.*$", "", inline)
 
@@ -1402,6 +1696,14 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
     _flush_logical()
     _flush_run_block()
     return errors
+
+
+def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
+    """Check one GitHub Actions workflow YAML for unpinned uses:, :latest images, curl|sh, or unverified gh downloads."""
+    yaml_errors = _check_workflow_supply_chain_yaml(source, label)
+    if yaml_errors is not None:
+        return yaml_errors
+    return _check_workflow_supply_chain_fallback(source, label)
 
 
 def scan_workflow_supply_chain(root: pathlib.Path) -> list[str]:

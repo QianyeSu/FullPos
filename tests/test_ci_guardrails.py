@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import subprocess
 import sys
 
 sys.dont_write_bytecode = True
@@ -496,3 +497,251 @@ jobs:
         )
         == []
     )
+
+
+def _git(repo: pathlib.Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def test_scan_pr_diff_catches_multiline_allow_and_existing_block_additions(
+    tmp_path: pathlib.Path,
+) -> None:
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test User")
+
+    rs_dir = tmp_path / "rust" / "fullpos-core" / "src"
+    rs_dir.mkdir(parents=True)
+    existing_file = rs_dir / "existing.rs"
+    existing_file.write_text(
+        "#[allow(\n"
+        "    clippy::too_many_arguments,\n"
+        ")]\n"
+        "pub fn existing_ok() {}\n\n"
+        "#[allow(\n"
+        "    dead_code,\n"
+        ")]\n"
+        "fn legacy_dead() {}\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+
+    # 1. Add a forbidden lint line inside an existing multiline #[allow(...)],
+    #    and add an allowed lint line inside a pre-existing #[allow(dead_code)] block.
+    existing_file.write_text(
+        "#[allow(\n"
+        "    clippy::too_many_arguments,\n"
+        "    clippy::arithmetic_side_effects,\n"
+        ")]\n"
+        "pub fn existing_ok() {}\n\n"
+        "#[allow(\n"
+        "    dead_code,\n"
+        "    clippy::too_many_arguments,\n"
+        ")]\n"
+        "fn legacy_dead() {}\n",
+        encoding="utf-8",
+    )
+
+    # 2. Add new multiline #[allow(dead_code)], #![allow(clippy::unwrap_used)],
+    #    and a compliant multiline #[expect(...)].
+    new_file = rs_dir / "multiline.rs"
+    new_file.write_text(
+        "#![allow(\n"
+        "    clippy::unwrap_used,\n"
+        ")]\n\n"
+        "#[allow(\n"
+        "    // comment should not defeat normalization\n"
+        "    dead_code,\n"
+        ")]\n"
+        "fn hidden_dead() {}\n\n"
+        "#[expect(\n"
+        "    clippy::unwrap_used,\n"
+        '    reason = "bounded"\n'
+        ")]\n"
+        "pub fn ok_expect() {}\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "pr changes")
+
+    errs = guardrails.scan_pr_diff(tmp_path, "HEAD~1")
+    joined = "\n".join(errs)
+    assert (
+        "rust/fullpos-core/src/existing.rs:3" in joined
+        and "clippy::arithmetic_side_effects" in joined
+    )
+    assert "rust/fullpos-core/src/existing.rs:7" not in joined
+    assert (
+        "rust/fullpos-core/src/multiline.rs:1" in joined
+        and "clippy::unwrap_used" in joined
+    )
+    assert "rust/fullpos-core/src/multiline.rs:5" in joined and "dead_code" in joined
+    assert len(errs) == 3
+
+
+def test_workflow_supply_chain_heredoc_uses_and_job_level_uses() -> None:
+    heredoc_workflow = """
+name: Heredoc Workflow
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Write sample workflow in heredoc
+        run: |
+          cat <<'EOF' > /tmp/example.yml
+          jobs:
+            demo:
+              steps:
+                - uses: actions/checkout@v4
+                - uses: docker://ubuntu:24.04
+          EOF
+          echo "ok"
+"""
+    assert (
+        guardrails.check_workflow_supply_chain_source(
+            heredoc_workflow, ".github/workflows/heredoc.yml"
+        )
+        == []
+    )
+    assert (
+        guardrails._check_workflow_supply_chain_fallback(
+            heredoc_workflow, ".github/workflows/heredoc.yml"
+        )
+        == []
+    )
+
+    reusable_unpinned = """
+name: Reusable Workflow
+jobs:
+  call:
+    uses: org/repo/.github/workflows/reusable.yml@v1
+"""
+    for checker in (
+        guardrails.check_workflow_supply_chain_source,
+        guardrails._check_workflow_supply_chain_fallback,
+    ):
+        errs = checker(reusable_unpinned, ".github/workflows/reusable.yml")
+        assert len(errs) == 1
+        assert "unpinned workflow action" in errs[0]
+
+
+def test_workflow_supply_chain_rejects_fake_sha256sum_and_accepts_real_verifiers() -> (
+    None
+):
+    bypass_workflow = """
+name: Fake Checksum Verification
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Echo sha256sum bypass
+        run: |
+          gh release download "v1.7.12" --repo rhysd/actionlint --pattern "a.tar.gz"
+          echo sha256sum
+      - name: Echo quoted sha256sum -c bypass
+        run: |
+          gh release download "v1.7.12" --repo rhysd/actionlint --pattern "a.tar.gz"
+          echo "sha256sum -c -"
+      - name: Unchecked sha256sum print only
+        run: |
+          gh release download "v1.7.12" --repo rhysd/actionlint --pattern "a.tar.gz"
+          sha256sum a.tar.gz
+"""
+    for checker in (
+        guardrails.check_workflow_supply_chain_source,
+        guardrails._check_workflow_supply_chain_fallback,
+    ):
+        errs = checker(bypass_workflow, ".github/workflows/bypass.yml")
+        assert sum("unverified gh release download" in e for e in errs) == 3
+
+    valid_workflow = """
+name: Real Checksum Verification
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: sha256sum --check
+        run: |
+          gh release download "v1.7.12" --repo rhysd/actionlint --pattern "a.tar.gz"
+          sha256sum --check SHA256SUMS.txt
+      - name: shasum -a 256 -c
+        run: |
+          gh release download "v1.7.12" --repo rhysd/actionlint --pattern "a.tar.gz"
+          shasum -a 256 -c SHA256SUMS.txt
+"""
+    for checker in (
+        guardrails.check_workflow_supply_chain_source,
+        guardrails._check_workflow_supply_chain_fallback,
+    ):
+        assert checker(valid_workflow, ".github/workflows/valid.yml") == []
+
+
+def test_supply_chain_flags_wget_pipes_and_process_substitution() -> None:
+    bad_workflow = """
+name: Download Execution Patterns
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Wget and process substitution
+        run: |
+          wget -qO- https://example.com/install.sh | sh
+          wget -O - https://example.com/install.sh | sudo /usr/bin/bash -s -- -y
+          bash <(curl -sSf https://example.com/install.sh)
+          sh <(wget -qO- https://example.com/install.sh)
+"""
+    for checker in (
+        guardrails.check_workflow_supply_chain_source,
+        guardrails._check_workflow_supply_chain_fallback,
+    ):
+        errs = checker(bad_workflow, ".github/workflows/download_exec.yml")
+        assert sum("unverified curl-to-shell pipe" in e for e in errs) == 4
+
+    bad_dockerfile = """
+FROM quay.io/pypa/manylinux2014_x86_64@sha256:f81113e126974508e12937930bb5a5bcee46584068c63bad39b0c2f55b9ed302
+RUN wget -qO- https://example.com/install.sh | sh
+RUN bash <(curl -sSf https://example.com/install.sh)
+RUN sh <(wget -qO- https://example.com/install.sh)
+"""
+    df_errs = guardrails.check_dockerfile_supply_chain_source(
+        bad_dockerfile, ".github/docker/Dockerfile.exec"
+    )
+    assert sum("unverified curl-to-shell pipe" in e for e in df_errs) == 3
+
+
+def test_recursive_scans_catch_nested_vertical_and_detach_submodules(
+    tmp_path: pathlib.Path,
+) -> None:
+    vertical_dir = tmp_path / "src" / "fullpos" / "_vertical"
+    nested_vertical = vertical_dir / "submod"
+    nested_vertical.mkdir(parents=True)
+    (vertical_dir / "_xarray_compat.py").write_text("import xarray\n", encoding="utf-8")
+    (nested_vertical / "helper.py").write_text("import dask\n", encoding="utf-8")
+    (nested_vertical / "_xarray_compat.py").write_text(
+        "import pandas\n", encoding="utf-8"
+    )
+    lazy_errs = guardrails.scan_vertical_lazy_imports(tmp_path)
+    assert len(lazy_errs) == 2
+    assert any("src/fullpos/_vertical/submod/helper.py:1" in e for e in lazy_errs)
+    assert any(
+        "src/fullpos/_vertical/submod/_xarray_compat.py:1" in e for e in lazy_errs
+    )
+
+    py_src = tmp_path / "rust" / "fullpos-py" / "src"
+    nested_rs = py_src / "submod"
+    nested_rs.mkdir(parents=True)
+    (py_src / "lib.rs").write_text("py.detach(|| {});\n", encoding="utf-8")
+    (nested_rs / "helper.rs").write_text("py.detach(|| {});\n", encoding="utf-8")
+    (nested_rs / "lib.rs").write_text("py.detach(|| {});\n", encoding="utf-8")
+    detach_errs = guardrails.scan_unapproved_detach(tmp_path)
+    assert len(detach_errs) == 2
+    assert any("rust/fullpos-py/src/submod/helper.rs:1" in e for e in detach_errs)
+    assert any("rust/fullpos-py/src/submod/lib.rs:1" in e for e in detach_errs)
