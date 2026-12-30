@@ -25,10 +25,11 @@ use crate::constants::{
 };
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
-    ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, HydrostaticStreamState,
-    MergeableAccumulator, StreamingAccumulator, StreamingMemoryEstimate,
+    ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, FloatSlice, FloatSliceIn,
+    HydrostaticStreamState, MergeableAccumulator, RowBuf, StreamingAccumulator,
+    StreamingMemoryEstimate,
 };
-use crate::streaming_column::validate_half_pressures_typed;
+use crate::streaming_column::validate_chunked_half_pressures;
 
 const NUM_BUDGET_MOMENTS: usize = 18;
 
@@ -705,28 +706,60 @@ impl StreamingBudgetAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        self.update_hybrid_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(u_chunk),
+            T::as_float_slice(v_chunk),
+            T::as_float_slice(q_chunk),
+            T::as_float_slice(t_chunk),
+            phi_chunk.map(P::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Update the 18 moments across a contiguous hybrid chunk `[k_start, k_stop)` using
+    /// per-field borrowed `f32`/`f64` slices without whole-chunk conversion copies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_hybrid_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: FloatSliceIn<'_>,
+        v_chunk: FloatSliceIn<'_>,
+        q_chunk: FloatSliceIn<'_>,
+        t_chunk: FloatSliceIn<'_>,
+        phi_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let u_s = FloatSlice::from(u_chunk);
+        let v_s = FloatSlice::from(v_chunk);
+        let q_s = FloatSlice::from(q_chunk);
+        let t_s = FloatSlice::from(t_chunk);
+        let phi_s = phi_chunk.map(FloatSlice::from);
         let chunk_levels = self.validate_update_preamble(
             true,
             k_start,
             k_stop,
-            u_chunk.len(),
-            v_chunk.len(),
-            q_chunk.len(),
-            t_chunk.len(),
-            phi_chunk.map(|p| p.len()),
+            u_s.len(),
+            v_s.len(),
+            q_s.len(),
+            t_s.len(),
+            phi_s.map(FloatSlice::len),
             n_outer,
             n_inner,
         )?;
         let thermo = resolve_custom_thermo(Some(self.hydrostatic.constants()))?;
         if self.ncol == 0 {
-            return self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some());
+            return self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some());
         }
 
         self.update_hybrid_chunk_impl(
-            k_start, k_stop, u_chunk, v_chunk, q_chunk, t_chunk, phi_chunk, n_outer, n_inner,
-            &thermo,
+            k_start, k_stop, u_s, v_s, q_s, t_s, phi_s, n_outer, n_inner, &thermo,
         );
-        self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some())
+        self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some())
     }
 
     /// Update the 18 moments across a contiguous explicit half-pressure chunk `[k_start, k_stop)`.
@@ -748,15 +781,53 @@ impl StreamingBudgetAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        self.update_pressure_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(u_chunk),
+            T::as_float_slice(v_chunk),
+            T::as_float_slice(q_chunk),
+            T::as_float_slice(t_chunk),
+            P::as_float_slice(p_half_chunk),
+            p_is_1d,
+            phi_chunk.map(Q::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Update the 18 moments across a contiguous explicit half-pressure chunk `[k_start, k_stop)`
+    /// using per-field borrowed `f32`/`f64` slices without whole-chunk conversion copies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_pressure_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: FloatSliceIn<'_>,
+        v_chunk: FloatSliceIn<'_>,
+        q_chunk: FloatSliceIn<'_>,
+        t_chunk: FloatSliceIn<'_>,
+        p_half_chunk: FloatSliceIn<'_>,
+        p_is_1d: bool,
+        phi_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let u_s = FloatSlice::from(u_chunk);
+        let v_s = FloatSlice::from(v_chunk);
+        let q_s = FloatSlice::from(q_chunk);
+        let t_s = FloatSlice::from(t_chunk);
+        let p_s = FloatSlice::from(p_half_chunk);
+        let phi_s = phi_chunk.map(FloatSlice::from);
         let chunk_levels = self.validate_update_preamble(
             false,
             k_start,
             k_stop,
-            u_chunk.len(),
-            v_chunk.len(),
-            q_chunk.len(),
-            t_chunk.len(),
-            phi_chunk.map(|p| p.len()),
+            u_s.len(),
+            v_s.len(),
+            q_s.len(),
+            t_s.len(),
+            phi_s.map(FloatSlice::len),
             n_outer,
             n_inner,
         )?;
@@ -774,14 +845,14 @@ impl StreamingBudgetAccumulator {
                 )
             })?
         };
-        if p_half_chunk.len() != expected_p {
+        if p_s.len() != expected_p {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("p_half_chunk len {expected_p}"),
-                actual: p_half_chunk.len().to_string(),
+                actual: p_s.len().to_string(),
             });
         }
-        validate_half_pressures_typed(
-            p_half_chunk,
+        validate_chunked_half_pressures(
+            p_s,
             p_is_1d,
             chunk_half_levels,
             n_outer,
@@ -790,24 +861,24 @@ impl StreamingBudgetAccumulator {
         )?;
         let thermo = resolve_custom_thermo(Some(self.hydrostatic.constants()))?;
         if self.ncol == 0 {
-            return self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some());
+            return self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some());
         }
 
         self.update_pressure_chunk_impl(
             k_start,
             k_stop,
-            u_chunk,
-            v_chunk,
-            q_chunk,
-            t_chunk,
-            p_half_chunk,
+            u_s,
+            v_s,
+            q_s,
+            t_s,
+            p_s,
             p_is_1d,
-            phi_chunk,
+            phi_s,
             n_outer,
             n_inner,
             &thermo,
         );
-        self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some())
+        self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -859,15 +930,15 @@ impl StreamingBudgetAccumulator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update_hybrid_chunk_impl<T: FullposFloat, P: FullposFloat>(
+    fn update_hybrid_chunk_impl(
         &mut self,
         k_start: usize,
         k_stop: usize,
-        u_chunk: &[T],
-        v_chunk: &[T],
-        q_chunk: &[T],
-        t_chunk: &[T],
-        phi_chunk: Option<&[P]>,
+        u_chunk: FloatSlice<'_>,
+        v_chunk: FloatSlice<'_>,
+        q_chunk: FloatSlice<'_>,
+        t_chunk: FloatSlice<'_>,
+        phi_chunk: Option<FloatSlice<'_>>,
         n_outer: usize,
         n_inner: usize,
         thermo: &CustomThermo,
@@ -981,16 +1052,20 @@ impl StreamingBudgetAccumulator {
                 .saturating_mul(chunk_levels)
                 .saturating_mul(n_inner)
                 .saturating_add(col_start);
+            let mut u_buf = RowBuf::new();
+            let mut v_buf = RowBuf::new();
+            let mut q_buf = RowBuf::new();
+            let mut t_buf = RowBuf::new();
+            let mut phi_buf = RowBuf::new();
 
             let mut step_lk = |lk: usize| {
                 let k_glob = k_start.saturating_add(lk);
                 let row_off = base.saturating_add(lk.saturating_mul(n_inner));
-                let row_end = row_off.saturating_add(tile_cols);
-                let u_row = &u_chunk[row_off..row_end];
-                let v_row = &v_chunk[row_off..row_end];
-                let q_row = &q_chunk[row_off..row_end];
-                let t_row = &t_chunk[row_off..row_end];
-                let phi_row = phi_chunk.map(|s| &s[row_off..row_end]);
+                let u_row = u_chunk.read_slice_f64(row_off, tile_cols, &mut u_buf);
+                let v_row = v_chunk.read_slice_f64(row_off, tile_cols, &mut v_buf);
+                let q_row = q_chunk.read_slice_f64(row_off, tile_cols, &mut q_buf);
+                let t_row = t_chunk.read_slice_f64(row_off, tile_cols, &mut t_buf);
+                let phi_row = phi_chunk.map(|s| s.read_slice_f64(row_off, tile_cols, &mut phi_buf));
 
                 if !reversed && k_glob < n_pure_p {
                     let dp = prefix_dp[k_glob];
@@ -1008,15 +1083,15 @@ impl StreamingBudgetAccumulator {
                         let _ = step_budget_strided_col(
                             &mut tile,
                             lj,
-                            u_row[lj].to_f64(),
-                            v_row[lj].to_f64(),
-                            q_row[lj].to_f64(),
-                            t_row[lj].to_f64(),
+                            u_row[lj],
+                            v_row[lj],
+                            q_row[lj],
+                            t_row[lj],
                             dp,
                             lnpr,
                             alph,
                             p_mid,
-                            phi_row.map(|pr| pr[lj].to_f64()),
+                            phi_row.map(|pr| pr[lj]),
                             skipna,
                             t_ref_h,
                             thermo,
@@ -1055,15 +1130,15 @@ impl StreamingBudgetAccumulator {
                         let _ = step_budget_strided_col(
                             &mut tile,
                             lj,
-                            u_row[lj].to_f64(),
-                            v_row[lj].to_f64(),
-                            q_row[lj].to_f64(),
-                            t_row[lj].to_f64(),
+                            u_row[lj],
+                            v_row[lj],
+                            q_row[lj],
+                            t_row[lj],
                             dp,
                             lnpr,
                             alph,
                             p_mid,
-                            phi_row.map(|pr| pr[lj].to_f64()),
+                            phi_row.map(|pr| pr[lj]),
                             skipna,
                             t_ref_h,
                             thermo,
@@ -1092,17 +1167,17 @@ impl StreamingBudgetAccumulator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update_pressure_chunk_impl<T: FullposFloat, P: FullposFloat, Q: FullposFloat>(
+    fn update_pressure_chunk_impl(
         &mut self,
         k_start: usize,
         k_stop: usize,
-        u_chunk: &[T],
-        v_chunk: &[T],
-        q_chunk: &[T],
-        t_chunk: &[T],
-        p_half_chunk: &[P],
+        u_chunk: FloatSlice<'_>,
+        v_chunk: FloatSlice<'_>,
+        q_chunk: FloatSlice<'_>,
+        t_chunk: FloatSlice<'_>,
+        p_half_chunk: FloatSlice<'_>,
         p_is_1d: bool,
-        phi_chunk: Option<&[Q]>,
+        phi_chunk: Option<FloatSlice<'_>>,
         n_outer: usize,
         n_inner: usize,
         thermo: &CustomThermo,
@@ -1152,12 +1227,12 @@ impl StreamingBudgetAccumulator {
                 |j, lk, need_phi| {
                     let lk_next = lk.saturating_add(1);
                     let (p0, p1) = if p_is_1d {
-                        (p_half_chunk[lk].to_f64(), p_half_chunk[lk_next].to_f64())
+                        (p_half_chunk.get_f64(lk), p_half_chunk.get_f64(lk_next))
                     } else {
                         let p_off = j.saturating_mul(p_stride);
                         (
-                            p_half_chunk[p_off.saturating_add(lk)].to_f64(),
-                            p_half_chunk[p_off.saturating_add(lk_next)].to_f64(),
+                            p_half_chunk.get_f64(p_off.saturating_add(lk)),
+                            p_half_chunk.get_f64(p_off.saturating_add(lk_next)),
                         )
                     };
                     let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
@@ -1206,17 +1281,23 @@ impl StreamingBudgetAccumulator {
                 .saturating_mul(p_stride)
                 .saturating_mul(n_inner)
                 .saturating_add(col_start);
+            let mut u_buf = RowBuf::new();
+            let mut v_buf = RowBuf::new();
+            let mut q_buf = RowBuf::new();
+            let mut t_buf = RowBuf::new();
+            let mut phi_buf = RowBuf::new();
+            let mut p0_buf = RowBuf::new();
+            let mut p1_buf = RowBuf::new();
 
             let mut step_lk = |lk: usize| {
                 let k_glob = k_start.saturating_add(lk);
                 let lk_next = lk.saturating_add(1);
                 let row_off = base.saturating_add(lk.saturating_mul(n_inner));
-                let row_end = row_off.saturating_add(tile_cols);
-                let u_row = &u_chunk[row_off..row_end];
-                let v_row = &v_chunk[row_off..row_end];
-                let q_row = &q_chunk[row_off..row_end];
-                let t_row = &t_chunk[row_off..row_end];
-                let phi_row = phi_chunk.map(|s| &s[row_off..row_end]);
+                let u_row = u_chunk.read_slice_f64(row_off, tile_cols, &mut u_buf);
+                let v_row = v_chunk.read_slice_f64(row_off, tile_cols, &mut v_buf);
+                let q_row = q_chunk.read_slice_f64(row_off, tile_cols, &mut q_buf);
+                let t_row = t_chunk.read_slice_f64(row_off, tile_cols, &mut t_buf);
+                let phi_row = phi_chunk.map(|s| s.read_slice_f64(row_off, tile_cols, &mut phi_buf));
                 let is_top = if !reversed {
                     k_glob == 0
                 } else {
@@ -1224,12 +1305,17 @@ impl StreamingBudgetAccumulator {
                 };
                 let p0_off = p_base.saturating_add(lk.saturating_mul(n_inner));
                 let p1_off = p_base.saturating_add(lk_next.saturating_mul(n_inner));
+                let p_1d_pair = if p_is_1d {
+                    (p_half_chunk.get_f64(lk), p_half_chunk.get_f64(lk_next))
+                } else {
+                    (0.0, 0.0)
+                };
                 let p_rows = if p_is_1d {
                     None
                 } else {
                     Some((
-                        &p_half_chunk[p0_off..p0_off.saturating_add(tile_cols)],
-                        &p_half_chunk[p1_off..p1_off.saturating_add(tile_cols)],
+                        p_half_chunk.read_slice_f64(p0_off, tile_cols, &mut p0_buf),
+                        p_half_chunk.read_slice_f64(p1_off, tile_cols, &mut p1_buf),
                     ))
                 };
 
@@ -1238,9 +1324,9 @@ impl StreamingBudgetAccumulator {
                         continue;
                     }
                     let (p0, p1) = if let Some((p0_r, p1_r)) = p_rows {
-                        (p0_r[lj].to_f64(), p1_r[lj].to_f64())
+                        (p0_r[lj], p1_r[lj])
                     } else {
-                        (p_half_chunk[lk].to_f64(), p_half_chunk[lk_next].to_f64())
+                        p_1d_pair
                     };
                     let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
                     let dp = pb - pt;
@@ -1261,15 +1347,15 @@ impl StreamingBudgetAccumulator {
                     let _ = step_budget_strided_col(
                         &mut tile,
                         lj,
-                        u_row[lj].to_f64(),
-                        v_row[lj].to_f64(),
-                        q_row[lj].to_f64(),
-                        t_row[lj].to_f64(),
+                        u_row[lj],
+                        v_row[lj],
+                        q_row[lj],
+                        t_row[lj],
                         dp,
                         lnpr,
                         alph,
                         p_mid,
-                        phi_row.map(|pr| pr[lj].to_f64()),
+                        phi_row.map(|pr| pr[lj]),
                         skipna,
                         t_ref_h,
                         thermo,
@@ -2024,7 +2110,7 @@ fn step_budget_strided_col(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, F>(
+fn run_budget_1d_tiles<F>(
     tile_refs: Vec<BudgetTile<'_>>,
     ncol: usize,
     chunk_levels: usize,
@@ -2034,11 +2120,11 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, F>(
     t_ref_h: f64,
     thermo: &CustomThermo,
     formulation: BudgetFormulation,
-    u_chunk: &[T],
-    v_chunk: &[T],
-    q_chunk: &[T],
-    t_chunk: &[T],
-    phi_chunk: Option<&[Q]>,
+    u_chunk: FloatSlice<'_>,
+    v_chunk: FloatSlice<'_>,
+    q_chunk: FloatSlice<'_>,
+    t_chunk: FloatSlice<'_>,
+    phi_chunk: Option<FloatSlice<'_>>,
     layer_geom: F,
 ) where
     F: Fn(usize, usize, bool) -> (f64, f64, f64, f64) + Sync,
@@ -2046,18 +2132,22 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, F>(
     let run_tile = |(t_idx, mut tile): (usize, BudgetTile<'_>)| {
         let col_start = t_idx.saturating_mul(stream_tile);
         let tile_cols = tile.m.m_dry.len();
+        let mut u_buf = RowBuf::new();
+        let mut v_buf = RowBuf::new();
+        let mut q_buf = RowBuf::new();
+        let mut t_buf = RowBuf::new();
+        let mut phi_buf = RowBuf::new();
         for lj in 0..tile_cols {
             if !skipna && tile.m.nan_hit[lj] != 0 {
                 continue;
             }
             let j = col_start.saturating_add(lj);
             let off = j.saturating_mul(chunk_levels);
-            let end = off.saturating_add(chunk_levels);
-            let u_col = &u_chunk[off..end];
-            let v_col = &v_chunk[off..end];
-            let q_col = &q_chunk[off..end];
-            let t_col = &t_chunk[off..end];
-            let phi_col = phi_chunk.map(|s| &s[off..end]);
+            let u_col = u_chunk.read_slice_f64(off, chunk_levels, &mut u_buf);
+            let v_col = v_chunk.read_slice_f64(off, chunk_levels, &mut v_buf);
+            let q_col = q_chunk.read_slice_f64(off, chunk_levels, &mut q_buf);
+            let t_col = t_chunk.read_slice_f64(off, chunk_levels, &mut t_buf);
+            let phi_col = phi_chunk.map(|s| s.read_slice_f64(off, chunk_levels, &mut phi_buf));
             let mut phi_b = tile.phi_half[lj];
             let mut gap_slot = tile.last_t.as_deref_mut().map(|s| &mut s[lj]);
 
@@ -2066,15 +2156,15 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, F>(
                 step_budget_layer(
                     &mut tile.m,
                     lj,
-                    u_col[lk].to_f64(),
-                    v_col[lk].to_f64(),
-                    q_col[lk].to_f64(),
-                    t_col[lk].to_f64(),
+                    u_col[lk],
+                    v_col[lk],
+                    q_col[lk],
+                    t_col[lk],
                     dp,
                     lnpr,
                     alph,
                     p_mid,
-                    phi_col.map(|pc| pc[lk].to_f64()),
+                    phi_col.map(|pc| pc[lk]),
                     &mut phi_b,
                     gap_slot.as_deref_mut(),
                     skipna,
@@ -3123,5 +3213,150 @@ mod tests {
             )
             .unwrap();
         assert_eq!(empty_3d.levels_accumulated(), 3);
+    }
+
+    #[test]
+    fn mixed_precision_float_slice_in_matches_f64_hybrid_and_pressure() {
+        let tc = ThermodynamicConstants::default();
+        let nlev = 6usize;
+        let ak = [0.0, 10_000.0, 25_000.0, 45_000.0, 65_000.0, 85_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let p_half_1d_f32: [f32; 7] = [
+            0.0, 12_000.0, 28_000.0, 48_000.0, 68_000.0, 86_000.0, 100_000.0,
+        ];
+        let p_half_1d_f64: Vec<f64> = p_half_1d_f32.iter().map(|&x| f64::from(x)).collect();
+
+        for (n_outer, n_inner) in [(4usize, 1usize), (2usize, 3usize)] {
+            let ncol = n_outer * n_inner;
+            let ps = vec![100_500.0_f64; ncol];
+            let phis = vec![250.0_f64; ncol];
+            let total = ncol * nlev;
+            let mut u32 = vec![0.0_f32; total];
+            let mut v32 = vec![0.0_f32; total];
+            let mut q32 = vec![0.0_f32; total];
+            let mut t32 = vec![0.0_f32; total];
+            let mut phi32 = vec![0.0_f32; total];
+            for idx in 0..total {
+                u32[idx] = 5.0 + (idx % 7) as f32 * 0.75;
+                v32[idx] = -2.5 + (idx % 5) as f32 * 0.5;
+                q32[idx] = 0.002 + (idx % 6) as f32 * 0.001;
+                t32[idx] = 220.0 + (idx % 6) as f32 * 12.0;
+                phi32[idx] = 10_000.0 + (idx % 6) as f32 * 8_000.0;
+            }
+            // Inject NaN into one column to verify skipna parity.
+            q32[1] = f32::NAN;
+
+            let u64: Vec<f64> = u32.iter().map(|&x| f64::from(x)).collect();
+            let v64: Vec<f64> = v32.iter().map(|&x| f64::from(x)).collect();
+            let q64: Vec<f64> = q32.iter().map(|&x| f64::from(x)).collect();
+            let t64: Vec<f64> = t32.iter().map(|&x| f64::from(x)).collect();
+            let phi64: Vec<f64> = phi32.iter().map(|&x| f64::from(x)).collect();
+
+            for skipna in [false, true] {
+                let cfg = BudgetConfig {
+                    skipna,
+                    input_itemsize: 4,
+                    ..BudgetConfig::default()
+                };
+
+                // Hybrid mode: mixed f32 (u, v, q) + f64 (t, phi) vs all-f64 reference.
+                let mut h_mix =
+                    StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&phis), tc, cfg)
+                        .unwrap();
+                let mut h_ref =
+                    StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&phis), tc, cfg)
+                        .unwrap();
+                h_mix
+                    .update_hybrid_chunk_slices(
+                        0,
+                        nlev,
+                        FloatSliceIn::F32(&u32),
+                        FloatSliceIn::F32(&v32),
+                        FloatSliceIn::F32(&q32),
+                        FloatSliceIn::F64(&t64),
+                        Some(FloatSliceIn::F64(&phi64)),
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+                h_ref
+                    .update_hybrid_chunk::<f64, f64>(
+                        0,
+                        nlev,
+                        &u64,
+                        &v64,
+                        &q64,
+                        &t64,
+                        Some(&phi64),
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+                let m_mix = h_mix.finalize().unwrap();
+                let m_ref = h_ref.finalize().unwrap();
+                assert_close_nan(&m_mix.m_dry, &m_ref.m_dry, 1e-11, 1e-12);
+                assert_close_nan(&m_mix.m_q, &m_ref.m_q, 1e-11, 1e-12);
+                assert_close_nan(&m_mix.m_h, &m_ref.m_h, 1e-11, 1e-12);
+                assert_close_nan(&m_mix.f_h_u, &m_ref.f_h_u, 1e-11, 1e-12);
+                assert_close_nan(&m_mix.f_ku, &m_ref.f_ku, 1e-11, 1e-12);
+
+                // Pressure mode: mixed f32 (u, v, p_half, phi) + f64 (q, t) vs all-f64 reference.
+                let mut p_mix = StreamingBudgetAccumulator::new_pressure(
+                    ncol,
+                    nlev,
+                    false,
+                    Some(&phis),
+                    tc,
+                    cfg,
+                )
+                .unwrap();
+                let mut p_ref = StreamingBudgetAccumulator::new_pressure(
+                    ncol,
+                    nlev,
+                    false,
+                    Some(&phis),
+                    tc,
+                    cfg,
+                )
+                .unwrap();
+                p_mix
+                    .update_pressure_chunk_slices(
+                        0,
+                        nlev,
+                        FloatSliceIn::F32(&u32),
+                        FloatSliceIn::F32(&v32),
+                        FloatSliceIn::F64(&q64),
+                        FloatSliceIn::F64(&t64),
+                        FloatSliceIn::F32(&p_half_1d_f32),
+                        true,
+                        Some(FloatSliceIn::F32(&phi32)),
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+                p_ref
+                    .update_pressure_chunk::<f64, f64, f64>(
+                        0,
+                        nlev,
+                        &u64,
+                        &v64,
+                        &q64,
+                        &t64,
+                        &p_half_1d_f64,
+                        true,
+                        Some(&phi64),
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+                let pm_mix = p_mix.finalize().unwrap();
+                let pm_ref = p_ref.finalize().unwrap();
+                assert_close_nan(&pm_mix.m_dry, &pm_ref.m_dry, 1e-11, 1e-12);
+                assert_close_nan(&pm_mix.m_q, &pm_ref.m_q, 1e-11, 1e-12);
+                assert_close_nan(&pm_mix.m_h, &pm_ref.m_h, 1e-11, 1e-12);
+                assert_close_nan(&pm_mix.f_h_v, &pm_ref.f_h_v, 1e-11, 1e-12);
+                assert_close_nan(&pm_mix.f_kv, &pm_ref.f_kv, 1e-11, 1e-12);
+            }
+        }
     }
 }

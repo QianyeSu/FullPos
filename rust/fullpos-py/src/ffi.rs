@@ -383,8 +383,11 @@ pub(crate) enum FloatSlice<'a> {
 
 impl<'a> FloatSlice<'a> {
     #[inline]
-    pub(crate) fn is_f32(self) -> bool {
-        matches!(self, Self::F32(_))
+    pub(crate) fn as_core_ref(self) -> fullpos_core::FloatSliceRef<'a> {
+        match self {
+            Self::F32(s) => fullpos_core::FloatSliceRef::F32(s),
+            Self::F64(s) => fullpos_core::FloatSliceRef::F64(s),
+        }
     }
 
     #[inline]
