@@ -19,6 +19,7 @@ from ._stream_dispatch import (
     dispatch_request_dataset,
     flatten_hybrid_columns,
     flatten_surface_columns,
+    native_float_dtype,
     resolve_hybrid_target_geometry,
     slice_aligned,
     validate_hybrid_data_array,
@@ -817,8 +818,12 @@ def _height_target_pressures(
     )
 
     return pressure_func(
-        flatten_hybrid_columns(temperature, request.hybrid_dim),
-        None if q is None else flatten_hybrid_columns(q, request.hybrid_dim),
+        flatten_hybrid_columns(
+            temperature, request.hybrid_dim, dtype=native_float_dtype(temperature)
+        ),
+        None
+        if q is None
+        else flatten_hybrid_columns(q, request.hybrid_dim, dtype=native_float_dtype(q)),
         request.ak,
         request.bk,
         ps_arr,

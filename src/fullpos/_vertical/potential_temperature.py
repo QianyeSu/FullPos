@@ -19,6 +19,7 @@ from ._stream_dispatch import (
     apply_column_pressure_scalar,
     apply_column_pressure_wind_pair,
     dispatch_request_dataset,
+    native_float_dtype,
     resolve_hybrid_target_geometry,
     slice_aligned,
     validate_hybrid_target_request,
@@ -503,10 +504,14 @@ def _theta_target_pressures(
     """Compute native target pressures for theta surfaces."""
     _vertical_native = _get_vertical_native()
 
-    temp_flat = _flatten_hybrid_columns(temperature, request.hybrid_dim)
+    temp_flat = _flatten_hybrid_columns(
+        temperature, request.hybrid_dim, dtype=native_float_dtype(temperature)
+    )
     ps_arr = ps_flat if ps_flat is not None else _flatten_surface_columns(ps_block)
     if q_block is not None:
-        q_flat = _flatten_hybrid_columns(q_block, request.hybrid_dim)
+        q_flat = _flatten_hybrid_columns(
+            q_block, request.hybrid_dim, dtype=native_float_dtype(q_block)
+        )
         return _vertical_native.theta_pressures(
             temp_flat,
             request.ak,

@@ -457,6 +457,14 @@ impl FloatBuf2D<'_> {
             Self::F64(b) => FloatSlice::F64(b.as_slice()),
         }
     }
+
+    #[inline]
+    pub(crate) fn as_slice_ref(&self) -> fullpos_core::FloatSliceRef<'_> {
+        match self {
+            Self::F32(b) => fullpos_core::FloatSliceRef::F32(b.as_slice()),
+            Self::F64(b) => fullpos_core::FloatSliceRef::F64(b.as_slice()),
+        }
+    }
 }
 
 pub(crate) enum FloatBuf2Or3D<'py> {

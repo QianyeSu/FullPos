@@ -83,6 +83,11 @@ def _extract_raw_data(obj: Any) -> Any:
     return raw
 
 
+def _block_float_dtype(arr: np.ndarray) -> np.dtype[Any]:
+    """Preserve float32 for zero-copy FFI column widening; promote other dtypes to float64."""
+    return np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+
+
 def _flatten_block_vertical(
     arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]
 ) -> np.ndarray:
@@ -356,10 +361,14 @@ def _compute_block_target_pressures(
     )
     if kind == "height":
         assert spec.levels is not None
-        temp_flat = _flatten_block_vertical(aux_blocks[0], v_axis, np.dtype(np.float64))
+        temp_flat = _flatten_block_vertical(
+            aux_blocks[0], v_axis, _block_float_dtype(aux_blocks[0])
+        )
         orog_flat = _flatten_block_surface(aux_blocks[1])
         q_flat = (
-            _flatten_block_vertical(aux_blocks[2], v_axis, np.dtype(np.float64))
+            _flatten_block_vertical(
+                aux_blocks[2], v_axis, _block_float_dtype(aux_blocks[2])
+            )
             if spec.has_aux_q
             else None
         )
@@ -381,17 +390,21 @@ def _compute_block_target_pressures(
 
     if kind == "temperature":
         assert spec.levels is not None
-        temp_flat = _flatten_block_vertical(aux_blocks[0], v_axis, np.dtype(np.float64))
+        temp_flat = _flatten_block_vertical(
+            aux_blocks[0], v_axis, _block_float_dtype(aux_blocks[0])
+        )
         return native.temperature_pressures(
             temp_flat, ak, bk, ps_flat, spec.levels, constants=tc
         )
 
     if kind == "potential_temperature":
         assert spec.levels is not None
-        temp_flat = _flatten_block_vertical(aux_blocks[0], v_axis, np.dtype(np.float64))
+        temp_flat = _flatten_block_vertical(
+            aux_blocks[0], v_axis, _block_float_dtype(aux_blocks[0])
+        )
         if spec.has_aux_q:
             q_flat = _flatten_block_vertical(
-                aux_blocks[1], v_axis, np.dtype(np.float64)
+                aux_blocks[1], v_axis, _block_float_dtype(aux_blocks[1])
             )
             return native.theta_pressures(
                 temp_flat, ak, bk, ps_flat, spec.levels, q_flat, constants=tc
@@ -402,7 +415,9 @@ def _compute_block_target_pressures(
 
     if kind == "potential_vorticity":
         assert spec.levels is not None
-        pv_flat = _flatten_block_vertical(aux_blocks[0], v_axis, np.dtype(np.float64))
+        pv_flat = _flatten_block_vertical(
+            aux_blocks[0], v_axis, _block_float_dtype(aux_blocks[0])
+        )
         corio_flat = _flatten_block_surface(aux_blocks[1])
         return native.potential_vorticity_pressures(
             pv_flat, ak, bk, ps_flat, corio_flat, spec.levels
@@ -2055,14 +2070,14 @@ def _lazy_srh_block(
         return np.empty((3, *out_shape), dtype=out_dtype)
 
     with scoped_threads(num_threads):
-        u_flat = _flatten_block_vertical(u_block, v_axis, out_dtype)
-        v_flat = _flatten_block_vertical(v_block, v_axis, out_dtype)
         orog_flat = _flatten_block_surface(orog_block)
         su_flat = None if su_block is None else _flatten_block_surface(su_block)
         sv_flat = None if sv_block is None else _flatten_block_surface(sv_block)
         tc = coerce_constants(constants_dict) if constants_dict is not None else None
         fn = load_native_fn("diagnose_srh")
         if not use_geop:
+            u_flat = _flatten_block_vertical(u_block, v_axis, out_dtype)
+            v_flat = _flatten_block_vertical(v_block, v_axis, out_dtype)
             assert t_block is not None and ps_block is not None
             srh_r, su_r, sv_r = fn(
                 u_flat,
@@ -2089,6 +2104,12 @@ def _lazy_srh_block(
             )
         else:
             assert g_block is not None
+            u_flat = _flatten_block_vertical(
+                u_block, v_axis, _block_float_dtype(u_block)
+            )
+            v_flat = _flatten_block_vertical(
+                v_block, v_axis, _block_float_dtype(v_block)
+            )
             srh_r, su_r, sv_r = fn(
                 u_flat,
                 v_flat,
@@ -2098,13 +2119,17 @@ def _lazy_srh_block(
                 None,
                 None,
                 None,
-                _flatten_block_vertical(g_block, v_axis, np.dtype(np.float64)),
+                _flatten_block_vertical(g_block, v_axis, _block_float_dtype(g_block)),
                 None
                 if p_block is None
-                else _flatten_block_vertical(p_block, v_axis, np.dtype(np.float64)),
+                else _flatten_block_vertical(
+                    p_block, v_axis, _block_float_dtype(p_block)
+                ),
                 None
                 if dp_block is None
-                else _flatten_block_vertical(dp_block, v_axis, np.dtype(np.float64)),
+                else _flatten_block_vertical(
+                    dp_block, v_axis, _block_float_dtype(dp_block)
+                ),
                 float(top_height),
                 resolved_motion,
                 float(storm_motion_height),
