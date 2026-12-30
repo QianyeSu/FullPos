@@ -1215,7 +1215,7 @@ pub fn diagnose_eddy_diffusivity_batch_with_constants<T: FullposFloat>(
         ncol,
         &[
             ("p_full", p_full, nlev, VerticalOrder::Pressure),
-            ("p_half", p_half, nlev + 1, VerticalOrder::Pressure),
+            ("p_half", p_half, nlev + 1, VerticalOrder::HalfLevelPressure),
             ("geom_full", geom_full, nlev, VerticalOrder::Geopotential),
             (
                 "geom_half",

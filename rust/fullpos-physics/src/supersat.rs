@@ -1029,7 +1029,7 @@ pub fn diagnose_supsat_batch_with_constants<T: FullposFloat>(
         ncol,
         &[
             ("p", p, nlev, VerticalOrder::Pressure),
-            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
         ],
     )?;
     validate_opt_slices(
@@ -1532,7 +1532,7 @@ pub fn diagnose_cloud_satadj_batch_with_constants<T: FullposFloat>(
         ncol,
         &[
             ("p", p, nlev, VerticalOrder::Pressure),
-            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
         ],
     )?;
     validate_opt_slices(

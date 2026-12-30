@@ -929,6 +929,22 @@ impl CloudCoverColState {
             ..Default::default()
         }
     }
+
+    #[cold]
+    #[inline(never)]
+    fn poison(&mut self) {
+        self.one_minus_t = f64::NAN;
+        self.one_minus_h = f64::NAN;
+        self.one_minus_m = f64::NAN;
+        self.one_minus_l = f64::NAN;
+        self.max_t = f64::NAN;
+        self.max_h = f64::NAN;
+        self.max_m = f64::NAN;
+        self.max_l = f64::NAN;
+        self.prev_cc = f64::NAN;
+        self.prev_p_mid = f64::NAN;
+        self.prev_t = f64::NAN;
+    }
 }
 
 #[inline(always)]
@@ -1128,21 +1144,44 @@ fn update_top_down_p_geom<T: FullposFloat>(
     update_last_finite(geom, chunk_levels, ncol, true, false, last_geom);
 }
 
-#[inline(always)]
-fn check_top_down_p_step(label: &str, col: usize, p: f64, prev_p: &mut f64) -> Result<()> {
-    if p.is_finite() {
-        let prev = *prev_p;
-        if prev.is_finite() && p < prev {
-            return Err(top_down_inversion_err(
-                "StreamingCloudCoverAccumulator",
-                format_args!(
-                    "vertical pressure must be top-down, got bottom-up inversion in {label} at col {col} ({p} < {prev})"
-                ),
-            ));
+#[cold]
+#[inline(never)]
+fn poison_invalid_cloud_cover_tile<T: FullposFloat>(
+    col_tile: &mut [CloudCoverColState],
+    p_half_top: &[T],
+    p_mid: Option<&[T]>,
+    start: usize,
+    chunk_levels: usize,
+    ncol: usize,
+    check_p_mid: bool,
+) {
+    let check_col = |lj: usize, c: &CloudCoverColState| -> bool {
+        if !(c.p_sfc > 0.0 && c.p_sfc < f64::INFINITY) {
+            return true;
         }
-        *prev_p = p;
+        for lk in 0..chunk_levels {
+            let ph = p_half_top[lk * ncol + start + lj].to_f64();
+            if !(ph >= 0.0 && ph < f64::INFINITY) {
+                return true;
+            }
+        }
+        if check_p_mid {
+            if let Some(pm_slice) = p_mid {
+                for lk in 0..chunk_levels {
+                    let pm = pm_slice[lk * ncol + start + lj].to_f64();
+                    if !(pm > 0.0 && pm < f64::INFINITY) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+    for (lj, c) in col_tile.iter_mut().enumerate() {
+        if check_col(lj, c) {
+            c.poison();
+        }
     }
-    Ok(())
 }
 
 #[inline]
@@ -1158,34 +1197,72 @@ fn validate_top_down_cloud_cover_pressure<T: FullposFloat>(
     last_ph: &[f64],
     last_pm: &[f64],
     par: bool,
-) -> Result<()> {
+) -> Result<bool> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let has_invalid = AtomicBool::new(false);
     let check_tile = |tile_idx: usize| -> Result<()> {
         let start = tile_idx * STREAM_TILE_COLS;
         let w = (ncol - start).min(STREAM_TILE_COLS);
-        let mut prev_ph = [f64::NAN; STREAM_TILE_COLS];
-        prev_ph[..w].copy_from_slice(&last_ph[start..start + w]);
+        let mut prev_ph = [f64::MIN; STREAM_TILE_COLS];
+        for (dst, &src) in prev_ph[..w].iter_mut().zip(&last_ph[start..start + w]) {
+            if src.is_finite() {
+                *dst = src;
+            }
+        }
+        let mut tile_invalid = false;
 
         match p_mid {
             Some(pm_slice) => {
-                let mut prev_pm = [f64::NAN; STREAM_TILE_COLS];
-                prev_pm[..w].copy_from_slice(&last_pm[start..start + w]);
+                let mut prev_pm = [f64::MIN; STREAM_TILE_COLS];
+                for (dst, &src) in prev_pm[..w].iter_mut().zip(&last_pm[start..start + w]) {
+                    if src.is_finite() {
+                        *dst = src;
+                    }
+                }
                 for lk in 0..chunk_levels {
                     let row = lk * ncol + start;
                     let ph_row = &p_half_top[row..row + w];
                     let pm_row = &pm_slice[row..row + w];
                     for lj in 0..w {
-                        check_top_down_p_step(
-                            "p_half_top",
-                            start + lj,
-                            ph_row[lj].to_f64(),
-                            &mut prev_ph[lj],
-                        )?;
-                        check_top_down_p_step(
-                            "p_mid",
-                            start + lj,
-                            pm_row[lj].to_f64(),
-                            &mut prev_pm[lj],
-                        )?;
+                        let ph = ph_row[lj].to_f64();
+                        if ph >= prev_ph[lj] && ph >= 0.0 && ph < f64::INFINITY {
+                            prev_ph[lj] = ph;
+                        } else {
+                            tile_invalid = true;
+                            if ph.is_finite() {
+                                if ph < prev_ph[lj] {
+                                    return Err(top_down_inversion_err(
+                                        "StreamingCloudCoverAccumulator",
+                                        format_args!(
+                                            "vertical pressure must be top-down, got bottom-up inversion in p_half_top at col {} ({ph} < {})",
+                                            start + lj,
+                                            prev_ph[lj]
+                                        ),
+                                    ));
+                                }
+                                prev_ph[lj] = ph;
+                            }
+                        }
+                        let pm = pm_row[lj].to_f64();
+                        if pm >= prev_pm[lj] && pm > 0.0 && pm < f64::INFINITY {
+                            prev_pm[lj] = pm;
+                        } else {
+                            tile_invalid = true;
+                            if pm.is_finite() {
+                                if pm < prev_pm[lj] {
+                                    return Err(top_down_inversion_err(
+                                        "StreamingCloudCoverAccumulator",
+                                        format_args!(
+                                            "vertical pressure must be top-down, got bottom-up inversion in p_mid at col {} ({pm} < {})",
+                                            start + lj,
+                                            prev_pm[lj]
+                                        ),
+                                    ));
+                                }
+                                prev_pm[lj] = pm;
+                            }
+                        }
                     }
                 }
             }
@@ -1194,12 +1271,25 @@ fn validate_top_down_cloud_cover_pressure<T: FullposFloat>(
                     let row = lk * ncol + start;
                     let ph_row = &p_half_top[row..row + w];
                     for lj in 0..w {
-                        check_top_down_p_step(
-                            "p_half_top",
-                            start + lj,
-                            ph_row[lj].to_f64(),
-                            &mut prev_ph[lj],
-                        )?;
+                        let ph = ph_row[lj].to_f64();
+                        if ph >= prev_ph[lj] && ph >= 0.0 && ph < f64::INFINITY {
+                            prev_ph[lj] = ph;
+                        } else {
+                            tile_invalid = true;
+                            if ph.is_finite() {
+                                if ph < prev_ph[lj] {
+                                    return Err(top_down_inversion_err(
+                                        "StreamingCloudCoverAccumulator",
+                                        format_args!(
+                                            "vertical pressure must be top-down, got bottom-up inversion in p_half_top at col {} ({ph} < {})",
+                                            start + lj,
+                                            prev_ph[lj]
+                                        ),
+                                    ));
+                                }
+                                prev_ph[lj] = ph;
+                            }
+                        }
                     }
                 }
             }
@@ -1210,7 +1300,7 @@ fn validate_top_down_cloud_cover_pressure<T: FullposFloat>(
             for lj in 0..w {
                 let ps = ps_tile[lj];
                 let lph = prev_ph[lj];
-                if ps.is_finite() && ps > 0.0 && lph.is_finite() && ps < lph {
+                if ps > 0.0 && ps < f64::INFINITY && ps < lph {
                     let col = start + lj;
                     return Err(top_down_inversion_err(
                         "StreamingCloudCoverAccumulator",
@@ -1221,15 +1311,19 @@ fn validate_top_down_cloud_cover_pressure<T: FullposFloat>(
                 }
             }
         }
+        if tile_invalid {
+            has_invalid.store(true, Ordering::Relaxed);
+        }
         Ok(())
     };
 
     let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
     if par {
-        (0..n_tiles).into_par_iter().try_for_each(check_tile)
+        (0..n_tiles).into_par_iter().try_for_each(check_tile)?;
     } else {
-        (0..n_tiles).try_for_each(check_tile)
+        (0..n_tiles).try_for_each(check_tile)?;
     }
+    Ok(has_invalid.load(Ordering::Relaxed))
 }
 
 #[inline(always)]
@@ -1255,6 +1349,7 @@ pub struct StreamingCloudCoverAccumulator<T: FullposFloat> {
     scheme: CloudOverlapScheme,
     decorr_lat_mode: DecorrLatMode,
     p_sfc: Vec<f64>,
+    has_invalid_p_sfc: bool,
     lat_rad: Option<Vec<f64>>,
     last_ph: Vec<f64>,
     last_pm: Vec<f64>,
@@ -1277,6 +1372,7 @@ fn feed_cloud_cover_scheme<
     k_start: usize,
     chunk_levels: usize,
     ncol: usize,
+    any_invalid: bool,
     tc: C,
     cf: F,
 ) {
@@ -1296,20 +1392,6 @@ fn feed_cloud_cover_scheme<
                 let idx = row_off + lj;
                 let cc_raw = cc[idx].to_f64();
                 let ph_top = p_half_top[idx].to_f64();
-                if !c.p_sfc.is_finite() || c.p_sfc <= 0.0 || !ph_top.is_finite() {
-                    c.one_minus_t = f64::NAN;
-                    c.one_minus_h = f64::NAN;
-                    c.one_minus_m = f64::NAN;
-                    c.one_minus_l = f64::NAN;
-                    c.max_t = f64::NAN;
-                    c.max_h = f64::NAN;
-                    c.max_m = f64::NAN;
-                    c.max_l = f64::NAN;
-                    c.prev_cc = f64::NAN;
-                    c.prev_p_mid = f64::NAN;
-                    c.prev_t = f64::NAN;
-                    continue;
-                }
 
                 if SCHEME == 0 {
                     if k_glob == 0 {
@@ -1415,6 +1497,17 @@ fn feed_cloud_cover_scheme<
                 }
             }
         }
+        if any_invalid {
+            poison_invalid_cloud_cover_tile(
+                col_tile,
+                p_half_top,
+                p_mid,
+                start,
+                chunk_levels,
+                ncol,
+                SCHEME == 3,
+            );
+        }
     };
     if par {
         cols.par_chunks_mut(tile_cols)
@@ -1456,6 +1549,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
         }
         let consts = CloudFogConstState::new(constants, cloud_fog_constants)?;
         let p_sfc_f64: Vec<f64> = p_sfc.iter().map(|v| v.to_f64()).collect();
+        let has_invalid_p_sfc = p_sfc_f64.iter().any(|&v| !(v > 0.0 && v < f64::INFINITY));
         let lat_f64 = opt_to_f64_vec(lat_rad);
         let cols = (0..ncol)
             .map(|j| {
@@ -1474,6 +1568,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
             scheme,
             decorr_lat_mode,
             p_sfc: p_sfc_f64,
+            has_invalid_p_sfc,
             lat_rad: lat_f64,
             last_ph: vec![f64::NAN; ncol],
             last_pm: vec![f64::NAN; ncol],
@@ -1518,7 +1613,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
         )?;
         let ncol = self.tracker.ncol;
         let par = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels)).0;
-        validate_top_down_cloud_cover_pressure(
+        let chunk_invalid = validate_top_down_cloud_cover_pressure(
             p_half_top,
             p_mid,
             &self.p_sfc,
@@ -1530,6 +1625,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
             &self.last_pm,
             par,
         )?;
+        let any_invalid = self.has_invalid_p_sfc || chunk_invalid;
         self.tracker.advance(k_start, k_stop);
         update_last_finite(
             p_half_top,
@@ -1551,7 +1647,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
         }
         dispatch_acc!(
             self,
-            feed_chunk_typed(p_half_top, cc, p_mid, t, k_start, chunk_levels)
+            feed_chunk_typed(p_half_top, cc, p_mid, t, k_start, chunk_levels, any_invalid)
         );
         Ok(false)
     }
@@ -1565,6 +1661,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
         t: Option<&[T]>,
         k_start: usize,
         chunk_levels: usize,
+        any_invalid: bool,
         tc: C,
         cf: F,
     ) {
@@ -1579,6 +1676,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
                 k_start,
                 chunk_levels,
                 ncol,
+                any_invalid,
                 tc,
                 cf,
             ),
@@ -1591,6 +1689,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
                 k_start,
                 chunk_levels,
                 ncol,
+                any_invalid,
                 tc,
                 cf,
             ),
@@ -1603,6 +1702,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
                 k_start,
                 chunk_levels,
                 ncol,
+                any_invalid,
                 tc,
                 cf,
             ),
@@ -1615,6 +1715,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
                 k_start,
                 chunk_levels,
                 ncol,
+                any_invalid,
                 tc,
                 cf,
             ),
@@ -2776,7 +2877,8 @@ impl SeaFogColState {
         }
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn poison(&mut self) {
         self.poisoned = 1;
         self.lwp_kg_m2 = f64::NAN;
@@ -3031,7 +3133,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                     ph,
                     self.tracker.nlev + 1,
                     ncol,
-                    VerticalOrder::Pressure,
+                    VerticalOrder::HalfLevelPressure,
                 )?;
             }
             DpSlice::LayerDp(dp) => {
@@ -3176,11 +3278,23 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                         let dp_opt = match dp_src {
                             DpSlice::LayerDp(s) => {
                                 let d = s[idx].to_f64();
-                                Some(if d.is_finite() { d } else { f64::NAN })
+                                Some(if d.is_finite() && d >= 0.0 {
+                                    d
+                                } else {
+                                    f64::NAN
+                                })
                             }
                             DpSlice::HalfP(ph) => {
-                                let dp = ph[idx + ncol].to_f64() - ph[idx].to_f64();
-                                Some(if dp.is_finite() { dp } else { f64::NAN })
+                                let ph_top = ph[idx].to_f64();
+                                let ph_bot = ph[idx + ncol].to_f64();
+                                let dp = ph_bot - ph_top;
+                                Some(
+                                    if ph_top >= 0.0 && ph_bot >= ph_top && ph_bot < f64::INFINITY {
+                                        dp
+                                    } else {
+                                        f64::NAN
+                                    },
+                                )
                             }
                             DpSlice::None => None,
                         };

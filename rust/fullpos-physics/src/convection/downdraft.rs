@@ -335,7 +335,7 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
         "diagnose_convective_lfs_batch_with_constants",
         ncol,
         &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
             ("geom", geom, nlev, VerticalOrder::Geopotential),
             ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
         ],
@@ -768,7 +768,7 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
         "diagnose_convective_downdraft_batch_with_constants",
         ncol,
         &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
             ("geom", geom, nlev, VerticalOrder::Geopotential),
             ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
         ],
@@ -1325,7 +1325,7 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
         "diagnose_simplified_updraft_batch_with_constants",
         ncol,
         &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
             ("geom", geom, nlev, VerticalOrder::Geopotential),
             ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
         ],

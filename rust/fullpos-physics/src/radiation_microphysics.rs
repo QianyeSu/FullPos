@@ -2155,7 +2155,7 @@ pub fn diagnose_cdnc_activation_climatology_batch_with_constants<T: FullposFloat
         "diagnose_cdnc_activation_climatology_batch_with_constants",
         ncol,
         &[
-            ("paph", paph, nlev + 1, VerticalOrder::Pressure),
+            ("paph", paph, nlev + 1, VerticalOrder::HalfLevelPressure),
             ("pap", pap, nlev, VerticalOrder::Pressure),
         ],
     )?;

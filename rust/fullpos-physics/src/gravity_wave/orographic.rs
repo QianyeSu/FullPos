@@ -568,7 +568,7 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
         "diagnose_sso_setup_batch_with_constants",
         ncol,
         &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
             ("p", p, nlev, VerticalOrder::Pressure),
             ("geom", geom, nlev, VerticalOrder::Geopotential),
         ],
@@ -937,7 +937,7 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
         p_h,
         nlev + 1,
         ncol,
-        VerticalOrder::Pressure,
+        VerticalOrder::HalfLevelPressure,
     )?;
 
     let hstd_min = gwd_constants.map_or(SSO_ACTIVE_HSTD_MIN_M, |c| c.sso_active_hstd_min_m);
@@ -1126,7 +1126,7 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
         "diagnose_sso_drag_batch_with_constants",
         ncol,
         &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
             ("p", p, nlev, VerticalOrder::Pressure),
             ("geom", geom, nlev, VerticalOrder::Geopotential),
         ],

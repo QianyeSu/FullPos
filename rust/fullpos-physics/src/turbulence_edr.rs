@@ -474,7 +474,7 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
             g.paph,
             nlev + 1,
             ncol,
-            VerticalOrder::Pressure,
+            VerticalOrder::HalfLevelPressure,
         )?;
     }
 

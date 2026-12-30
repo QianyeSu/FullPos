@@ -739,7 +739,7 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
         ncol,
         &[
             ("p", p, nlev, VerticalOrder::Pressure),
-            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
             ("geom", geom, nlev, VerticalOrder::Geopotential),
             ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
         ],
