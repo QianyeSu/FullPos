@@ -542,3 +542,50 @@ def test_knn_pseudo_laplace_renormalization_cancellation_guard() -> None:
     )
     assert np.isfinite(out_idw[0])
     assert 14.0 <= float(out_idw[0]) <= 20.0
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_knn_nearest_map_non_finite_parity(dtype: type[np.floating]) -> None:
+    dt = np.dtype(dtype)
+    s_lats = [0.0, 0.0, 0.0, 0.0]
+    s_lons = [0.0, 1.0, 2.0, 3.0]
+    t_lats = [0.0, 0.0, 0.0, 0.0]
+    t_lons = [0.0, 1.0, 2.0, 3.0]
+
+    vals = np.array([np.inf, -np.inf, np.nan, 273.5], dtype=dt)
+    for k in (1, 2):
+        out = knn_interpolate(
+            vals,
+            source_lats=s_lats,
+            source_lons=s_lons,
+            target_lats=t_lats,
+            target_lons=t_lons,
+            pick="n_closest",
+            k=k,
+            weighting="no_weighting",
+        )
+        assert out.dtype == dt
+        assert np.isnan(out[0])
+        assert np.isnan(out[1])
+        assert np.isnan(out[2])
+        assert np.isfinite(out[3])
+        if k == 1:
+            assert out[3] == pytest.approx(273.5)
+
+    mask = np.array([True, True, True, True], dtype=bool)
+    out_masked = knn_interpolate(
+        vals,
+        source_lats=s_lats,
+        source_lons=s_lons,
+        target_lats=t_lats,
+        target_lons=t_lons,
+        source_mask=mask,
+        pick="n_closest",
+        k=1,
+        weighting="no_weighting",
+    )
+    assert out_masked.dtype == dt
+    assert np.isnan(out_masked[0])
+    assert np.isnan(out_masked[1])
+    assert np.isnan(out_masked[2])
+    assert out_masked[3] == pytest.approx(273.5)

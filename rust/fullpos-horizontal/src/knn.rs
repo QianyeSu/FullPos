@@ -1981,16 +1981,22 @@ impl KnnPlan {
                                 *dst = nan;
                             } else {
                                 let s = s_u32 as usize;
-                                *dst = if mask[s] { src[s] } else { nan };
+                                if mask[s] {
+                                    let v = src[s];
+                                    *dst = if v.to_f64().is_finite() { v } else { nan };
+                                } else {
+                                    *dst = nan;
+                                }
                             }
                         }
                     } else {
                         for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
-                            *dst = if s_u32 == u32::MAX {
-                                nan
+                            if s_u32 == u32::MAX {
+                                *dst = nan;
                             } else {
-                                src[s_u32 as usize]
-                            };
+                                let v = src[s_u32 as usize];
+                                *dst = if v.to_f64().is_finite() { v } else { nan };
+                            }
                         }
                     }
                 };
@@ -4971,5 +4977,91 @@ mod tests {
             "non-negative kNN renormalization should remain bounded, got {}",
             idw_out[0]
         );
+    }
+
+    #[test]
+    fn test_nearest_map_non_finite_normalizes_to_nan() {
+        let s_lats = [0.0_f64, 0.0, 0.0, 0.0];
+        let s_lons = [0.0_f64, 0.01, 0.02, 0.03];
+        let t_lats = [0.0_f64, 0.0, 0.0, 0.0];
+        let t_lons = [0.0_f64, 0.01, 0.02, 0.03];
+
+        let plan = KnnPlan::build(
+            &s_lats,
+            &s_lons,
+            &t_lats,
+            &t_lons,
+            KnnPick::NClosest(1),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.engine_name(), "nearest_map");
+
+        let src_f64 = [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 42.5_f64];
+        let mut out_f64 = [0.0_f64; 4];
+        plan.apply_field_into(
+            &src_f64,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f64,
+            false,
+        );
+        assert!(out_f64[0].is_nan());
+        assert!(out_f64[1].is_nan());
+        assert!(out_f64[2].is_nan());
+        assert_eq!(out_f64[3], 42.5_f64);
+
+        let mask = [true, true, true, true];
+        let mut out_f64_masked = [0.0_f64; 4];
+        plan.apply_field_into(
+            &src_f64,
+            Some(&mask),
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f64_masked,
+            false,
+        );
+        assert!(out_f64_masked[0].is_nan());
+        assert!(out_f64_masked[1].is_nan());
+        assert!(out_f64_masked[2].is_nan());
+        assert_eq!(out_f64_masked[3], 42.5_f64);
+
+        let mask_false = [true, true, true, false];
+        let mut out_f64_masked_out = [0.0_f64; 4];
+        plan.apply_field_into(
+            &src_f64,
+            Some(&mask_false),
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f64_masked_out,
+            false,
+        );
+        assert!(out_f64_masked_out.iter().all(|v| v.is_nan()));
+
+        let src_f32 = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -13.25_f32];
+        let mut out_f32 = [0.0_f32; 4];
+        plan.apply_field_into(
+            &src_f32,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f32,
+            false,
+        );
+        assert!(out_f32[0].is_nan());
+        assert!(out_f32[1].is_nan());
+        assert!(out_f32[2].is_nan());
+        assert_eq!(out_f32[3], -13.25_f32);
+
+        let mut out_f32_masked = [0.0_f32; 4];
+        plan.apply_field_into(
+            &src_f32,
+            Some(&mask),
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f32_masked,
+            false,
+        );
+        assert!(out_f32_masked[0].is_nan());
+        assert!(out_f32_masked[1].is_nan());
+        assert!(out_f32_masked[2].is_nan());
+        assert_eq!(out_f32_masked[3], -13.25_f32);
     }
 }

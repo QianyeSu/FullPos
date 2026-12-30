@@ -403,3 +403,78 @@ def test_signed_csr_and_quadratic12_fpw_renormalization_cancellation_guard(
 
     res = loaded(field)
     assert np.isnan(res[signed_row])
+
+
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+@pytest.mark.parametrize(
+    ("target_grid", "method", "kwargs"),
+    [
+        ("LL15", "bilinear", {}),
+        ("LL15", "linear", {}),
+        ("LL15", "quadratic12", {}),
+        ("LL15", "quadratic12", {"shape_preserving": True}),
+        ("LL5", "fe", {}),
+    ],
+)
+def test_regular_latlon_and_fe_fpw_missing_mode_parity(
+    tmp_path: Path,
+    target_grid: str,
+    method: str,
+    kwargs: dict[str, object],
+) -> None:
+    from fullpos import Regridder
+    from fullpos.grids import is_regular_latlon_grid, parse_grid
+
+    src_grid = parse_grid("LL10")
+    lats = np.deg2rad(src_grid.lat_values())[:, None]
+    lons = np.deg2rad(src_grid.lon_values())[None, :]
+    field = (280.0 + 15.0 * np.cos(lats) + 5.0 * np.sin(lons)).astype(np.float64)
+    field_min = float(np.min(field))
+    field_max = float(np.max(field))
+    field[3, 5] = np.nan
+    field[9, 18] = np.nan
+    # Also include an all-NaN patch so both live and .fpw emit NaN where all stencil points are missing.
+    field[12:16, 20:24] = np.nan
+
+    rg_live = Regridder("LL10", target_grid, method=method, **kwargs)
+    fpw_path = tmp_path / f"ll10_{target_grid}_{method}_{len(kwargs)}.fpw"
+    rg_live.save_weights(fpw_path)
+    rg_loaded = Regridder.from_weights(fpw_path)
+
+    assert is_regular_latlon_grid(rg_loaded.source_grid)
+    expected_mode = "missing_if_heaviest_missing" if method == "fe" else "renormalize"
+    assert rg_loaded._effective_csr_missing_mode() == expected_mode
+
+    live_out = rg_live(field)
+    loaded_out = rg_loaded(field)
+    np.testing.assert_array_equal(np.isnan(loaded_out), np.isnan(live_out))
+
+    if method == "fe":
+        np.testing.assert_allclose(
+            loaded_out, live_out, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+    else:
+        # Strict mode isolates points whose stencil touches any NaN; all other points match bit-tight.
+        rg_strict = Regridder.from_weights(fpw_path, nonlinear="missing_if_any_missing")
+        strict_out = rg_strict(field)
+        unaffected = ~np.isnan(strict_out)
+        assert int(unaffected.sum()) > 0
+        np.testing.assert_allclose(
+            loaded_out[unaffected],
+            live_out[unaffected],
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        # Partially-missing stencils renormalize to finite values rather than turning into NaN.
+        assert int(np.isnan(strict_out).sum()) > int(np.isnan(live_out).sum())
+        finite_loaded = loaded_out[~np.isnan(loaded_out)]
+        assert float(np.min(finite_loaded)) >= field_min - 5.0
+        assert float(np.max(finite_loaded)) <= field_max + 5.0
+
+    # Explicit nonlinear override still takes precedence over default CSR missing mode.
+    rg_strict_all = Regridder.from_weights(fpw_path, nonlinear="missing_if_any_missing")
+    strict_all_out = rg_strict_all(field)
+    assert int(np.isnan(strict_all_out).sum()) > int(np.isnan(live_out).sum())

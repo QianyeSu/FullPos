@@ -74,6 +74,7 @@ from ..grids import (
     _gaussian_latitudes_ecmwf_ro,
     _native_pl_i32,
     _regular_latlon_axes_ro,
+    is_regular_latlon_grid,
     parse_grid,
 )
 from ..metadata import (
@@ -1144,12 +1145,19 @@ class Regridder:
         if self.method in {"conservative", "voronoi"}:
             return "missing_if_all_missing"
         if self.method in {
+            "fe",
             "knn",
             "nearest_lsm",
             "nearest_lsm_lowest_index",
             "restructure",
         }:
             return "missing_if_heaviest_missing"
+        if self.method in {
+            "linear",
+            "bilinear",
+            "quadratic12",
+        } and is_regular_latlon_grid(self.source_grid):
+            return "renormalize"
         return "missing_if_any_missing"
 
     def _regrid_csr(
