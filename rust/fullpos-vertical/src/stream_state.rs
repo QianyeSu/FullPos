@@ -69,29 +69,6 @@ pub(crate) fn orient_hybrid_ab<'a>(
     }
 }
 
-#[inline(never)]
-pub(crate) fn canonicalize_hybrid_ab<'a>(
-    ak: &'a [f64],
-    bk: &'a [f64],
-    ps: &[f64],
-) -> (
-    bool,
-    std::borrow::Cow<'a, [f64]>,
-    std::borrow::Cow<'a, [f64]>,
-) {
-    let nlev = ak.len().saturating_sub(1);
-    let ps_ref = ps
-        .iter()
-        .copied()
-        .find(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(101_325.0);
-    let first = ak[0] + bk[0] * ps_ref;
-    let last = ak[nlev] + bk[nlev] * ps_ref;
-    let reversed = first.is_finite() && last.is_finite() && first > last;
-    let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
-    (reversed, ak_c, bk_c)
-}
-
 #[cold]
 #[inline(never)]
 fn invalid_arg(msg: impl Into<String>) -> FullposError {
