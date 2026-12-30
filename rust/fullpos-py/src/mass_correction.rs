@@ -12,7 +12,7 @@ use fullpos_spectral::{
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict};
+use pyo3::types::PyDict;
 
 use crate::ffi::{
     borrow_1d, borrow_1d_or_2d, dispatch_f32_f64, extract_grid_spec, extract_mapping_items,
@@ -76,9 +76,9 @@ pub(crate) fn extract_mc_constants(
 }
 
 fn parse_gpmasscor_mode(obj: &Bound<'_, PyAny>) -> PyResult<GpmasscorMode> {
-    if obj.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(
-            "mode must be 'proportional'/'weighted' or 0/1, got bool",
+    if crate::ffi::is_bool_like(obj)? {
+        return Err(crate::type_err(
+            "mode must be 'proportional'/'weighted' or 0/1, got bool".to_string(),
         ));
     }
     if let Ok(code) = obj.extract::<isize>() {
@@ -136,7 +136,7 @@ fn extract_1d_or_2d_checked<'py, T: FfiFloat>(
 fn resolve_grid_and_trunc(
     py: Python<'_>,
     pl: &Bound<'_, PyAny>,
-    ntrunc: i64,
+    ntrunc: crate::ffi::StrictI64,
 ) -> PyResult<(GaussianGridSpec, usize)> {
     let spec = extract_grid_spec(py, pl, "pl")?;
     let trunc = parse_nonneg_usize(ntrunc, "ntrunc")?;
@@ -339,7 +339,7 @@ fn solve_spherical_poisson<'py>(
     py: Python<'py>,
     rhs: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    ntrunc: i64,
+    ntrunc: crate::ffi::StrictI64,
     include_chi: bool,
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -386,7 +386,7 @@ fn spectral_flux_divergence<'py>(
     flux_u: &Bound<'py, PyAny>,
     flux_v: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    ntrunc: i64,
+    ntrunc: crate::ffi::StrictI64,
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (spec, trunc) = resolve_grid_and_trunc(py, pl, ntrunc)?;
@@ -488,7 +488,7 @@ fn gpmasscor_surface_pressure<'py>(
     py: Python<'py>,
     lnsp: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    ntrunc: i64,
+    ntrunc: crate::ffi::StrictI64,
     mass_target: &Bound<'py, PyAny>,
     orog: Option<&Bound<'py, PyAny>>,
     mass_current: Option<&Bound<'py, PyAny>>,

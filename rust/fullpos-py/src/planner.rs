@@ -182,13 +182,19 @@ fn probe_system_memory(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 #[pyfunction]
 #[pyo3(signature = (shape, base_chunks, itemsize, max_bytes, axis_priority=None, fixed_axes=None))]
 fn consolidate_chunks(
-    shape: Vec<u64>,
-    base_chunks: Vec<u64>,
-    itemsize: u64,
-    max_bytes: u128,
-    axis_priority: Option<Vec<usize>>,
+    shape: Vec<crate::ffi::StrictU64>,
+    base_chunks: Vec<crate::ffi::StrictU64>,
+    itemsize: crate::ffi::StrictU64,
+    max_bytes: crate::ffi::StrictU128,
+    axis_priority: Option<Vec<crate::ffi::StrictUsize>>,
     fixed_axes: Option<Vec<bool>>,
 ) -> PyResult<Vec<u64>> {
+    let shape: Vec<u64> = shape.into_iter().map(|v| v.0).collect();
+    let base_chunks: Vec<u64> = base_chunks.into_iter().map(|v| v.0).collect();
+    let itemsize = itemsize.0;
+    let max_bytes = max_bytes.0;
+    let axis_priority: Option<Vec<usize>> =
+        axis_priority.map(|vec| vec.into_iter().map(|v| v.0).collect());
     rs_consolidate_chunks(
         &shape,
         &base_chunks,
@@ -204,12 +210,17 @@ fn consolidate_chunks(
 #[pyfunction]
 fn multistage_rechunking_plan(
     py: Python<'_>,
-    shape: Vec<u64>,
-    source_chunks: Vec<u64>,
-    target_chunks: Vec<u64>,
-    itemsize: u64,
-    max_mem_bytes: u128,
+    shape: Vec<crate::ffi::StrictU64>,
+    source_chunks: Vec<crate::ffi::StrictU64>,
+    target_chunks: Vec<crate::ffi::StrictU64>,
+    itemsize: crate::ffi::StrictU64,
+    max_mem_bytes: crate::ffi::StrictU128,
 ) -> PyResult<Bound<'_, PyDict>> {
+    let shape: Vec<u64> = shape.into_iter().map(|v| v.0).collect();
+    let source_chunks: Vec<u64> = source_chunks.into_iter().map(|v| v.0).collect();
+    let target_chunks: Vec<u64> = target_chunks.into_iter().map(|v| v.0).collect();
+    let itemsize = itemsize.0;
+    let max_mem_bytes = max_mem_bytes.0;
     let plan = rs_multistage_rechunking_plan(
         &shape,
         &source_chunks,
@@ -242,17 +253,32 @@ fn mem_info_from_dict(d: &Bound<'_, PyDict>) -> PyResult<(SystemMemoryInfo, Opti
     for (k, v) in d.iter() {
         if let Ok(key) = k.extract::<&str>() {
             match key {
-                "total_bytes" => total_bytes = Some(v.extract()?),
-                "available_bytes" => available_bytes = Some(v.extract()?),
-                "process_rss_bytes" => process_rss_bytes = v.extract()?,
-                "cgroup_limit_bytes" => cgroup_limit_bytes = v.extract()?,
-                "cgroup_usage_bytes" => cgroup_usage_bytes = v.extract()?,
-                "scheduler_limit_bytes" => scheduler_limit_bytes = v.extract()?,
-                "logical_cpus" => logical_cpus = v.extract()?,
-                "allocation_cpus" => allocation_cpus = v.extract()?,
-                "compressed_bytes" => compressed_bytes = v.extract()?,
-                "physical_cpus" => physical_cpus = v.extract()?,
-                "numa_nodes" => numa_nodes = v.extract()?,
+                "total_bytes" => total_bytes = Some(v.extract::<crate::ffi::StrictU64>()?.0),
+                "available_bytes" => {
+                    available_bytes = Some(v.extract::<crate::ffi::StrictU64>()?.0)
+                }
+                "process_rss_bytes" => process_rss_bytes = v.extract::<crate::ffi::StrictU64>()?.0,
+                "cgroup_limit_bytes" => {
+                    cgroup_limit_bytes = v.extract::<Option<crate::ffi::StrictU64>>()?.map(|x| x.0)
+                }
+                "cgroup_usage_bytes" => {
+                    cgroup_usage_bytes = v.extract::<Option<crate::ffi::StrictU64>>()?.map(|x| x.0)
+                }
+                "scheduler_limit_bytes" => {
+                    scheduler_limit_bytes =
+                        v.extract::<Option<crate::ffi::StrictU64>>()?.map(|x| x.0)
+                }
+                "logical_cpus" => logical_cpus = v.extract::<crate::ffi::StrictUsize>()?.0,
+                "allocation_cpus" => {
+                    allocation_cpus = v.extract::<Option<crate::ffi::StrictUsize>>()?.map(|x| x.0)
+                }
+                "compressed_bytes" => {
+                    compressed_bytes = v.extract::<Option<crate::ffi::StrictU64>>()?.map(|x| x.0)
+                }
+                "physical_cpus" => {
+                    physical_cpus = v.extract::<Option<crate::ffi::StrictUsize>>()?.map(|x| x.0)
+                }
+                "numa_nodes" => numa_nodes = v.extract::<crate::ffi::StrictUsize>()?.0,
                 "probe_source" => probe_source = Some(v.extract()?),
                 _ => {}
             }
@@ -324,31 +350,47 @@ fn resolve_mem_override(
 #[allow(clippy::too_many_arguments)]
 fn plan_streaming_rechunk<'py>(
     py: Python<'py>,
-    outer_shape: Vec<u64>,
-    horiz_src_elements: u64,
-    horiz_tgt_shape: Vec<u64>,
-    itemsize: u64,
-    num_concurrent_vars: u64,
-    source_outer_chunks: Option<Vec<u64>>,
-    target_outer_chunks: Option<Vec<u64>>,
-    target_horiz_chunks: Option<Vec<u64>>,
-    explicit_batch_size: Option<u64>,
-    explicit_max_mem_bytes: Option<u128>,
+    outer_shape: Vec<crate::ffi::StrictU64>,
+    horiz_src_elements: crate::ffi::StrictU64,
+    horiz_tgt_shape: Vec<crate::ffi::StrictU64>,
+    itemsize: crate::ffi::StrictU64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] num_concurrent_vars: u64,
+    source_outer_chunks: Option<Vec<crate::ffi::StrictU64>>,
+    target_outer_chunks: Option<Vec<crate::ffi::StrictU64>>,
+    target_horiz_chunks: Option<Vec<crate::ffi::StrictU64>>,
+    explicit_batch_size: Option<crate::ffi::StrictU64>,
+    explicit_max_mem_bytes: Option<crate::ffi::StrictU128>,
     zarr_v3_sharding_available: bool,
     has_vertical_fn: bool,
     dim0_inherited_batch: bool,
     mem_info_override: Option<&Bound<'py, PyDict>>,
-    num_workers: Option<usize>,
-    extra_private_bytes: u64,
-    total_levels: Option<usize>,
-    per_level_bytes: Option<u64>,
-    shared_mmap_bytes: u64,
-    storage_chunk_levels: Option<usize>,
-    prefetch_buffers: usize,
+    num_workers: Option<crate::ffi::StrictUsize>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] extra_private_bytes: u64,
+    total_levels: Option<crate::ffi::StrictUsize>,
+    per_level_bytes: Option<crate::ffi::StrictU64>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] shared_mmap_bytes: u64,
+    storage_chunk_levels: Option<crate::ffi::StrictUsize>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] prefetch_buffers: usize,
     policy: Option<&Bound<'py, PyAny>>,
-    state_bytes: u64,
-    tile_scratch_bytes: u64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] state_bytes: u64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] tile_scratch_bytes: u64,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let outer_shape: Vec<u64> = outer_shape.into_iter().map(|v| v.0).collect();
+    let horiz_src_elements = horiz_src_elements.0;
+    let horiz_tgt_shape: Vec<u64> = horiz_tgt_shape.into_iter().map(|v| v.0).collect();
+    let itemsize = itemsize.0;
+    let source_outer_chunks: Option<Vec<u64>> =
+        source_outer_chunks.map(|vec| vec.into_iter().map(|v| v.0).collect());
+    let target_outer_chunks: Option<Vec<u64>> =
+        target_outer_chunks.map(|vec| vec.into_iter().map(|v| v.0).collect());
+    let target_horiz_chunks: Option<Vec<u64>> =
+        target_horiz_chunks.map(|vec| vec.into_iter().map(|v| v.0).collect());
+    let explicit_batch_size = explicit_batch_size.map(|v| v.0);
+    let explicit_max_mem_bytes = explicit_max_mem_bytes.map(|v| v.0);
+    let num_workers = num_workers.map(|v| v.0);
+    let total_levels = total_levels.map(|v| v.0);
+    let per_level_bytes = per_level_bytes.map(|v| v.0);
+    let storage_chunk_levels = storage_chunk_levels.map(|v| v.0);
     let policy_cfg = policy_from_opt_dict(policy)?;
     let (mem_override, alloc_cpus_override) = resolve_mem_override(mem_info_override)?;
     let fullpos_workers_env = py_workers_env();
@@ -443,21 +485,31 @@ fn plan_streaming_rechunk<'py>(
 #[allow(clippy::too_many_arguments)]
 fn adjust_batch_window<'py>(
     py: Python<'py>,
-    current_batch: Vec<u64>,
-    align_chunks: Vec<u64>,
-    outer_shape: Vec<u64>,
-    baseline_rss_bytes: u64,
-    current_rss_bytes: u64,
-    available_bytes: u64,
-    budget_bytes: u128,
-    estimated_working_set_bytes: u128,
+    current_batch: Vec<crate::ffi::StrictU64>,
+    align_chunks: Vec<crate::ffi::StrictU64>,
+    outer_shape: Vec<crate::ffi::StrictU64>,
+    baseline_rss_bytes: crate::ffi::StrictU64,
+    current_rss_bytes: crate::ffi::StrictU64,
+    available_bytes: crate::ffi::StrictU64,
+    budget_bytes: crate::ffi::StrictU128,
+    estimated_working_set_bytes: crate::ffi::StrictU128,
     allow_coalesce: bool,
-    pareto_cap_bytes: Option<u128>,
-    num_workers: Option<usize>,
-    extra_private_bytes: u64,
-    shared_mmap_bytes: u64,
+    pareto_cap_bytes: Option<crate::ffi::StrictU128>,
+    num_workers: Option<crate::ffi::StrictUsize>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] extra_private_bytes: u64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] shared_mmap_bytes: u64,
     policy: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let current_batch: Vec<u64> = current_batch.into_iter().map(|v| v.0).collect();
+    let align_chunks: Vec<u64> = align_chunks.into_iter().map(|v| v.0).collect();
+    let outer_shape: Vec<u64> = outer_shape.into_iter().map(|v| v.0).collect();
+    let baseline_rss_bytes = baseline_rss_bytes.0;
+    let current_rss_bytes = current_rss_bytes.0;
+    let available_bytes = available_bytes.0;
+    let budget_bytes = budget_bytes.0;
+    let estimated_working_set_bytes = estimated_working_set_bytes.0;
+    let pareto_cap_bytes = pareto_cap_bytes.map(|v| v.0);
+    let num_workers = num_workers.map(|v| v.0);
     let policy_cfg = policy_from_opt_dict(policy)?;
     let fullpos_workers_env = py_workers_env();
     let adj = rs_adjust_batch_window_with_policy_env(
@@ -507,21 +559,25 @@ fn adjust_batch_window<'py>(
 #[allow(clippy::too_many_arguments)]
 fn adjust_vertical_chunk_levels<'py>(
     py: Python<'py>,
-    current_chunk_levels: usize,
-    total_levels: usize,
-    storage_chunk_levels: Option<usize>,
-    baseline_rss_bytes: u64,
-    current_rss_bytes: u64,
-    available_bytes: u64,
-    budget_bytes: u128,
-    per_level_bytes: u64,
-    prefetch_buffers: usize,
+    current_chunk_levels: crate::ffi::StrictUsize,
+    total_levels: crate::ffi::StrictUsize,
+    storage_chunk_levels: Option<crate::ffi::StrictUsize>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] baseline_rss_bytes: u64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] current_rss_bytes: u64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] available_bytes: u64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u128)] budget_bytes: u128,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] per_level_bytes: u64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] prefetch_buffers: usize,
     allow_grow: bool,
-    num_workers: Option<usize>,
-    extra_private_bytes: u64,
-    shared_mmap_bytes: u64,
+    num_workers: Option<crate::ffi::StrictUsize>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] extra_private_bytes: u64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] shared_mmap_bytes: u64,
     policy: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let current_chunk_levels = current_chunk_levels.0;
+    let total_levels = total_levels.0;
+    let storage_chunk_levels = storage_chunk_levels.map(|v| v.0);
+    let num_workers = num_workers.map(|v| v.0);
     let policy_cfg = policy_from_opt_dict(policy)?;
     let fullpos_workers_env = py_workers_env();
     let adj = rs_adjust_vertical_chunk_levels_with_policy_env(
@@ -577,27 +633,38 @@ fn adjust_vertical_chunk_levels<'py>(
 #[allow(clippy::too_many_arguments)]
 fn plan_worker_pool<'py>(
     py: Python<'py>,
-    task_count: Option<usize>,
-    per_worker_base_bytes: u64,
-    extra_private_bytes: u64,
-    per_task_bytes: u64,
-    min_worker_budget_bytes: Option<u64>,
-    max_workers: Option<usize>,
-    threads_per_worker: Option<usize>,
-    total_levels: Option<usize>,
-    per_level_bytes: Option<u64>,
-    explicit_max_mem_bytes: Option<u128>,
+    task_count: Option<crate::ffi::StrictUsize>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] per_worker_base_bytes: u64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] extra_private_bytes: u64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] per_task_bytes: u64,
+    min_worker_budget_bytes: Option<crate::ffi::StrictU64>,
+    max_workers: Option<crate::ffi::StrictUsize>,
+    threads_per_worker: Option<crate::ffi::StrictUsize>,
+    total_levels: Option<crate::ffi::StrictUsize>,
+    per_level_bytes: Option<crate::ffi::StrictU64>,
+    explicit_max_mem_bytes: Option<crate::ffi::StrictU128>,
     mem_info_override: Option<&Bound<'py, PyDict>>,
-    shared_mmap_bytes: u64,
-    storage_chunk_levels: Option<usize>,
-    prefetch_buffers: usize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u64)] shared_mmap_bytes: u64,
+    storage_chunk_levels: Option<crate::ffi::StrictUsize>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] prefetch_buffers: usize,
     prefer_physical_cores: bool,
     clamp_low_ram: bool,
-    state_bytes: Option<u64>,
-    per_level_input_bytes: Option<u64>,
-    tile_scratch_bytes: Option<u64>,
+    state_bytes: Option<crate::ffi::StrictU64>,
+    per_level_input_bytes: Option<crate::ffi::StrictU64>,
+    tile_scratch_bytes: Option<crate::ffi::StrictU64>,
     policy: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let task_count = task_count.map(|v| v.0);
+    let min_worker_budget_bytes = min_worker_budget_bytes.map(|v| v.0);
+    let max_workers = max_workers.map(|v| v.0);
+    let threads_per_worker = threads_per_worker.map(|v| v.0);
+    let total_levels = total_levels.map(|v| v.0);
+    let per_level_bytes = per_level_bytes.map(|v| v.0);
+    let explicit_max_mem_bytes = explicit_max_mem_bytes.map(|v| v.0);
+    let storage_chunk_levels = storage_chunk_levels.map(|v| v.0);
+    let state_bytes = state_bytes.map(|v| v.0);
+    let per_level_input_bytes = per_level_input_bytes.map(|v| v.0);
+    let tile_scratch_bytes = tile_scratch_bytes.map(|v| v.0);
     let policy_cfg = policy_from_opt_dict(policy)?;
     let (mem_override, alloc_cpus_override) = resolve_mem_override(mem_info_override)?;
     let fullpos_workers_env = py_workers_env();
@@ -681,8 +748,9 @@ fn plan_worker_pool<'py>(
 fn repack_contiguous_tiles<'py>(
     py: Python<'py>,
     arr: &Bound<'py, PyUntypedArray>,
-    tile_shape: Vec<usize>,
+    tile_shape: Vec<crate::ffi::StrictUsize>,
 ) -> PyResult<Bound<'py, PyList>> {
+    let tile_shape: Vec<usize> = tile_shape.into_iter().map(|v| v.0).collect();
     if arr.dtype().has_object() {
         return Err(PyValueError::new_err(
             "repack_contiguous_tiles does not support object dtypes",

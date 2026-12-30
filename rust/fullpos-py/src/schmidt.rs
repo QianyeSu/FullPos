@@ -104,9 +104,9 @@ where
 fn schmidt_coordinates<'py>(
     py: Python<'py>,
     pl: &Bound<'py, PyAny>,
-    rstret: f64,
-    lon_p: f64,
-    lat_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] rstret: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lon_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lat_p: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let grid = extract_grid_spec(py, pl, "pl")?;
     let params = SchmidtParams::new(rstret, lon_p, lat_p).map_err(error_to_py)?;
@@ -130,9 +130,9 @@ fn schmidt_transform_points<'py>(
     py: Python<'py>,
     lon: &Bound<'py, PyAny>,
     lat: &Bound<'py, PyAny>,
-    rstret: f64,
-    lon_p: f64,
-    lat_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] rstret: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lon_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lat_p: f64,
     direction: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let params = SchmidtParams::new(rstret, lon_p, lat_p).map_err(error_to_py)?;
@@ -182,9 +182,9 @@ fn schmidt_transform_points<'py>(
 fn schmidt_map_factor<'py>(
     py: Python<'py>,
     pl: &Bound<'py, PyAny>,
-    rstret: f64,
-    lon_p: f64,
-    lat_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] rstret: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lon_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lat_p: f64,
     per_lat: bool,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let grid = extract_grid_spec(py, pl, "pl")?;
@@ -207,9 +207,9 @@ fn schmidt_map_factor_points<'py>(
     py: Python<'py>,
     lon: &Bound<'py, PyAny>,
     lat: &Bound<'py, PyAny>,
-    rstret: f64,
-    lon_p: f64,
-    lat_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] rstret: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lon_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lat_p: f64,
     coord_type: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let params = SchmidtParams::new(rstret, lon_p, lat_p).map_err(error_to_py)?;
@@ -376,9 +376,9 @@ fn schmidt_rotate_winds<'py>(
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
     pl: Option<&Bound<'py, PyAny>>,
-    rstret: f64,
-    lon_p: f64,
-    lat_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] rstret: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lon_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lat_p: f64,
     cos_alpha: Option<&Bound<'py, PyAny>>,
     sin_alpha: Option<&Bound<'py, PyAny>>,
     map_factor: Option<&Bound<'py, PyAny>>,
@@ -438,12 +438,13 @@ fn schmidt_spectral_fit<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
-    rstret: f64,
-    lon_p: f64,
-    lat_p: f64,
-    map_factor_power: i8,
+    trunc: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] rstret: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lon_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lat_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i8)] map_factor_power: i8,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = trunc.0;
     let grid = extract_grid_spec(py, pl, "pl")?;
     let trunc = parse_trunc(trunc)?;
     let params = SchmidtParams::new(rstret, lon_p, lat_p).map_err(error_to_py)?;
@@ -484,12 +485,13 @@ fn schmidt_spectral_synthesis<'py>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
-    rstret: f64,
-    lon_p: f64,
-    lat_p: f64,
-    map_factor_power: i8,
+    trunc: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] rstret: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lon_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lat_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i8)] map_factor_power: i8,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = trunc.0;
     let grid = extract_grid_spec(py, pl, "pl")?;
     let trunc = parse_trunc(trunc)?;
     let params = SchmidtParams::new(rstret, lon_p, lat_p).map_err(error_to_py)?;
@@ -541,14 +543,15 @@ fn schmidt_spectral_regrid<'py>(
     values: &Bound<'py, PyAny>,
     src_pl: &Bound<'py, PyAny>,
     tgt_pl: &Bound<'py, PyAny>,
-    trunc: i64,
-    src_rstret: f64,
-    src_lon_p: f64,
-    src_lat_p: f64,
-    tgt_rstret: f64,
-    tgt_lon_p: f64,
-    tgt_lat_p: f64,
+    trunc: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] src_rstret: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] src_lon_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] src_lat_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] tgt_rstret: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] tgt_lon_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] tgt_lat_p: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = trunc.0;
     let src_grid = extract_grid_spec(py, src_pl, "src_pl")?;
     let tgt_grid = extract_grid_spec(py, tgt_pl, "tgt_pl")?;
     let trunc = parse_trunc(trunc)?;
@@ -620,16 +623,17 @@ fn schmidt_spectral_regrid_vector<'py>(
     v: &Bound<'py, PyAny>,
     src_pl: &Bound<'py, PyAny>,
     tgt_pl: &Bound<'py, PyAny>,
-    trunc: i64,
-    src_rstret: f64,
-    src_lon_p: f64,
-    src_lat_p: f64,
-    tgt_rstret: f64,
-    tgt_lon_p: f64,
-    tgt_lat_p: f64,
+    trunc: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] src_rstret: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] src_lon_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] src_lat_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] tgt_rstret: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] tgt_lon_p: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] tgt_lat_p: f64,
     src_frame: &str,
     tgt_frame: &str,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let trunc = trunc.0;
     let src_grid = extract_grid_spec(py, src_pl, "src_pl")?;
     let tgt_grid = extract_grid_spec(py, tgt_pl, "tgt_pl")?;
     let trunc = parse_trunc(trunc)?;

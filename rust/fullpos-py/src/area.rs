@@ -142,12 +142,16 @@ fn crop_regular_2d<'py>(
     values: &Bound<'py, PyAny>,
     lats: &Bound<'py, PyAny>,
     lons: &Bound<'py, PyAny>,
-    north: f64,
-    west: f64,
-    south: f64,
-    east: f64,
+    north: crate::ffi::StrictF64,
+    west: crate::ffi::StrictF64,
+    south: crate::ffi::StrictF64,
+    east: crate::ffi::StrictF64,
     return_coords: bool,
 ) -> PyResult<Py<PyAny>> {
+    let north = north.0;
+    let west = west.0;
+    let south = south.0;
+    let east = east.0;
     let area = AreaBox::new(north, west, south, east).map_err(error_to_py)?;
     let lats_b = borrow_1d::<f64>(py, lats, "lats", "float64")?;
     let lons_b = borrow_1d::<f64>(py, lons, "lons", "float64")?;
@@ -199,9 +203,10 @@ fn roll_regular_longitude<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     lons: &Bound<'py, PyAny>,
-    target_west: f64,
+    target_west: crate::ffi::StrictF64,
     return_coords: bool,
 ) -> PyResult<Py<PyAny>> {
+    let target_west = target_west.0;
     let lons_b = borrow_1d::<f64>(py, lons, "lons", "float64")?;
     dispatch_f32_f64!(
         is_f32_array(py, values),
@@ -248,14 +253,18 @@ fn crop_reduced_gaussian<'py>(
     values: &Bound<'py, PyAny>,
     ring_lats: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    north: f64,
-    west: f64,
-    south: f64,
-    east: f64,
+    north: crate::ffi::StrictF64,
+    west: crate::ffi::StrictF64,
+    south: crate::ffi::StrictF64,
+    east: crate::ffi::StrictF64,
     ring_first_lons: Option<&Bound<'py, PyAny>>,
     ring_dlons: Option<&Bound<'py, PyAny>>,
     return_coords: bool,
 ) -> PyResult<Py<PyAny>> {
+    let north = north.0;
+    let west = west.0;
+    let south = south.0;
+    let east = east.0;
     let area = AreaBox::new(north, west, south, east).map_err(error_to_py)?;
     let lats_b = borrow_1d::<f64>(py, ring_lats, "ring_lats", "float64")?;
     let pl_vec = borrow_nonneg_usize_1d(py, pl, "pl", true)?;
@@ -307,10 +316,11 @@ fn shift_reduced_gaussian_longitude<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    target_west: f64,
+    target_west: crate::ffi::StrictF64,
     ring_first_lons: Option<&Bound<'py, PyAny>>,
     compute_coords: bool,
 ) -> PyResult<Py<PyAny>> {
+    let target_west = target_west.0;
     let pl_vec = borrow_nonneg_usize_1d(py, pl, "pl", true)?;
     let fl_b = extract_opt_1d_f64(py, ring_first_lons, "ring_first_lons")?;
     dispatch_f32_f64!(
@@ -351,14 +361,19 @@ fn run_indexed_crop_1d_typed<'py, T: FfiFloat + ZeroAllocFloat>(
 fn crop_healpix<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    nside: usize,
+    nside: crate::ffi::StrictUsize,
     order: &str,
-    north: f64,
-    west: f64,
-    south: f64,
-    east: f64,
+    north: crate::ffi::StrictF64,
+    west: crate::ffi::StrictF64,
+    south: crate::ffi::StrictF64,
+    east: crate::ffi::StrictF64,
     return_coords: bool,
 ) -> PyResult<Py<PyAny>> {
+    let nside = nside.0;
+    let north = north.0;
+    let west = west.0;
+    let south = south.0;
+    let east = east.0;
     let area = AreaBox::new(north, west, south, east).map_err(error_to_py)?;
     let hp_order = HealpixOrder::parse(order).map_err(error_to_py)?;
     dispatch_f32_f64!(is_f32_array(py, values), |T| {
@@ -376,12 +391,16 @@ fn crop_indexed_1d<'py>(
     values: &Bound<'py, PyAny>,
     lats: &Bound<'py, PyAny>,
     lons: &Bound<'py, PyAny>,
-    north: f64,
-    west: f64,
-    south: f64,
-    east: f64,
+    north: crate::ffi::StrictF64,
+    west: crate::ffi::StrictF64,
+    south: crate::ffi::StrictF64,
+    east: crate::ffi::StrictF64,
     return_coords: bool,
 ) -> PyResult<Py<PyAny>> {
+    let north = north.0;
+    let west = west.0;
+    let south = south.0;
+    let east = east.0;
     let area = AreaBox::new(north, west, south, east).map_err(error_to_py)?;
     let lats_b = borrow_1d::<f64>(py, lats, "lats", "float64")?;
     let lons_b = borrow_1d::<f64>(py, lons, "lons", "float64")?;
@@ -397,9 +416,10 @@ fn crop_indexed_1d<'py>(
 fn gather_indexed_1d<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    npts_in: usize,
+    npts_in: crate::ffi::StrictUsize,
     indices: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let npts_in = npts_in.0;
     let idx_vec = borrow_nonneg_usize_1d(py, indices, "indices", true)?;
     dispatch_f32_f64!(is_f32_array(py, values), |T| {
         run_tail_1d::<T, _>(py, values, npts_in, |vals_slice, n_outer| {
@@ -475,14 +495,18 @@ fn crop_2d_bbox<'py>(
     values: &Bound<'py, PyAny>,
     lats_2d: &Bound<'py, PyAny>,
     lons_2d: &Bound<'py, PyAny>,
-    north: f64,
-    west: f64,
-    south: f64,
-    east: f64,
+    north: crate::ffi::StrictF64,
+    west: crate::ffi::StrictF64,
+    south: crate::ffi::StrictF64,
+    east: crate::ffi::StrictF64,
     periodic_x: bool,
     mask_outside: bool,
     return_coords: bool,
 ) -> PyResult<Py<PyAny>> {
+    let north = north.0;
+    let west = west.0;
+    let south = south.0;
+    let east = east.0;
     let area = AreaBox::new(north, west, south, east).map_err(error_to_py)?;
     let lats_b = borrow_nd_c::<f64>(py, lats_2d, "lats_2d", "float64")?;
     let lons_b = borrow_nd_c::<f64>(py, lons_2d, "lons_2d", "float64")?;
@@ -519,14 +543,19 @@ fn crop_2d_bbox<'py>(
 fn gather_2d_bbox<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    ny: usize,
-    nx: usize,
-    row_start: usize,
-    row_end: usize,
-    col_runs: Vec<(usize, usize)>,
+    ny: crate::ffi::StrictUsize,
+    nx: crate::ffi::StrictUsize,
+    row_start: crate::ffi::StrictUsize,
+    row_end: crate::ffi::StrictUsize,
+    col_runs: Vec<(crate::ffi::StrictUsize, crate::ffi::StrictUsize)>,
     inside_mask: Option<&Bound<'py, PyAny>>,
     mask_outside: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let ny = ny.0;
+    let nx = nx.0;
+    let row_start = row_start.0;
+    let row_end = row_end.0;
+    let col_runs: Vec<(usize, usize)> = col_runs.into_iter().map(|(a, b)| (a.0, b.0)).collect();
     if row_start > row_end || row_end > ny {
         return Err(PyValueError::new_err(format!(
             "gather_2d_bbox invalid row range [{row_start}, {row_end}) for ny={ny}"
@@ -585,8 +614,9 @@ fn gather_2d_bbox<'py>(
 fn wrap_longitudes<'py>(
     py: Python<'py>,
     lons: &Bound<'py, PyAny>,
-    target_west: f64,
+    target_west: crate::ffi::StrictF64,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let target_west = target_west.0;
     let lons_b = borrow_nd_c::<f64>(py, lons, "lons", "float64")?;
     let shape = lons_b.shape().to_vec();
     let slice = lons_b.as_slice();

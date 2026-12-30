@@ -321,8 +321,9 @@ macro_rules! impl_dual_stream_acc_common {
             fn estimate_memory_bytes<'py>(
                 &self,
                 py: Python<'py>,
-                chunk_levels: usize,
+                chunk_levels: crate::ffi::StrictUsize,
             ) -> PyResult<Bound<'py, PyDict>> {
+    let chunk_levels = chunk_levels.0;
                 let est = match_dual!(&self.inner, |acc| acc.estimate_memory_bytes(chunk_levels))
                     .map_err($crate::error_to_py)?;
                 $crate::ffi::mem_est_to_pydict(py, est)
@@ -580,8 +581,8 @@ pub(crate) fn parse_enum_arg<E: Copy>(
     let Some(obj) = obj.filter(|v| !v.is_none()) else {
         return Ok(default_val);
     };
-    if obj.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(format!(
+    if crate::ffi::is_bool_like(obj)? {
+        return Err(crate::type_err(format!(
             "{name} must be a string or integer, got bool"
         )));
     }
@@ -604,28 +605,7 @@ pub(crate) fn parse_enum_arg<E: Copy>(
     )))
 }
 
-pub(crate) fn extract_opt_bool(
-    obj: Option<&Bound<'_, PyAny>>,
-    field: &str,
-) -> PyResult<Option<bool>> {
-    let Some(val) = obj.filter(|v| !v.is_none()) else {
-        return Ok(None);
-    };
-    if val.is_instance_of::<PyBool>() {
-        return val.extract::<bool>().map(Some);
-    }
-    if val
-        .get_type()
-        .name()
-        .is_ok_and(|name| name.to_string_lossy() == "bool_")
-    {
-        return val.is_truthy().map(Some);
-    }
-    Err(PyTypeError::new_err(format!(
-        "{field} must be a bool, got {}",
-        type_name_str(val)
-    )))
-}
+pub(crate) use crate::ffi::extract_opt_bool;
 
 fn box_tuple2<'py, T: Element>(
     py: Python<'py>,
@@ -669,9 +649,9 @@ fn parse_satur_flag(obj: Option<&Bound<'_, PyAny>>) -> PyResult<SaturFlag> {
     let Some(obj) = obj.filter(|v| !v.is_none()) else {
         return Ok(SaturFlag::Cloud);
     };
-    if obj.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(
-            "flag must be 'convection'/'cloud' or integer 1/2, got bool",
+    if crate::ffi::is_bool_like(obj)? {
+        return Err(crate::type_err(
+            "flag must be 'convection'/'cloud' or integer 1/2, got bool".to_string(),
         ));
     }
     if let Ok(code) = obj.extract::<isize>() {
@@ -702,9 +682,9 @@ fn parse_cuadjtq_mode(obj: Option<&Bound<'_, PyAny>>) -> PyResult<CuadjtqMode> {
     let Some(obj) = obj.filter(|v| !v.is_none()) else {
         return Ok(CuadjtqMode::MoistSaturationMasked);
     };
-    if obj.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(
-            "mode must be a cuadjtq mode name or integer 0..6, got bool",
+    if crate::ffi::is_bool_like(obj)? {
+        return Err(crate::type_err(
+            "mode must be a cuadjtq mode name or integer 0..6, got bool".to_string(),
         ));
     }
     if let Ok(code) = obj.extract::<isize>() {
@@ -1427,13 +1407,15 @@ fn physics_monin_obukhov_from_fluxes<'py>(
     pressure: &Bound<'py, PyAny>,
     height_m: &Bound<'py, PyAny>,
     flux_sign: &str,
-    accum_seconds: f64,
-    pbl_height_m: Option<f64>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] accum_seconds: f64,
+    pbl_height_m: Option<crate::ffi::StrictF64>,
     include_wstar_gustiness: bool,
-    charnock: Option<f64>,
+    charnock: Option<crate::ffi::StrictF64>,
     constants: Option<&Bound<'py, PyAny>>,
     surface_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let pbl_height_m = pbl_height_m.map(|v| v.0);
+    let charnock = charnock.map(|v| v.0);
     let cfg = MoninObukhovFluxConfig {
         flux_sign: parse_flux_sign(flux_sign)?,
         accum_seconds,
@@ -1512,10 +1494,11 @@ fn physics_monin_obukhov_from_profile<'py>(
     v_curr: Option<&Bound<'py, PyAny>>,
     init_zdl: Option<&Bound<'py, PyAny>>,
     kitt: Option<&Bound<'py, PyAny>>,
-    pbl_height_m: Option<f64>,
+    pbl_height_m: Option<crate::ffi::StrictF64>,
     constants: Option<&Bound<'py, PyAny>>,
     surface_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let pbl_height_m = pbl_height_m.map(|v| v.0);
     let cfg = MoninObukhovProfileConfig {
         kitt: parse_kitt(kitt)?,
         pbl_height_m,
@@ -1575,12 +1558,14 @@ fn physics_monin_obukhov_from_profile<'py>(
 fn physics_sea_roughness<'py>(
     py: Python<'py>,
     u_star: &Bound<'py, PyAny>,
-    charnock: Option<f64>,
+    charnock: Option<crate::ffi::StrictF64>,
     sea_state_heat: bool,
-    charnock_hq: Option<f64>,
+    charnock_hq: Option<crate::ffi::StrictF64>,
     constants: Option<&Bound<'py, PyAny>>,
     surface_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let charnock = charnock.map(|v| v.0);
+    let charnock_hq = charnock_hq.map(|v| v.0);
     let tc = extract_constants(py, constants)?;
     let sc = extract_surface_constants(py, surface_constants)?;
     let use_f32 = all_f32(py, &[u_star], &[]);
@@ -1716,7 +1701,7 @@ fn physics_ocean_skin_temperature<'py>(
     sst: &Bound<'py, PyAny>,
     u_stokes: Option<&Bound<'py, PyAny>>,
     v_stokes: Option<&Bound<'py, PyAny>>,
-    dt_seconds: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] dt_seconds: f64,
     cool_skin: bool,
     warm_layer: bool,
     langmuir: bool,

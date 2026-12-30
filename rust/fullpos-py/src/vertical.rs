@@ -1438,8 +1438,8 @@ fn diagnose_relative_humidity<'py>(
     ps: Option<&Bound<'py, PyAny>>,
     water_only: bool,
     clip: bool,
-    rh_min: f64,
-    rh_max: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] rh_min: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] rh_max: f64,
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
@@ -1506,9 +1506,10 @@ fn seapre_level_search<'py>(
     pstpre: Option<&Bound<'py, PyAny>>,
     ak: Option<&Bound<'py, PyAny>>,
     bk: Option<&Bound<'py, PyAny>>,
-    ps_ref: Option<f64>,
+    ps_ref: Option<crate::ffi::StrictF64>,
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let ps_ref = ps_ref.map(|v| v.0);
     let _tc_opt = extract_constants(py, constants)?;
     let para_b = borrow_1d::<f64>(py, para, "para", "float64")?;
     let para_s = para_b.as_slice();
@@ -1682,7 +1683,7 @@ fn diagnose_tropopause_pressure<'py>(
     specific_humidity: Option<&Bound<'py, PyAny>>,
     orography_geopotential: Option<&Bound<'py, PyAny>>,
     geopotential: Option<&Bound<'py, PyAny>>,
-    mode: u8,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u8)] mode: u8,
     constants: Option<&Bound<'py, PyAny>>,
     config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(
@@ -1926,7 +1927,7 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
     ql: Option<&Bound<'py, PyAny>>,
     qi: Option<&Bound<'py, PyAny>>,
     lneige: bool,
-    nbiter: usize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] nbiter: usize,
     constants: Option<&Bound<'py, PyAny>>,
     config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -2071,26 +2072,26 @@ fn diagnose_cape_cin<'py>(
     ak: Option<&Bound<'py, PyAny>>,
     bk: Option<&Bound<'py, PyAny>>,
     ps: Option<&Bound<'py, PyAny>>,
-    cape_type: i32,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i32)] cape_type: i32,
     ldmul: bool,
-    pentra: f64,
-    pmldep: f64,
-    ncapeiter: usize,
-    ntcvim: usize,
-    gcapepsd: f64,
-    ncapepsd: Option<usize>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] pentra: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] pmldep: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] ncapeiter: usize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] ntcvim: usize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] gcapepsd: f64,
+    ncapepsd: Option<crate::ffi::StrictUsize>,
     ladae: bool,
-    gcapemin: f64,
-    gcinmax: f64,
-    gmiscinv: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] gcapemin: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] gcinmax: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] gmiscinv: f64,
     lneige: bool,
     t_cls: Option<&Bound<'py, PyAny>>,
     p_cls: Option<&Bound<'py, PyAny>>,
     rh_cls: Option<&Bound<'py, PyAny>>,
-    klevst: Option<i32>,
+    klevst: Option<crate::ffi::StrictI32>,
     constants: Option<&Bound<'py, PyAny>>,
     bounds: Option<&Bound<'py, PyAny>>,
-    ladae_rh_factor: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] ladae_rh_factor: f64,
 ) -> PyResult<(
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
@@ -2103,6 +2104,8 @@ fn diagnose_cape_cin<'py>(
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
 )> {
+    let ncapepsd = ncapepsd.map(|v| v.0);
+    let klevst = klevst.map(|v| v.0);
     let tc_opt = extract_constants(py, constants)?;
     let cape_bounds = cape_bounds_from_opt(py, bounds)?;
     let has_hybrid = check_pressure_or_hybrid_flag(pressure, ak, bk, ps, "diagnose_cape_cin")?;
@@ -2275,13 +2278,13 @@ fn diagnose_srh<'py>(
     geopotential: Option<&Bound<'py, PyAny>>,
     pressure: Option<&Bound<'py, PyAny>>,
     delp_neg: Option<&Bound<'py, PyAny>>,
-    top_height_m: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] top_height_m: f64,
     storm_motion: &str,
-    storm_motion_height_m: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] storm_motion_height_m: f64,
     storm_u: Option<&Bound<'py, PyAny>>,
     storm_v: Option<&Bound<'py, PyAny>>,
     constants: Option<&Bound<'py, PyAny>>,
-    storm_deviation: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] storm_deviation: f64,
     bunkers_config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let base_bunkers = fullpos_vertical::BunkersConfig {

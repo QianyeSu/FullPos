@@ -77,10 +77,10 @@ use crate::ffi::{
     borrow_opt_nd_c, borrow_optional_bool_mask_1d, borrow_optional_bool_mask_batch,
     can_borrow_contiguous, coerce_contiguous_ndim, copy_1d_c, copy_2d_row_major, copy_nd_c,
     dispatch_f32_f64, extract_mapping_items, extract_opt_1d_f64, extract_opt_f64,
-    extract_opt_usize, into_c_pyarray2, into_fortran_pyarray2, into_pyarray1,
-    into_pyarray_1d_or_2d, into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, is_f32_ndim,
-    normalize_axis, reject_bool_like, unknown_key_err, value_err, Buf1D, Buf2D, BufBoolMask,
-    FfiFloat,
+    extract_opt_usize, extract_req_nonneg_usize, into_c_pyarray2, into_fortran_pyarray2,
+    into_pyarray1, into_pyarray_1d_or_2d, into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray,
+    is_f32_ndim, normalize_axis, reject_bool_like, unknown_key_err, value_err, Buf1D, Buf2D,
+    BufBoolMask, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
@@ -274,7 +274,7 @@ fn fpint4_kernel<'py>(
     ldnrst: &Bound<'py, PyAny>,
     ldmask: &Bound<'py, PyAny>,
     ldml: Option<&Bound<'py, PyAny>>,
-    pundef: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ldml_b = extract_truthy(ldml, false)?;
     let kl0_b = borrow_2d_fortran::<i32>(py, kl0, "array", "int32")?;
@@ -391,7 +391,7 @@ fn fpint12_kernel<'py>(
     ldmono: &Bound<'py, PyAny>,
     ldmask: &Bound<'py, PyAny>,
     ldml: Option<&Bound<'py, PyAny>>,
-    pundef: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ldml_b = extract_truthy(ldml, false)?;
     let kl0_b = borrow_2d_fortran::<i32>(py, kl0, "array", "int32")?;
@@ -523,7 +523,7 @@ fn fpavg_kernel<'py>(
     pmask: &Bound<'py, PyAny>,
     kmask: &Bound<'py, PyAny>,
     ldmask: &Bound<'py, PyAny>,
-    pundef: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     run_fpavg_or_near_kernel(py, pbuf, ks0, pmask, kmask, ldmask, pundef, false)
 }
@@ -538,7 +538,7 @@ fn fpnear_kernel<'py>(
     pmask: &Bound<'py, PyAny>,
     kmask: &Bound<'py, PyAny>,
     ldmask: &Bound<'py, PyAny>,
-    pundef: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     run_fpavg_or_near_kernel(py, pbuf, ks0, pmask, kmask, ldmask, pundef, true)
 }
@@ -893,7 +893,7 @@ fn horizontal_halo_kernel<'py>(
     target_lats: &Bound<'py, PyAny>,
     target_lons: &Bound<'py, PyAny>,
     method: &str,
-    kslwide: i32,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i32)] kslwide: i32,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (parsed_method, kslw) = parse_halo_options(method, kslwide)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
@@ -956,7 +956,7 @@ fn horizontal_halo_kernel_batch<'py>(
     target_lats: &Bound<'py, PyAny>,
     target_lons: &Bound<'py, PyAny>,
     method: &str,
-    kslwide: i32,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i32)] kslwide: i32,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (parsed_method, kslw) = parse_halo_options(method, kslwide)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
@@ -1037,7 +1037,7 @@ fn fpint4x_kernel<'py>(
     pwxx: &Bound<'py, PyAny>,
     kpsl: &Bound<'py, PyAny>,
     ldmask: &Bound<'py, PyAny>,
-    pundef: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] pundef: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let kl0_b = borrow_2d_fortran::<i32>(py, kl0, "array", "int32")?;
     let ldmask_b = borrow_1d::<i32>(py, ldmask, "array", "int32")?;
@@ -1162,12 +1162,12 @@ fn horizontal_masked_regular_kernel<'py>(
     target_lons: &Bound<'py, PyAny>,
     method: &str,
     monotonic: Option<&Bound<'py, PyAny>>,
-    kslwide: i32,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i32)] kslwide: i32,
     source_mask: Option<&Bound<'py, PyAny>>,
     target_mask: Option<&Bound<'py, PyAny>>,
     missing_value: Option<&Bound<'py, PyAny>>,
-    fallback_radius: i32,
-    fill_value: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i32)] fallback_radius: i32,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] fill_value: f64,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let missing_value = extract_opt_f64_allow_nonfinite(missing_value, "missing_value")?;
@@ -1288,12 +1288,12 @@ fn horizontal_masked_regular_kernel_batch<'py>(
     target_lons: &Bound<'py, PyAny>,
     method: &str,
     monotonic: Option<&Bound<'py, PyAny>>,
-    kslwide: i32,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i32)] kslwide: i32,
     source_mask: Option<&Bound<'py, PyAny>>,
     target_mask: Option<&Bound<'py, PyAny>>,
     missing_value: Option<&Bound<'py, PyAny>>,
-    fallback_radius: i32,
-    fill_value: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i32)] fallback_radius: i32,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] fill_value: f64,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let missing_value = extract_opt_f64_allow_nonfinite(missing_value, "missing_value")?;
@@ -1642,7 +1642,7 @@ fn correct_surface_orography<'py>(
     ts: Option<&Bound<'py, PyAny>>,
     q2m: Option<&Bound<'py, PyAny>>,
     rh2m: Option<&Bound<'py, PyAny>>,
-    lapse_rate: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lapse_rate: f64,
     orography_is_geopotential: bool,
     water_only: bool,
     clip_humidity: bool,
@@ -1840,20 +1840,21 @@ fn run_fphor12_clip_typed<'py, T: FfiFloat>(
 fn fphor12_clip<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    korr: i32,
+    korr: crate::ffi::StrictI32,
     lsm: Option<&Bound<'py, PyAny>>,
     psea: Option<&Bound<'py, PyAny>>,
     pmin: Option<&Bound<'py, PyAny>>,
     pmax: Option<&Bound<'py, PyAny>>,
     pscal: Option<&Bound<'py, PyAny>>,
     ptt: Option<&Bound<'py, PyAny>>,
-    default_lsm: f64,
-    default_sea: f64,
-    default_min: f64,
-    default_max: f64,
-    default_scale: f64,
-    default_threshold: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] default_lsm: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] default_sea: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] default_min: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] default_max: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] default_scale: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] default_threshold: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let korr = korr.0;
     let mode = Fphor12Mode::from_korr(korr).map_err(error_to_py)?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, values),
@@ -1990,10 +1991,10 @@ fn diagnose_surface_achmt<'py>(
     z0h: &Bound<'py, PyAny>,
     z_low: Option<&Bound<'py, PyAny>>,
     p_surf: Option<&Bound<'py, PyAny>>,
-    screen_height_t: f64,
-    screen_height_u: f64,
-    default_z_low: f64,
-    default_p_surf: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] screen_height_t: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] screen_height_u: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] default_z_low: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] default_p_surf: f64,
     water_only: bool,
     constants: Option<&Bound<'py, PyAny>>,
     surface_constants: Option<&Bound<'py, PyAny>>,
@@ -2098,13 +2099,13 @@ fn diagnose_sim_ref_max<'py>(
     reflectivity: &Bound<'py, PyAny>,
     geopotential: &Bound<'py, PyAny>,
     orography: Option<&Bound<'py, PyAny>>,
-    max_height_m: f64,
-    gravity: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] max_height_m: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] gravity: f64,
     geopotential_is_geopotential: bool,
     orography_is_geopotential: bool,
     clip_non_negative: bool,
-    min_val: f64,
-    axis: isize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] min_val: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_isize)] axis: isize,
 ) -> PyResult<Bound<'py, PyAny>> {
     let opts = SimRefMaxOptions {
         max_height_m,
@@ -2795,10 +2796,10 @@ pub(crate) fn parse_conservative_grid<'py>(
     let kind: String = kind_obj.extract()?;
     match kind.trim().to_ascii_lowercase().as_str() {
         "healpix" => {
-            let nside: usize = dict
+            let nside_obj = dict
                 .get_item("nside")?
-                .ok_or_else(|| PyValueError::new_err("healpix grid_spec requires 'nside'"))?
-                .extract()?;
+                .ok_or_else(|| PyValueError::new_err("healpix grid_spec requires 'nside'"))?;
+            let nside = extract_req_nonneg_usize(&nside_obj, "nside")?;
             let order: String = match dict.get_item("order")? {
                 Some(v) if !v.is_none() => v.extract()?,
                 _ => "ring".to_string(),
@@ -2825,10 +2826,8 @@ pub(crate) fn parse_conservative_grid<'py>(
                 }
                 nloen.push(v as usize);
             }
-            let lon0_rad: f64 = match dict.get_item("lon0_rad")? {
-                Some(v) if !v.is_none() => v.extract()?,
-                _ => 0.0,
-            };
+            let lon0_rad =
+                extract_opt_f64(dict.get_item("lon0_rad")?.as_ref(), "lon0_rad")?.unwrap_or(0.0);
             if let Some(w_b) =
                 extract_opt_1d_f64(py, dict.get_item("quad_weights")?.as_ref(), "array")?
             {
@@ -3349,14 +3348,14 @@ fn conservative_mass_weighted_batch<'py>(
     sp: Option<&Bound<'py, PyAny>>,
     da: Option<&Bound<'py, PyAny>>,
     db: Option<&Bound<'py, PyAny>>,
-    nlev: usize,
-    inner_stride: usize,
-    order: u8,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] nlev: usize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] inner_stride: usize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u8)] order: u8,
     limiter: &str,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
     empty_error: bool,
-    empty_fill: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] empty_fill: f64,
     return_dp: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let lim_enum = SlopeLimiter::parse(limiter).map_err(error_to_py)?;
@@ -3395,10 +3394,11 @@ fn conservative_mass_weighted_batch<'py>(
 #[pyo3(signature = (nside=None, order="ring", *, name=None))]
 fn healpix_grid_info<'py>(
     py: Python<'py>,
-    nside: Option<usize>,
+    nside: Option<crate::ffi::StrictUsize>,
     order: &str,
     name: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let nside = nside.map(|v| v.0);
     let spec = if let Some(grid_name) = name {
         HealpixGridSpec::parse(grid_name).map_err(error_to_py)?
     } else if let Some(ns) = nside {
@@ -3427,9 +3427,10 @@ fn healpix_grid_info<'py>(
 #[pyo3(signature = (nside, *, order="ring"))]
 fn healpix_pixel_latlon_rad<'py>(
     py: Python<'py>,
-    nside: usize,
+    nside: crate::ffi::StrictUsize,
     order: &str,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let nside = nside.0;
     let spec = parse_healpix_spec(nside, order)?;
     let (lats, lons) = detach_scoped(py, || rs_healpix_pixel_latlon_rad(spec));
     Ok((into_pyarray1(py, lats), into_pyarray1(py, lons)))
@@ -3464,10 +3465,11 @@ fn healpix_reorder_typed<'py, T: FfiFloat>(
 fn healpix_reorder_batch<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    nside: usize,
+    nside: crate::ffi::StrictUsize,
     from_order: &str,
     to_order: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let nside = nside.0;
     let spec = parse_healpix_spec(nside, from_order)?;
     let dst_order = HealpixOrder::parse(to_order).map_err(error_to_py)?;
     dispatch_f32_f64!(
@@ -3534,12 +3536,13 @@ fn healpix_interpolate_typed<'py, T: FfiFloat>(
 fn healpix_interpolate_batch<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    nside: usize,
+    nside: crate::ffi::StrictUsize,
     target_lats_rad: &Bound<'py, PyAny>,
     target_lons_rad: &Bound<'py, PyAny>,
     order: &str,
     method: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let nside = nside.0;
     let source = parse_healpix_spec(nside, order)?;
     let interp_method = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
     let lat_b = borrow_nd_c::<f64>(py, target_lats_rad, "values", "float64")?;
@@ -3604,12 +3607,14 @@ fn healpix_to_healpix_typed<'py, T: FfiFloat>(
 fn healpix_to_healpix_batch<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    source_nside: usize,
-    target_nside: usize,
+    source_nside: crate::ffi::StrictUsize,
+    target_nside: crate::ffi::StrictUsize,
     source_order: &str,
     target_order: &str,
     method: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let source_nside = source_nside.0;
+    let target_nside = target_nside.0;
     let source = parse_healpix_spec(source_nside, source_order)?;
     let target = parse_healpix_spec(target_nside, target_order)?;
     let interp_method = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
@@ -3672,12 +3677,13 @@ fn grid_to_healpix_batch<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     source_lats_rad: &Bound<'py, PyAny>,
-    target_nside: usize,
+    target_nside: crate::ffi::StrictUsize,
     source_pl: Option<&Bound<'py, PyAny>>,
     target_order: &str,
     method: &str,
     polar_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let target_nside = target_nside.0;
     let lats_b = borrow_1d::<f64>(py, source_lats_rad, "array", "float64")?;
     let target_hp = parse_healpix_spec(target_nside, target_order)?;
     let interp_method = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
@@ -4059,7 +4065,7 @@ fn knn_interpolate_batch<'py>(
     tgt_lats_rad: &Bound<'py, PyAny>,
     tgt_lons_rad: &Bound<'py, PyAny>,
     pick: &str,
-    k: usize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] k: usize,
     radius_m: Option<&Bound<'py, PyAny>>,
     weighting: &str,
     weight_radius_m: Option<&Bound<'py, PyAny>>,
@@ -4068,7 +4074,7 @@ fn knn_interpolate_batch<'py>(
     delta_m: Option<&Bound<'py, PyAny>>,
     src_lsm: Option<&Bound<'py, PyAny>>,
     tgt_lsm: Option<&Bound<'py, PyAny>>,
-    lsm_adjustment: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lsm_adjustment: f64,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
     cressman_fallback_nearest: bool,
@@ -4206,7 +4212,7 @@ fn restructure_batch<'py>(
     tgt_lons_rad: &Bound<'py, PyAny>,
     max_distance_m: Option<&Bound<'py, PyAny>>,
     src_mask: Option<&Bound<'py, PyAny>>,
-    fill_value: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] fill_value: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let max_distance_m = extract_opt_f64(max_distance_m, "max_distance_m")?;
     let (s_lats_b, s_lons_b, t_lats_b, t_lons_b) = borrow_src_tgt_coords(
@@ -5761,8 +5767,8 @@ fn fe_interpolate_batch<'py>(
     quads: Option<&Bound<'py, PyAny>>,
     cell_offsets: Option<&Bound<'py, PyAny>>,
     cell_vertices: Option<&Bound<'py, PyAny>>,
-    ny: Option<usize>,
-    nx: Option<usize>,
+    ny: Option<crate::ffi::StrictUsize>,
+    nx: Option<crate::ffi::StrictUsize>,
     periodic_x: bool,
     tripolar_north: bool,
     src_lsm: Option<&Bound<'py, PyAny>>,
@@ -5771,7 +5777,7 @@ fn fe_interpolate_batch<'py>(
     quad_mode: &str,
     projection_fail: &str,
     missing_mode: &str,
-    lsm_weight_adjustment: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lsm_weight_adjustment: f64,
     validate_mesh: bool,
     epsilon: Option<&Bound<'py, PyAny>>,
     max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
@@ -5780,6 +5786,8 @@ fn fe_interpolate_batch<'py>(
     semi_minor_axis: Option<&Bound<'py, PyAny>>,
     weight_prune_epsilon: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let ny = ny.map(|v| v.0);
+    let nx = nx.map(|v| v.0);
     let prep = prepare_fe_inputs(
         py,
         src_lats_rad,
@@ -5857,13 +5865,15 @@ fn fe_longest_diagonal<'py>(
     quads: Option<&Bound<'py, PyAny>>,
     cell_offsets: Option<&Bound<'py, PyAny>>,
     cell_vertices: Option<&Bound<'py, PyAny>>,
-    ny: Option<usize>,
-    nx: Option<usize>,
+    ny: Option<crate::ffi::StrictUsize>,
+    nx: Option<crate::ffi::StrictUsize>,
     periodic_x: bool,
     tripolar_north: bool,
     semi_major_axis: Option<&Bound<'py, PyAny>>,
     semi_minor_axis: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<f64> {
+    let ny = ny.map(|v| v.0);
+    let nx = nx.map(|v| v.0);
     let semi_major_axis = extract_opt_f64(semi_major_axis, "semi_major_axis")?;
     let semi_minor_axis = extract_opt_f64(semi_minor_axis, "semi_minor_axis")?;
     let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "array", "float64")?;
@@ -5983,10 +5993,11 @@ fn csr_apply_batch<'py>(
     row_ptr: &Bound<'py, PyAny>,
     col_idx: &Bound<'py, PyAny>,
     weights: &Bound<'py, PyAny>,
-    n_src: usize,
+    n_src: crate::ffi::StrictUsize,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let n_src = n_src.0;
     let rp_b = borrow_1d::<u64>(py, row_ptr, "array", "uint64")?;
     let ci_b = borrow_1d::<u32>(py, col_idx, "array", "uint32")?;
     let w_b = borrow_1d::<f64>(py, weights, "array", "float64")?;
@@ -6107,11 +6118,12 @@ fn csr_apply_batch_into<'py>(
     row_ptr: &Bound<'py, PyAny>,
     col_idx: &Bound<'py, PyAny>,
     weights: &Bound<'py, PyAny>,
-    n_src: usize,
+    n_src: crate::ffi::StrictUsize,
     out: &Bound<'py, PyAny>,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let n_src = n_src.0;
     let rp_b = borrow_1d::<u64>(py, row_ptr, "array", "uint64")?;
     let ci_b = borrow_1d::<u32>(py, col_idx, "array", "uint32")?;
     let w_b = borrow_1d::<f64>(py, weights, "array", "float64")?;
@@ -6139,14 +6151,20 @@ fn csr_apply_batch_into<'py>(
 #[pyo3(signature = (n_src, n_tgt, method="bilinear", *, n_slat=None, n_unique_rings=None, n_tlat=None, n_tlon=None))]
 #[allow(clippy::too_many_arguments)]
 fn horizontal_plan_footprint_bytes(
-    n_src: usize,
-    n_tgt: usize,
+    n_src: crate::ffi::StrictUsize,
+    n_tgt: crate::ffi::StrictUsize,
     method: &str,
-    n_slat: Option<usize>,
-    n_unique_rings: Option<usize>,
-    n_tlat: Option<usize>,
-    n_tlon: Option<usize>,
+    n_slat: Option<crate::ffi::StrictUsize>,
+    n_unique_rings: Option<crate::ffi::StrictUsize>,
+    n_tlat: Option<crate::ffi::StrictUsize>,
+    n_tlon: Option<crate::ffi::StrictUsize>,
 ) -> PyResult<usize> {
+    let n_src = n_src.0;
+    let n_tgt = n_tgt.0;
+    let n_slat = n_slat.map(|v| v.0);
+    let n_unique_rings = n_unique_rings.map(|v| v.0);
+    let n_tlat = n_tlat.map(|v| v.0);
+    let n_tlon = n_tlon.map(|v| v.0);
     let norm = method.trim().to_ascii_lowercase().replace('-', "_");
     let canonical = match norm.as_str() {
         "4" | "fpint4" | "fpint4x" | "bilinear" => "bilinear",
@@ -6289,7 +6307,7 @@ fn csr_extract_halo<'py>(
     target_lats: &Bound<'py, PyAny>,
     target_lons: &Bound<'py, PyAny>,
     method: &str,
-    kslwide: i32,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i32)] kslwide: i32,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let (parsed_method, kslw) = parse_halo_options(method, kslwide)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
@@ -6332,12 +6350,13 @@ fn csr_extract_conservative<'py>(
 #[pyo3(signature = (nside, target_lats_rad, target_lons_rad, order="ring", method="bilinear"))]
 fn csr_extract_healpix<'py>(
     py: Python<'py>,
-    nside: usize,
+    nside: crate::ffi::StrictUsize,
     target_lats_rad: &Bound<'py, PyAny>,
     target_lons_rad: &Bound<'py, PyAny>,
     order: &str,
     method: &str,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let nside = nside.0;
     let spec = parse_healpix_spec(nside, order)?;
     let meth = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
     let t_lats_b = borrow_1d::<f64>(py, target_lats_rad, "array", "float64")?;
@@ -6356,12 +6375,14 @@ fn csr_extract_healpix<'py>(
 #[pyo3(signature = (source_nside, target_nside, source_order="ring", target_order="ring", method="bilinear"))]
 fn csr_extract_healpix_to_healpix<'py>(
     py: Python<'py>,
-    source_nside: usize,
-    target_nside: usize,
+    source_nside: crate::ffi::StrictUsize,
+    target_nside: crate::ffi::StrictUsize,
     source_order: &str,
     target_order: &str,
     method: &str,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let source_nside = source_nside.0;
+    let target_nside = target_nside.0;
     let src_spec = parse_healpix_spec(source_nside, source_order)?;
     let tgt_spec = parse_healpix_spec(target_nside, target_order)?;
     let meth = HealpixInterpMethod::parse(method).map_err(error_to_py)?;
@@ -6408,7 +6429,7 @@ fn csr_extract_knn<'py>(
     tgt_lats_rad: &Bound<'py, PyAny>,
     tgt_lons_rad: &Bound<'py, PyAny>,
     pick: &str,
-    k: usize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] k: usize,
     radius_m: Option<&Bound<'py, PyAny>>,
     weighting: &str,
     weight_radius_m: Option<&Bound<'py, PyAny>>,
@@ -6417,7 +6438,7 @@ fn csr_extract_knn<'py>(
     delta_m: Option<&Bound<'py, PyAny>>,
     src_lsm: Option<&Bound<'py, PyAny>>,
     tgt_lsm: Option<&Bound<'py, PyAny>>,
-    lsm_adjustment: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lsm_adjustment: f64,
     cressman_fallback_nearest: bool,
     stable_ties: bool,
     distance_tolerance_m: Option<&Bound<'py, PyAny>>,
@@ -6619,8 +6640,8 @@ fn csr_extract_fe<'py>(
     quads: Option<&Bound<'py, PyAny>>,
     cell_offsets: Option<&Bound<'py, PyAny>>,
     cell_vertices: Option<&Bound<'py, PyAny>>,
-    ny: Option<usize>,
-    nx: Option<usize>,
+    ny: Option<crate::ffi::StrictUsize>,
+    nx: Option<crate::ffi::StrictUsize>,
     periodic_x: bool,
     tripolar_north: bool,
     src_lsm: Option<&Bound<'py, PyAny>>,
@@ -6628,7 +6649,7 @@ fn csr_extract_fe<'py>(
     quad_mode: &str,
     projection_fail: &str,
     missing_mode: &str,
-    lsm_weight_adjustment: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lsm_weight_adjustment: f64,
     validate_mesh: bool,
     epsilon: Option<&Bound<'py, PyAny>>,
     max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
@@ -6637,6 +6658,8 @@ fn csr_extract_fe<'py>(
     semi_minor_axis: Option<&Bound<'py, PyAny>>,
     weight_prune_epsilon: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let ny = ny.map(|v| v.0);
+    let nx = nx.map(|v| v.0);
     let prep = prepare_fe_inputs(
         py,
         src_lats_rad,
@@ -6808,10 +6831,11 @@ fn stencil_apply_quadratic12_monotonic_batch<'py>(
     values: &Bound<'py, PyAny>,
     col_idx: &Bound<'py, PyAny>,
     weights: &Bound<'py, PyAny>,
-    n_src: usize,
+    n_src: crate::ffi::StrictUsize,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let n_src = n_src.0;
     let ci_b = borrow_1d::<u32>(py, col_idx, "array", "uint32")?;
     let w_b = borrow_1d::<f64>(py, weights, "array", "float64")?;
     let miss_enum = parse_missing_value_mode(missing_mode)?;
