@@ -562,3 +562,91 @@ def test_pack_unpack_fallback_dtypes_reject_invalid_layout(
         _column_layout.pack_vertical_2d(arr, 0, dt, "bogus")
     with pytest.raises(ValueError, match="unsupported column layout"):
         _column_layout.unpack_vertical_2d(arr_2d, (4,), 0, "bogus")
+
+
+@pytest.mark.parametrize("n_outer", [1, 2, 4, 32])
+@pytest.mark.parametrize("layout", ["col_lev", "lev_col"])
+@pytest.mark.parametrize(
+    "dtype",
+    [np.float64, np.float32, np.int32, np.uint32, np.uint8, np.bool_],
+)
+def test_multi_outer_parallel_pack_unpack_all_dtypes_parity(
+    n_outer: int,
+    layout: str,
+    dtype: type[np.generic],
+) -> None:
+    """4D/multi-outer pack and unpack match NumPy bit-for-bit above parallel threshold across all native dtypes."""
+    rng = np.random.default_rng(20260417)
+    # Keep total >= PAR_WORK_THRESHOLD (16_384) even when n_outer == 1 while staying lightweight
+    nlev = 17
+    nlat = 32
+    nlon = 33 if n_outer == 1 else max(8, 36 // max(1, n_outer // 4))
+    shape = (n_outer, nlev, nlat, nlon)
+    nelem = int(np.prod(shape))
+    if dtype is np.bool_:
+        arr = (rng.integers(0, 2, size=nelem) == 1).reshape(shape)
+    elif dtype in (np.uint8, np.uint32):
+        arr = rng.integers(0, 200, size=nelem, dtype=dtype).reshape(shape)
+    elif dtype is np.int32:
+        arr = rng.integers(-1000, 1000, size=nelem, dtype=np.int32).reshape(shape)
+    else:
+        arr = rng.standard_normal(nelem).astype(dtype).reshape(shape)
+        arr[0, 1, 2, 3] = np.nan
+        arr[-1, -1, 0, -1] = -0.0
+
+    moved = np.moveaxis(arr, 1, 0 if layout == "lev_col" else -1)
+    ncol = n_outer * nlat * nlon
+    expected_2d = np.ascontiguousarray(moved).reshape(
+        (nlev, ncol) if layout == "lev_col" else (ncol, nlev)
+    )
+
+    with scoped_threads(4):
+        packed = pack_vertical_to_2d(arr, 1, np.dtype(dtype), layout)
+        unpacked = unpack_2d_to_vertical(packed, (n_outer, nlat, nlon), 1, layout)
+
+    assert packed.flags.c_contiguous
+    assert packed.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(packed, expected_2d)
+    assert unpacked.flags.c_contiguous
+    assert unpacked.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(unpacked, arr)
+
+
+@pytest.mark.parametrize("layout", ["col_lev", "lev_col"])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (2, 19, 16, 32),
+        (2, 1, 32, 32),
+        (2, 19, 1, 1),
+        (2, 0, 8, 8),
+        (0, 5, 8, 8),
+    ],
+)
+def test_multi_outer_mixed_precision_and_singleton_edges(
+    layout: str,
+    shape: tuple[int, int, int, int],
+) -> None:
+    """Verify f64 <-> f32 pack casts, singleton nlev/n_inner, and zero-sized edges for n_outer != 1."""
+    rng = np.random.default_rng(20260418)
+    n_outer, nlev, nlat, nlon = shape
+    nelem = int(np.prod(shape))
+    arr_f64 = rng.standard_normal(nelem).astype(np.float64).reshape(shape)
+    arr_f32 = arr_f64.astype(np.float32)
+    if nelem > 4:
+        arr_f64.flat[3] = np.nan
+        arr_f32.flat[3] = np.nan
+
+    for src, dst_dt in ((arr_f64, np.float32), (arr_f32, np.float64)):
+        moved = np.moveaxis(src, 1, 0 if layout == "lev_col" else -1)
+        ncol = n_outer * nlat * nlon
+        expected_2d = np.ascontiguousarray(moved, dtype=dst_dt).reshape(
+            (nlev, ncol) if layout == "lev_col" else (ncol, nlev)
+        )
+        with scoped_threads(4):
+            packed = pack_vertical_to_2d(src, 1, np.dtype(dst_dt), layout)
+            unpacked = unpack_2d_to_vertical(packed, (n_outer, nlat, nlon), 1, layout)
+        assert packed.dtype == np.dtype(dst_dt)
+        np.testing.assert_array_equal(packed, expected_2d)
+        assert unpacked.dtype == np.dtype(dst_dt)
+        np.testing.assert_array_equal(unpacked, src.astype(dst_dt))
