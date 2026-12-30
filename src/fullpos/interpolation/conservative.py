@@ -10,6 +10,7 @@ import warnings
 
 import numpy as np
 
+from .._dataset_dispatch import dispatch_dataset_variables
 from .._grid_utils import (
     _effective_dataset_var_source_grid,
     _infer_dataset_source_grid_fallback,
@@ -31,6 +32,7 @@ from .._resource_budget import (
     can_monolithic_auto_slab,
     get_active_resource_budget,
     has_explicit_slab_override,
+    map_blocks_with_context,
     resolve_slab_chunk_size,
     scoped_threads,
 )
@@ -443,10 +445,11 @@ def _run_horiz_lazy_array(
                 run_block=run_block,
             )
 
-    out = da.map_blocks(
+    out = map_blocks_with_context(
         _wrapped_block,
         moved,
         *aligned_aux,
+        context_num_threads=num_threads,
         dtype=out_dtype,
         chunks=out_chunks,
         drop_axis=drop_axis,
@@ -3317,7 +3320,27 @@ def healpix_reorder(
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
 ) -> xr.DataArray: ...
+
+
+@overload
+def healpix_reorder(
+    values: xr.Dataset,
+    *,
+    grid: Any = None,
+    nside: int | None = None,
+    from_order: str | None = None,
+    to_order: str = "nested",
+    axis: int = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
+    keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
+) -> xr.Dataset: ...
 
 
 @overload
@@ -3333,6 +3356,8 @@ def healpix_reorder(
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -3348,6 +3373,8 @@ def healpix_reorder(
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
 ):
     """Reorder HEALPix fields between ``"ring"`` and ``"nested"`` pixel ordering (native ``f32``/``f64``)."""
     _validate_chunk_size_arg(chunk_size, 1)
@@ -3373,21 +3400,21 @@ def healpix_reorder(
             run_slab=lambda flat_s, _m: fn(flat_s, src_hp.nside, src_hp.order, dst_hp.order),
         )
 
-    if is_dataarray(values):
+    def _resolve_hp_grid(obj: Any) -> HealpixGrid:
         if grid is not None:
-            src_hp = parse_healpix_grid(grid)
-        elif nside is not None:
-            src_hp = HealpixGrid(nside=int(nside), order=from_order or "ring")
-        else:
-            inferred = infer_source_grid(values)
-            if isinstance(inferred, (str, HealpixGrid, Mapping)):
-                src_hp = parse_healpix_grid(inferred)
-            else:
-                raise ValueError(f"expected HEALPix grid, got {inferred!r}")
+            return parse_healpix_grid(grid)
+        if nside is not None:
+            return HealpixGrid(nside=int(nside), order=from_order or "ring")
+        inferred = infer_source_grid(obj)
+        if isinstance(inferred, (str, HealpixGrid, Mapping)):
+            return parse_healpix_grid(inferred)
+        raise ValueError(f"expected HEALPix grid, got {inferred!r}")
+
+    def _reorder_da(da: xr.DataArray, src_hp: HealpixGrid) -> xr.DataArray:
         dst_hp = HealpixGrid(nside=src_hp.nside, order=to_order)
-        hdims, leading_dims = _extract_da_horiz_dims(values, src_hp)
+        hdims, leading_dims = _extract_da_horiz_dims(da, src_hp)
         target_dims = (*leading_dims, *hdims)
-        transposed = values if values.dims == target_dims else values.transpose(*target_dims)
+        transposed = da if da.dims == target_dims else da.transpose(*target_dims)
         out_arr = _execute_da_chunks_or_slabs(
             transposed,
             leading_dims=leading_dims,
@@ -3406,13 +3433,69 @@ def healpix_reorder(
         )
         return _wrap_da_target(
             out_arr,
-            values,
+            da,
             leading_dims,
             src_hp,
             dst_hp,
             method="healpix_reorder",
             keep_attrs=keep_attrs,
         )
+
+    if is_dataset(values):
+        ds_refs = _referenced_grid_mapping_names(values)
+        explicit_src: HealpixGrid | None = (
+            parse_healpix_grid(grid)
+            if grid is not None
+            else (
+                HealpixGrid(nside=int(nside), order=from_order or "ring")
+                if nside is not None
+                else None
+            )
+        )
+        ds_source_grid = _infer_dataset_source_grid_fallback(
+            values, explicit_src, parse_fn=parse_healpix_grid
+        )
+        last_dst: list[HealpixGrid | None] = [
+            HealpixGrid(nside=explicit_src.nside, order=to_order)
+            if explicit_src is not None
+            else None
+        ]
+
+        def _transform_hp_var(_name: str, da: xr.DataArray) -> xr.DataArray:
+            eff_src = _effective_dataset_var_source_grid(da, explicit_src, ds_source_grid)
+            src_hp = (
+                parse_healpix_grid(eff_src)
+                if eff_src is not None
+                else _resolve_hp_grid(da)
+            )
+            last_dst[0] = HealpixGrid(nside=src_hp.nside, order=to_order)
+            return _reorder_da(da, src_hp)
+
+        return dispatch_dataset_variables(
+            values,
+            transform_var=_transform_hp_var,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            is_invalid_metadata=_is_invalid_grid_metadata,
+            keep_attrs=keep_attrs,
+            target_grid=lambda: last_dst[0],
+            clear_grid_attrs=True,
+            history_entry=lambda sel: format_regrid_history(
+                source_grid=explicit_src or ds_source_grid or "inferred",
+                target_grid=last_dst[0] if last_dst[0] is not None else to_order,
+                method="healpix_reorder",
+                chunk_size=chunk_size,
+                variables=sel,
+            ),
+            drop_grid_mapping=True,
+            referenced_grid_mappings=ds_refs,
+            strip_grid_mapping_fn=lambda d: _strip_grid_mapping_coords(
+                d, referenced_names=ds_refs
+            ),
+        )
+
+    if is_dataarray(values):
+        return _reorder_da(values, _resolve_hp_grid(values))
 
     if grid is not None:
         src_hp = parse_healpix_grid(grid)
@@ -3905,43 +3988,44 @@ def healpix_interpolate(
         )
 
     if is_dataset(values):
-        xr = import_xarray()
-        selected = list(values.data_vars) if variables is None else [str(v) for v in variables]
-        missing = [name for name in selected if name not in values.data_vars]
-        if missing:
-            raise KeyError(f"variables not found in dataset: {missing}")
-        out = xr.Dataset(attrs=clear_grid_grib_attrs(values.attrs) if keep_attrs else {})
+        ds_refs = _referenced_grid_mapping_names(values)
         explicit_src = parse_grid(source_grid) if source_grid is not None else None
         ds_source_grid = _infer_dataset_source_grid_fallback(
             values, explicit_src, parse_fn=parse_grid
         )
-        for name in selected:
-            da = values[name]
-            try:
-                eff_src = _effective_dataset_var_source_grid(da, explicit_src, ds_source_grid)
-                src_parsed = (
-                    eff_src
-                    if eff_src is not None
-                    else _resolve_source_for_obj(da, None)
-                )
-                hdims, leading_dims = _extract_da_horiz_dims(da, src_parsed)
-            except ValueError:
-                if (
-                    variables is None
-                    and skip_non_horizontal
-                    and not _is_invalid_grid_metadata(da)
-                ):
-                    continue
-                raise
-            out[name] = _run_hp_obj(da, src_parsed, pre_hdims=(hdims, leading_dims))
-        if variables is None and skip_non_horizontal:
-            ds_refs = _referenced_grid_mapping_names(values)
-            for name, da in values.data_vars.items():
-                if name not in out.data_vars:
-                    if is_grid_mapping_coord(name, da, referenced_names=ds_refs):
-                        continue
-                    out[name] = _strip_grid_mapping_coords(da, referenced_names=ds_refs)
-        return out
+
+        def _transform_hp_interp_var(_name: str, da: xr.DataArray) -> xr.DataArray:
+            eff_src = _effective_dataset_var_source_grid(da, explicit_src, ds_source_grid)
+            src_parsed = (
+                eff_src
+                if eff_src is not None
+                else _resolve_source_for_obj(da, None)
+            )
+            hdims, leading_dims = _extract_da_horiz_dims(da, src_parsed)
+            return _run_hp_obj(da, src_parsed, pre_hdims=(hdims, leading_dims))
+
+        return dispatch_dataset_variables(
+            values,
+            transform_var=_transform_hp_interp_var,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            is_invalid_metadata=_is_invalid_grid_metadata,
+            keep_attrs=keep_attrs,
+            target_grid=tgt_parsed,
+            clear_grid_attrs=True,
+            history_entry=lambda sel: format_regrid_history(
+                source_grid=explicit_src or ds_source_grid or "inferred",
+                target_grid=tgt_parsed if tgt_parsed is not None else "target_points",
+                method=norm_method,
+                chunk_size=chunk_size,
+                variables=sel,
+            ),
+            drop_grid_mapping=True,
+            referenced_grid_mappings=ds_refs,
+            strip_grid_mapping_fn=lambda d: _strip_grid_mapping_coords(
+                d, referenced_names=ds_refs
+            ),
+        )
 
     src_parsed = _resolve_source_for_obj(values, source_grid)
     return _run_hp_obj(values, src_parsed)

@@ -29,7 +29,8 @@ use crate::constants::{
 pub(crate) use crate::pp_chain::should_parallelize;
 use crate::pp_chain::{FloatOutBuf, FloatOutSlice, FloatSlice};
 use crate::stream_state::{
-    validate_hybrid_coeffs, validate_hybrid_monotonicity_range, validate_surface_pressures,
+    tolerant_surface_pressure_bounds, validate_hybrid_coeffs, validate_hybrid_monotonicity_range,
+    validate_surface_pressures,
 };
 
 /// Minimum half/full level pressure floor used by legacy PP-chain column wrappers \[Pa\].
@@ -545,6 +546,30 @@ fn eval_gphpre_presf_midpoint_range(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finish_gphpre_batch(
+    ak: &[f64],
+    bk: &[f64],
+    nlev: usize,
+    ps_min: f64,
+    ps_max: f64,
+    has_zero_top: bool,
+    laprxpk: bool,
+    top_pressure: f64,
+) -> Result<(Vec<f64>, Vec<f64>, bool, HybridTopPrefix)> {
+    let reversed = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
+    if reversed {
+        return Err(FullposError::InvalidArgument(
+            "hybrid half-level pressures must be strictly ascending top-down (level 0 at TOA -> level nlev at surface)"
+                .to_string(),
+        ));
+    }
+    let (vdelb, vc) = build_vdelb_vc(ak, bk);
+    let prefix =
+        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, laprxpk)?;
+    Ok((vdelb, vc, has_zero_top, prefix))
+}
+
 /// Validate `ps`, compute `vdelb`/`vc`, detect `has_zero_top`, and build `HybridTopPrefix`
 /// for hybrid-coordinate `GPHPRE` batch kernels.
 pub(crate) fn prepare_gphpre_batch(
@@ -557,18 +582,44 @@ pub(crate) fn prepare_gphpre_batch(
     let nlev = ak.len().saturating_sub(1);
     validate_hybrid_coeffs(ak, bk, nlev)?;
     let (ps_min, ps_max) = validate_surface_pressures(ps, ps.len())?;
-    let reversed = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
-    if reversed {
-        return Err(FullposError::InvalidArgument(
-            "hybrid half-level pressures must be strictly ascending top-down (level 0 at TOA -> level nlev at surface)"
-                .to_string(),
-        ));
-    }
-    let (vdelb, vc) = build_vdelb_vc(ak, bk);
     let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
-    let prefix =
-        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, laprxpk)?;
-    Ok((vdelb, vc, has_zero_top, prefix))
+    finish_gphpre_batch(
+        ak,
+        bk,
+        nlev,
+        ps_min,
+        ps_max,
+        has_zero_top,
+        laprxpk,
+        top_pressure,
+    )
+}
+
+/// Tolerant variant of [`prepare_gphpre_batch`] for weather/diagnostic hybrid kernels:
+/// ignores masked (`NaN`, non-finite, or `<= 0.0`) `surface_pressure` columns and falls back
+/// to `101_325.0 Pa` when every column is masked.
+pub(crate) fn prepare_gphpre_batch_tolerant(
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    laprxpk: bool,
+    top_pressure: f64,
+) -> Result<(Vec<f64>, Vec<f64>, bool, HybridTopPrefix)> {
+    let nlev = ak.len().saturating_sub(1);
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    let ((ps_min, ps_max), _) = tolerant_surface_pressure_bounds(ps, ps.len())?;
+    let has_zero_top = !ps.is_empty()
+        && (ak[0] + bk[0] * ps_min <= top_pressure || ak[0] + bk[0] * ps_max <= top_pressure);
+    finish_gphpre_batch(
+        ak,
+        bk,
+        nlev,
+        ps_min,
+        ps_max,
+        has_zero_top,
+        laprxpk,
+        top_pressure,
+    )
 }
 
 /// Compute CY49R1 `GPHPRE` half/full pressures and `XYB` factors for a single column,

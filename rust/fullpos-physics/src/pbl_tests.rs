@@ -1452,3 +1452,81 @@ fn ducting_nonpositive_pressure_above_zmax_matches_nan_and_chunked_streaming() {
         }
     }
 }
+
+#[test]
+fn streaming_pbl_and_ducting_lifecycle_guards() {
+    let g = DefaultThermo.g();
+    let nlev = 4;
+    let ncol = 1;
+
+    // StreamingPblHeightAccumulator::set_surface_fluxes rejects midstream & post-consume calls
+    let u = [10.0, 8.0, 6.0, 4.0];
+    let v = [0.0; 4];
+    let t = [278.0, 282.0, 286.0, 290.0];
+    let q = [0.004, 0.006, 0.008, 0.010];
+    let geom = [3000.0 * g, 1500.0 * g, 500.0 * g, 50.0 * g];
+    let khfl = [-0.15_f64];
+    let kqfl = [-5.0e-5_f64];
+
+    let mut pbl = StreamingPblHeightAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+    assert!(pbl.set_surface_fluxes(&khfl, &kqfl).is_ok());
+    pbl.feed_chunk(&u[3..4], &v[3..4], &t[3..4], &q[3..4], &geom[3..4], 3, 4)
+        .unwrap();
+    assert!(matches!(
+        pbl.set_surface_fluxes(&khfl, &kqfl),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    pbl.feed_chunk(&u[0..3], &v[0..3], &t[0..3], &q[0..3], &geom[0..3], 0, 3)
+        .unwrap();
+    let res = pbl.finalize_with_consume(true).unwrap();
+    let w_star = res.w_star.unwrap();
+    assert!(w_star[0] > 0.0);
+    assert!(matches!(
+        pbl.set_surface_fluxes(&khfl, &kqfl),
+        Err(FullposError::NumericalError(_))
+    ));
+    pbl.reset();
+    assert!(pbl.set_surface_fluxes(&khfl, &kqfl).is_ok());
+
+    // StreamingDuctingAccumulator::finalize rejects empty/partial ingestion unless all_done()
+    let d_t = [265.0, 282.0, 286.0, 280.0];
+    let d_q = [0.001, 0.001, 0.002, 0.018];
+    let d_p = [75_000.0, 90_000.0, 95_000.0, 100_000.0];
+    let d_g = [2500.0 * g, 1000.0 * g, 500.0 * g, 50.0 * g];
+
+    let mut duct = StreamingDuctingAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+    assert!(matches!(
+        duct.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    let done_partial = duct
+        .feed_chunk(&d_t[2..4], &d_q[2..4], &d_p[2..4], &d_g[2..4], 2, 4)
+        .unwrap();
+    assert!(!done_partial);
+    assert!(matches!(
+        duct.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        duct.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    // Feeding remaining levels completes column and produces valid non-inverted trapping heights
+    duct.feed_chunk(&d_t[0..2], &d_q[0..2], &d_p[0..2], &d_g[0..2], 0, 2)
+        .unwrap();
+    let duct_full = duct.finalize_with_consume(true).unwrap();
+    assert!(duct_full.trapping_base_height[0] <= duct_full.trapping_top_height[0]);
+    assert!(matches!(
+        duct.finalize(),
+        Err(FullposError::NumericalError(_))
+    ));
+
+    // Early-exit ducting (all_done() == true before k == 0) is still allowed to finalize
+    let mut duct_early = StreamingDuctingAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+    let done_early = duct_early
+        .feed_chunk(&d_t[1..4], &d_q[1..4], &d_p[1..4], &d_g[1..4], 1, 4)
+        .unwrap();
+    assert!(done_early);
+    let early_out = duct_early.finalize().unwrap();
+    assert!(early_out.trapping_base_height[0] <= early_out.trapping_top_height[0]);
+}

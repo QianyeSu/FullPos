@@ -3019,6 +3019,12 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
         aer_ext_sfc: Option<&[T]>,
         eis: Option<&[T]>,
     ) -> Result<()> {
+        ensure_not_consumed(self.tracker.consumed)?;
+        if self.tracker.next_k != self.tracker.nlev {
+            return Err(FullposError::InvalidArgument(
+                "StreamingSeaFogAccumulator::set_surface_context must be called before feeding chunks or after reset()".to_string(),
+            ));
+        }
         let ncol = self.tracker.ncol;
         verify_opt_len(
             &[("sst", sst), ("aer_ext_sfc", aer_ext_sfc), ("eis", eis)],

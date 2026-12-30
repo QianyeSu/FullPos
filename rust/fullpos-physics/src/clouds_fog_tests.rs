@@ -2128,6 +2128,91 @@ fn test_sea_fog_rejects_negative_layer_dp_before_mutating_state() {
 }
 
 #[test]
+fn streaming_sea_fog_surface_context_lifecycle_guards() {
+    let nlev = 4;
+    let ncol = 2;
+    let t = [260.0, 260.0, 270.0, 270.0, 278.0, 278.0, 285.0, 285.0];
+    let q = [1e-3, 1e-3, 3e-3, 3e-3, 6e-3, 6e-3, 9e-3, 9e-3];
+    let p = [
+        60_000.0, 60_000.0, 75_000.0, 75_000.0, 90_000.0, 90_000.0, 100_000.0, 100_000.0,
+    ];
+    let g = [
+        4000.0 * RG,
+        4000.0 * RG,
+        2500.0 * RG,
+        2500.0 * RG,
+        1000.0 * RG,
+        1000.0 * RG,
+        20.0 * RG,
+        20.0 * RG,
+    ];
+    let ql = [0.0, 0.0, 0.0, 0.0, 1e-4, 1e-4, 3e-4, 3e-4];
+    let z = [0.0; 8];
+    let cc = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.9, 0.9];
+    let sst = [282.0, 288.0];
+    let aer = [0.0, 5e-4];
+    let eis = [4.0, 1.0];
+
+    let mut acc =
+        StreamingSeaFogAccumulator::new(nlev, ncol, VisibilityAlgorithm::ObsFit, None, None, None)
+            .unwrap();
+    assert!(acc
+        .set_surface_context(Some(&sst), Some(&aer), Some(&eis))
+        .is_ok());
+
+    acc.feed_chunk(
+        &t[2 * ncol..4 * ncol],
+        &q[2 * ncol..4 * ncol],
+        &p[2 * ncol..4 * ncol],
+        &g[2 * ncol..4 * ncol],
+        &ql[2 * ncol..4 * ncol],
+        &z[2 * ncol..4 * ncol],
+        &z[2 * ncol..4 * ncol],
+        &z[2 * ncol..4 * ncol],
+        &cc[2 * ncol..4 * ncol],
+        None,
+        2,
+        4,
+    )
+    .unwrap();
+
+    // Midstream set_surface_context must be rejected with InvalidArgument
+    assert!(matches!(
+        acc.set_surface_context(Some(&sst), None, None),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    acc.feed_chunk(
+        &t[0..2 * ncol],
+        &q[0..2 * ncol],
+        &p[0..2 * ncol],
+        &g[0..2 * ncol],
+        &ql[0..2 * ncol],
+        &z[0..2 * ncol],
+        &z[0..2 * ncol],
+        &z[0..2 * ncol],
+        &cc[0..2 * ncol],
+        None,
+        0,
+        2,
+    )
+    .unwrap();
+    let _ = acc.finalize_with_consume(true).unwrap();
+
+    // Post-consume set_surface_context must be rejected with NumericalError
+    assert!(matches!(
+        acc.set_surface_context(Some(&sst), None, None),
+        Err(FullposError::NumericalError(_))
+    ));
+
+    // After reset(), set_surface_context succeeds again
+    acc.reset();
+    assert!(acc
+        .set_surface_context(Some(&sst), Some(&aer), Some(&eis))
+        .is_ok());
+}
+
+#[test]
 fn sea_fog_half_p_rejects_interior_zero_and_poisons_negative_half_pressure() {
     let nlev = 3usize;
     let ncol = 1usize;

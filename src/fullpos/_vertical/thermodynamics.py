@@ -17,15 +17,22 @@ from ._common import (
     pressure_array_in_pa,
     pressure_to_pa_da,
 )
-from ._lazy_blocks import has_lazy_input, map_lazy_srh
-from ._level_order import hybrid_stream_direction
-from ._shape_utils import dim_sizes_equal, shape_has_unknown, shapes_equal
 from ._hybrid import (
     _coefficients_from_source,
     _find_hybrid_dim,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
 )
+from ._lazy_blocks import (
+    has_lazy_input,
+    map_lazy_column_pp2dint,
+    map_lazy_convert_vertical_velocity,
+    map_lazy_pp2dint,
+    map_lazy_ppvvel,
+    map_lazy_srh,
+)
+from ._level_order import hybrid_stream_direction
+from ._shape_utils import dim_sizes_equal, shape_has_unknown, shapes_equal
 from ._stream_dispatch import (
     construct_dataset_nan_safe,
     flatten_surface_columns,
@@ -864,6 +871,7 @@ def diagnose_vertical_velocity(
     output: str = "omega",
     input_kind: str = "omega",
     chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
 ) -> xr.DataArray:
@@ -887,113 +895,113 @@ def diagnose_vertical_velocity(
     if in_kind not in {"omega", "w"}:
         raise ValueError(f"unsupported input_kind {input_kind!r}; expected 'omega' or 'w'")
 
-    # Branch A: interpolate hybrid vertical velocity to pressure levels via PPVVEL
-    if levels is not None:
-        if in_kind != "omega":
-            raise ValueError("vertical level interpolation via PPVVEL expects input_kind='omega'")
-        validate_hybrid_data_array(vertical_velocity, chunks=chunks, variable_name="vertical_velocity")
-        hybrid_dim = _find_hybrid_dim(vertical_velocity)
-        assert hybrid_dim is not None
-        norm_levels = _normalize_diagnostic_pressure_levels(levels)
-        ak, bk = _resolve_checked_hybrid_coefficients(
-            vertical_velocity, hybrid_dim, hybrid_coefficients=hybrid_coefficients
-        )
-        ps = resolve_surface_pressure(vertical_velocity, surface_pressure=surface_pressure)
-        out_dtype = np.dtype(np.float32 if vertical_velocity.dtype == np.float32 else np.float64)
-        out_dims = tuple("pressure" if d == hybrid_dim else str(d) for d in vertical_velocity.dims)
-        out_shape = tuple(
-            norm_levels.size if d == hybrid_dim else vertical_velocity.sizes[d]
-            for d in vertical_velocity.dims
-        )
-        explicit_lead = resolve_leading_chunks_arg(
-            chunks,
-            vertical_velocity.dims,
-            vdim=hybrid_dim,
-            label="vertical_velocity",
-        )
-        lead_chunks = resolve_leading_slab_chunks(
-            vertical_velocity,
-            exclude_dims=(hybrid_dim,),
-            vdim=hybrid_dim,
-            nout=int(norm_levels.size),
-            n_fields=2,
-            itemsize=out_dtype.itemsize,
-            vertical_streaming_supported=False,
-            explicit_chunks=explicit_lead,
-        )
-        selections = list(leading_chunk_selections(vertical_velocity, hybrid_dim=hybrid_dim, chunks=lead_chunks))
-        single_chunk = len(selections) == 1
-        out_vals = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
-        ppvvel_fn = _native_vertical_fn("pressure_ppvvel")
-
-        for selection in selections:
-            block = vertical_velocity.isel(selection) if selection else vertical_velocity
-            ps_block = slice_aligned(ps, selection)
-            native = ppvvel_fn(
-                _flatten_vertical_columns_typed(block, hybrid_dim, out_dtype),
-                ak,
-                bk,
-                flatten_surface_columns(ps_block),
-                norm_levels,
-                bool(omega_over_p),
+    with scoped_threads(num_threads):
+        # Branch A: interpolate hybrid vertical velocity to pressure levels via PPVVEL
+        if levels is not None:
+            if in_kind != "omega":
+                raise ValueError("vertical level interpolation via PPVVEL expects input_kind='omega'")
+            validate_hybrid_data_array(vertical_velocity, chunks=chunks, variable_name="vertical_velocity")
+            hybrid_dim = _find_hybrid_dim(vertical_velocity)
+            assert hybrid_dim is not None
+            norm_levels = _normalize_diagnostic_pressure_levels(levels)
+            ak, bk = _resolve_checked_hybrid_coefficients(
+                vertical_velocity, hybrid_dim, hybrid_coefficients=hybrid_coefficients
             )
-            unflat = _unflatten_vertical_columns_typed(
-                native, block, hybrid_dim, "pressure", norm_levels.size, out_dtype
+            ps = resolve_surface_pressure(vertical_velocity, surface_pressure=surface_pressure)
+            out_dtype = np.dtype(np.float32 if vertical_velocity.dtype == np.float32 else np.float64)
+            out_dims = tuple("pressure" if d == hybrid_dim else str(d) for d in vertical_velocity.dims)
+            explicit_lead = resolve_leading_chunks_arg(
+                chunks,
+                vertical_velocity.dims,
+                vdim=hybrid_dim,
+                label="vertical_velocity",
             )
-            if single_chunk:
-                out_vals = unflat
+            out_vals: Any = None
+            if has_lazy_input(vertical_velocity, ps):
+                out_vals = map_lazy_ppvvel(
+                    vertical_velocity,
+                    v_axis=vertical_velocity.dims.index(hybrid_dim),
+                    surface_pressure=ps,
+                    ak=ak,
+                    bk=bk,
+                    norm_levels=norm_levels,
+                    omega_over_p=bool(omega_over_p),
+                    out_dtype=out_dtype,
+                )
             else:
-                assert out_vals is not None
-                target = output_selection(selection, vertical_velocity, hybrid_dim=hybrid_dim, nlevels=norm_levels.size)
-                out_vals[target] = unflat
+                out_shape = tuple(
+                    norm_levels.size if d == hybrid_dim else vertical_velocity.sizes[d]
+                    for d in vertical_velocity.dims
+                )
+                lead_chunks = resolve_leading_slab_chunks(
+                    vertical_velocity,
+                    exclude_dims=(hybrid_dim,),
+                    vdim=hybrid_dim,
+                    nout=int(norm_levels.size),
+                    n_fields=2,
+                    itemsize=out_dtype.itemsize,
+                    vertical_streaming_supported=False,
+                    explicit_chunks=explicit_lead,
+                )
+                selections = list(leading_chunk_selections(vertical_velocity, hybrid_dim=hybrid_dim, chunks=lead_chunks))
+                single_chunk = len(selections) == 1
+                out_vals = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
+                ppvvel_fn = _native_vertical_fn("pressure_ppvvel")
 
-        assert out_vals is not None
-        coords: dict[str, Any] = {}
-        for old_d, new_d in zip(vertical_velocity.dims, out_dims):
-            if new_d == "pressure":
-                coords[new_d] = norm_levels
-            elif old_d in vertical_velocity.coords and vertical_velocity.coords[old_d].ndim == 1:
-                coords[new_d] = vertical_velocity.coords[old_d].values
-        omega_pl = _wrap_thermo_field_da(
-            vertical_velocity,
-            out_vals,
-            name="omega",
-            native_path="PPVVEL",
-            history_cmd="fullpos diagnose_vertical_velocity path=PPVVEL",
-            attrs_updates={
-                "vertical_backend": "FULLPOS",
-                "vertical_target": "pressure",
-                "pressure_units": "Pa",
-                "units": "Pa s**-1",
-                "long_name": "vertical velocity in pressure coordinates",
-            },
-            keep_attrs=keep_attrs,
-            dims=out_dims,
-            coords=coords,
-        )
-        if out_kind == "omega":
-            return omega_pl
+                for selection in selections:
+                    block = vertical_velocity.isel(selection) if selection else vertical_velocity
+                    ps_block = slice_aligned(ps, selection)
+                    native = ppvvel_fn(
+                        _flatten_vertical_columns_typed(block, hybrid_dim, out_dtype),
+                        ak,
+                        bk,
+                        flatten_surface_columns(ps_block),
+                        norm_levels,
+                        bool(omega_over_p),
+                    )
+                    unflat = _unflatten_vertical_columns_typed(
+                        native, block, hybrid_dim, "pressure", norm_levels.size, out_dtype
+                    )
+                    if single_chunk:
+                        out_vals = unflat
+                    else:
+                        assert out_vals is not None
+                        target = output_selection(selection, vertical_velocity, hybrid_dim=hybrid_dim, nlevels=norm_levels.size)
+                        out_vals[target] = unflat
 
-        # Optional hydrostatic omega -> w conversion on the target pressure levels
-        if temperature is None:
-            raise ValueError("output='w' requires temperature=... for hydrostatic -omega/(rho*g) conversion")
-        if _find_hybrid_dim(temperature) is not None:
-            from .pressure import interpolate_to_pressure
-
-            t_pl = interpolate_to_pressure(
-                temperature,
-                levels=norm_levels,
-                surface_pressure=ps,
-                hybrid_coefficients=(ak, bk),
-                chunks=chunks,
+            assert out_vals is not None
+            coords: dict[str, Any] = {
+                str(k): v for k, v in vertical_velocity.coords.items() if hybrid_dim not in v.dims
+            }
+            coords["pressure"] = norm_levels
+            omega_pl = _wrap_thermo_field_da(
+                vertical_velocity,
+                out_vals,
+                name="omega",
+                native_path="PPVVEL",
+                history_cmd="fullpos diagnose_vertical_velocity path=PPVVEL",
+                attrs_updates={
+                    "vertical_backend": "FULLPOS",
+                    "vertical_target": "pressure",
+                    "pressure_units": "Pa",
+                    "units": "Pa s**-1",
+                    "long_name": "vertical velocity in pressure coordinates",
+                },
                 keep_attrs=keep_attrs,
-                constants=tc,
+                dims=out_dims,
+                coords=coords,
             )
-            q_pl = (
-                None
-                if specific_humidity is None
-                else interpolate_to_pressure(
-                    specific_humidity,
+            if out_kind == "omega":
+                return omega_pl
+
+            # Optional hydrostatic omega -> w conversion on the target pressure levels
+            if temperature is None:
+                raise ValueError("output='w' requires temperature=... for hydrostatic -omega/(rho*g) conversion")
+            if _find_hybrid_dim(temperature) is not None:
+                from .pressure import interpolate_to_pressure
+
+                t_pl = interpolate_to_pressure(
+                    temperature,
                     levels=norm_levels,
                     surface_pressure=ps,
                     hybrid_coefficients=(ak, bk),
@@ -1001,108 +1009,139 @@ def diagnose_vertical_velocity(
                     keep_attrs=keep_attrs,
                     constants=tc,
                 )
+                q_pl = (
+                    None
+                    if specific_humidity is None
+                    else interpolate_to_pressure(
+                        specific_humidity,
+                        levels=norm_levels,
+                        surface_pressure=ps,
+                        hybrid_coefficients=(ak, bk),
+                        chunks=chunks,
+                        keep_attrs=keep_attrs,
+                        constants=tc,
+                    )
+                )
+            else:
+                t_pl = temperature
+                q_pl = specific_humidity
+            return diagnose_vertical_velocity(
+                omega_pl,
+                temperature=t_pl,
+                specific_humidity=q_pl,
+                pressure=norm_levels,
+                output="w",
+                input_kind="omega",
+                chunks=chunks,
+                num_threads=num_threads,
+                keep_attrs=keep_attrs,
+                constants=tc,
+            )
+
+        # Branch B: direct in-place hydrostatic conversion omega <-> w
+        if in_kind == out_kind:
+            return vertical_velocity.copy()
+        if temperature is None:
+            raise ValueError("hydrostatic omega <-> w conversion requires temperature=...")
+        _validate_matching_field(temperature, vertical_velocity, name="temperature", ref_label="vertical_velocity")
+        if specific_humidity is not None:
+            _validate_matching_field(
+                specific_humidity, vertical_velocity, name="specific_humidity", ref_label="vertical_velocity"
+            )
+
+        coord_mode, vert_dim, p_resolved, ak, bk, ps = _resolve_vertical_axis_and_pressure(
+            vertical_velocity,
+            pressure=pressure,
+            surface_pressure=surface_pressure,
+            hybrid_coefficients=hybrid_coefficients,
+            chunks=chunks,
+            fn_name="diagnose_vertical_velocity",
+        )
+        use_f32 = (
+            vertical_velocity.dtype == np.float32
+            and temperature.dtype == np.float32
+            and (specific_humidity is None or specific_humidity.dtype == np.float32)
+        )
+        out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
+        explicit_lead = resolve_leading_chunks_arg(
+            chunks,
+            vertical_velocity.dims,
+            vdim=vert_dim,
+            label="vertical_velocity",
+        )
+        to_w = out_kind == "w"
+        p_nd_lazy = p_resolved if coord_mode == "pressure_nd" else None
+        out_vals_b: Any = None
+        if has_lazy_input(vertical_velocity, temperature, specific_humidity, ps, p_nd_lazy):
+            out_vals_b = map_lazy_convert_vertical_velocity(
+                vertical_velocity,
+                temperature,
+                v_axis=vertical_velocity.dims.index(vert_dim),
+                out_dtype=out_dtype,
+                to_w=to_w,
+                specific_humidity=specific_humidity,
+                p_1d=p_resolved if coord_mode == "pressure_1d" else None,
+                p_nd=p_nd_lazy,
+                ak=ak,
+                bk=bk,
+                ps=ps,
+                constants=tc,
             )
         else:
-            t_pl = temperature
-            q_pl = specific_humidity
-        return diagnose_vertical_velocity(
-            omega_pl,
-            temperature=t_pl,
-            specific_humidity=q_pl,
-            pressure=norm_levels,
-            output="w",
-            input_kind="omega",
-            chunks=chunks,
+            lead_chunks = resolve_leading_slab_chunks(
+                vertical_velocity,
+                exclude_dims=(vert_dim,),
+                vdim=vert_dim,
+                n_fields=3 + int(specific_humidity is not None) + int(coord_mode == "pressure_nd"),
+                itemsize=out_dtype.itemsize,
+                vertical_streaming_supported=False,
+                explicit_chunks=explicit_lead,
+            )
+            selections = list(leading_chunk_selections(vertical_velocity, hybrid_dim=vert_dim, chunks=lead_chunks))
+            single_chunk = len(selections) == 1
+            out_vals_b = None if single_chunk else np.empty(vertical_velocity.shape, dtype=out_dtype)
+            conv_fn = _native_vertical_fn("convert_vertical_velocity")
+
+            for selection in selections:
+                v_block = vertical_velocity.isel(selection) if selection else vertical_velocity
+                t_block = temperature.isel(selection) if selection else temperature
+                q_block = slice_aligned(specific_humidity, selection)
+                v_flat = _flatten_vertical_columns_typed(v_block, vert_dim, out_dtype)
+                t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
+                q_flat = None if q_block is None else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
+
+                if coord_mode == "hybrid":
+                    assert ps is not None
+                    ps_block = slice_aligned(ps, selection)
+                    native = conv_fn(v_flat, t_flat, q_flat, None, ak, bk, flatten_surface_columns(ps_block), to_w, constants=tc)
+                else:
+                    p_arg = _resolve_pressure_arg(coord_mode, p_resolved, selection, vert_dim)
+                    native = conv_fn(v_flat, t_flat, q_flat, p_arg, None, None, None, to_w, constants=tc)
+                unflat = _unflatten_vertical_columns_typed(
+                    native, v_block, vert_dim, vert_dim, vertical_velocity.sizes[vert_dim], out_dtype
+                )
+                if single_chunk:
+                    out_vals_b = unflat
+                else:
+                    assert out_vals_b is not None
+                    target = output_selection(selection, vertical_velocity, hybrid_dim=vert_dim, nlevels=vertical_velocity.sizes[vert_dim])
+                    out_vals_b[target] = unflat
+
+        assert out_vals_b is not None
+        return _wrap_thermo_field_da(
+            vertical_velocity,
+            out_vals_b,
+            name="w" if to_w else "omega",
+            native_path="PPVVEL_HYDROSTATIC",
+            history_cmd=f"fullpos diagnose_vertical_velocity convert={in_kind}_to_{out_kind}",
+            attrs_updates={
+                "vertical_backend": "FULLPOS",
+                "units": "m s**-1" if to_w else "Pa s**-1",
+                "long_name": "geometric vertical velocity" if to_w else "vertical velocity in pressure coordinates",
+            },
             keep_attrs=keep_attrs,
             constants=tc,
         )
-
-    # Branch B: direct in-place hydrostatic conversion omega <-> w
-    if in_kind == out_kind:
-        return vertical_velocity.copy()
-    if temperature is None:
-        raise ValueError("hydrostatic omega <-> w conversion requires temperature=...")
-    _validate_matching_field(temperature, vertical_velocity, name="temperature", ref_label="vertical_velocity")
-    if specific_humidity is not None:
-        _validate_matching_field(
-            specific_humidity, vertical_velocity, name="specific_humidity", ref_label="vertical_velocity"
-        )
-
-    coord_mode, vert_dim, p_resolved, ak, bk, ps = _resolve_vertical_axis_and_pressure(
-        vertical_velocity,
-        pressure=pressure,
-        surface_pressure=surface_pressure,
-        hybrid_coefficients=hybrid_coefficients,
-        chunks=chunks,
-        fn_name="diagnose_vertical_velocity",
-    )
-    use_f32 = (
-        vertical_velocity.dtype == np.float32
-        and temperature.dtype == np.float32
-        and (specific_humidity is None or specific_humidity.dtype == np.float32)
-    )
-    out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
-    explicit_lead = resolve_leading_chunks_arg(
-        chunks,
-        vertical_velocity.dims,
-        vdim=vert_dim,
-        label="vertical_velocity",
-    )
-    lead_chunks = resolve_leading_slab_chunks(
-        vertical_velocity,
-        exclude_dims=(vert_dim,),
-        vdim=vert_dim,
-        n_fields=3 + int(specific_humidity is not None) + int(coord_mode == "pressure_nd"),
-        itemsize=out_dtype.itemsize,
-        vertical_streaming_supported=False,
-        explicit_chunks=explicit_lead,
-    )
-    selections = list(leading_chunk_selections(vertical_velocity, hybrid_dim=vert_dim, chunks=lead_chunks))
-    single_chunk = len(selections) == 1
-    out_vals = None if single_chunk else np.empty(vertical_velocity.shape, dtype=out_dtype)
-    conv_fn = _native_vertical_fn("convert_vertical_velocity")
-    to_w = out_kind == "w"
-
-    for selection in selections:
-        v_block = vertical_velocity.isel(selection) if selection else vertical_velocity
-        t_block = temperature.isel(selection) if selection else temperature
-        q_block = slice_aligned(specific_humidity, selection)
-        v_flat = _flatten_vertical_columns_typed(v_block, vert_dim, out_dtype)
-        t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
-        q_flat = None if q_block is None else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
-
-        if coord_mode == "hybrid":
-            assert ps is not None
-            ps_block = slice_aligned(ps, selection)
-            native = conv_fn(v_flat, t_flat, q_flat, None, ak, bk, flatten_surface_columns(ps_block), to_w, constants=tc)
-        else:
-            p_arg = _resolve_pressure_arg(coord_mode, p_resolved, selection, vert_dim)
-            native = conv_fn(v_flat, t_flat, q_flat, p_arg, None, None, None, to_w, constants=tc)
-        unflat = _unflatten_vertical_columns_typed(
-            native, v_block, vert_dim, vert_dim, vertical_velocity.sizes[vert_dim], out_dtype
-        )
-        if single_chunk:
-            out_vals = unflat
-        else:
-            assert out_vals is not None
-            target = output_selection(selection, vertical_velocity, hybrid_dim=vert_dim, nlevels=vertical_velocity.sizes[vert_dim])
-            out_vals[target] = unflat
-
-    assert out_vals is not None
-    return _wrap_thermo_field_da(
-        vertical_velocity,
-        out_vals,
-        name="w" if to_w else "omega",
-        native_path="PPVVEL_HYDROSTATIC",
-        history_cmd=f"fullpos diagnose_vertical_velocity convert={in_kind}_to_{out_kind}",
-        attrs_updates={
-            "vertical_backend": "FULLPOS",
-            "units": "m s**-1" if to_w else "Pa s**-1",
-            "long_name": "geometric vertical velocity" if to_w else "vertical velocity in pressure coordinates",
-        },
-        keep_attrs=keep_attrs,
-        constants=tc,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -2280,81 +2319,216 @@ def pressure_pp2dint(
     hybrid_coefficients=None,
     log_pressure: bool = False,
     chunks: dict[str, int] | int | None = None,
+    num_threads: int | None = None,
     keep_attrs: bool = True,
 ):
     """Interpolate hybrid-level fields to constant or per-column pressures using OpenIFS ``PP2DINT``.
 
     Supports linear-in-P (``log_pressure=False``) or linear-in-ln(P) (``log_pressure=True``)
     interpolation with exact CY49R1 ``IBL = MAX(2, KLEVB)`` top extrapolation and ``LDBELO``
-    surface clamping. Accepts NumPy arrays or ``xarray.DataArray`` inputs in native ``f32``/``f64``.
+    surface clamping. Accepts NumPy arrays, Dask arrays, or ``xarray.DataArray`` inputs in native ``f32``/``f64``.
     """
     if (levels is None) == (target_pressures is None):
         raise ValueError("pressure_pp2dint requires exactly one of `levels` or `target_pressures`")
 
-    if is_dataarray(values):
-        xr_mod = import_xarray()
-        validate_hybrid_data_array(values, chunks=chunks)
-        vert_dim = _find_hybrid_dim(values)
-        if vert_dim is None:
-            raise ValueError("pressure_pp2dint requires a hybrid model-level dimension on xarray input")
-        ak, bk = _resolve_checked_hybrid_coefficients(
-            values, vert_dim, hybrid_coefficients=hybrid_coefficients
-        )
-        ps = resolve_surface_pressure(values, surface_pressure=surface_pressure)
-        out_dtype = np.dtype(np.float32) if values.dtype == np.float32 else np.dtype(np.float64)
-        lead_chunks = resolve_leading_chunks_arg(chunks, values.dims, vdim=vert_dim, label="values")
-
-        if levels is not None:
-            lv = _normalize_diagnostic_pressure_levels(levels)
-            nout = int(lv.size)
-            vert_axis = values.dims.index(vert_dim)
-            out_shape = tuple(nout if i == vert_axis else s for i, s in enumerate(values.shape))
-            out_dims = tuple("isobaricInPa" if d == vert_dim else str(d) for d in values.dims)
-            eff_chunks = resolve_leading_slab_chunks(
-                values,
-                exclude_dims=(vert_dim,),
-                vdim=vert_dim,
-                nout=nout,
-                n_fields=2,
-                itemsize=out_dtype.itemsize,
-                vertical_streaming_supported=False,
-                explicit_chunks=lead_chunks,
+    with scoped_threads(num_threads):
+        if is_dataarray(values):
+            xr_mod = import_xarray()
+            validate_hybrid_data_array(values, chunks=chunks)
+            vert_dim = _find_hybrid_dim(values)
+            if vert_dim is None:
+                raise ValueError("pressure_pp2dint requires a hybrid model-level dimension on xarray input")
+            ak, bk = _resolve_checked_hybrid_coefficients(
+                values, vert_dim, hybrid_coefficients=hybrid_coefficients
             )
-            selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=eff_chunks))
-            single_chunk = len(selections) == 1
-            out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
-            fn = _native_vertical_fn("pressure_pp2dint")
-            lead_dims = [str(d) for d in values.dims if d != vert_dim]
-            for selection in selections:
-                v_b = values.isel(selection) if selection else values
-                ps_b = slice_aligned(ps, selection)
-                res = fn(
-                    _flatten_vertical_columns_typed(v_b, vert_dim, out_dtype),
-                    ak,
-                    bk,
-                    flatten_surface_columns(ps_b),
-                    lv,
-                    bool(log_pressure),
-                )
-                lead_shape = tuple(v_b.sizes[d] for d in lead_dims)
-                arr_b = np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
-                if vert_axis != len(lead_dims):
-                    arr_b = np.moveaxis(arr_b, -1, vert_axis)
-                if single_chunk:
-                    out = arr_b
-                else:
-                    assert out is not None
-                    out_sel = tuple(
-                        slice(None) if d == vert_dim else selection.get(str(d), slice(None))
-                        for d in values.dims
+            ps = resolve_surface_pressure(values, surface_pressure=surface_pressure)
+            out_dtype = np.dtype(np.float32) if values.dtype == np.float32 else np.dtype(np.float64)
+            lead_chunks = resolve_leading_chunks_arg(chunks, values.dims, vdim=vert_dim, label="values")
+
+            if levels is not None:
+                lv = _normalize_diagnostic_pressure_levels(levels)
+                nout = int(lv.size)
+                vert_axis = values.dims.index(vert_dim)
+                out_dims = tuple("isobaricInPa" if d == vert_dim else str(d) for d in values.dims)
+                out: Any = None
+                if has_lazy_input(values, ps):
+                    out = map_lazy_pp2dint(
+                        values,
+                        v_axis=vert_axis,
+                        surface_pressure=ps,
+                        ak=ak,
+                        bk=bk,
+                        levels=lv,
+                        log_pressure=bool(log_pressure),
+                        out_dtype=out_dtype,
                     )
-                    out[out_sel] = arr_b
-            assert out is not None
-            coords: dict[str, Any] = {str(k): v for k, v in values.coords.items() if vert_dim not in v.dims}
-            coords["isobaricInPa"] = lv
+                else:
+                    out_shape = tuple(nout if i == vert_axis else s for i, s in enumerate(values.shape))
+                    eff_chunks = resolve_leading_slab_chunks(
+                        values,
+                        exclude_dims=(vert_dim,),
+                        vdim=vert_dim,
+                        nout=nout,
+                        n_fields=2,
+                        itemsize=out_dtype.itemsize,
+                        vertical_streaming_supported=False,
+                        explicit_chunks=lead_chunks,
+                    )
+                    selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=eff_chunks))
+                    single_chunk = len(selections) == 1
+                    out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
+                    fn = _native_vertical_fn("pressure_pp2dint")
+                    lead_dims = [str(d) for d in values.dims if d != vert_dim]
+                    for selection in selections:
+                        v_b = values.isel(selection) if selection else values
+                        ps_b = slice_aligned(ps, selection)
+                        res = fn(
+                            _flatten_vertical_columns_typed(v_b, vert_dim, out_dtype),
+                            ak,
+                            bk,
+                            flatten_surface_columns(ps_b),
+                            lv,
+                            bool(log_pressure),
+                        )
+                        lead_shape = tuple(v_b.sizes[d] for d in lead_dims)
+                        arr_b = np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
+                        if vert_axis != len(lead_dims):
+                            arr_b = np.moveaxis(arr_b, -1, vert_axis)
+                        if single_chunk:
+                            out = arr_b
+                        else:
+                            assert out is not None
+                            out_sel = tuple(
+                                slice(None) if d == vert_dim else selection.get(str(d), slice(None))
+                                for d in values.dims
+                            )
+                            out[out_sel] = arr_b
+                assert out is not None
+                coords: dict[str, Any] = {str(k): v for k, v in values.coords.items() if vert_dim not in v.dims}
+                coords["isobaricInPa"] = lv
+                return _wrap_thermo_field_da(
+                    values,
+                    out,
+                    name=values.name,
+                    native_path="PP2DINT",
+                    history_cmd=f"fullpos pressure_pp2dint log_pressure={bool(log_pressure)}",
+                    attrs_updates={},
+                    keep_attrs=keep_attrs,
+                    dims=out_dims,
+                    coords=coords,
+                )
+
+            # Per-column target_pressures
+            lead_dims = [str(d) for d in values.dims if d != vert_dim]
+            if is_dataarray(target_pressures):
+                tgt_da = target_pressures
+                extra_dims = [str(d) for d in tgt_da.dims if str(d) not in lead_dims]
+                if len(extra_dims) != 1:
+                    raise ValueError(
+                        "target_pressures must share all non-vertical dimensions with values "
+                        "plus exactly one target vertical dimension"
+                    )
+                tgt_vert_dim = extra_dims[0]
+                expected_tgt_dims = tuple(lead_dims) + (tgt_vert_dim,)
+                if set(str(d) for d in tgt_da.dims) != set(expected_tgt_dims):
+                    raise ValueError(
+                        f"target_pressures dimensions {tgt_da.dims} must match {expected_tgt_dims}"
+                    )
+                for d in lead_dims:
+                    if not dim_sizes_equal(tgt_da.sizes[d], values.sizes[d]):
+                        raise ValueError(
+                            f"target_pressures dimension {d!r} has size {tgt_da.sizes[d]}, expected {values.sizes[d]}"
+                        )
+                validate_same_coords(
+                    values.isel({vert_dim: 0}, drop=True),
+                    tgt_da.isel({tgt_vert_dim: 0}, drop=True),
+                    label="values and target_pressures",
+                )
+                if tuple(str(d) for d in tgt_da.dims) != expected_tgt_dims:
+                    tgt_da = tgt_da.transpose(*expected_tgt_dims)
+                tgt_da = pressure_to_pa_da(tgt_da, dim_name=tgt_vert_dim)
+            else:
+                tgt_vert_dim = "target_level"
+                expected_tgt_dims = tuple(lead_dims) + (tgt_vert_dim,)
+                expected_lead_shape = tuple(values.sizes[d] for d in lead_dims)
+                if is_dask_array(target_pressures):
+                    if target_pressures.ndim != len(expected_tgt_dims) or not shapes_equal(
+                        target_pressures.shape[:-1], expected_lead_shape
+                    ):
+                        raise ValueError(
+                            f"target_pressures shape {target_pressures.shape} must have leading shape {expected_lead_shape} for dims {expected_tgt_dims}"
+                        )
+                    tgt_da = xr_mod.DataArray(
+                        target_pressures,
+                        dims=expected_tgt_dims,
+                    )
+                else:
+                    tgt_arr = pressure_array_in_pa(target_pressures)
+                    if tgt_arr.ndim != len(expected_tgt_dims) or tgt_arr.shape[:-1] != expected_lead_shape:
+                        raise ValueError(
+                            f"target_pressures shape {tgt_arr.shape} must have leading shape {expected_lead_shape} for dims {expected_tgt_dims}"
+                        )
+                    tgt_da = xr_mod.DataArray(
+                        tgt_arr,
+                        dims=expected_tgt_dims,
+                    )
+            nout = tgt_da.sizes[tgt_vert_dim]
+            out_dims = expected_tgt_dims
+            out_col: Any = None
+            if has_lazy_input(values, ps, tgt_da):
+                out_col = map_lazy_column_pp2dint(
+                    values,
+                    tgt_da,
+                    v_axis=values.dims.index(vert_dim),
+                    surface_pressure=ps,
+                    ak=ak,
+                    bk=bk,
+                    log_pressure=bool(log_pressure),
+                    out_dtype=out_dtype,
+                )
+            else:
+                out_shape = tuple(values.sizes[d] for d in lead_dims) + (nout,)
+                eff_chunks = resolve_leading_slab_chunks(
+                    values,
+                    exclude_dims=(vert_dim,),
+                    vdim=vert_dim,
+                    nout=nout,
+                    n_fields=3,
+                    itemsize=out_dtype.itemsize,
+                    vertical_streaming_supported=False,
+                    explicit_chunks=lead_chunks,
+                )
+                selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=eff_chunks))
+                single_chunk = len(selections) == 1
+                out_col = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
+                fn = _native_vertical_fn("column_pressure_pp2dint")
+                for selection in selections:
+                    v_b = values.isel(selection) if selection else values
+                    t_b = slice_aligned(tgt_da, selection)
+                    ps_b = slice_aligned(ps, selection)
+                    res = fn(
+                        _flatten_vertical_columns_typed(v_b, vert_dim, out_dtype),
+                        ak,
+                        bk,
+                        flatten_surface_columns(ps_b),
+                        _flatten_vertical_columns_typed(t_b, tgt_vert_dim, np.dtype(np.float64)),
+                        bool(log_pressure),
+                    )
+                    block_lead = tuple(v_b.sizes[d] for d in lead_dims)
+                    arr_b = np.asarray(res, dtype=out_dtype).reshape(block_lead + (nout,))
+                    if single_chunk:
+                        out_col = arr_b
+                    else:
+                        assert out_col is not None
+                        out_sel = tuple(selection.get(str(d), slice(None)) for d in lead_dims) + (slice(None),)
+                        out_col[out_sel] = arr_b
+            assert out_col is not None
+            coords = {str(k): v for k, v in values.coords.items() if vert_dim not in v.dims}
+            if tgt_vert_dim in tgt_da.coords:
+                coords[tgt_vert_dim] = tgt_da.coords[tgt_vert_dim]
             return _wrap_thermo_field_da(
                 values,
-                out,
+                out_col,
                 name=values.name,
                 native_path="PP2DINT",
                 history_cmd=f"fullpos pressure_pp2dint log_pressure={bool(log_pressure)}",
@@ -2364,177 +2538,126 @@ def pressure_pp2dint(
                 coords=coords,
             )
 
-        # Per-column target_pressures
-        lead_dims = [str(d) for d in values.dims if d != vert_dim]
-        if is_dataarray(target_pressures):
-            tgt_da = target_pressures
-            extra_dims = [str(d) for d in tgt_da.dims if str(d) not in lead_dims]
-            if len(extra_dims) != 1:
-                raise ValueError(
-                    "target_pressures must share all non-vertical dimensions with values "
-                    "plus exactly one target vertical dimension"
-                )
-            tgt_vert_dim = extra_dims[0]
-            expected_tgt_dims = tuple(lead_dims) + (tgt_vert_dim,)
-            if set(str(d) for d in tgt_da.dims) != set(expected_tgt_dims):
-                raise ValueError(
-                    f"target_pressures dimensions {tgt_da.dims} must match {expected_tgt_dims}"
-                )
-            for d in lead_dims:
-                if not dim_sizes_equal(tgt_da.sizes[d], values.sizes[d]):
-                    raise ValueError(
-                        f"target_pressures dimension {d!r} has size {tgt_da.sizes[d]}, expected {values.sizes[d]}"
-                    )
-            validate_same_coords(
-                values.isel({vert_dim: 0}, drop=True),
-                tgt_da.isel({tgt_vert_dim: 0}, drop=True),
-                label="values and target_pressures",
-            )
-            if tuple(str(d) for d in tgt_da.dims) != expected_tgt_dims:
-                tgt_da = tgt_da.transpose(*expected_tgt_dims)
-            tgt_da = pressure_to_pa_da(tgt_da, dim_name=tgt_vert_dim)
-        else:
-            tgt_vert_dim = "target_level"
-            expected_tgt_dims = tuple(lead_dims) + (tgt_vert_dim,)
-            expected_lead_shape = tuple(values.sizes[d] for d in lead_dims)
-            tgt_arr = pressure_array_in_pa(target_pressures)
-            if tgt_arr.ndim != len(expected_tgt_dims) or tgt_arr.shape[:-1] != expected_lead_shape:
-                raise ValueError(
-                    f"target_pressures shape {tgt_arr.shape} must have leading shape {expected_lead_shape} for dims {expected_tgt_dims}"
-                )
-            tgt_da = xr_mod.DataArray(
-                tgt_arr,
-                dims=expected_tgt_dims,
-            )
-        nout = tgt_da.sizes[tgt_vert_dim]
-        out_dims = expected_tgt_dims
-        out_shape = tuple(values.sizes[d] for d in lead_dims) + (nout,)
-        eff_chunks = resolve_leading_slab_chunks(
-            values,
-            exclude_dims=(vert_dim,),
-            vdim=vert_dim,
-            nout=nout,
-            n_fields=3,
-            itemsize=out_dtype.itemsize,
-            vertical_streaming_supported=False,
-            explicit_chunks=lead_chunks,
-        )
-        selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=eff_chunks))
-        single_chunk = len(selections) == 1
-        out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
-        fn = _native_vertical_fn("column_pressure_pp2dint")
-        for selection in selections:
-            v_b = values.isel(selection) if selection else values
-            t_b = slice_aligned(tgt_da, selection)
-            ps_b = slice_aligned(ps, selection)
-            res = fn(
-                _flatten_vertical_columns_typed(v_b, vert_dim, out_dtype),
-                ak,
-                bk,
-                flatten_surface_columns(ps_b),
-                _flatten_vertical_columns_typed(t_b, tgt_vert_dim, np.dtype(np.float64)),
-                bool(log_pressure),
-            )
-            block_lead = tuple(v_b.sizes[d] for d in lead_dims)
-            arr_b = np.asarray(res, dtype=out_dtype).reshape(block_lead + (nout,))
-            if single_chunk:
-                out = arr_b
-            else:
-                assert out is not None
-                out_sel = tuple(selection.get(str(d), slice(None)) for d in lead_dims) + (slice(None),)
-                out[out_sel] = arr_b
-        assert out is not None
-        coords = {str(k): v for k, v in values.coords.items() if vert_dim not in v.dims}
-        if tgt_vert_dim in tgt_da.coords:
-            coords[tgt_vert_dim] = tgt_da.coords[tgt_vert_dim]
-        return _wrap_thermo_field_da(
-            values,
-            out,
-            name=values.name,
-            native_path="PP2DINT",
-            history_cmd=f"fullpos pressure_pp2dint log_pressure={bool(log_pressure)}",
-            attrs_updates={},
-            keep_attrs=keep_attrs,
-            dims=out_dims,
-            coords=coords,
-        )
+        # NumPy / Dask array path
+        parse_chunks_arg(chunks, None)
+        if hybrid_coefficients is None or surface_pressure is None:
+            raise ValueError("pressure_pp2dint requires `hybrid_coefficients=(ak, bk)` and `surface_pressure`")
+        ak, bk = hybrid_coefficients
+        ak_1d = np.ascontiguousarray(ak, dtype=np.float64).reshape(-1)
+        bk_1d = np.ascontiguousarray(bk, dtype=np.float64).reshape(-1)
+        ps_norm = normalize_surface_pressure_to_pa(surface_pressure, allow_lnsp=True, update_attrs=True)
 
-    # NumPy path
-    parse_chunks_arg(chunks, None)
-    if hybrid_coefficients is None or surface_pressure is None:
-        raise ValueError("pressure_pp2dint requires `hybrid_coefficients=(ak, bk)` and `surface_pressure`")
-    ak, bk = hybrid_coefficients
-    ak_1d = np.ascontiguousarray(ak, dtype=np.float64).reshape(-1)
-    bk_1d = np.ascontiguousarray(bk, dtype=np.float64).reshape(-1)
-    arr = np.asarray(values)
-    if arr.ndim < 2:
-        raise ValueError("pressure_pp2dint expects at least 2D array (..., nlev)")
-    out_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-    lead_shape, nlev = arr.shape[:-1], arr.shape[-1]
-    if ak_1d.size != bk_1d.size or ak_1d.size != nlev + 1:
-        raise ValueError(
-            f"pressure_pp2dint hybrid coefficients length ({ak_1d.size}, {bk_1d.size}) must equal nlev + 1 ({nlev + 1})"
-        )
-    ps_norm = normalize_surface_pressure_to_pa(surface_pressure, allow_lnsp=True, update_attrs=True)
-    ps_arr = np.asarray(ps_norm, dtype=np.float64)
-    if ps_arr.shape != lead_shape:
-        raise ValueError(
-            f"pressure_pp2dint surface_pressure shape {ps_arr.shape} must match leading shape {lead_shape}"
-        )
-    ps_1d = np.ascontiguousarray(ps_arr).reshape(-1)
-    ncol = _prod(lead_shape)
-    if levels is not None:
-        lv = pressure_array_in_pa(levels, ravel=True)
-        nout = int(lv.size)
+        if has_lazy_input(values, ps_norm, target_pressures):
+            v_in = values if is_dask_array(values) else np.asarray(values)
+            if v_in.ndim < 2:
+                raise ValueError("pressure_pp2dint expects at least 2D array (..., nlev)")
+            out_dtype = np.dtype(np.float32) if v_in.dtype == np.float32 else np.dtype(np.float64)
+            lead_shape, nlev = v_in.shape[:-1], v_in.shape[-1]
+            if ak_1d.size != bk_1d.size or not dim_sizes_equal(ak_1d.size - 1, nlev):
+                raise ValueError(
+                    f"pressure_pp2dint hybrid coefficients length ({ak_1d.size}, {bk_1d.size}) must equal nlev + 1 ({nlev + 1})"
+                )
+            ps_in = ps_norm if is_dask_array(ps_norm) else np.asarray(ps_norm, dtype=np.float64)
+            if not shapes_equal(ps_in.shape, lead_shape):
+                raise ValueError(
+                    f"pressure_pp2dint surface_pressure shape {ps_in.shape} must match leading shape {lead_shape}"
+                )
+            if levels is not None:
+                lv = pressure_array_in_pa(levels, ravel=True)
+                return map_lazy_pp2dint(
+                    v_in,
+                    v_axis=v_in.ndim - 1,
+                    surface_pressure=ps_in,
+                    ak=ak_1d,
+                    bk=bk_1d,
+                    levels=lv,
+                    log_pressure=bool(log_pressure),
+                    out_dtype=out_dtype,
+                )
+            tgt_in = target_pressures if is_dask_array(target_pressures) else pressure_array_in_pa(target_pressures)
+            if tgt_in.ndim != v_in.ndim or not shapes_equal(tgt_in.shape[:-1], lead_shape):
+                raise ValueError(
+                    f"pressure_pp2dint target_pressures shape {tgt_in.shape} must have leading shape {lead_shape}"
+                )
+            return map_lazy_column_pp2dint(
+                v_in,
+                tgt_in,
+                v_axis=v_in.ndim - 1,
+                surface_pressure=ps_in,
+                ak=ak_1d,
+                bk=bk_1d,
+                log_pressure=bool(log_pressure),
+                out_dtype=out_dtype,
+            )
+
+        arr = np.asarray(values)
+        if arr.ndim < 2:
+            raise ValueError("pressure_pp2dint expects at least 2D array (..., nlev)")
+        out_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        lead_shape, nlev = arr.shape[:-1], arr.shape[-1]
+        if ak_1d.size != bk_1d.size or ak_1d.size != nlev + 1:
+            raise ValueError(
+                f"pressure_pp2dint hybrid coefficients length ({ak_1d.size}, {bk_1d.size}) must equal nlev + 1 ({nlev + 1})"
+            )
+        ps_arr = np.asarray(ps_norm, dtype=np.float64)
+        if ps_arr.shape != lead_shape:
+            raise ValueError(
+                f"pressure_pp2dint surface_pressure shape {ps_arr.shape} must match leading shape {lead_shape}"
+            )
+        ps_1d = np.ascontiguousarray(ps_arr).reshape(-1)
+        ncol = _prod(lead_shape)
+        if levels is not None:
+            lv = pressure_array_in_pa(levels, ravel=True)
+            nout = int(lv.size)
+            batch_cols = resolve_numpy_column_slab_size(
+                ncol,
+                max(nlev, nout),
+                out_dtype.itemsize,
+                name="pressure_pp2dint",
+                n_fields=2,
+                chunks=chunks,
+            )
+            fn = _native_vertical_fn("pressure_pp2dint")
+            if batch_cols >= ncol or ncol == 0:
+                v_2d = _ensure_c_typed(arr, out_dtype).reshape((-1, nlev))
+                res = fn(v_2d, ak_1d, bk_1d, ps_1d, lv, bool(log_pressure))
+                return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
+            out_np = np.empty(lead_shape + (nout,), dtype=out_dtype)
+            for nd_sl, c0, c1 in _iter_contiguous_col_slices(lead_shape, batch_cols):
+                sl_full = nd_sl + (slice(None),)
+                v_sl = _ensure_c_typed(arr[sl_full], out_dtype).reshape((-1, nlev))
+                res = fn(v_sl, ak_1d, bk_1d, ps_1d[c0:c1], lv, bool(log_pressure))
+                out_np[sl_full] = np.asarray(res, dtype=out_dtype).reshape(arr[sl_full].shape[:-1] + (nout,))
+            return out_np
+        tgt = pressure_array_in_pa(target_pressures)
+        if tgt.ndim != arr.ndim or tgt.shape[:-1] != lead_shape:
+            raise ValueError(
+                f"pressure_pp2dint target_pressures shape {tgt.shape} must have leading shape {lead_shape}"
+            )
+        nout = tgt.shape[-1]
         batch_cols = resolve_numpy_column_slab_size(
             ncol,
             max(nlev, nout),
             out_dtype.itemsize,
             name="pressure_pp2dint",
-            n_fields=2,
+            n_fields=3,
             chunks=chunks,
         )
-        fn = _native_vertical_fn("pressure_pp2dint")
+        fn = _native_vertical_fn("column_pressure_pp2dint")
         if batch_cols >= ncol or ncol == 0:
             v_2d = _ensure_c_typed(arr, out_dtype).reshape((-1, nlev))
-            res = fn(v_2d, ak_1d, bk_1d, ps_1d, lv, bool(log_pressure))
+            res = fn(
+                v_2d, ak_1d, bk_1d, ps_1d, np.ascontiguousarray(tgt).reshape((-1, nout)), bool(log_pressure)
+            )
             return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
         out_np = np.empty(lead_shape + (nout,), dtype=out_dtype)
         for nd_sl, c0, c1 in _iter_contiguous_col_slices(lead_shape, batch_cols):
             sl_full = nd_sl + (slice(None),)
             v_sl = _ensure_c_typed(arr[sl_full], out_dtype).reshape((-1, nlev))
-            res = fn(v_sl, ak_1d, bk_1d, ps_1d[c0:c1], lv, bool(log_pressure))
+            t_sl = np.ascontiguousarray(tgt[sl_full], dtype=np.float64).reshape((-1, nout))
+            res = fn(v_sl, ak_1d, bk_1d, ps_1d[c0:c1], t_sl, bool(log_pressure))
             out_np[sl_full] = np.asarray(res, dtype=out_dtype).reshape(arr[sl_full].shape[:-1] + (nout,))
         return out_np
-    tgt = pressure_array_in_pa(target_pressures)
-    if tgt.ndim != arr.ndim or tgt.shape[:-1] != lead_shape:
-        raise ValueError(
-            f"pressure_pp2dint target_pressures shape {tgt.shape} must have leading shape {lead_shape}"
-        )
-    nout = tgt.shape[-1]
-    batch_cols = resolve_numpy_column_slab_size(
-        ncol,
-        max(nlev, nout),
-        out_dtype.itemsize,
-        name="pressure_pp2dint",
-        n_fields=3,
-        chunks=chunks,
-    )
-    fn = _native_vertical_fn("column_pressure_pp2dint")
-    if batch_cols >= ncol or ncol == 0:
-        v_2d = _ensure_c_typed(arr, out_dtype).reshape((-1, nlev))
-        res = fn(
-            v_2d, ak_1d, bk_1d, ps_1d, np.ascontiguousarray(tgt).reshape((-1, nout)), bool(log_pressure)
-        )
-        return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
-    out_np = np.empty(lead_shape + (nout,), dtype=out_dtype)
-    for nd_sl, c0, c1 in _iter_contiguous_col_slices(lead_shape, batch_cols):
-        sl_full = nd_sl + (slice(None),)
-        v_sl = _ensure_c_typed(arr[sl_full], out_dtype).reshape((-1, nlev))
-        t_sl = np.ascontiguousarray(tgt[sl_full], dtype=np.float64).reshape((-1, nout))
-        res = fn(v_sl, ak_1d, bk_1d, ps_1d[c0:c1], t_sl, bool(log_pressure))
-        out_np[sl_full] = np.asarray(res, dtype=out_dtype).reshape(arr[sl_full].shape[:-1] + (nout,))
-    return out_np
 
 
 def gpept(

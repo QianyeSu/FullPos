@@ -39,7 +39,12 @@ from ._grid_utils import (
     is_grid_mapping_coord,
 )
 from ._mask_validation import coerce_bool_mask
-from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
+from ._resource_budget import (
+    OperatorCostProfile,
+    map_blocks_with_context,
+    resolve_slab_chunk_size,
+    scoped_threads,
+)
 from ._xarray_compat import (
     import_xarray,
     is_dask_array,
@@ -1017,18 +1022,18 @@ def _lazy_map_cgrid_vector(
     *,
     tgt_shape: tuple[int, ...],
     out_dtype: np.dtype,
+    num_threads: int | None = None,
 ) -> tuple[Any, Any]:
     """Run a 2-output Arakawa-C kernel via ``dask.array.map_blocks`` preserving laziness."""
-    import dask.array as dask_da
-
     lead_chunks = u_d.chunks[:-2]
     src_ndim = u_d.ndim
     if tgt_shape == tuple(u_d.shape[-2:]):
-        stacked = dask_da.map_blocks(
+        stacked = map_blocks_with_context(
             block_fn,
             u_d,
             v_d,
             *(item[1] for item in dask_e3),
+            context_num_threads=num_threads,
             new_axis=0,
             chunks=((2,), *u_d.chunks),
             dtype=out_dtype,
@@ -1039,11 +1044,12 @@ def _lazy_map_cgrid_vector(
         out_chunks = ((2,), *lead_chunks, *tgt_chunks)
         drop_axis = (src_ndim - 2, src_ndim - 1)
         new_axis = (0, *range(1 + len(lead_chunks), 1 + len(lead_chunks) + len(tgt_shape)))
-        stacked = dask_da.map_blocks(
+        stacked = map_blocks_with_context(
             block_fn,
             u_d,
             v_d,
             *(item[1] for item in dask_e3),
+            context_num_threads=num_threads,
             drop_axis=drop_axis,
             new_axis=new_axis,
             chunks=out_chunks,
@@ -1306,17 +1312,24 @@ def _dispatch_cgrid_op(
 
         if n_outputs == 2:
             o0_d, o1_d = _lazy_map_cgrid_vector(
-                u_d, v_d, dask_e3, _block, tgt_shape=tgt_shape, out_dtype=work_dtype
+                u_d,
+                v_d,
+                dask_e3,
+                _block,
+                tgt_shape=tgt_shape,
+                out_dtype=work_dtype,
+                num_threads=num_threads,
             )
             return (
                 _move_lazy_h_from_end(o0_d, tgt_shape, moved_back, 2),
                 _move_lazy_h_from_end(o1_d, tgt_shape, moved_back, 2),
             )
-        out_d = dask_da.map_blocks(
+        out_d = map_blocks_with_context(
             _block,
             u_d,
             v_d,
             *(item[1] for item in dask_e3),
+            context_num_threads=num_threads,
             chunks=u_d.chunks,
             dtype=work_dtype,
             meta=np.empty((), dtype=work_dtype),

@@ -16,7 +16,7 @@ from .._grid_utils import (
     is_grid_mapping_coord,
 )
 from .._mask_validation import coerce_bool_mask
-from .._resource_budget import _validate_chunk_size_arg
+from .._resource_budget import _validate_chunk_size_arg, map_blocks_with_context
 from .._types import GridLike
 from .._xarray_compat import (
     import_xarray,
@@ -2432,10 +2432,11 @@ def _rotate_field_tuple(
                 )
                 return np.stack([np.asarray(x, dtype=out_dtype) for x in res], axis=0)
 
-        mapped = da.map_blocks(
+        mapped = map_blocks_with_context(
             _rot_block,
             stacked,
             *extra_args,
+            context_num_threads=num_threads,
             dtype=out_dtype,
             chunks=stacked.chunks,
             meta=np.empty((), dtype=out_dtype),

@@ -1395,12 +1395,6 @@ impl StreamingVerticalVelocityState {
             }
         }
         let hyb = HybridGeom::new(ak, bk, nlev, ps, ncol)?;
-        if hyb.reversed {
-            return Err(FullposError::InvalidArgument(
-                "StreamingVerticalVelocityState hybrid mode expects top-to-bottom ordering"
-                    .to_string(),
-            ));
-        }
         let cumsum = StreamingColumnCumsumState::new_hybrid(
             n_outer,
             nlev,
@@ -1418,12 +1412,19 @@ impl StreamingVerticalVelocityState {
             },
             constants,
         )?;
-        let has_zero_top = ps
-            .iter()
-            .any(|&p| ak[0] + bk[0] * p <= constants.effective_top_pressure());
+        let top_half_idx = if hyb.reversed { nlev } else { 0 };
+        let has_zero_top = ps.iter().any(|&p| {
+            ak[top_half_idx] + bk[top_half_idx] * p <= constants.effective_top_pressure()
+        });
         let mut vc = Vec::with_capacity(nlev);
-        for k in 0..nlev {
-            vc.push(ak[k + 1] * bk[k] - ak[k] * bk[k + 1]);
+        if hyb.reversed {
+            for k in 0..nlev {
+                vc.push(ak[k] * bk[k + 1] - ak[k + 1] * bk[k]);
+            }
+        } else {
+            for k in 0..nlev {
+                vc.push(ak[k + 1] * bk[k] - ak[k] * bk[k + 1]);
+            }
         }
         let need_half = config.level_location == LevelLocation::Half;
         let prev_ug = if need_half {
@@ -1752,8 +1753,16 @@ impl StreamingVerticalVelocityState {
             }
         }
 
-        let ks = k_start.unwrap_or_else(|| self.cumsum.steps_done());
-        let ke = k_stop.unwrap_or(ks + chunk_levels);
+        let (ks, ke) = if self.cumsum.is_forward() {
+            let ks = k_start.unwrap_or_else(|| self.cumsum.steps_done());
+            let ke = k_stop.unwrap_or(ks + chunk_levels);
+            (ks, ke)
+        } else {
+            let ke = k_stop
+                .unwrap_or_else(|| self.cumsum.nlev().saturating_sub(self.cumsum.steps_done()));
+            let ks = k_start.unwrap_or_else(|| ke.saturating_sub(chunk_levels));
+            (ks, ke)
+        };
         let is_first_chunk = self.cumsum.steps_done() == 0;
         let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
 
@@ -1814,7 +1823,7 @@ impl StreamingVerticalVelocityState {
         let s_half_chunk =
             self.cumsum
                 .update_chunk(&eff_div_chunk, chunk_levels, Some(ks), Some(ke))?;
-        let is_last_chunk = ke == self.cumsum.nlev();
+        let is_last_chunk = self.cumsum.steps_done() == self.cumsum.nlev();
         let s_chunk_nlev = chunk_levels + usize::from(is_first_chunk);
         let out_chunk_nlev = chunk_levels
             + usize::from(self.config.level_location == LevelLocation::Half && is_last_chunk);
@@ -2049,9 +2058,10 @@ impl StreamingVerticalVelocityState {
 
     /// Return finalized 2D surface mass-divergence tendency `-S_bot` (`dps_dt` [Pa s-1])
     /// accumulated across the column.
-    pub fn finalize_surface_pressure_tendency(&self) -> Vec<f64> {
-        let tot = self.cumsum.finalize::<f64>();
-        tot.into_iter().map(|s| -s).collect()
+    pub fn finalize_surface_pressure_tendency(&self) -> Result<Vec<f64>> {
+        ensure_not_consumed(self.consumed)?;
+        let tot = self.cumsum.finalize::<f64>()?;
+        Ok(tot.into_iter().map(|s| -s).collect())
     }
 
     /// Return finalized 2D surface pressure tendency, optionally consuming internal buffers.
@@ -2087,8 +2097,7 @@ impl StreamingAccumulator for StreamingVerticalVelocityState {
     }
 
     fn finalize(&self) -> Result<Self::Output> {
-        ensure_not_consumed(self.consumed)?;
-        Ok(self.finalize_surface_pressure_tendency())
+        self.finalize_surface_pressure_tendency()
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
@@ -2493,13 +2502,17 @@ fn eval_hybrid_full_val(
     q_val: Option<f64>,
     thermo: CustomThermo,
 ) -> f64 {
-    let p_top = hyb.ak[k_glob] + hyb.bk[k_glob] * ps_j;
-    let p_bot = hyb.ak[k_glob + 1] + hyb.bk[k_glob + 1] * ps_j;
+    let (k_top, k_bot, is_top) = if hyb.reversed {
+        (k_glob + 1, k_glob, k_glob == hyb.da.len() - 1)
+    } else {
+        (k_glob, k_glob + 1, k_glob == 0)
+    };
+    let p_top = hyb.ak[k_top] + hyb.bk[k_top] * ps_j;
+    let p_bot = hyb.ak[k_bot] + hyb.bk[k_bot] * ps_j;
     let dp_k = p_bot - p_top;
     let s_top_eff = skipna_s_eff(s_top, s_cur, config.skipna);
     match config.output {
         VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
-            let is_top = k_glob == 0;
             let top_p = thermo.top_pressure();
             let db_k = hyb.db[k_glob];
             let (_lnpr, alph, rtgr, rdp_alph, rdp_lnpr) =
@@ -2512,7 +2525,7 @@ fn eval_hybrid_full_val(
                     let lnpr = eps.ln_1p();
                     let alph_over_eps = eval_thin_alph_over_eps(eps);
                     let alph = eps * alph_over_eps;
-                    let rtgr = (hyb.bk[k_glob] * (1.0 - alph) + db_k * alph_over_eps) / p_top;
+                    let rtgr = (hyb.bk[k_top] * (1.0 - alph) + db_k * alph_over_eps) / p_top;
                     (
                         lnpr,
                         alph,
@@ -2537,11 +2550,10 @@ fn eval_hybrid_full_val(
             }
         }
         VerticalVelocityOutput::SigmaDot => {
-            let evel_top = -hyb.bk[k_glob] * dps_dt - s_top_eff;
-            let evel_bot = -hyb.bk[k_glob + 1] * dps_dt - s_cur;
+            let evel_top = -hyb.bk[k_top] * dps_dt - s_top_eff;
+            let evel_bot = -hyb.bk[k_bot] * dps_dt - s_cur;
             let evel_mid = 0.5 * (evel_top + evel_bot);
-            let d_eta = (hyb.ak[k_glob + 1] - hyb.ak[k_glob]) / RATM
-                + (hyb.bk[k_glob + 1] - hyb.bk[k_glob]);
+            let d_eta = (hyb.ak[k_bot] - hyb.ak[k_top]) / RATM + (hyb.bk[k_bot] - hyb.bk[k_top]);
             let dp_deta = if d_eta.abs() > 1.0e-12 {
                 dp_k / d_eta
             } else {
@@ -2785,19 +2797,32 @@ fn run_hybrid_flat_tile(
         let t_col = t_in.map(|t| t.read_slice_f64(in_base, chunk_levels, &mut s_t));
         let q_col = q_in.map(|q| q.read_slice_f64(in_base, chunk_levels, &mut s_q));
         let out_col = s_out.as_mut_slice(out_chunk_nlev);
+        let reversed = hyb.reversed;
         if config.level_location == LevelLocation::Half {
             let mut prev_ug_val = seam_tile.ug.as_deref().map_or(0.0, |u| u[lj]);
             let mut prev_t_val = seam_tile.t.as_deref().map_or(0.0, |t| t[lj]);
             let mut prev_q_val = seam_tile.q.as_deref().map_or(0.0, |q| q[lj]);
             let has_q = q_col.is_some() && seam_tile.q.is_some();
-            for lk in 0..chunk_levels {
-                let s_after = s_col[if is_first_chunk { lk + 1 } else { lk }];
+            let out_offset = usize::from(reversed && is_last_chunk);
+            for step in 0..chunk_levels {
+                let lk = if reversed {
+                    chunk_levels - 1 - step
+                } else {
+                    step
+                };
+                let s_idx = if !reversed && is_first_chunk {
+                    lk + 1
+                } else {
+                    lk
+                };
+                let s_after = s_col[s_idx];
                 let ug_cur = ug_col.map_or(0.0, |u| u[lk]);
                 let t_cur = t_col.map_or(0.0, |t| t[lk]);
                 let q_cur = q_col.map(|q| q[lk]);
-                out_col[lk] = if is_first_chunk && lk == 0 {
+                let kh = if reversed { ks + lk + 1 } else { ks + lk };
+                out_col[lk + out_offset] = if is_first_chunk && step == 0 {
                     eval_hybrid_half_val(
-                        hyb, config, 0, ps_j, 0.0, 0.0, dps_dt, t_cur, q_cur, thermo,
+                        hyb, config, kh, ps_j, 0.0, 0.0, dps_dt, t_cur, q_cur, thermo,
                     )
                 } else {
                     let ug_h = if has_ug {
@@ -2818,7 +2843,7 @@ fn run_hybrid_flat_tile(
                     eval_hybrid_half_val(
                         hyb,
                         config,
-                        ks + lk,
+                        kh,
                         ps_j,
                         skipna_s_eff(*prev_s_val, s_after, config.skipna),
                         ug_h,
@@ -2839,10 +2864,15 @@ fn run_hybrid_flat_tile(
                 let ug_h = if has_ug { prev_ug_val } else { 0.0 };
                 let t_h = if has_t { prev_t_val } else { 0.0 };
                 let q_h = if has_q { Some(prev_q_val) } else { None };
-                out_col[chunk_levels] = eval_hybrid_half_val(
+                let (kh_last, out_last) = if reversed {
+                    (ks, 0)
+                } else {
+                    (ks + chunk_levels, chunk_levels)
+                };
+                out_col[out_last] = eval_hybrid_half_val(
                     hyb,
                     config,
-                    ks + chunk_levels,
+                    kh_last,
                     ps_j,
                     *prev_s_val,
                     ug_h,
@@ -2863,8 +2893,17 @@ fn run_hybrid_flat_tile(
             }
         } else {
             let div_col = div_in.read_slice_f64(in_base, chunk_levels, &mut s_div);
-            for lk in 0..chunk_levels {
-                let s_idx = if is_first_chunk { lk + 1 } else { lk };
+            for step in 0..chunk_levels {
+                let lk = if reversed {
+                    chunk_levels - 1 - step
+                } else {
+                    step
+                };
+                let s_idx = if !reversed && is_first_chunk {
+                    lk + 1
+                } else {
+                    lk
+                };
                 let s_cur = s_col[s_idx];
                 let k_glob = ks + lk;
                 let val = eval_hybrid_full_val(
@@ -2934,6 +2973,7 @@ fn run_hybrid_strided_tile(
     let mut s_q = RowBuf::new();
     let mut s_out = RowBuf::new();
     let prev_tile = seam_tile.s;
+    let reversed = hyb.reversed;
     if config.level_location == LevelLocation::Half {
         let mut prev_ug_opt = if !matches!(ug_in, UgSource::None) {
             seam_tile.ug
@@ -2942,9 +2982,19 @@ fn run_hybrid_strided_tile(
         };
         let mut prev_t_opt = if t_in.is_some() { seam_tile.t } else { None };
         let mut prev_q_opt = if q_in.is_some() { seam_tile.q } else { None };
-        for lk in 0..chunk_levels {
-            let k_glob = ks + lk;
-            let s_idx = if is_first_chunk { lk + 1 } else { lk };
+        let out_offset = usize::from(reversed && is_last_chunk);
+        for step in 0..chunk_levels {
+            let lk = if reversed {
+                chunk_levels - 1 - step
+            } else {
+                step
+            };
+            let kh = if reversed { ks + lk + 1 } else { ks + lk };
+            let s_idx = if !reversed && is_first_chunk {
+                lk + 1
+            } else {
+                lk
+            };
             let s_off = (o * s_chunk_nlev + s_idx) * n_inner + col_start;
             let s_row = &s_half_chunk[s_off..s_off + tile_cols];
             let in_off = (o * chunk_levels + lk) * n_inner + col_start;
@@ -2967,9 +3017,9 @@ fn run_hybrid_strided_tile(
                 let ug_cur = ug_row.map_or(0.0, |u| u[lj]);
                 let t_cur = t_row.map_or(0.0, |t| t[lj]);
                 let q_cur = q_row.map(|q| q[lj]);
-                out_buf[lj] = if is_first_chunk && lk == 0 {
+                out_buf[lj] = if is_first_chunk && step == 0 {
                     eval_hybrid_half_val(
-                        hyb, config, 0, ps_j, 0.0, 0.0, dps_dt, t_cur, q_cur, thermo,
+                        hyb, config, kh, ps_j, 0.0, 0.0, dps_dt, t_cur, q_cur, thermo,
                     )
                 } else {
                     let ug_h = prev_ug_opt
@@ -2985,7 +3035,7 @@ fn run_hybrid_strided_tile(
                     eval_hybrid_half_val(
                         hyb,
                         config,
-                        k_glob,
+                        kh,
                         ps_j,
                         skipna_s_eff(prev_tile[lj], s_row[lj], config.skipna),
                         ug_h,
@@ -3006,11 +3056,15 @@ fn run_hybrid_strided_tile(
                     p_q[lj] = qc;
                 }
             }
-            out_rows[lk].write_f64(0..out_buf.len(), out_buf);
+            out_rows[lk + out_offset].write_f64(0..out_buf.len(), out_buf);
         }
         if is_last_chunk {
             let out_buf = s_out.as_mut_slice(tile_cols);
-            let kh_last = ks + chunk_levels;
+            let (kh_last, out_last) = if reversed {
+                (ks, 0)
+            } else {
+                (ks + chunk_levels, chunk_levels)
+            };
             for lj in 0..tile_cols {
                 let ps_j = ps_tile[lj];
                 let dps_dt = dt_tile.map_or(0.0, |dt| ps_j * dt[lj]);
@@ -3030,13 +3084,22 @@ fn run_hybrid_strided_tile(
                     thermo,
                 );
             }
-            out_rows[chunk_levels].write_f64(0..out_buf.len(), out_buf);
+            out_rows[out_last].write_f64(0..out_buf.len(), out_buf);
         }
     } else {
-        for (lk, out_row) in out_rows.iter_mut().enumerate().take(chunk_levels) {
+        for step in 0..chunk_levels {
+            let lk = if reversed {
+                chunk_levels - 1 - step
+            } else {
+                step
+            };
             let k_glob = ks + lk;
             let vc_k = vc[k_glob];
-            let s_idx = if is_first_chunk { lk + 1 } else { lk };
+            let s_idx = if !reversed && is_first_chunk {
+                lk + 1
+            } else {
+                lk
+            };
             let s_off = (o * s_chunk_nlev + s_idx) * n_inner + col_start;
             let s_row = &s_half_chunk[s_off..s_off + tile_cols];
             let in_off = (o * chunk_levels + lk) * n_inner + col_start;
@@ -3076,7 +3139,7 @@ fn run_hybrid_strided_tile(
                 );
                 prev_tile[lj] = s_cur;
             }
-            out_row.write_f64(0..out_buf.len(), out_buf);
+            out_rows[lk].write_f64(0..out_buf.len(), out_buf);
         }
     }
     Ok(())
@@ -4659,6 +4722,167 @@ mod tests {
                 );
                 assert_bits_eq(&pp2, &pp1);
                 assert_bits_eq(&pdps2, &pdps1);
+            }
+        }
+    }
+
+    #[test]
+    fn reversed_hybrid_streaming_vvel_matches_ascending_all_outputs_and_layouts() {
+        let tc = ThermodynamicConstants::default();
+        let nlev = 6_usize;
+        let ak_asc = [0.0_f64, 5_000.0, 15_000.0, 30_000.0, 20_000.0, 8_000.0, 0.0];
+        let bk_asc = [0.0_f64, 0.0, 0.05, 0.2, 0.5, 0.8, 1.0];
+        let ak_rev: Vec<f64> = ak_asc.iter().copied().rev().collect();
+        let bk_rev: Vec<f64> = bk_asc.iter().copied().rev().collect();
+
+        for (n_outer, n_inner) in [(4_usize, 1_usize), (2_usize, 3_usize)] {
+            let ncol = n_outer * n_inner;
+            let ps: Vec<f64> = (0..ncol).map(|j| 95_000.0 + j as f64 * 1_200.0).collect();
+            let dlnps_dt: Vec<f64> = (0..ncol).map(|j| (j as f64 - 2.0) * 1.5e-6).collect();
+            let mut div_asc = vec![0.0_f64; n_outer * nlev * n_inner];
+            let mut ug_asc = vec![0.0_f64; n_outer * nlev * n_inner];
+            let mut temp_asc = vec![0.0_f64; n_outer * nlev * n_inner];
+            let mut q_asc = vec![0.0_f64; n_outer * nlev * n_inner];
+            for o in 0..n_outer {
+                for k in 0..nlev {
+                    for i in 0..n_inner {
+                        let idx = (o * nlev + k) * n_inner + i;
+                        let f = (o * n_inner + i + 1) as f64;
+                        div_asc[idx] = ((k as f64) - 2.5) * 1.2e-5 * f;
+                        ug_asc[idx] = ((k as f64) - 1.5) * 2.0e-6 * f;
+                        temp_asc[idx] = 215.0 + k as f64 * 12.0 + 0.5 * f;
+                        q_asc[idx] = 1e-4 + k as f64 * 1.5e-3;
+                    }
+                }
+            }
+            let flip_lev = |src: &[f64], nl: usize| -> Vec<f64> {
+                let mut dst = vec![0.0_f64; src.len()];
+                for o in 0..n_outer {
+                    for k in 0..nl {
+                        let s_off = (o * nl + k) * n_inner;
+                        let d_off = (o * nl + (nl - 1 - k)) * n_inner;
+                        dst[d_off..d_off + n_inner].copy_from_slice(&src[s_off..s_off + n_inner]);
+                    }
+                }
+                dst
+            };
+            let slice_chunk = |src: &[f64], ks: usize, ke: usize| -> Vec<f64> {
+                let cl = ke - ks;
+                let mut out = vec![0.0_f64; n_outer * cl * n_inner];
+                for o in 0..n_outer {
+                    let s_off = (o * nlev + ks) * n_inner;
+                    let d_off = o * cl * n_inner;
+                    out[d_off..d_off + cl * n_inner]
+                        .copy_from_slice(&src[s_off..s_off + cl * n_inner]);
+                }
+                out
+            };
+
+            let div_rev = flip_lev(&div_asc, nlev);
+            let ug_rev = flip_lev(&ug_asc, nlev);
+            let temp_rev = flip_lev(&temp_asc, nlev);
+            let q_rev = flip_lev(&q_asc, nlev);
+
+            for output in [
+                VerticalVelocityOutput::Omega,
+                VerticalVelocityOutput::W,
+                VerticalVelocityOutput::SigmaDot,
+            ] {
+                for loc in [LevelLocation::Full, LevelLocation::Half] {
+                    let out_nlev = match loc {
+                        LevelLocation::Full => nlev,
+                        LevelLocation::Half => nlev + 1,
+                    };
+                    let cfg = VerticalVelocityConfig {
+                        output,
+                        level_location: loc,
+                        skipna: false,
+                    };
+                    let dln_opt =
+                        (output == VerticalVelocityOutput::SigmaDot).then_some(dlnps_dt.as_slice());
+
+                    let mut acc_asc = StreamingVerticalVelocityState::new_hybrid(
+                        n_outer, nlev, n_inner, &ak_asc, &bk_asc, &ps, dln_opt, cfg, tc,
+                    )
+                    .unwrap();
+                    let ref_asc = acc_asc
+                        .update_chunk(
+                            &div_asc,
+                            Some(ug_asc.as_slice()),
+                            Some(temp_asc.as_slice()),
+                            Some(q_asc.as_slice()),
+                            nlev,
+                            Some(0),
+                            Some(nlev),
+                        )
+                        .unwrap();
+                    let ref_dps = StreamingAccumulator::finalize(&acc_asc).unwrap();
+                    let expected_rev = flip_lev(&ref_asc, out_nlev);
+
+                    // Multi-chunk bottom-up streaming with omitted k_start/k_stop
+                    let mut acc_rev = StreamingVerticalVelocityState::new_hybrid(
+                        n_outer, nlev, n_inner, &ak_rev, &bk_rev, &ps, dln_opt, cfg, tc,
+                    )
+                    .unwrap();
+                    let run_rev_chunks = |acc: &mut StreamingVerticalVelocityState,
+                                          omit_bounds: bool|
+                     -> (Vec<f64>, Vec<f64>) {
+                        let mut full = vec![0.0_f64; n_outer * out_nlev * n_inner];
+                        let mut v_cursor = out_nlev;
+                        for (ks, ke) in [(4, 6), (2, 4), (0, 2)] {
+                            let cl = ke - ks;
+                            let dc = slice_chunk(&div_rev, ks, ke);
+                            let uc = slice_chunk(&ug_rev, ks, ke);
+                            let tc_c = slice_chunk(&temp_rev, ks, ke);
+                            let qc = slice_chunk(&q_rev, ks, ke);
+                            let piece = acc
+                                .update_chunk(
+                                    &dc,
+                                    Some(uc.as_slice()),
+                                    Some(tc_c.as_slice()),
+                                    Some(qc.as_slice()),
+                                    cl,
+                                    if omit_bounds { None } else { Some(ks) },
+                                    if omit_bounds { None } else { Some(ke) },
+                                )
+                                .unwrap();
+                            let out_cl = piece.len() / (n_outer * n_inner);
+                            v_cursor -= out_cl;
+                            for o in 0..n_outer {
+                                let dst_off = (o * out_nlev + v_cursor) * n_inner;
+                                let src_off = o * out_cl * n_inner;
+                                full[dst_off..dst_off + out_cl * n_inner]
+                                    .copy_from_slice(&piece[src_off..src_off + out_cl * n_inner]);
+                            }
+                        }
+                        assert_eq!(v_cursor, 0);
+                        let dps = StreamingAccumulator::finalize(acc).unwrap();
+                        (full, dps)
+                    };
+
+                    let (got1, dps1) = run_rev_chunks(&mut acc_rev, true);
+                    for (idx, (&a, &b)) in got1.iter().zip(expected_rev.iter()).enumerate() {
+                        if a.is_nan() && b.is_nan() {
+                            continue;
+                        }
+                        assert!(
+                            (a - b).abs() <= 1e-11 * (1.0 + b.abs()),
+                            "vvel rev mismatch ({output:?}, {loc:?}, {n_outer}x{n_inner}) idx={idx}: {a} vs {b}"
+                        );
+                    }
+                    for (idx, (&a, &b)) in dps1.iter().zip(ref_dps.iter()).enumerate() {
+                        assert!(
+                            (a - b).abs() <= 1e-11 * (1.0 + b.abs()),
+                            "dps rev mismatch idx={idx}: {a} vs {b}"
+                        );
+                    }
+
+                    // reset() + explicit bounds
+                    acc_rev.reset();
+                    let (got2, dps2) = run_rev_chunks(&mut acc_rev, false);
+                    assert_bits_eq(&got2, &got1);
+                    assert_bits_eq(&dps2, &dps1);
+                }
             }
         }
     }

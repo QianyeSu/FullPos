@@ -2571,7 +2571,7 @@ fn test_multitile_strided_column_and_vvel_parity() {
                     &format!("vvel hyb={is_hybrid} {:?} {ctx}", cfg),
                 );
                 if is_hybrid {
-                    let dpdt = vv_acc.finalize_surface_pressure_tendency();
+                    let dpdt = vv_acc.finalize_surface_pressure_tendency().unwrap();
                     assert_close_slice(&dpdt, &ref_dpdt, 1e-12, 1e-12, &format!("dpdt {ctx}"));
                 }
             }
@@ -4617,6 +4617,180 @@ fn test_budget_merge_equivalent_ref_temp_pressure_memory_and_empty_finalize() {
         let nan_mom = all_nan_acc.finalize().unwrap();
         assert!(nan_mom.m_h.iter().all(|x| x.is_nan()));
         assert!(nan_mom.m_h_storage.iter().all(|x| x.is_nan()));
+    }
+}
+
+#[test]
+fn test_streaming_accumulator_post_consume_and_empty_finalize_guards() {
+    use fullpos_core::streaming::StreamDirection;
+    use fullpos_vertical::{ColumnCumsumConfig, CumsumDirection, StreamingColumnCumsumState};
+
+    let tc = ThermodynamicConstants::default();
+    let ak = [0.0, 20_000.0, 50_000.0, 80_000.0, 0.0];
+    let bk = [0.0, 0.0, 0.0, 0.0, 1.0];
+    let nlev = ak.len() - 1;
+    let ncol = 2;
+    let ps = [100_000.0, 98_000.0];
+    let p_half_1d = [0.0, 20_000.0, 50_000.0, 80_000.0, 100_000.0];
+    let p_full_1d = [10_000.0, 35_000.0, 65_000.0, 90_000.0];
+
+    // StreamingColumnCumsumState inherent finalize() rejects post-consume state
+    let cumsum_cfg = ColumnCumsumConfig {
+        direction: CumsumDirection::TopDown,
+        level_location: LevelLocation::Full,
+        divide_by_g: true,
+        skipna: false,
+    };
+    let mut cumsum = StreamingColumnCumsumState::new_hybrid(
+        1,
+        nlev,
+        ncol,
+        &ak,
+        &bk,
+        &ps,
+        BoundSpec::None,
+        BoundSpec::None,
+        cumsum_cfg,
+        tc,
+    )
+    .unwrap();
+    let vals = vec![1.0_f64; nlev * ncol];
+    let _ = cumsum
+        .update_chunk::<f64>(&vals, nlev, Some(0), Some(nlev))
+        .unwrap();
+    let consumed_out = cumsum.finalize_f64_with_consume(true).unwrap();
+    assert!(consumed_out.iter().all(|&v| v > 0.0));
+    assert!(matches!(
+        cumsum.finalize::<f64>(),
+        Err(FullposError::NumericalError(_))
+    ));
+    assert!(matches!(
+        cumsum.finalize::<f32>(),
+        Err(FullposError::NumericalError(_))
+    ));
+    assert!(matches!(
+        StreamingAccumulator::finalize(&cumsum),
+        Err(FullposError::NumericalError(_))
+    ));
+    cumsum.reset();
+    assert!(cumsum.finalize::<f64>().is_ok());
+
+    // StreamingVerticalVelocityState::finalize_surface_pressure_tendency rejects post-consume state
+    let vv_cfg = VerticalVelocityConfig {
+        output: VerticalVelocityOutput::Omega,
+        level_location: LevelLocation::Full,
+        skipna: false,
+    };
+    let mut vv =
+        StreamingVerticalVelocityState::new_hybrid(1, nlev, ncol, &ak, &bk, &ps, None, vv_cfg, tc)
+            .unwrap();
+    let div = vec![1.0e-5_f64; nlev * ncol];
+    let _ = vv
+        .update_chunk::<f64>(&div, None, None, None, nlev, Some(0), Some(nlev))
+        .unwrap();
+    let dpdt = vv
+        .finalize_surface_pressure_tendency_with_consume(true)
+        .unwrap();
+    assert!(dpdt.iter().all(|&v| v < 0.0));
+    assert!(matches!(
+        vv.finalize_surface_pressure_tendency(),
+        Err(FullposError::NumericalError(_))
+    ));
+    assert!(matches!(
+        StreamingAccumulator::finalize(&vv),
+        Err(FullposError::NumericalError(_))
+    ));
+    vv.reset();
+    assert!(vv.finalize_surface_pressure_tendency().is_ok());
+
+    // StreamingColumnIntegralAccumulator rejects 0-level finalize uniformly across all coordinate modes
+    let mode = StreamingColumnIntegralMode::Generic {
+        divide_by_g: true,
+        skipna: false,
+    };
+    let mut accumulators = [
+        StreamingColumnIntegralAccumulator::new_hybrid(
+            mode,
+            &ak,
+            &bk,
+            &ps,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap(),
+        StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+            mode,
+            ncol,
+            &p_half_1d,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap(),
+        StreamingColumnIntegralAccumulator::new_full_pressure_1d(
+            mode,
+            ncol,
+            &p_full_1d,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap(),
+        StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+            mode,
+            ncol,
+            nlev,
+            false,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap(),
+        StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+            mode,
+            ncol,
+            nlev,
+            StreamDirection::TopDown,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap(),
+    ];
+    for acc in &mut accumulators {
+        assert_eq!(acc.levels_accumulated(), 0);
+        assert!(matches!(
+            acc.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            acc.finalize_with_consume(false),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            acc.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        // Failed empty finalize_with_consume(true) must not mark the accumulator consumed
+        assert!(matches!(
+            acc.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
     }
 }
 

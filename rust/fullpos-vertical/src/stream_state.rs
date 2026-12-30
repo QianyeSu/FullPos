@@ -602,6 +602,17 @@ fn prepare_hybrid_geom_validated(
     build_hybrid_geom_core(ak, bk, nlev, ps_min, ps_max)
 }
 
+/// Compute `(ps_min, ps_max)` over finite positive surface pressures, falling back to
+/// `(101_325.0, 101_325.0)` when every column is masked (`NaN`, non-finite, or `<= 0.0`),
+/// alongside whether any column is masked.
+pub(crate) fn tolerant_surface_pressure_bounds(
+    ps: &[f64],
+    ncol: usize,
+) -> Result<((f64, f64), bool)> {
+    let (range, has_invalid) = finite_positive_surface_pressure_range(ps, ncol)?;
+    Ok((range.unwrap_or((101_325.0, 101_325.0)), has_invalid))
+}
+
 fn prepare_hybrid_geom_tolerant(
     ak: &[f64],
     bk: &[f64],
@@ -609,12 +620,24 @@ fn prepare_hybrid_geom_tolerant(
     ps: &[f64],
     ncol: usize,
 ) -> Result<(HybridGeomCore, bool)> {
-    let (range, has_invalid) = finite_positive_surface_pressure_range(ps, ncol)?;
-    let (ps_min, ps_max) = range.unwrap_or((101_325.0, 101_325.0));
+    let ((ps_min, ps_max), has_invalid) = tolerant_surface_pressure_bounds(ps, ncol)?;
     Ok((
         build_hybrid_geom_core(ak, bk, nlev, ps_min, ps_max)?,
         has_invalid,
     ))
+}
+
+/// Validate hybrid `(ak, bk)`, tolerate masked (`NaN`, non-finite, or `<= 0.0`) surface
+/// pressures via [`tolerant_surface_pressure_bounds`], check monotonicity, and build `(da, db)`.
+pub(crate) fn prepare_hybrid_geom_tolerant_checked(
+    ak: &[f64],
+    bk: &[f64],
+    nlev: usize,
+    ps: &[f64],
+    ncol: usize,
+) -> Result<(HybridGeomCore, bool)> {
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    prepare_hybrid_geom_tolerant(ak, bk, nlev, ps, ncol)
 }
 
 /// Validate hybrid `(ak, bk, ps)`, check monotonicity across `[ps_min, ps_max]`, and build `(da, db)`.

@@ -5,7 +5,8 @@ from __future__ import annotations
 import contextvars
 import numbers
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, fields
 import math
 from typing import Any, Literal
@@ -1539,7 +1540,124 @@ def can_monolithic_auto_slab(
     return True
 
 
+@dataclass(frozen=True, slots=True)
+class DaskRuntimeContext:
+    """Pickleable snapshot of active FullPos runtime budget and thread settings."""
+
+    budget: ResourceBudget | None = None
+    num_threads: int | None = None
+
+    def __dask_tokenize__(self) -> tuple[Any, ...]:
+        return (DaskRuntimeContext, self.budget, self.num_threads)
+
+
+def capture_dask_runtime_context(
+    *,
+    num_threads: int | None = None,
+    budget: ResourceBudget | None = None,
+    max_mem: int | float | str | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+) -> DaskRuntimeContext:
+    """Capture active ``ResourceBudget`` and effective ``num_threads`` at graph-build time."""
+    if budget is None and max_mem is None and policy is None:
+        captured_budget = get_active_resource_budget()
+    else:
+        captured_budget = resource_budget(budget, max_mem=max_mem, policy=policy).budget
+
+    if num_threads is not None:
+        eff_threads: int | None = _parse_positive_threads(num_threads, "num_threads")
+    elif captured_budget is not None and captured_budget.threads_per_worker is not None:
+        eff_threads = _parse_positive_threads(captured_budget.threads_per_worker, "num_threads")
+    else:
+        eff_threads = active_num_threads()
+
+    return DaskRuntimeContext(budget=captured_budget, num_threads=eff_threads)
+
+
+class _ContextAwareBlockCallable:
+    """Top-level pickleable wrapper that restores FullPos runtime context inside Dask blocks."""
+
+    __slots__ = ("__wrapped__", "_context", "_func")
+
+    def __init__(self, func: Callable[..., Any], context: DaskRuntimeContext) -> None:
+        self._func = func
+        self._context = context
+        self.__wrapped__ = func
+
+    @property
+    def __name__(self) -> str:
+        return str(getattr(self._func, "__name__", type(self._func).__name__))
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_ContextAwareBlockCallable, (self._func, self._context))
+
+    def __dask_tokenize__(self) -> tuple[Any, ...]:
+        return (_ContextAwareBlockCallable, self._func, self._context)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        ctx = self._context
+        if ctx.budget is None and ctx.num_threads is None:
+            return self._func(*args, **kwargs)
+        budget_ctx: Any = resource_budget(ctx.budget) if ctx.budget is not None else nullcontext()
+        thread_ctx: Any = (
+            scoped_threads(ctx.num_threads) if ctx.num_threads is not None else nullcontext()
+        )
+        with budget_ctx, thread_ctx:
+            return self._func(*args, **kwargs)
+
+
+def wrap_dask_block_callable(
+    func: Callable[..., Any],
+    context: DaskRuntimeContext | None = None,
+    *,
+    num_threads: int | None = None,
+    budget: ResourceBudget | None = None,
+    max_mem: int | float | str | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+) -> _ContextAwareBlockCallable:
+    """Wrap ``func`` so Dask workers execute it with the captured FullPos runtime context."""
+    ctx = (
+        context
+        if context is not None
+        else capture_dask_runtime_context(
+            num_threads=num_threads,
+            budget=budget,
+            max_mem=max_mem,
+            policy=policy,
+        )
+    )
+    return _ContextAwareBlockCallable(func, ctx)
+
+
+def map_blocks_with_context(
+    func: Callable[..., Any],
+    *args: Any,
+    context: DaskRuntimeContext | None = None,
+    context_num_threads: int | None = None,
+    context_budget: ResourceBudget | None = None,
+    context_max_mem: int | float | str | None = None,
+    context_policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Invoke ``dask.array.map_blocks`` while propagating active FullPos budget and threads."""
+    import dask.array as da
+
+    eff_num_threads = (
+        context_num_threads if context_num_threads is not None else kwargs.get("num_threads")
+    )
+    wrapped = wrap_dask_block_callable(
+        func,
+        context=context,
+        num_threads=eff_num_threads,
+        budget=context_budget,
+        max_mem=context_max_mem,
+        policy=context_policy,
+    )
+    return da.map_blocks(wrapped, *args, **kwargs)
+
+
 __all__ = [
+    "DaskRuntimeContext",
     "DataFootprint",
     "HardwareSnapshot",
     "OperatorCostProfile",
@@ -1548,9 +1666,11 @@ __all__ = [
     "active_num_threads",
     "active_rayon_threads",
     "can_monolithic_auto_slab",
+    "capture_dask_runtime_context",
     "coerce_planner_policy",
     "get_active_resource_budget",
     "has_explicit_slab_override",
+    "map_blocks_with_context",
     "plan_dynamic_batch_size",
     "probe_hardware_snapshot",
     "resolve_budget_value",
@@ -1559,4 +1679,5 @@ __all__ = [
     "resource_budget",
     "scoped_threads",
     "unwrap_memory_estimate",
+    "wrap_dask_block_callable",
 ]

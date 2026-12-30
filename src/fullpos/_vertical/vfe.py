@@ -19,6 +19,7 @@ from .._resource_budget import (
     PlannerPolicy,
     ResourceBudget,
     coerce_planner_policy,
+    map_blocks_with_context,
     resource_budget,
     scoped_threads,
 )
@@ -1008,9 +1009,12 @@ def verints(
                     batch_cols,
                 )
 
-        out_arr: Any = lazy_da.map_blocks(
+        out_arr: Any = map_blocks_with_context(
             _map_fn,
             pin_d,
+            context_num_threads=num_threads,
+            context_budget=eff_budget,
+            context_policy=eff_policy,
             dtype=work_dtype,
             drop_axis=[v_axis],
             chunks=out_chunks,

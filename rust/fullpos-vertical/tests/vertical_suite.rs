@@ -3503,9 +3503,38 @@ fn issue_440_reversed_hybrid_nan_and_descending_diagnostics() {
     assert!(seapre_hybrid(&[50_000.0], &ak_nan_end, &bk, None).is_err());
 
     let t_col = vec![220.0_f64, 215.0, 220.0, 235.0, 252.0, 268.0, 282.0, 295.0];
-    assert!(
-        diagnose_tropopause_hybrid(&t_col, None, 1, nlev, &ak_rev, &bk_rev, &ps, None, 2).is_err()
+    let t_col_rev: Vec<f64> = t_col.iter().copied().rev().collect();
+    let tr_asc = diagnose_tropopause_hybrid(&t_col, None, 1, nlev, &ak, &bk, &ps, None, 2).unwrap();
+    let tr_rev =
+        diagnose_tropopause_hybrid(&t_col_rev, None, 1, nlev, &ak_rev, &bk_rev, &ps, None, 2)
+            .unwrap();
+    assert_close(tr_rev.pressure[0], tr_asc.pressure[0], 1e-11, "tropo_p");
+    assert_close(
+        tr_rev.temperature[0],
+        tr_asc.temperature[0],
+        1e-11,
+        "tropo_t",
     );
+    assert_eq!(
+        tr_rev.level_index[0],
+        nlev as i32 + 1 - tr_asc.level_index[0]
+    );
+    let mut ak_nonmono = ak.clone();
+    let mut bk_nonmono = bk.clone();
+    ak_nonmono.swap(2, 3);
+    bk_nonmono.swap(2, 3);
+    assert!(diagnose_tropopause_hybrid(
+        &t_col,
+        None,
+        1,
+        nlev,
+        &ak_nonmono,
+        &bk_nonmono,
+        &ps,
+        None,
+        2
+    )
+    .is_err());
     assert!(
         diagnose_tropopause_hybrid(&t_col, None, 1, nlev, &ak_nan_end, &bk, &ps, None, 2).is_err()
     );

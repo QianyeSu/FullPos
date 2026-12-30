@@ -18,7 +18,12 @@ from .._physics._dispatch import (
     _extract_eager_array, _has_lazy_storage, _resolve_work_dtype,
     _stitch_target_into, _to_lazy_block_array,
 )
-from .._resource_budget import ResourceBudget, resource_budget, scoped_threads
+from .._resource_budget import (
+    ResourceBudget,
+    map_blocks_with_context,
+    resource_budget,
+    scoped_threads,
+)
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from ..metadata import append_history
 from ..native import load_native_fn
@@ -360,9 +365,12 @@ def _run_surface_to_column_op(
             return packed
 
         pack_chunks = tuple((1,) * len(dc) for dc in sp_chunks)
-        packed_arr = lazy_da.map_blocks(
+        packed_arr = map_blocks_with_context(
             _pack_spatial,
             *lazy_args,
+            context_num_threads=num_threads,
+            context_budget=budget,
+            context_max_mem=max_mem,
             dtype=object,
             chunks=pack_chunks,
             meta=np.empty((1,) * sp_ndim, dtype=object),
@@ -372,9 +380,12 @@ def _run_surface_to_column_op(
             lev_len = nlev + 1 if kind == "half" else nlev
             out_dt = np.dtype(np.float64) if force_f64_out else work_dtype
             out_chunks = (*sp_chunks[:out_v_axis], (lev_len,), *sp_chunks[out_v_axis:])
-            stitched[key] = lazy_da.map_blocks(
+            stitched[key] = map_blocks_with_context(
                 lambda blk, _s=slot_idx: blk.item()[_s],
                 packed_arr,
+                context_num_threads=num_threads,
+                context_budget=budget,
+                context_max_mem=max_mem,
                 dtype=out_dt,
                 chunks=out_chunks,
                 new_axis=out_v_axis,

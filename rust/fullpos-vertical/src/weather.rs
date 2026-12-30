@@ -242,35 +242,6 @@ impl<'a> WeatherStrided<'a> {
     }
 }
 
-/// Require hybrid half-level pressures `ak[k] + bk[k] * p_s` to be finite, non-negative and
-/// strictly ascending (top-down, OpenIFS ordering) at both surface-pressure extremes.
-pub(crate) fn validate_ascending_half_pressure_range(
-    ak: &[f64],
-    bk: &[f64],
-    ps_min: f64,
-    ps_max: f64,
-) -> Result<()> {
-    let nlev = ak.len().saturating_sub(1);
-    for p_s in [ps_min, ps_max] {
-        let mut prev = ak[0] + bk[0] * p_s;
-        if !prev.is_finite() || prev < 0.0 {
-            return Err(FullposError::InvalidArgument(
-                "hybrid half-level pressures must be finite and non-negative".to_string(),
-            ));
-        }
-        for k in 1..=nlev {
-            let v = ak[k] + bk[k] * p_s;
-            if !v.is_finite() || v <= prev {
-                return Err(FullposError::InvalidArgument(format!(
-                    "hybrid half-level pressures must be strictly ascending (index {k}: {prev} -> {v})"
-                )));
-            }
-            prev = v;
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy)]
 enum WeatherSurface<'a> {
     Spatial1D(FloatSlice<'a>),
@@ -2548,6 +2519,7 @@ enum PtypeColSource<'a> {
         bk: &'a [f64],
         ps_val: f64,
         q: Option<WeatherStrided<'a>>,
+        reversed: bool,
         outer: usize,
         col: usize,
         nlev: usize,
@@ -2587,6 +2559,7 @@ impl PtypeColSource<'_> {
                 bk,
                 ps_val,
                 q,
+                reversed,
                 outer,
                 col,
                 nlev,
@@ -2595,7 +2568,8 @@ impl PtypeColSource<'_> {
                 let pb = ak[k + 1] + bk[k + 1] * ps_val;
                 let pk = 0.5 * ((ak[k] + bk[k] * ps_val) + pb);
                 let q_opt = if use_wet_bulb {
-                    q.map(|ql| ql.get_at(outer, k, col, nlev, n_inner))
+                    let k_src = if reversed { nlev - 1 - k } else { k };
+                    q.map(|ql| ql.get_at(outer, k_src, col, nlev, n_inner))
                 } else {
                     None
                 };
@@ -2957,6 +2931,7 @@ struct PtypeHybridCtx<'a> {
     specific_humidity: Option<WeatherStrided<'a>>,
     ak: &'a [f64],
     bk: &'a [f64],
+    reversed: bool,
     surface_pressure: WeatherSurface<'a>,
     t_sfc: Option<WeatherSurface<'a>>,
     precip: Option<WeatherSurface<'a>>,
@@ -3024,13 +2999,17 @@ fn run_ptype_hybrid_chunk(
                 continue;
             }
             let range = local_j * nlev..(local_j + 1) * nlev;
-            let t_col = &sc.t_tile[range];
+            let t_col = &mut sc.t_tile[range];
+            if ctx.reversed {
+                t_col.reverse();
+            }
             let ts_opt = ctx.t_sfc.as_ref().map(|ts| ts.get_f64(outer, col, n_inner));
             let source = PtypeColSource::Hybrid {
                 ak: ctx.ak,
                 bk: ctx.bk,
                 ps_val,
                 q: ctx.specific_humidity,
+                reversed: ctx.reversed,
                 outer,
                 col,
                 nlev,
@@ -3196,11 +3175,11 @@ fn diagnose_precipitation_type_hybrid_core(
     }
     validate_hybrid_coeffs(ak, bk, nlev)?;
     surface_pressure.validate(n_outer, n_inner, "surface_pressure")?;
-    if let Some((ps_min, ps_max)) = surface_pressure.finite_positive_range() {
-        validate_ascending_half_pressure_range(ak, bk, ps_min, ps_max)?;
+    let reversed = if let Some((ps_min, ps_max)) = surface_pressure.finite_positive_range() {
+        validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?
     } else {
-        validate_ascending_half_pressure_range(ak, bk, 101325.0, 101325.0)?;
-    }
+        validate_hybrid_monotonicity_range(ak, bk, nlev, 101_325.0, 101_325.0)?
+    };
     if let Some(ref ts) = t_sfc {
         ts.validate(n_outer, n_inner, "t_sfc")?;
     }
@@ -3208,14 +3187,29 @@ fn diagnose_precipitation_type_hybrid_core(
         pr.validate(n_outer, n_inner, "precip")?;
     }
 
+    let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if reversed {
+        (
+            ak.iter().copied().rev().collect(),
+            bk.iter().copied().rev().collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (ak_eff, bk_eff): (&[f64], &[f64]) = if reversed {
+        (&ak_rev_buf, &bk_rev_buf)
+    } else {
+        (ak, bk)
+    };
+
     let total_cols = n_outer * n_inner;
     let mut out = vec![0_i32; total_cols];
     let sub_tile = fullpos_core::runtime_config::weather_sub_tile_cols();
     let ctx = PtypeHybridCtx {
         temperature,
         specific_humidity,
-        ak,
-        bk,
+        ak: ak_eff,
+        bk: bk_eff,
+        reversed,
         surface_pressure,
         t_sfc,
         precip,
