@@ -466,7 +466,7 @@ def test_planner_personal_pc_cosizing_and_fullpos_num_workers(
     acc = fp.StreamingBudgetAccumulator.hybrid(d["ak"], d["bk"], d["ps"])
     est = acc.estimate_memory_bytes(1)
 
-    # Personal PC (8, 16, 32 GiB): clamped to num_workers=1 and vertical_chunk_levels in 1..4
+    # Personal PC (8, 16, 32 GiB): clamped to num_workers=1 and vertical_chunk_levels sized from budget
     monkeypatch.setenv("FULLPOS_NUM_WORKERS", "8")
     for ram_gib in (8, 16, 32):
         laptop = {
@@ -484,8 +484,13 @@ def test_planner_personal_pc_cosizing_and_fullpos_num_workers(
         )
         assert plan.num_workers == 1
         assert plan.low_ram_clamped is True
-        assert plan.vertical_chunk_levels is not None
-        assert 1 <= plan.vertical_chunk_levels <= 4
+        assert plan.vertical_chunk_levels == 137
+        working_set = (
+            2 * est.state_bytes
+            + est.tile_scratch_bytes
+            + plan.vertical_chunk_levels * est.per_level_input_bytes
+        )
+        assert working_set <= plan.per_worker_budget_bytes
 
     # High-RAM HPC honors FULLPOS_NUM_WORKERS when max_workers is omitted
     hpc = {
