@@ -10,8 +10,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rayon::prelude::*;
-
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_2, par_chunks_mut_3, par_for_each_vec_with_scratch,
+};
 use fullpos_core::{runtime_config, FullposError, FullposFloat, Result};
 
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
@@ -167,7 +168,9 @@ fn run_tiles_with_scratch<Item: Send, B: Copy + Send + Sync>(
         }
     };
     if parallel {
-        tiles.into_par_iter().for_each_init(
+        par_for_each_vec_with_scratch(
+            tiles,
+            true,
             || {
                 if tile_size > 2048 {
                     vec![zero; tile_size]
@@ -175,7 +178,7 @@ fn run_tiles_with_scratch<Item: Send, B: Copy + Send + Sync>(
                     Vec::new()
                 }
             },
-            |heap, tile| run_tile(tile, heap),
+            |tile, heap| run_tile(tile, heap),
         );
     } else {
         let mut heap = if tile_size > 2048 {
@@ -201,20 +204,16 @@ fn build_source_bases(
     }
     if should_parallelize(n) {
         let tile_size = runtime_config::vector_tile_size();
-        bases
-            .par_chunks_mut(tile_size)
-            .enumerate()
-            .for_each(|(c_idx, chunk)| {
-                let start = c_idx * tile_size;
-                let end = start + chunk.len();
-                let rot_slice = rot.map(|(ca, sa)| (&ca[start..end], &sa[start..end]));
-                fill_basis_slice(
-                    &lats_rad[start..end],
-                    &lons_rad[start..end],
-                    rot_slice,
-                    chunk,
-                );
-            });
+        par_chunks_mut(&mut bases, tile_size, true, |start, chunk| {
+            let end = start + chunk.len();
+            let rot_slice = rot.map(|(ca, sa)| (&ca[start..end], &sa[start..end]));
+            fill_basis_slice(
+                &lats_rad[start..end],
+                &lons_rad[start..end],
+                rot_slice,
+                chunk,
+            );
+        });
     } else {
         fill_basis_slice(lats_rad, lons_rad, rot, &mut bases);
     }
@@ -270,13 +269,13 @@ pub fn uv_to_cartesian_3d<T: ZeroAllocFloat>(
 
     if nfields == 1 {
         if should_parallelize(npts) {
-            vx.par_chunks_mut(tile_size)
-                .zip(vy.par_chunks_mut(tile_size))
-                .zip(vz.par_chunks_mut(tile_size))
-                .enumerate()
-                .for_each(|(t_idx, ((ox, oy), oz))| {
-                    let p0 = t_idx * tile_size;
-                    let p1 = p0 + ox.len();
+            par_chunks_mut_3(
+                &mut vx,
+                &mut vy,
+                &mut vz,
+                tile_size,
+                true,
+                |p0, ox, oy, oz| {
                     for j in 0..ox.len() {
                         let p = p0 + j;
                         let uf = u[p].to_f64();
@@ -294,8 +293,8 @@ pub fn uv_to_cartesian_3d<T: ZeroAllocFloat>(
                             oz[j] = nan;
                         }
                     }
-                    let _ = p1;
-                });
+                },
+            );
         } else {
             for p in 0..npts {
                 let uf = u[p].to_f64();
@@ -439,28 +438,24 @@ pub fn cartesian_3d_to_uv<T: ZeroAllocFloat>(
 
     if nfields == 1 {
         if should_parallelize(npts) {
-            u.par_chunks_mut(tile_size)
-                .zip(v.par_chunks_mut(tile_size))
-                .enumerate()
-                .for_each(|(t_idx, (ou, ov))| {
-                    let p0 = t_idx * tile_size;
-                    for j in 0..ou.len() {
-                        let p = p0 + j;
-                        let vxf = vx[p].to_f64();
-                        let vyf = vy[p].to_f64();
-                        let vzf = vz[p].to_f64();
-                        if vxf.is_finite() && vyf.is_finite() && vzf.is_finite() {
-                            let (slat, clat) = lats_rad[p].sin_cos();
-                            let (slon, clon) = lons_rad[p].sin_cos();
-                            let t = vxf * clon + vyf * slon;
-                            ou[j] = T::from_f64(-vxf * slon + vyf * clon);
-                            ov[j] = T::from_f64(-t * slat + vzf * clat);
-                        } else {
-                            ou[j] = nan;
-                            ov[j] = nan;
-                        }
+            par_chunks_mut_2(&mut u, &mut v, tile_size, true, |p0, ou, ov| {
+                for j in 0..ou.len() {
+                    let p = p0 + j;
+                    let vxf = vx[p].to_f64();
+                    let vyf = vy[p].to_f64();
+                    let vzf = vz[p].to_f64();
+                    if vxf.is_finite() && vyf.is_finite() && vzf.is_finite() {
+                        let (slat, clat) = lats_rad[p].sin_cos();
+                        let (slon, clon) = lons_rad[p].sin_cos();
+                        let t = vxf * clon + vyf * slon;
+                        ou[j] = T::from_f64(-vxf * slon + vyf * clon);
+                        ov[j] = T::from_f64(-t * slat + vzf * clat);
+                    } else {
+                        ou[j] = nan;
+                        ov[j] = nan;
                     }
-                });
+                }
+            });
         } else {
             for p in 0..npts {
                 let vxf = vx[p].to_f64();
@@ -609,17 +604,14 @@ pub fn curvilinear_rotation_angles(
     let mut pts = vec![[0.0_f64; 3]; n];
     if should_parallelize(n) {
         let tile_size = runtime_config::vector_tile_size();
-        pts.par_chunks_mut(tile_size)
-            .enumerate()
-            .for_each(|(c_idx, chunk)| {
-                let start = c_idx * tile_size;
-                for (j, dst) in chunk.iter_mut().enumerate() {
-                    let i = start + j;
-                    let (slat, clat) = lats_rad[i].sin_cos();
-                    let (slon, clon) = lons_rad[i].sin_cos();
-                    *dst = [clat * clon, clat * slon, slat];
-                }
-            });
+        par_chunks_mut(&mut pts, tile_size, true, |start, chunk| {
+            for (j, dst) in chunk.iter_mut().enumerate() {
+                let i = start + j;
+                let (slat, clat) = lats_rad[i].sin_cos();
+                let (slon, clon) = lons_rad[i].sin_cos();
+                *dst = [clat * clon, clat * slon, slat];
+            }
+        });
     } else {
         for i in 0..n {
             let (slat, clat) = lats_rad[i].sin_cos();
@@ -746,21 +738,13 @@ pub fn curvilinear_rotation_angles(
         }
     };
 
-    if should_parallelize(n) {
-        cos_alpha
-            .par_chunks_exact_mut(nx)
-            .zip(sin_alpha.par_chunks_exact_mut(nx))
-            .enumerate()
-            .for_each(|(iy, (ca_row, sa_row))| eval_row(iy, ca_row, sa_row));
-    } else {
-        for (iy, (ca_row, sa_row)) in cos_alpha
-            .chunks_exact_mut(nx)
-            .zip(sin_alpha.chunks_exact_mut(nx))
-            .enumerate()
-        {
-            eval_row(iy, ca_row, sa_row);
-        }
-    }
+    par_chunks_mut_2(
+        &mut cos_alpha,
+        &mut sin_alpha,
+        nx,
+        should_parallelize(n),
+        |start, ca_row, sa_row| eval_row(start / nx, ca_row, sa_row),
+    );
 
     Ok((cos_alpha, sin_alpha))
 }
@@ -1180,9 +1164,7 @@ fn build_single_field_vec3<T: FullposFloat>(
     };
     if should_parallelize(n) {
         let tile_size = runtime_config::vector_tile_size();
-        vec3.par_chunks_mut(tile_size)
-            .enumerate()
-            .for_each(|(c_idx, chunk)| fill_chunk(c_idx * tile_size, chunk));
+        par_chunks_mut(&mut vec3, tile_size, true, fill_chunk);
     } else {
         fill_chunk(0, &mut vec3);
     }
@@ -1494,29 +1476,25 @@ pub fn apply_weights_csr_vector<T: ZeroAllocFloat>(
         );
         let tile_size = runtime_config::vector_tile_size();
         if should_parallelize(n_tgt) {
-            u_out
-                .par_chunks_mut(tile_size)
-                .zip(v_out.par_chunks_mut(tile_size))
-                .enumerate()
-                .for_each(|(c_idx, (ut, vt))| {
-                    eval_vector_csr_tile_single_vec3(
-                        row_ptr,
-                        col_idx,
-                        weights,
-                        nnz_u64,
-                        c_idx * tile_size,
-                        &src_vec3,
-                        tgt_lats_rad,
-                        tgt_lons_rad,
-                        tgt_rot_cos_sin,
-                        ut,
-                        vt,
-                        missing_mode,
-                        nan,
-                        &oob,
-                        &bad_rp,
-                    );
-                });
+            par_chunks_mut_2(&mut u_out, &mut v_out, tile_size, true, |start, ut, vt| {
+                eval_vector_csr_tile_single_vec3(
+                    row_ptr,
+                    col_idx,
+                    weights,
+                    nnz_u64,
+                    start,
+                    &src_vec3,
+                    tgt_lats_rad,
+                    tgt_lons_rad,
+                    tgt_rot_cos_sin,
+                    ut,
+                    vt,
+                    missing_mode,
+                    nan,
+                    &oob,
+                    &bad_rp,
+                );
+            });
         } else {
             eval_vector_csr_tile_single_vec3(
                 row_ptr,

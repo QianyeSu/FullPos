@@ -11,17 +11,16 @@
 //!   optional per-column early-exit mask (`done`).
 //! - [`StreamingAccumulator`] / [`MergeableAccumulator`]: shared lifecycle traits.
 
-use fullpos_core::streaming::should_parallelize;
 pub(crate) use fullpos_core::streaming::{
     ensure_not_consumed, eval_gphpre_layer_fast, finalize_scalar, fmax_fast, fmin_fast,
     layer_overlap, reset_vec_with, take_or_clone_vec, Row4Buf, RowBuf, StackScratchBuf,
 };
+use fullpos_core::streaming::{par_chunks_mut, par_for_each_vec, should_parallelize};
 pub use fullpos_core::streaming::{
     MergeableAccumulator, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
     STREAM_TILE_COLS,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::column_integral::BoundSpec;
 use crate::constants::{
@@ -2206,21 +2205,19 @@ fn dispatch_phi_tiles_1d<F>(
     if should_parallelize(ncol * chunk_levels) {
         match phi_full_out {
             Some(out_slice) => {
-                phi_half
-                    .par_chunks_mut(stream_tile)
-                    .zip(out_slice.par_chunks_mut(out_chunk_elems))
+                let tiles: Vec<_> = phi_half
+                    .chunks_mut(stream_tile)
+                    .zip(out_slice.chunks_mut(out_chunk_elems))
                     .enumerate()
-                    .for_each(|(t_idx, (pt, ot))| {
-                        run_tile(t_idx * stream_tile, pt, Some(ot));
-                    });
+                    .collect();
+                par_for_each_vec(tiles, true, |(t_idx, (pt, ot))| {
+                    run_tile(t_idx * stream_tile, pt, Some(ot));
+                });
             }
             None => {
-                phi_half
-                    .par_chunks_mut(stream_tile)
-                    .enumerate()
-                    .for_each(|(t_idx, pt)| {
-                        run_tile(t_idx * stream_tile, pt, None);
-                    });
+                par_chunks_mut(phi_half, stream_tile, true, |start, pt| {
+                    run_tile(start, pt, None);
+                });
             }
         }
     } else {
@@ -2245,13 +2242,14 @@ fn dispatch_phi_rows_strided<F>(
     if let Some(out_slice) = phi_full_out {
         let out_o_len = chunk_levels * n_inner;
         if should_parallelize(ncol * chunk_levels) && n_outer > 1 {
-            phi_half
-                .par_chunks_mut(n_inner)
-                .zip(out_slice.par_chunks_mut(out_o_len))
+            let tiles: Vec<_> = phi_half
+                .chunks_mut(n_inner)
+                .zip(out_slice.chunks_mut(out_o_len))
                 .enumerate()
-                .for_each(|(o, (phi_o, out_o))| {
-                    run_row(o, 0, phi_o, Some(out_o));
-                });
+                .collect();
+            par_for_each_vec(tiles, true, |(o, (phi_o, out_o))| {
+                run_row(o, 0, phi_o, Some(out_o));
+            });
         } else {
             for o in 0..n_outer {
                 let phi_o = &mut phi_half[o * n_inner..(o + 1) * n_inner];
@@ -2267,9 +2265,9 @@ fn dispatch_phi_rows_strided<F>(
                 tiles.push((o, t_idx * stream_tile, seg));
             }
         }
-        tiles
-            .into_par_iter()
-            .for_each(|(o, col_start, seg)| run_row(o, col_start, seg, None));
+        par_for_each_vec(tiles, true, |(o, col_start, seg)| {
+            run_row(o, col_start, seg, None)
+        });
     } else {
         for (o, phi_o) in phi_half.chunks_exact_mut(n_inner).enumerate() {
             for (t_idx, seg) in phi_o.chunks_mut(stream_tile).enumerate() {

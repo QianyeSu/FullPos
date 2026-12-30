@@ -2,12 +2,12 @@
 //! thermodynamic gas/aerosol partitioning and water-uptake routines.
 
 use fullpos_core::constants::{RG, RPI};
+use fullpos_core::streaming::par_for_each_vec;
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::aerosol::{RRHTAB, RSSDENS_RHTAB, RSSGROWTH_RHTAB};
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
@@ -1405,11 +1405,7 @@ pub fn diagnose_eqsam4clim_batch_with_constants<T: FullposFloat>(
             tile.dom[offset] = T::from_f64(pt.domain);
         }
     };
-    if should_parallelize(n) {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    par_for_each_vec(tiles, should_parallelize(n), run_tile);
 
     Ok(out)
 }
@@ -2115,11 +2111,7 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
             tile.pad[lj] = T::from_f64(pad_val[lj]);
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
 
     Ok(out)
 }

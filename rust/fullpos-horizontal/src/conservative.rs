@@ -23,11 +23,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_with_scratch, par_for_each_vec, par_map_collect,
+};
 use fullpos_core::{
     fij_corner_to_z_lon, runtime_config, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder,
     Result, PAR_WORK_THRESHOLD,
 };
-use rayon::prelude::*;
 
 use crate::grid_bounds::{
     infer_gaussian_lat_bounds_desc, infer_regular_lat_bounds_desc, infer_regular_lon_bounds_asc,
@@ -2221,20 +2223,16 @@ const SINKHORN_COL_CHUNK: usize = 4096;
 #[inline]
 fn sinkhorn_col_scales(col_buf: &mut [f64], a_src: AreaSpec<'_>, use_par: bool) {
     if use_par {
-        col_buf
-            .par_chunks_mut(SINKHORN_COL_CHUNK)
-            .enumerate()
-            .for_each(|(ci, dst_chunk)| {
-                let c0 = ci * SINKHORN_COL_CHUNK;
-                for (off, slot) in dst_chunk.iter_mut().enumerate() {
-                    let cs = *slot;
-                    *slot = if cs > 0.0 {
-                        a_src.get(c0 + off) / cs
-                    } else {
-                        1.0
-                    };
-                }
-            });
+        par_chunks_mut(col_buf, SINKHORN_COL_CHUNK, true, |c0, dst_chunk| {
+            for (off, slot) in dst_chunk.iter_mut().enumerate() {
+                let cs = *slot;
+                *slot = if cs > 0.0 {
+                    a_src.get(c0 + off) / cs
+                } else {
+                    1.0
+                };
+            }
+        });
     } else {
         for (c, slot) in col_buf.iter_mut().enumerate() {
             let cs = *slot;
@@ -2254,26 +2252,24 @@ pub(crate) fn partition_csr_col_spans(
     col_idx: &[u32],
     ranges: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
-    ranges
-        .par_iter()
-        .map(|&(r0, r1)| {
-            let cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
-            let Some(&first) = cols.first() else {
-                return (0, 0);
-            };
-            let mut c_min = first as usize;
-            let mut c_max = c_min;
-            for &c in &cols[1..] {
-                let ci = c as usize;
-                if ci < c_min {
-                    c_min = ci;
-                } else if ci > c_max {
-                    c_max = ci;
-                }
+    par_map_collect(ranges.len(), 1, true, |i| {
+        let (r0, r1) = ranges[i];
+        let cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
+        let Some(&first) = cols.first() else {
+            return (0, 0);
+        };
+        let mut c_min = first as usize;
+        let mut c_max = c_min;
+        for &c in &cols[1..] {
+            let ci = c as usize;
+            if ci < c_min {
+                c_min = ci;
+            } else if ci > c_max {
+                c_max = ci;
             }
-            (c_min, c_max.saturating_add(1))
-        })
-        .collect()
+        }
+        (c_min, c_max.saturating_add(1))
+    })
 }
 
 fn sinkhorn_par_col_sums(
@@ -2284,23 +2280,24 @@ fn sinkhorn_par_col_sums(
     col_idx: &[u32],
     zero_first: bool,
 ) {
-    part_col_sums
-        .par_iter_mut()
-        .zip(part_slices.par_iter())
-        .zip(ranges.par_iter())
-        .for_each(|((local, part_ws), &(r0, r1))| {
-            if local.sums.is_empty() {
-                return;
-            }
-            if zero_first {
-                local.sums.fill(0.0);
-            }
-            let c_min = local.c_min;
-            let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
-            for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
-                local.sums[(c as usize) - c_min] += w;
-            }
-        });
+    let jobs: Vec<_> = part_col_sums
+        .iter_mut()
+        .zip(part_slices.iter())
+        .zip(ranges.iter())
+        .collect();
+    par_for_each_vec(jobs, true, |((local, part_ws), &(r0, r1))| {
+        if local.sums.is_empty() {
+            return;
+        }
+        if zero_first {
+            local.sums.fill(0.0);
+        }
+        let c_min = local.c_min;
+        let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
+        for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
+            local.sums[(c as usize) - c_min] += w;
+        }
+    });
 }
 
 fn sinkhorn_reduce_cols(
@@ -2308,35 +2305,31 @@ fn sinkhorn_reduce_cols(
     part_col_sums: &[PartitionColSum],
     a_src: Option<AreaSpec<'_>>,
 ) {
-    col_buf
-        .par_chunks_mut(SINKHORN_COL_CHUNK)
-        .enumerate()
-        .for_each(|(ci, dst_chunk)| {
-            let c0 = ci * SINKHORN_COL_CHUNK;
-            let c1 = c0 + dst_chunk.len();
-            dst_chunk.fill(0.0);
-            for local in part_col_sums {
-                let lo = c0.max(local.c_min);
-                let hi = c1.min(local.c_min + local.sums.len());
-                if lo < hi {
-                    let src_slice = &local.sums[lo - local.c_min..hi - local.c_min];
-                    let dst_slice = &mut dst_chunk[lo - c0..hi - c0];
-                    for (dst, &v) in dst_slice.iter_mut().zip(src_slice.iter()) {
-                        *dst += v;
-                    }
+    par_chunks_mut(col_buf, SINKHORN_COL_CHUNK, true, |c0, dst_chunk| {
+        let c1 = c0 + dst_chunk.len();
+        dst_chunk.fill(0.0);
+        for local in part_col_sums {
+            let lo = c0.max(local.c_min);
+            let hi = c1.min(local.c_min + local.sums.len());
+            if lo < hi {
+                let src_slice = &local.sums[lo - local.c_min..hi - local.c_min];
+                let dst_slice = &mut dst_chunk[lo - c0..hi - c0];
+                for (dst, &v) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                    *dst += v;
                 }
             }
-            if let Some(a_src) = a_src {
-                for (off, slot) in dst_chunk.iter_mut().enumerate() {
-                    let cs = *slot;
-                    *slot = if cs > 0.0 {
-                        a_src.get(c0 + off) / cs
-                    } else {
-                        1.0
-                    };
-                }
+        }
+        if let Some(a_src) = a_src {
+            for (off, slot) in dst_chunk.iter_mut().enumerate() {
+                let cs = *slot;
+                *slot = if cs > 0.0 {
+                    a_src.get(c0 + off) / cs
+                } else {
+                    1.0
+                };
             }
-        });
+        }
+    });
 }
 
 #[inline]
@@ -2494,15 +2487,18 @@ pub(crate) fn finalize_csr_weights(
 
                     // Fused column-scale multiply + target-row sum, rel-err check, and row-scale pass.
                     let max_rel_err = if par_ranges.is_some() {
-                        part_slices
-                            .par_iter_mut()
-                            .zip(ranges_ref.par_iter())
-                            .map(|(part_ws, &(r0, r1))| {
-                                sinkhorn_row_scale_range(
-                                    r0, r1, row_ptr, col_idx, part_ws, &col_buf, a_tgt,
-                                )
-                            })
-                            .reduce(|| 0.0_f64, f64::max)
+                        let mut errs = vec![0.0_f64; part_slices.len()];
+                        let jobs: Vec<_> = part_slices
+                            .iter_mut()
+                            .zip(ranges_ref.iter())
+                            .zip(errs.iter_mut())
+                            .collect();
+                        par_for_each_vec(jobs, true, |((part_ws, &(r0, r1)), err_slot)| {
+                            *err_slot = sinkhorn_row_scale_range(
+                                r0, r1, row_ptr, col_idx, part_ws, &col_buf, a_tgt,
+                            );
+                        });
+                        errs.into_iter().fold(0.0_f64, f64::max)
                     } else {
                         sinkhorn_row_scale_range(
                             0,
@@ -2530,31 +2526,32 @@ pub(crate) fn finalize_csr_weights(
 
     // Normalize each target row so `sum_s weights[t, s] == 1.0`
     if let Some(ref ranges) = par_ranges {
-        let mut part_slices = split_csr_values_mut(row_ptr, ranges, raw_areas);
-        part_slices
-            .par_iter_mut()
-            .zip(ranges.par_iter())
-            .for_each(|(part_ws, &(r0, r1))| {
-                let nnz0 = row_ptr[r0];
-                for t in r0..r1 {
-                    let start = row_ptr[t] - nnz0;
-                    let end = row_ptr[t + 1] - nnz0;
-                    if start == end {
-                        continue;
-                    }
-                    let row_ws = &mut part_ws[start..end];
-                    let mut rs = 0.0_f64;
-                    for &w in row_ws.iter() {
-                        rs += w;
-                    }
-                    if rs > 0.0 {
-                        let inv = 1.0 / rs;
-                        for w in row_ws.iter_mut() {
-                            *w *= inv;
-                        }
+        let part_slices = split_csr_values_mut(row_ptr, ranges, raw_areas);
+        let jobs: Vec<(&mut [f64], (usize, usize))> = part_slices
+            .into_iter()
+            .zip(ranges.iter().copied())
+            .collect();
+        par_for_each_vec(jobs, true, |(part_ws, (r0, r1))| {
+            let nnz0 = row_ptr[r0];
+            for t in r0..r1 {
+                let start = row_ptr[t] - nnz0;
+                let end = row_ptr[t + 1] - nnz0;
+                if start == end {
+                    continue;
+                }
+                let row_ws = &mut part_ws[start..end];
+                let mut rs = 0.0_f64;
+                for &w in row_ws.iter() {
+                    rs += w;
+                }
+                if rs > 0.0 {
+                    let inv = 1.0 / rs;
+                    for w in row_ws.iter_mut() {
+                        *w *= inv;
                     }
                 }
-            });
+            }
+        });
     } else {
         for t in 0..n_tgt {
             let start = row_ptr[t];
@@ -2725,15 +2722,14 @@ fn eval_hp_ring_overlaps_for_rings<F>(
     let n_rings_work = ring_range.end.saturating_sub(ring_range.start);
     let est_work: usize = ring_range.clone().map(|j| hp.ring_nlon(j)).sum();
     if should_parallelize(est_work) && n_rings_work > 1 {
-        let chunks: Vec<Vec<(u32, u32, f64)>> = ring_range
-            .into_par_iter()
-            .map(|j| {
-                let n = hp.ring_nlon(j);
-                let mut local = Vec::with_capacity(n * 4);
-                eval_ring(j, &mut local);
-                local
-            })
-            .collect();
+        let r0 = ring_range.start;
+        let chunks: Vec<Vec<(u32, u32, f64)>> = par_map_collect(n_rings_work, 1, true, |k| {
+            let j = r0 + k;
+            let n = hp.ring_nlon(j);
+            let mut local = Vec::with_capacity(n * 4);
+            eval_ring(j, &mut local);
+            local
+        });
         emit_chunks(chunks);
     } else {
         let mut all = Vec::with_capacity(est_work.min(65_536) * 4);
@@ -3130,10 +3126,7 @@ fn build_general_hp_to_hp_csr(
     let max_rows_per_slab = (budget_bytes / 64).max(256);
     let (row_ptr, col_idx, mut weights) = if tgt_np <= max_rows_per_slab {
         let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(src_hp.npoints) {
-            (0..src_hp.nrings)
-                .into_par_iter()
-                .map(eval_src_ring)
-                .collect()
+            par_map_collect(src_hp.nrings, 1, true, &eval_src_ring)
         } else {
             (0..src_hp.nrings).map(eval_src_ring).collect()
         };
@@ -3190,7 +3183,7 @@ fn build_general_hp_to_hp_csr(
                 v
             };
             let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(active_js.len() * 8) {
-                active_js.into_par_iter().map(filter_map).collect()
+                par_map_collect(active_js.len(), 1, true, |i| filter_map(active_js[i]))
             } else {
                 active_js.into_iter().map(filter_map).collect()
             };
@@ -3201,10 +3194,7 @@ fn build_general_hp_to_hp_csr(
         (rp, ci, ws)
     } else {
         let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(src_hp.npoints) {
-            (0..src_hp.nrings)
-                .into_par_iter()
-                .map(eval_src_ring)
-                .collect()
+            par_map_collect(src_hp.nrings, 1, true, &eval_src_ring)
         } else {
             (0..src_hp.nrings).map(eval_src_ring).collect()
         };
@@ -3300,41 +3290,38 @@ where
             let sub_rows =
                 (wave_len / (fullpos_core::active_rayon_threads() * 4).max(1)).clamp(64, tile_rows);
             let n_sub = wave_len.div_ceil(sub_rows);
-            let tiles: Vec<TileCsr> = (0..n_sub)
-                .into_par_iter()
-                .map(|ti| {
-                    let s0 = w0 + ti * sub_rows;
-                    let s1 = (s0 + sub_rows).min(w1);
-                    let len = s1 - s0;
-                    let mut counts = Vec::with_capacity(len);
-                    let mut cols = Vec::with_capacity(len * 4);
-                    let mut ws = Vec::with_capacity(len * 4);
-                    let mut row_buf: Vec<(u32, f64)> = Vec::with_capacity(16);
-                    for t in s0..s1 {
-                        row_buf.clear();
-                        eval_row(t, &mut row_buf);
-                        row_buf.sort_unstable_by_key(|a| a.0);
-                        let mut uniq = 0_usize;
-                        for &(c, w) in &row_buf {
-                            if w <= 0.0 {
-                                continue;
+            let tiles: Vec<TileCsr> = par_map_collect(n_sub, 1, true, |ti| {
+                let s0 = w0 + ti * sub_rows;
+                let s1 = (s0 + sub_rows).min(w1);
+                let len = s1 - s0;
+                let mut counts = Vec::with_capacity(len);
+                let mut cols = Vec::with_capacity(len * 4);
+                let mut ws = Vec::with_capacity(len * 4);
+                let mut row_buf: Vec<(u32, f64)> = Vec::with_capacity(16);
+                for t in s0..s1 {
+                    row_buf.clear();
+                    eval_row(t, &mut row_buf);
+                    row_buf.sort_unstable_by_key(|a| a.0);
+                    let mut uniq = 0_usize;
+                    for &(c, w) in &row_buf {
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        match (uniq > 0, cols.last(), ws.last_mut()) {
+                            (true, Some(&last_c), Some(last_w)) if last_c == c => {
+                                *last_w += w;
                             }
-                            match (uniq > 0, cols.last(), ws.last_mut()) {
-                                (true, Some(&last_c), Some(last_w)) if last_c == c => {
-                                    *last_w += w;
-                                }
-                                _ => {
-                                    cols.push(c);
-                                    ws.push(w);
-                                    uniq += 1;
-                                }
+                            _ => {
+                                cols.push(c);
+                                ws.push(w);
+                                uniq += 1;
                             }
                         }
-                        counts.push(uniq as u32);
                     }
-                    TileCsr { counts, cols, ws }
-                })
-                .collect();
+                    counts.push(uniq as u32);
+                }
+                TileCsr { counts, cols, ws }
+            });
             let mut offset = col_idx.len();
             for tile in tiles {
                 for cnt in tile.counts {
@@ -3625,15 +3612,16 @@ pub(crate) fn apply_hp_target_rings<T, F>(
             ring_slices.push(head);
             rem = tail;
         }
-        ring_slices
-            .par_chunks_mut(CONSERVATIVE_STRIP_ROWS)
-            .enumerate()
-            .for_each(|(strip_idx, chunk)| {
-                let base_j = strip_idx * CONSERVATIVE_STRIP_ROWS;
+        par_chunks_mut(
+            &mut ring_slices,
+            CONSERVATIVE_STRIP_ROWS,
+            true,
+            |base_j, chunk| {
                 for (ly, row_out) in chunk.iter_mut().enumerate() {
                     f(base_j + ly, row_out);
                 }
-            });
+            },
+        );
     } else {
         let mut rem = out;
         for j in 0..t_hp.nrings {
@@ -4175,14 +4163,16 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                     let nan = T::from_f64(f64::NAN);
                     if par {
                         let tile = target_tile_size();
-                        out.par_chunks_mut(tile)
-                            .zip(src.par_chunks(tile))
-                            .zip(mask.par_chunks(tile))
-                            .for_each(|((o_c, s_c), m_c)| {
-                                for ((o, &s), &m) in o_c.iter_mut().zip(s_c).zip(m_c) {
-                                    *o = if m { s } else { nan };
-                                }
-                            });
+                        par_chunks_mut(out, tile, true, |start, o_c| {
+                            let len = o_c.len();
+                            for ((o, &s), &m) in o_c
+                                .iter_mut()
+                                .zip(&src[start..start + len])
+                                .zip(&mask[start..start + len])
+                            {
+                                *o = if m { s } else { nan };
+                            }
+                        });
                     } else {
                         for ((o, &s), &m) in out.iter_mut().zip(src).zip(mask) {
                             *o = if m { s } else { nan };
@@ -4192,14 +4182,11 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 (HealpixOrder::Ring, HealpixOrder::Nested, None) => {
                     if par {
                         let tile = target_tile_size();
-                        out.par_chunks_mut(tile)
-                            .enumerate()
-                            .for_each(|(c_idx, chunk)| {
-                                let base = c_idx * tile;
-                                for (k, dst) in chunk.iter_mut().enumerate() {
-                                    *dst = src[s_hp.nest_to_ring(base + k)];
-                                }
-                            });
+                        par_chunks_mut(out, tile, true, |base, chunk| {
+                            for (k, dst) in chunk.iter_mut().enumerate() {
+                                *dst = src[s_hp.nest_to_ring(base + k)];
+                            }
+                        });
                     } else {
                         for (t_nest, dst) in out.iter_mut().enumerate() {
                             *dst = src[s_hp.nest_to_ring(t_nest)];
@@ -4210,15 +4197,12 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                     let nan = T::from_f64(f64::NAN);
                     if par {
                         let tile = target_tile_size();
-                        out.par_chunks_mut(tile)
-                            .enumerate()
-                            .for_each(|(c_idx, chunk)| {
-                                let base = c_idx * tile;
-                                for (k, dst) in chunk.iter_mut().enumerate() {
-                                    let s_idx = s_hp.nest_to_ring(base + k);
-                                    *dst = if mask[s_idx] { src[s_idx] } else { nan };
-                                }
-                            });
+                        par_chunks_mut(out, tile, true, |base, chunk| {
+                            for (k, dst) in chunk.iter_mut().enumerate() {
+                                let s_idx = s_hp.nest_to_ring(base + k);
+                                *dst = if mask[s_idx] { src[s_idx] } else { nan };
+                            }
+                        });
                     } else {
                         for (t_nest, dst) in out.iter_mut().enumerate() {
                             let s_idx = s_hp.nest_to_ring(t_nest);
@@ -4405,14 +4389,15 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 (HealpixOrder::Nested, HealpixOrder::Nested, None) => {
                     if par {
                         let tile = target_tile_size();
-                        let s_tile = tile * n_children;
-                        out.par_chunks_mut(tile)
-                            .zip(src.par_chunks(s_tile))
-                            .for_each(|(o_c, s_c)| {
-                                for (dst, ch) in o_c.iter_mut().zip(s_c.chunks_exact(n_children)) {
-                                    *dst = mean_slice_unmasked(ch);
-                                }
-                            });
+                        par_chunks_mut(out, tile, true, |start, o_c| {
+                            let s0 = start * n_children;
+                            let s1 = s0 + o_c.len() * n_children;
+                            for (dst, ch) in
+                                o_c.iter_mut().zip(src[s0..s1].chunks_exact(n_children))
+                            {
+                                *dst = mean_slice_unmasked(ch);
+                            }
+                        });
                     } else {
                         for (dst, ch) in out.iter_mut().zip(src.chunks_exact(n_children)) {
                             *dst = mean_slice_unmasked(ch);
@@ -4422,19 +4407,17 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 (HealpixOrder::Nested, HealpixOrder::Nested, Some(mask)) => {
                     if par {
                         let tile = target_tile_size();
-                        let s_tile = tile * n_children;
-                        out.par_chunks_mut(tile)
-                            .zip(src.par_chunks(s_tile))
-                            .zip(mask.par_chunks(s_tile))
-                            .for_each(|((o_c, s_c), m_c)| {
-                                for ((dst, ch), mch) in o_c
-                                    .iter_mut()
-                                    .zip(s_c.chunks_exact(n_children))
-                                    .zip(m_c.chunks_exact(n_children))
-                                {
-                                    *dst = mean_slice_masked(ch, mch);
-                                }
-                            });
+                        par_chunks_mut(out, tile, true, |start, o_c| {
+                            let s0 = start * n_children;
+                            let s1 = s0 + o_c.len() * n_children;
+                            for ((dst, ch), mch) in o_c
+                                .iter_mut()
+                                .zip(src[s0..s1].chunks_exact(n_children))
+                                .zip(mask[s0..s1].chunks_exact(n_children))
+                            {
+                                *dst = mean_slice_masked(ch, mch);
+                            }
+                        });
                     } else {
                         for ((dst, ch), mch) in out
                             .iter_mut()
@@ -4486,15 +4469,12 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                     let t_k = t_hp.nside.trailing_zeros();
                     if par {
                         let tile = target_tile_size();
-                        out.par_chunks_mut(tile)
-                            .enumerate()
-                            .for_each(|(c_idx, chunk)| {
-                                let base = c_idx * tile;
-                                for (k, dst) in chunk.iter_mut().enumerate() {
-                                    let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
-                                    *dst = mean_ring_block_unmasked(f, tx, ty);
-                                }
-                            });
+                        par_chunks_mut(out, tile, true, |base, chunk| {
+                            for (k, dst) in chunk.iter_mut().enumerate() {
+                                let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
+                                *dst = mean_ring_block_unmasked(f, tx, ty);
+                            }
+                        });
                     } else {
                         for (p_nest, dst) in out.iter_mut().enumerate() {
                             let (f, tx, ty) = hp_nest_to_fij(p_nest, t_k);
@@ -4506,15 +4486,12 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                     let t_k = t_hp.nside.trailing_zeros();
                     if par {
                         let tile = target_tile_size();
-                        out.par_chunks_mut(tile)
-                            .enumerate()
-                            .for_each(|(c_idx, chunk)| {
-                                let base = c_idx * tile;
-                                for (k, dst) in chunk.iter_mut().enumerate() {
-                                    let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
-                                    *dst = mean_ring_block_masked(mask, f, tx, ty);
-                                }
-                            });
+                        par_chunks_mut(out, tile, true, |base, chunk| {
+                            for (k, dst) in chunk.iter_mut().enumerate() {
+                                let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
+                                *dst = mean_ring_block_masked(mask, f, tx, ty);
+                            }
+                        });
                     } else {
                         for (p_nest, dst) in out.iter_mut().enumerate() {
                             let (f, tx, ty) = hp_nest_to_fij(p_nest, t_k);
@@ -4540,13 +4517,13 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                     if par {
                         let tile = target_tile_size();
                         let o_tile = tile * n_children;
-                        out.par_chunks_mut(o_tile)
-                            .zip(src.par_chunks(tile))
-                            .for_each(|(o_c, s_c)| {
-                                for (ch, &v) in o_c.chunks_exact_mut(n_children).zip(s_c.iter()) {
-                                    ch.fill(v);
-                                }
-                            });
+                        par_chunks_mut(out, o_tile, true, |start, o_c| {
+                            let s0 = start / n_children;
+                            let s1 = s0 + o_c.len() / n_children;
+                            for (ch, &v) in o_c.chunks_exact_mut(n_children).zip(&src[s0..s1]) {
+                                ch.fill(v);
+                            }
+                        });
                     } else {
                         for (ch, &v) in out.chunks_exact_mut(n_children).zip(src.iter()) {
                             ch.fill(v);
@@ -4557,18 +4534,17 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                     if par {
                         let tile = target_tile_size();
                         let o_tile = tile * n_children;
-                        out.par_chunks_mut(o_tile)
-                            .zip(src.par_chunks(tile))
-                            .zip(mask.par_chunks(tile))
-                            .for_each(|((o_c, s_c), m_c)| {
-                                for ((ch, &v), &m) in o_c
-                                    .chunks_exact_mut(n_children)
-                                    .zip(s_c.iter())
-                                    .zip(m_c.iter())
-                                {
-                                    ch.fill(if m { v } else { nan });
-                                }
-                            });
+                        par_chunks_mut(out, o_tile, true, |start, o_c| {
+                            let s0 = start / n_children;
+                            let s1 = s0 + o_c.len() / n_children;
+                            for ((ch, &v), &m) in o_c
+                                .chunks_exact_mut(n_children)
+                                .zip(&src[s0..s1])
+                                .zip(&mask[s0..s1])
+                            {
+                                ch.fill(if m { v } else { nan });
+                            }
+                        });
                     } else {
                         for ((ch, &v), &m) in out
                             .chunks_exact_mut(n_children)
@@ -4616,14 +4592,12 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                     if par {
                         let tile = target_tile_size();
                         let o_tile = tile * n_children;
-                        out.par_chunks_mut(o_tile)
-                            .enumerate()
-                            .for_each(|(c_idx, o_c)| {
-                                let base_p = c_idx * tile;
-                                for (k, ch) in o_c.chunks_exact_mut(n_children).enumerate() {
-                                    ch.fill(src[s_hp.nest_to_ring(base_p + k)]);
-                                }
-                            });
+                        par_chunks_mut(out, o_tile, true, |start, o_c| {
+                            let base_p = start / n_children;
+                            for (k, ch) in o_c.chunks_exact_mut(n_children).enumerate() {
+                                ch.fill(src[s_hp.nest_to_ring(base_p + k)]);
+                            }
+                        });
                     } else {
                         for (p_nest, ch) in out.chunks_exact_mut(n_children).enumerate() {
                             ch.fill(src[s_hp.nest_to_ring(p_nest)]);
@@ -4634,15 +4608,13 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                     if par {
                         let tile = target_tile_size();
                         let o_tile = tile * n_children;
-                        out.par_chunks_mut(o_tile)
-                            .enumerate()
-                            .for_each(|(c_idx, o_c)| {
-                                let base_p = c_idx * tile;
-                                for (k, ch) in o_c.chunks_exact_mut(n_children).enumerate() {
-                                    let s_idx = s_hp.nest_to_ring(base_p + k);
-                                    ch.fill(if mask[s_idx] { src[s_idx] } else { nan });
-                                }
-                            });
+                        par_chunks_mut(out, o_tile, true, |start, o_c| {
+                            let base_p = start / n_children;
+                            for (k, ch) in o_c.chunks_exact_mut(n_children).enumerate() {
+                                let s_idx = s_hp.nest_to_ring(base_p + k);
+                                ch.fill(if mask[s_idx] { src[s_idx] } else { nan });
+                            }
+                        });
                     } else {
                         for (p_nest, ch) in out.chunks_exact_mut(n_children).enumerate() {
                             let s_idx = s_hp.nest_to_ring(p_nest);
@@ -4915,10 +4887,10 @@ impl ConservativePlan {
         }
 
         let lon_tables: Vec<LonOverlapTable> = if should_parallelize(lon_pairs.len() * 256) {
-            lon_pairs
-                .par_iter()
-                .map(|&(rs, rt)| build_lon_overlap_table(s_desc, rs, t_desc, rt))
-                .collect()
+            par_map_collect(lon_pairs.len(), 1, true, |i| {
+                let (rs, rt) = lon_pairs[i];
+                build_lon_overlap_table(s_desc, rs, t_desc, rt)
+            })
         } else {
             lon_pairs
                 .iter()
@@ -5001,10 +4973,13 @@ impl ConservativePlan {
 
                 if par_strips && *is_regular_tgt && rows_in_user_order {
                     let strip_elems = CONSERVATIVE_STRIP_ROWS * (*tgt_nlon);
-                    out.par_chunks_mut(strip_elems).enumerate().for_each_init(
+                    par_chunks_mut_with_scratch(
+                        out,
+                        strip_elems,
+                        true,
                         || SepRingsScratch::new(*max_tgt_cols),
-                        |scratch, (strip_idx, out_strip)| {
-                            let base_rt = strip_idx * CONSERVATIVE_STRIP_ROWS;
+                        |start, out_strip, scratch| {
+                            let base_rt = start / (*tgt_nlon);
                             for (ly, out_row) in out_strip.chunks_exact_mut(*tgt_nlon).enumerate() {
                                 eval_separable_target_row_with_mode(
                                     src,
@@ -5037,26 +5012,25 @@ impl ConservativePlan {
                         }
                         out_rows_user.reverse();
                     }
-                    out_rows_user
-                        .par_chunks_mut(CONSERVATIVE_STRIP_ROWS)
-                        .enumerate()
-                        .for_each_init(
-                            || SepRingsScratch::new(*max_tgt_cols),
-                            |scratch, (strip_idx, slice_chunk)| {
-                                let base_rt = strip_idx * CONSERVATIVE_STRIP_ROWS;
-                                for (ly, out_row) in slice_chunk.iter_mut().enumerate() {
-                                    eval_separable_target_row_with_mode(
-                                        src,
-                                        src_mask,
-                                        lon_tables,
-                                        &rows[base_rt + ly],
-                                        out_row,
-                                        scratch,
-                                        missing_mode,
-                                    );
-                                }
-                            },
-                        );
+                    par_chunks_mut_with_scratch(
+                        &mut out_rows_user,
+                        CONSERVATIVE_STRIP_ROWS,
+                        true,
+                        || SepRingsScratch::new(*max_tgt_cols),
+                        |base_rt, slice_chunk, scratch| {
+                            for (ly, out_row) in slice_chunk.iter_mut().enumerate() {
+                                eval_separable_target_row_with_mode(
+                                    src,
+                                    src_mask,
+                                    lon_tables,
+                                    &rows[base_rt + ly],
+                                    out_row,
+                                    scratch,
+                                    missing_mode,
+                                );
+                            }
+                        },
+                    );
                 } else {
                     let mut scratch = SepRingsScratch::new(*max_tgt_cols);
                     apply_separable_seq_with_scratch(
@@ -5120,9 +5094,7 @@ impl ConservativePlan {
                 };
                 if parallelize_inner && should_parallelize(self.n_tgt) {
                     let tile = target_tile_size();
-                    out.par_chunks_mut(tile)
-                        .enumerate()
-                        .for_each(|(c_idx, chunk)| eval_fast(c_idx * tile, chunk));
+                    par_chunks_mut(out, tile, true, |start, chunk| eval_fast(start, chunk));
                 } else {
                     eval_fast(0, out);
                 }
@@ -5258,36 +5230,39 @@ impl ConservativePlan {
                     ..
                 } = &self.kernel
                 {
-                    // Reuse one `SepRingsScratch` per Rayon worker across all fields (0 per-field allocs).
-                    out.par_chunks_exact_mut(self.n_tgt)
-                        .zip(values.par_chunks_exact(self.n_src))
-                        .enumerate()
-                        .for_each_init(
-                            || SepRingsScratch::new(*max_tgt_cols),
-                            |scratch, (f, (out_f, src_f))| {
-                                let mask_f =
-                                    slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
-                                apply_separable_seq_with_scratch(
-                                    rows,
-                                    lon_tables,
-                                    src_f,
-                                    mask_f,
-                                    out_f,
-                                    scratch,
-                                    missing_mode,
-                                );
-                            },
-                        );
+                    let n_tgt = self.n_tgt;
+                    let n_src = self.n_src;
+                    par_chunks_mut_with_scratch(
+                        &mut out,
+                        n_tgt,
+                        true,
+                        || SepRingsScratch::new(*max_tgt_cols),
+                        |start, out_f, scratch| {
+                            let f = start / n_tgt;
+                            let src_f = &values[f * n_src..(f + 1) * n_src];
+                            let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
+                            apply_separable_seq_with_scratch(
+                                rows,
+                                lon_tables,
+                                src_f,
+                                mask_f,
+                                out_f,
+                                scratch,
+                                missing_mode,
+                            );
+                        },
+                    );
                     return Ok(out);
                 }
             }
-            out.par_chunks_exact_mut(self.n_tgt)
-                .zip(values.par_chunks_exact(self.n_src))
-                .enumerate()
-                .for_each(|(f, (out_f, src_f))| {
-                    let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
-                    self.apply_field_into(src_f, mask_f, out_f, missing_mode, par_inner);
-                });
+            let n_tgt = self.n_tgt;
+            let n_src = self.n_src;
+            par_chunks_mut(&mut out, n_tgt, true, |start, out_f| {
+                let f = start / n_tgt;
+                let src_f = &values[f * n_src..(f + 1) * n_src];
+                let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
+                self.apply_field_into(src_f, mask_f, out_f, missing_mode, par_inner);
+            });
         } else if nfields > 1 {
             if let ConservativeKernel::SeparableRings {
                 rows,
@@ -5497,14 +5472,11 @@ fn eval_healpix_coarsen_heaviest<T: FullposFloat>(
         (HealpixOrder::Nested, HealpixOrder::Nested) => {
             if par {
                 let tile = target_tile_size();
-                out.par_chunks_mut(tile)
-                    .enumerate()
-                    .for_each(|(c_idx, chunk)| {
-                        let base = c_idx * tile;
-                        for (k, dst) in chunk.iter_mut().enumerate() {
-                            *dst = pick_slice((base + k) << shift);
-                        }
-                    });
+                par_chunks_mut(out, tile, true, |base, chunk| {
+                    for (k, dst) in chunk.iter_mut().enumerate() {
+                        *dst = pick_slice((base + k) << shift);
+                    }
+                });
             } else {
                 for (t_nest, dst) in out.iter_mut().enumerate() {
                     *dst = pick_slice(t_nest << shift);
@@ -5531,15 +5503,12 @@ fn eval_healpix_coarsen_heaviest<T: FullposFloat>(
             let t_k = t_hp.nside.trailing_zeros();
             if par {
                 let tile = target_tile_size();
-                out.par_chunks_mut(tile)
-                    .enumerate()
-                    .for_each(|(c_idx, chunk)| {
-                        let base = c_idx * tile;
-                        for (k, dst) in chunk.iter_mut().enumerate() {
-                            let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
-                            *dst = pick_ring_block(f, tx, ty);
-                        }
-                    });
+                par_chunks_mut(out, tile, true, |base, chunk| {
+                    for (k, dst) in chunk.iter_mut().enumerate() {
+                        let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
+                        *dst = pick_ring_block(f, tx, ty);
+                    }
+                });
             } else {
                 for (p_nest, dst) in out.iter_mut().enumerate() {
                     let (f, tx, ty) = hp_nest_to_fij(p_nest, t_k);
@@ -5578,9 +5547,7 @@ fn eval_sparse_csr_slow<T: FullposFloat>(
     };
     if parallelize_inner && should_parallelize(n_tgt) {
         let tile = target_tile_size();
-        out.par_chunks_mut(tile)
-            .enumerate()
-            .for_each(|(c_idx, chunk)| eval_range(c_idx * tile, chunk));
+        par_chunks_mut(out, tile, true, |start, chunk| eval_range(start, chunk));
     } else {
         eval_range(0, out);
     }

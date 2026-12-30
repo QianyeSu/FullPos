@@ -22,10 +22,9 @@ use fullpos_core::constants::{
     RG, RPSUR, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2, RTSTRA, RTSUR, RTT, RTTROP, RV,
     RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP,
 };
-use fullpos_core::streaming::eval_gphpre_layer_fast;
+use fullpos_core::streaming::{eval_gphpre_layer_fast, try_par_chunks_mut, try_par_chunks_mut_2};
 use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
-use rayon::prelude::*;
 
 use crate::constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
@@ -242,18 +241,18 @@ impl FloatOutBuf {
         match self {
             Self::F32(v) => {
                 if par {
-                    v.par_chunks_mut(chunk_elems)
-                        .enumerate()
-                        .try_for_each(|(idx, c)| f(idx, FloatOutSlice::F32(c)))
+                    try_par_chunks_mut(v, chunk_elems, true, |start, c| {
+                        f(start / chunk_elems, FloatOutSlice::F32(c))
+                    })
                 } else {
                     f(0, FloatOutSlice::F32(v))
                 }
             }
             Self::F64(v) => {
                 if par {
-                    v.par_chunks_mut(chunk_elems)
-                        .enumerate()
-                        .try_for_each(|(idx, c)| f(idx, FloatOutSlice::F64(c)))
+                    try_par_chunks_mut(v, chunk_elems, true, |start, c| {
+                        f(start / chunk_elems, FloatOutSlice::F64(c))
+                    })
                 } else {
                     f(0, FloatOutSlice::F64(v))
                 }
@@ -271,24 +270,26 @@ impl FloatOutBuf {
         match (u, v) {
             (Self::F32(uo), Self::F32(vo)) => {
                 if par {
-                    uo.par_chunks_mut(chunk_elems)
-                        .zip(vo.par_chunks_mut(chunk_elems))
-                        .enumerate()
-                        .try_for_each(|(idx, (uc, vc))| {
-                            f(idx, FloatOutSlice::F32(uc), FloatOutSlice::F32(vc))
-                        })
+                    try_par_chunks_mut_2(uo, vo, chunk_elems, true, |start, uc, vc| {
+                        f(
+                            start / chunk_elems,
+                            FloatOutSlice::F32(uc),
+                            FloatOutSlice::F32(vc),
+                        )
+                    })
                 } else {
                     f(0, FloatOutSlice::F32(uo), FloatOutSlice::F32(vo))
                 }
             }
             (Self::F64(uo), Self::F64(vo)) => {
                 if par {
-                    uo.par_chunks_mut(chunk_elems)
-                        .zip(vo.par_chunks_mut(chunk_elems))
-                        .enumerate()
-                        .try_for_each(|(idx, (uc, vc))| {
-                            f(idx, FloatOutSlice::F64(uc), FloatOutSlice::F64(vc))
-                        })
+                    try_par_chunks_mut_2(uo, vo, chunk_elems, true, |start, uc, vc| {
+                        f(
+                            start / chunk_elems,
+                            FloatOutSlice::F64(uc),
+                            FloatOutSlice::F64(vc),
+                        )
+                    })
                 } else {
                     f(0, FloatOutSlice::F64(uo), FloatOutSlice::F64(vo))
                 }

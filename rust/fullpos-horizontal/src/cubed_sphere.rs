@@ -6,8 +6,10 @@
 use std::sync::{Arc, OnceLock};
 
 use fullpos_core::constants::RAD2DEG;
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_2, par_for_each_vec, par_map_collect,
+};
 use fullpos_core::{runtime_config, FullposError, HealpixGridSpec, HealpixOrder, Result};
-use rayon::prelude::*;
 
 use crate::conservative::{
     append_csr_slab, build_row_tiled_csr, chunks_to_csr, clip_poly_to_convex_quad_area,
@@ -316,27 +318,33 @@ impl CubedSphereSpec {
             };
 
         if should_parallelize(total_cells) {
-            lats_deg
-                .par_chunks_mut(panel_cells)
-                .zip(lons_deg.par_chunks_mut(panel_cells))
-                .zip(lats_rad.par_chunks_mut(panel_cells))
-                .zip(lons_rad.par_chunks_mut(panel_cells))
-                .zip(cell_areas_sr.par_chunks_mut(panel_cells))
-                .zip(cell_areas_m2.par_chunks_mut(panel_cells))
+            let cell_jobs: Vec<_> = lats_deg
+                .chunks_mut(panel_cells)
+                .zip(lons_deg.chunks_mut(panel_cells))
+                .zip(lats_rad.chunks_mut(panel_cells))
+                .zip(lons_rad.chunks_mut(panel_cells))
+                .zip(cell_areas_sr.chunks_mut(panel_cells))
+                .zip(cell_areas_m2.chunks_mut(panel_cells))
                 .enumerate()
-                .for_each(|(p, (((((la_d, lo_d), la_r), lo_r), ar_sr), ar_m2))| {
+                .collect();
+            par_for_each_vec(
+                cell_jobs,
+                true,
+                |(p, (((((la_d, lo_d), la_r), lo_r), ar_sr), ar_m2))| {
                     eval_cell_panel(p, la_d, lo_d, la_r, lo_r, ar_sr, ar_m2);
-                });
+                },
+            );
 
-            corner_lats_deg
-                .par_chunks_mut(panel_corners)
-                .zip(corner_lons_deg.par_chunks_mut(panel_corners))
-                .zip(corner_lats_rad.par_chunks_mut(panel_corners))
-                .zip(corner_lons_rad.par_chunks_mut(panel_corners))
+            let corner_jobs: Vec<_> = corner_lats_deg
+                .chunks_mut(panel_corners)
+                .zip(corner_lons_deg.chunks_mut(panel_corners))
+                .zip(corner_lats_rad.chunks_mut(panel_corners))
+                .zip(corner_lons_rad.chunks_mut(panel_corners))
                 .enumerate()
-                .for_each(|(p, (((la_d, lo_d), la_r), lo_r))| {
-                    eval_corner_panel(p, la_d, lo_d, la_r, lo_r);
-                });
+                .collect();
+            par_for_each_vec(corner_jobs, true, |(p, (((la_d, lo_d), la_r), lo_r))| {
+                eval_corner_panel(p, la_d, lo_d, la_r, lo_r);
+            });
         } else {
             for p in 0..6 {
                 let c0 = p * panel_cells;
@@ -386,16 +394,14 @@ impl CubedSphereSpec {
         let (_, edge_1d) = gnomonic_1d_axes(n, self.layout);
         let mut single_panel = vec![0.0_f64; panel_cells];
         if should_parallelize(panel_cells) {
-            single_panel
-                .par_chunks_mut(n)
-                .enumerate()
-                .for_each(|(j, row)| {
-                    let y0 = edge_1d[j];
-                    let y1 = edge_1d[j + 1];
-                    for i in 0..n {
-                        row[i] = gnomonic_rect_area_sr(edge_1d[i], edge_1d[i + 1], y0, y1);
-                    }
-                });
+            par_chunks_mut(&mut single_panel, n, true, |start, row| {
+                let j = start / n;
+                let y0 = edge_1d[j];
+                let y1 = edge_1d[j + 1];
+                for i in 0..n {
+                    row[i] = gnomonic_rect_area_sr(edge_1d[i], edge_1d[i + 1], y0, y1);
+                }
+            });
         } else {
             for j in 0..n {
                 let y0 = edge_1d[j];
@@ -435,18 +441,13 @@ impl CubedSphereSpec {
             }
         };
 
-        if should_parallelize(total) {
-            lats.par_chunks_mut(panel_cells)
-                .zip(lons.par_chunks_mut(panel_cells))
-                .enumerate()
-                .for_each(|(p, (la, lo))| eval_panel(p, la, lo));
-        } else {
-            for p in 0..6 {
-                let c0 = p * panel_cells;
-                let c1 = c0 + panel_cells;
-                eval_panel(p, &mut lats[c0..c1], &mut lons[c0..c1]);
-            }
-        }
+        par_chunks_mut_2(
+            &mut lats,
+            &mut lons,
+            panel_cells,
+            should_parallelize(total),
+            |start, la, lo| eval_panel(start / panel_cells, la, lo),
+        );
         (lats, lons)
     }
 
@@ -1173,14 +1174,11 @@ fn build_cubed_vs_ring_csr(
     let max_rows_per_slab = (csr_slab_budget_bytes() / 64).max(256);
     if n_tgt <= max_rows_per_slab || ring.nlat <= 1 {
         let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(total_cs) {
-            (0..total_cs)
-                .into_par_iter()
-                .map(|cs_idx| {
-                    let mut local = Vec::with_capacity(8);
-                    eval_cubed_cell_into(cs_idx, None, None, &mut local);
-                    local
-                })
-                .collect()
+            par_map_collect(total_cs, 256, true, |cs_idx| {
+                let mut local = Vec::with_capacity(8);
+                eval_cubed_cell_into(cs_idx, None, None, &mut local);
+                local
+            })
         } else {
             let mut all = Vec::with_capacity(total_cs * 4);
             for cs_idx in 0..total_cs {
@@ -1219,14 +1217,11 @@ fn build_cubed_vs_ring_csr(
         let z_filt = Some((z_lo, z_hi));
         let row_filt = Some((base_row, base_row + slab_pts));
         let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(total_cs) {
-            (0..total_cs)
-                .into_par_iter()
-                .map(|cs_idx| {
-                    let mut local = Vec::new();
-                    eval_cubed_cell_into(cs_idx, z_filt, row_filt, &mut local);
-                    local
-                })
-                .collect()
+            par_map_collect(total_cs, 256, true, |cs_idx| {
+                let mut local = Vec::new();
+                eval_cubed_cell_into(cs_idx, z_filt, row_filt, &mut local);
+                local
+            })
         } else {
             let mut all = Vec::new();
             for cs_idx in 0..total_cs {
@@ -1491,14 +1486,11 @@ fn build_cubed_vs_healpix_csr(
     let max_rows_per_slab = (csr_slab_budget_bytes() / 64).max(256);
     if n_tgt <= max_rows_per_slab {
         let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(total_cs) {
-            (0..total_cs)
-                .into_par_iter()
-                .map(|cs_idx| {
-                    let mut local = Vec::with_capacity(8);
-                    eval_cs_into(cs_idx, None, None, &mut local);
-                    local
-                })
-                .collect()
+            par_map_collect(total_cs, 256, true, |cs_idx| {
+                let mut local = Vec::with_capacity(8);
+                eval_cs_into(cs_idx, None, None, &mut local);
+                local
+            })
         } else {
             let mut all = Vec::with_capacity(total_cs * 4);
             for cs_idx in 0..total_cs {
@@ -1534,14 +1526,11 @@ fn build_cubed_vs_healpix_csr(
             let z_filt = Some((z_lo, z_hi));
             let row_filt = Some((off0, off0 + slab_pts));
             let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(total_cs) {
-                (0..total_cs)
-                    .into_par_iter()
-                    .map(|cs_idx| {
-                        let mut local = Vec::new();
-                        eval_cs_into(cs_idx, z_filt, row_filt, &mut local);
-                        local
-                    })
-                    .collect()
+                par_map_collect(total_cs, 256, true, |cs_idx| {
+                    let mut local = Vec::new();
+                    eval_cs_into(cs_idx, z_filt, row_filt, &mut local);
+                    local
+                })
             } else {
                 let mut all = Vec::new();
                 for cs_idx in 0..total_cs {
@@ -1576,14 +1565,11 @@ fn build_cubed_vs_healpix_csr(
             let z_filt = Some((z_lo, z_hi));
             let row_filt = Some((t0, t0 + slab_pts));
             let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(total_cs) {
-                (0..total_cs)
-                    .into_par_iter()
-                    .map(|cs_idx| {
-                        let mut local = Vec::new();
-                        eval_cs_into(cs_idx, z_filt, row_filt, &mut local);
-                        local
-                    })
-                    .collect()
+                par_map_collect(total_cs, 256, true, |cs_idx| {
+                    let mut local = Vec::new();
+                    eval_cs_into(cs_idx, z_filt, row_filt, &mut local);
+                    local
+                })
             } else {
                 let mut all = Vec::new();
                 for cs_idx in 0..total_cs {

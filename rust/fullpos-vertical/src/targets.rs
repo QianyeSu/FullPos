@@ -10,8 +10,10 @@
 //! - `extern/fullpos/upstream/arpifs/fullpos/fpview.F90`
 
 use fullpos_core::constants::{RATM, RDTDZ1, RZTROP};
+use fullpos_core::streaming::{
+    par_chunks_mut, try_par_chunks_mut_with_scratch, try_par_for_each_vec_with_scratch,
+};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::constants::{
     use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
@@ -134,13 +136,13 @@ pub fn ppleta(ak: &[f64], bk: &[f64], ps: &[f64], eta_levels: &[f64]) -> Result<
 
     if should_parallelize(ncol * nlev.max(nout)) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-        out.par_chunks_mut(tile_cols * nout)
-            .enumerate()
-            .try_for_each_init(
-                || scratch_pool.checkout(|| PpletaScratch::new(nlev)),
-                |sc, (tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk, sc),
-            )?;
+        try_par_chunks_mut_with_scratch(
+            &mut out,
+            tile_cols * nout,
+            true,
+            || PpletaScratch::new(nlev),
+            |start, chunk, sc| run_tile(start / nout, chunk, sc),
+        )?;
     } else {
         let mut sc = PpletaScratch::new(nlev);
         run_tile(0, &mut out, &mut sc)?;
@@ -392,13 +394,13 @@ fn pplteta_impl<C: ThermoConstSource>(
 
     if should_parallelize(ncol * nlev.max(nout)) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-        out.par_chunks_mut(tile_cols * nout)
-            .enumerate()
-            .try_for_each_init(
-                || scratch_pool.checkout(|| PpltetaScratch::new(nlev, reversed, has_q)),
-                |sc, (tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk, sc),
-            )?;
+        try_par_chunks_mut_with_scratch(
+            &mut out,
+            tile_cols * nout,
+            true,
+            || PpltetaScratch::new(nlev, reversed, has_q),
+            |start, chunk, sc| run_tile(start / nout, chunk, sc),
+        )?;
     } else {
         let mut sc = PpltetaScratch::new(nlev, reversed, has_q);
         run_tile(0, &mut out, &mut sc)?;
@@ -621,15 +623,18 @@ pub fn ppltp_full(
 
     if should_parallelize(ncol * nlev.max(nout)) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-        out_pres
-            .par_chunks_mut(tile_cols * nout)
-            .zip(out_cp2d.par_chunks_mut(tile_cols * nout))
+        let jobs: Vec<_> = out_pres
+            .chunks_mut(tile_cols * nout)
+            .zip(out_cp2d.chunks_mut(tile_cols * nout))
             .enumerate()
-            .try_for_each_init(
-                || scratch_pool.checkout(|| PpltpScratch::new(nlev, reversed)),
-                |sc, (tile_idx, (pc, cc))| run_tile(tile_idx * tile_cols, pc, cc, sc),
-            )?;
+            .map(|(tile_idx, (pc, cc))| (tile_idx * tile_cols, pc, cc))
+            .collect();
+        try_par_for_each_vec_with_scratch(
+            jobs,
+            true,
+            || PpltpScratch::new(nlev, reversed),
+            |(col_start, pc, cc), sc| run_tile(col_start, pc, cc, sc),
+        )?;
     } else {
         let mut sc = PpltpScratch::new(nlev, reversed);
         run_tile(0, &mut out_pres, &mut out_cp2d, &mut sc)?;
@@ -894,19 +899,21 @@ fn ppltw_impl<T: FullposFloat, C: ThermoConstSource>(
     let rg = tc.g();
     let hextrap_m = extrap.hextrap_m;
     let mut out = vec![T::ZERO; ncol];
-    if should_parallelize(total) {
-        out.par_iter_mut().enumerate().for_each(|(j, dst)| {
-            let r = j * nlev..(j + 1) * nlev;
-            let (ilevtop, nlextrap) = ppltw_col_bounds(&pgeo[r.clone()], rg, hextrap_m);
-            *dst = ppltw_col_with_tc(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp, tc);
-        });
-    } else {
-        for (j, dst) in out.iter_mut().enumerate() {
-            let r = j * nlev..(j + 1) * nlev;
-            let (ilevtop, nlextrap) = ppltw_col_bounds(&pgeo[r.clone()], rg, hextrap_m);
-            *dst = ppltw_col_with_tc(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp, tc);
-        }
-    }
+    let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+    par_chunks_mut(
+        &mut out,
+        tile_cols,
+        should_parallelize(total),
+        |start, chunk| {
+            for (off, dst) in chunk.iter_mut().enumerate() {
+                let j = start + off;
+                let r = j * nlev..(j + 1) * nlev;
+                let (ilevtop, nlextrap) = ppltw_col_bounds(&pgeo[r.clone()], rg, hextrap_m);
+                *dst =
+                    ppltw_col_with_tc(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp, tc);
+            }
+        },
+    );
     Ok(out)
 }
 
@@ -1088,9 +1095,9 @@ fn fpps_raw_impl<C: ThermoConstSource>(
 
     if should_parallelize(ncol * nlev.max(nout)) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        out.par_chunks_mut(tile_cols * nout)
-            .enumerate()
-            .for_each(|(tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk));
+        par_chunks_mut(&mut out, tile_cols * nout, true, |start, chunk| {
+            run_tile(start / nout, chunk);
+        });
     } else {
         run_tile(0, &mut out);
     }
@@ -1414,13 +1421,13 @@ fn fpps_impl<C: ThermoConstSource>(
 
     if should_parallelize(ncol * nlev.max(nout)) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-        out.par_chunks_mut(tile_cols * nout)
-            .enumerate()
-            .try_for_each_init(
-                || scratch_pool.checkout(|| FppsScratch::new(nlev, nout, rd, reversed, has_q)),
-                |sc, (tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk, sc),
-            )?;
+        try_par_chunks_mut_with_scratch(
+            &mut out,
+            tile_cols * nout,
+            true,
+            || FppsScratch::new(nlev, nout, rd, reversed, has_q),
+            |start, chunk, sc| run_tile(start / nout, chunk, sc),
+        )?;
     } else {
         let mut sc = FppsScratch::new(nlev, nout, rd, reversed, has_q);
         run_tile(0, &mut out, &mut sc)?;
@@ -1487,22 +1494,20 @@ pub fn fpview_weights(
     let mut out = vec![0.0_f64; ncol * nout];
     if should_parallelize(ncol * nout) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        out.par_chunks_mut(tile_cols * nout)
-            .enumerate()
-            .for_each(|(tile_idx, chunk)| {
-                let col_start = tile_idx * tile_cols;
-                let tile_cols = chunk.len() / nout;
-                for local_j in 0..tile_cols {
-                    let j = col_start + local_j;
-                    fpview_col(
-                        psp1[j],
-                        psp2[j],
-                        &pres2[j * nout..(j + 1) * nout],
-                        pdpblc,
-                        &mut chunk[local_j * nout..(local_j + 1) * nout],
-                    );
-                }
-            });
+        par_chunks_mut(&mut out, tile_cols * nout, true, |start, chunk| {
+            let col_start = start / nout;
+            let tile_cols = chunk.len() / nout;
+            for local_j in 0..tile_cols {
+                let j = col_start + local_j;
+                fpview_col(
+                    psp1[j],
+                    psp2[j],
+                    &pres2[j * nout..(j + 1) * nout],
+                    pdpblc,
+                    &mut chunk[local_j * nout..(local_j + 1) * nout],
+                );
+            }
+        });
     } else {
         for j in 0..ncol {
             fpview_col(
@@ -1898,13 +1903,13 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
 
     if should_parallelize(ncol * nlev.max(nout)) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-        out.par_chunks_mut(tile_cols * nout)
-            .enumerate()
-            .try_for_each_init(
-                || scratch_pool.checkout(|| TempPressuresScratch::new(nlev, nout, reversed)),
-                |sc, (tile_idx, chunk)| run_tile(tile_idx * tile_cols, chunk, sc),
-            )?;
+        try_par_chunks_mut_with_scratch(
+            &mut out,
+            tile_cols * nout,
+            true,
+            || TempPressuresScratch::new(nlev, nout, reversed),
+            |start, chunk, sc| run_tile(start / nout, chunk, sc),
+        )?;
     } else {
         let mut sc = TempPressuresScratch::new(nlev, nout, reversed);
         run_tile(0, &mut out, &mut sc)?;

@@ -15,8 +15,8 @@
 //! All kernels support native `f32` / `f64`, Rayon parallelism, zero `unsafe`, and
 //! OS `alloc_zeroed`/`calloc` output allocations via [`ZeroAllocFloat`].
 
+use fullpos_core::streaming::{par_chunks_mut, par_for_each_vec};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::plan::should_parallelize;
 use crate::vector::ZeroAllocFloat;
@@ -271,9 +271,9 @@ pub fn frame_indices_reduced(
 fn copy_parallel_if_large<T: FullposFloat>(src: &[T], dst: &mut [T]) {
     if should_parallelize(src.len()) {
         const CHUNK: usize = 32_768;
-        dst.par_chunks_mut(CHUNK)
-            .zip(src.par_chunks(CHUNK))
-            .for_each(|(d, s)| d.copy_from_slice(s));
+        par_chunks_mut(dst, CHUNK, true, |start, d| {
+            d.copy_from_slice(&src[start..start + d.len()]);
+        });
     } else {
         dst.copy_from_slice(src);
     }
@@ -363,17 +363,15 @@ pub fn frame_mask_2d_batch<T: ZeroAllocFloat>(
         let out_int = &mut out_field[top_len..bot_start];
         if par_rows {
             let strip_len = ROW_STRIP * nx;
-            out_int
-                .par_chunks_mut(strip_len)
-                .zip(in_int.par_chunks(strip_len))
-                .for_each(|(out_strip, in_strip)| {
-                    for (out_row, in_row) in out_strip
-                        .chunks_exact_mut(nx)
-                        .zip(in_strip.chunks_exact(nx))
-                    {
-                        mask_2d_interior_row(in_row, out_row, nx, frame, fill_value, zero_fill);
-                    }
-                });
+            par_chunks_mut(out_int, strip_len, true, |start, out_strip| {
+                let in_strip = &in_int[start..start + out_strip.len()];
+                for (out_row, in_row) in out_strip
+                    .chunks_exact_mut(nx)
+                    .zip(in_strip.chunks_exact(nx))
+                {
+                    mask_2d_interior_row(in_row, out_row, nx, frame, fill_value, zero_fill);
+                }
+            });
         } else {
             for (out_row, in_row) in out_int.chunks_exact_mut(nx).zip(in_int.chunks_exact(nx)) {
                 mask_2d_interior_row(in_row, out_row, nx, frame, fill_value, zero_fill);
@@ -382,9 +380,9 @@ pub fn frame_mask_2d_batch<T: ZeroAllocFloat>(
     };
 
     if par && nfields >= 4 {
-        out.par_chunks_exact_mut(field_len)
-            .zip(values.par_chunks_exact(field_len))
-            .for_each(|(out_f, in_f)| mask_field(in_f, out_f, false));
+        par_chunks_mut(&mut out, field_len, true, |start, out_f| {
+            mask_field(&values[start..start + field_len], out_f, false);
+        });
     } else {
         for (out_f, in_f) in out
             .chunks_exact_mut(field_len)
@@ -432,17 +430,22 @@ pub fn frame_extract_2d_batch<T: ZeroAllocFloat>(
         let in_int = &in_field[top_len..bot_in_start];
         let out_int = &mut out_field[top_len..bot_out_start];
         if par_rows {
-            out_int
-                .par_chunks_mut(ROW_STRIP * row_out_len)
-                .zip(in_int.par_chunks(ROW_STRIP * nx))
-                .for_each(|(out_strip, in_strip)| {
+            par_chunks_mut(
+                out_int,
+                ROW_STRIP * row_out_len,
+                true,
+                |start, out_strip| {
+                    let r0 = start / row_out_len;
+                    let n_rows = out_strip.len() / row_out_len;
+                    let in_strip = &in_int[r0 * nx..(r0 + n_rows) * nx];
                     for (out_row, in_row) in out_strip
                         .chunks_exact_mut(row_out_len)
                         .zip(in_strip.chunks_exact(nx))
                     {
                         extract_2d_interior_row(in_row, out_row, nx, frame);
                     }
-                });
+                },
+            );
         } else {
             for (out_row, in_row) in out_int
                 .chunks_exact_mut(row_out_len)
@@ -454,9 +457,10 @@ pub fn frame_extract_2d_batch<T: ZeroAllocFloat>(
     };
 
     if par && nfields >= 4 {
-        out.par_chunks_exact_mut(n_frame)
-            .zip(values.par_chunks_exact(field_len))
-            .for_each(|(out_f, in_f)| extract_field(in_f, out_f, false));
+        par_chunks_mut(&mut out, n_frame, true, |start, out_f| {
+            let f = start / n_frame;
+            extract_field(&values[f * field_len..(f + 1) * field_len], out_f, false);
+        });
     } else {
         for (out_f, in_f) in out
             .chunks_exact_mut(n_frame)
@@ -511,17 +515,17 @@ pub fn frame_expand_2d_batch<T: ZeroAllocFloat>(
         let in_int = &in_field[top_len..bot_in_start];
         let out_int = &mut out_field[top_len..bot_out_start];
         if par_rows {
-            out_int
-                .par_chunks_mut(ROW_STRIP * nx)
-                .zip(in_int.par_chunks(ROW_STRIP * row_in_len))
-                .for_each(|(out_strip, in_strip)| {
-                    for (out_row, in_row) in out_strip
-                        .chunks_exact_mut(nx)
-                        .zip(in_strip.chunks_exact(row_in_len))
-                    {
-                        expand_2d_interior_row(in_row, out_row, nx, frame, fill_value, zero_fill);
-                    }
-                });
+            par_chunks_mut(out_int, ROW_STRIP * nx, true, |start, out_strip| {
+                let r0 = start / nx;
+                let n_rows = out_strip.len() / nx;
+                let in_strip = &in_int[r0 * row_in_len..(r0 + n_rows) * row_in_len];
+                for (out_row, in_row) in out_strip
+                    .chunks_exact_mut(nx)
+                    .zip(in_strip.chunks_exact(row_in_len))
+                {
+                    expand_2d_interior_row(in_row, out_row, nx, frame, fill_value, zero_fill);
+                }
+            });
         } else {
             for (out_row, in_row) in out_int
                 .chunks_exact_mut(nx)
@@ -533,9 +537,10 @@ pub fn frame_expand_2d_batch<T: ZeroAllocFloat>(
     };
 
     if par && nfields >= 4 {
-        out.par_chunks_exact_mut(field_len)
-            .zip(frame_values.par_chunks_exact(n_frame))
-            .for_each(|(out_f, in_f)| expand_field(in_f, out_f, false));
+        par_chunks_mut(&mut out, field_len, true, |start, out_f| {
+            let f = start / field_len;
+            expand_field(&frame_values[f * n_frame..(f + 1) * n_frame], out_f, false);
+        });
     } else {
         for (out_f, in_f) in out
             .chunks_exact_mut(field_len)
@@ -655,7 +660,7 @@ pub fn frame_mask_reduced_batch<T: ZeroAllocFloat>(
         let out_int = &mut out_field[layout.top_in_end..layout.bot_in_start];
         if par_rings {
             let chunks = split_interior_ring_chunks(out_int, int_pl);
-            chunks.into_par_iter().for_each(|(start_rel, out_chunk)| {
+            par_for_each_vec(chunks, true, |(start_rel, out_chunk)| {
                 let mut out_pos = 0_usize;
                 let end_rel = (start_rel + RING_STRIP).min(int_pl.len());
                 for (rel_j, &nlon) in int_pl[start_rel..end_rel].iter().enumerate() {
@@ -689,9 +694,9 @@ pub fn frame_mask_reduced_batch<T: ZeroAllocFloat>(
     };
 
     if par && nfields >= 4 {
-        out.par_chunks_exact_mut(layout.npoints)
-            .zip(values.par_chunks_exact(layout.npoints))
-            .for_each(|(out_f, in_f)| mask_field(in_f, out_f, false));
+        par_chunks_mut(&mut out, layout.npoints, true, |start, out_f| {
+            mask_field(&values[start..start + layout.npoints], out_f, false);
+        });
     } else {
         for (out_f, in_f) in out
             .chunks_exact_mut(layout.npoints)
@@ -739,7 +744,7 @@ pub fn frame_extract_reduced_batch<T: ZeroAllocFloat>(
         let out_int = &mut out_field[layout.top_in_end..layout.bot_out_start];
         if par_rings {
             let chunks = split_interior_ring_chunks(out_int, int_out_lens);
-            chunks.into_par_iter().for_each(|(start_rel, out_chunk)| {
+            par_for_each_vec(chunks, true, |(start_rel, out_chunk)| {
                 let mut out_pos = 0_usize;
                 let end_rel = (start_rel + RING_STRIP).min(int_out_lens.len());
                 for (rel_j, &kept) in int_out_lens[start_rel..end_rel].iter().enumerate() {
@@ -771,9 +776,14 @@ pub fn frame_extract_reduced_batch<T: ZeroAllocFloat>(
     };
 
     if par && nfields >= 4 {
-        out.par_chunks_exact_mut(layout.n_frame)
-            .zip(values.par_chunks_exact(layout.npoints))
-            .for_each(|(out_f, in_f)| extract_field(in_f, out_f, false));
+        par_chunks_mut(&mut out, layout.n_frame, true, |start, out_f| {
+            let f = start / layout.n_frame;
+            extract_field(
+                &values[f * layout.npoints..(f + 1) * layout.npoints],
+                out_f,
+                false,
+            );
+        });
     } else {
         for (out_f, in_f) in out
             .chunks_exact_mut(layout.n_frame)
@@ -823,7 +833,7 @@ pub fn frame_expand_reduced_batch<T: ZeroAllocFloat>(
         let out_int = &mut out_field[layout.top_in_end..layout.bot_in_start];
         if par_rings {
             let chunks = split_interior_ring_chunks(out_int, int_pl);
-            chunks.into_par_iter().for_each(|(start_rel, out_chunk)| {
+            par_for_each_vec(chunks, true, |(start_rel, out_chunk)| {
                 let mut out_pos = 0_usize;
                 let end_rel = (start_rel + RING_STRIP).min(int_pl.len());
                 for (rel_j, &nlon) in int_pl[start_rel..end_rel].iter().enumerate() {
@@ -859,9 +869,14 @@ pub fn frame_expand_reduced_batch<T: ZeroAllocFloat>(
     };
 
     if par && nfields >= 4 {
-        out.par_chunks_exact_mut(layout.npoints)
-            .zip(frame_values.par_chunks_exact(layout.n_frame))
-            .for_each(|(out_f, in_f)| expand_field(in_f, out_f, false));
+        par_chunks_mut(&mut out, layout.npoints, true, |start, out_f| {
+            let f = start / layout.npoints;
+            expand_field(
+                &frame_values[f * layout.n_frame..(f + 1) * layout.n_frame],
+                out_f,
+                false,
+            );
+        });
     } else {
         for (out_f, in_f) in out
             .chunks_exact_mut(layout.npoints)

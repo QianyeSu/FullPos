@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use core::f64::consts::PI;
+use fullpos_core::streaming::{par_chunks_mut, par_chunks_mut_2, par_for_each_vec};
 use fullpos_core::{runtime_config, FullposError, FullposFloat, GaussianGridSpec, Result};
-use rayon::prelude::*;
 
 use crate::digest::Digest256;
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
@@ -635,18 +635,19 @@ impl MaskedHorizontalPlan {
                     (idx, [zdlat, pdlo1, pdlo2])
                 };
                 if use_par {
-                    indices
-                        .par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(coords.par_chunks_mut(TARGET_TILE_SIZE))
-                        .enumerate()
-                        .for_each(|(c_idx, (ic, cc))| {
-                            let base = c_idx * TARGET_TILE_SIZE;
+                    par_chunks_mut_2(
+                        &mut indices,
+                        &mut coords,
+                        TARGET_TILE_SIZE,
+                        true,
+                        |base, ic, cc| {
                             for k in 0..ic.len() {
                                 let (idx, crd) = fill_pt(base + k);
                                 ic[k] = idx;
                                 cc[k] = crd;
                             }
-                        });
+                        },
+                    );
                 } else {
                     for j in 0..n_targets {
                         let (idx, crd) = fill_pt(j);
@@ -785,22 +786,23 @@ impl MaskedHorizontalPlan {
                 };
 
                 if use_par {
-                    indices
-                        .par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(y_params.par_chunks_mut(TARGET_TILE_SIZE))
-                        .zip(x_params.par_chunks_mut(TARGET_TILE_SIZE))
-                        .zip(unmasked_w.par_chunks_mut(TARGET_TILE_SIZE))
+                    let jobs: Vec<_> = indices
+                        .chunks_mut(TARGET_TILE_SIZE)
+                        .zip(y_params.chunks_mut(TARGET_TILE_SIZE))
+                        .zip(x_params.chunks_mut(TARGET_TILE_SIZE))
+                        .zip(unmasked_w.chunks_mut(TARGET_TILE_SIZE))
                         .enumerate()
-                        .for_each(|(c_idx, (((ic, yc), xc), wc))| {
-                            let base = c_idx * TARGET_TILE_SIZE;
-                            for k in 0..ic.len() {
-                                let (idx, yp, xp, w) = fill_pt(base + k);
-                                ic[k] = idx;
-                                yc[k] = yp;
-                                xc[k] = xp;
-                                wc[k] = w;
-                            }
-                        });
+                        .collect();
+                    par_for_each_vec(jobs, true, |(c_idx, (((ic, yc), xc), wc))| {
+                        let base = c_idx * TARGET_TILE_SIZE;
+                        for k in 0..ic.len() {
+                            let (idx, yp, xp, w) = fill_pt(base + k);
+                            ic[k] = idx;
+                            yc[k] = yp;
+                            xc[k] = xp;
+                            wc[k] = w;
+                        }
+                    });
                 } else {
                     for j in 0..n_targets {
                         let (idx, yp, xp, w) = fill_pt(j);
@@ -961,10 +963,9 @@ impl MaskedHorizontalPlan {
 
             if should_parallelize(n_targets) {
                 let chunk_elems = TARGET_TILE_SIZE * stencil_len;
-                stencils
-                    .par_chunks_mut(chunk_elems)
-                    .enumerate()
-                    .for_each(|(c_idx, slice)| fill_chunk(c_idx * TARGET_TILE_SIZE, slice));
+                par_chunks_mut(&mut stencils, chunk_elems, true, |start, slice| {
+                    fill_chunk(start / stencil_len, slice);
+                });
             } else {
                 fill_chunk(0, &mut stencils);
             }
@@ -1023,13 +1024,13 @@ impl MaskedHorizontalPlan {
         let par_fields = nfields > 1 && should_parallelize(nfields.saturating_mul(self.n_targets));
 
         if par_fields {
-            out.par_chunks_mut(self.n_targets)
-                .enumerate()
-                .for_each(|(f, out_f)| {
-                    let src_f = &values[f * nsrc..(f + 1) * nsrc];
-                    let fmask = slice_mask_for_field(opts.source_mask, per_field_mask, f, nsrc);
-                    self.apply_field_into(src_f, out_f, fmask, opts, false);
-                });
+            let n_targets = self.n_targets;
+            par_chunks_mut(&mut out, n_targets, true, |start, out_f| {
+                let f = start / n_targets;
+                let src_f = &values[f * nsrc..(f + 1) * nsrc];
+                let fmask = slice_mask_for_field(opts.source_mask, per_field_mask, f, nsrc);
+                self.apply_field_into(src_f, out_f, fmask, opts, false);
+            });
         } else {
             let par_inner = nfields == 1;
             for (f, out_f) in out.chunks_mut(self.n_targets).enumerate() {
@@ -1186,9 +1187,9 @@ impl MaskedHorizontalPlan {
                     }
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(n_tlon)
-                        .enumerate()
-                        .for_each(|(ty, out_row)| eval_row(ty, out_row));
+                    par_chunks_mut(out, n_tlon, true, |start, out_row| {
+                        eval_row(start / n_tlon, out_row);
+                    });
                 } else {
                     for (ty, out_row) in out.chunks_mut(n_tlon).enumerate() {
                         eval_row(ty, out_row);
@@ -1238,13 +1239,15 @@ impl MaskedHorizontalPlan {
                         }
                     };
                 if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(indices.par_chunks(TARGET_TILE_SIZE))
-                        .zip(coords.par_chunks(TARGET_TILE_SIZE))
-                        .enumerate()
-                        .for_each(|(c_idx, ((oc, ic), cc))| {
-                            eval_chunk(c_idx * TARGET_TILE_SIZE, oc, ic, cc)
-                        });
+                    par_chunks_mut(out, TARGET_TILE_SIZE, true, |start, oc| {
+                        let len = oc.len();
+                        eval_chunk(
+                            start,
+                            oc,
+                            &indices[start..start + len],
+                            &coords[start..start + len],
+                        );
+                    });
                 } else {
                     eval_chunk(0, out, indices, coords);
                 }
@@ -1395,15 +1398,17 @@ impl MaskedHorizontalPlan {
                     }
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(indices.par_chunks(TARGET_TILE_SIZE))
-                        .zip(y_params.par_chunks(TARGET_TILE_SIZE))
-                        .zip(x_params.par_chunks(TARGET_TILE_SIZE))
-                        .zip(unmasked_w.par_chunks(TARGET_TILE_SIZE))
-                        .enumerate()
-                        .for_each(|(c_idx, ((((oc, ic), yc), xc), wc))| {
-                            eval_chunk(c_idx * TARGET_TILE_SIZE, oc, ic, yc, xc, wc)
-                        });
+                    par_chunks_mut(out, TARGET_TILE_SIZE, true, |start, oc| {
+                        let len = oc.len();
+                        eval_chunk(
+                            start,
+                            oc,
+                            &indices[start..start + len],
+                            &y_params[start..start + len],
+                            &x_params[start..start + len],
+                            &unmasked_w[start..start + len],
+                        );
+                    });
                 } else {
                     eval_chunk(0, out, indices, y_params, x_params, unmasked_w);
                 }
@@ -1521,9 +1526,9 @@ impl MaskedHorizontalPlan {
                     }
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(n_tlon)
-                        .enumerate()
-                        .for_each(|(ty, out_row)| eval_row(ty, out_row));
+                    par_chunks_mut(out, n_tlon, true, |start, out_row| {
+                        eval_row(start / n_tlon, out_row);
+                    });
                 } else {
                     for (ty, out_row) in out.chunks_mut(n_tlon).enumerate() {
                         eval_row(ty, out_row);
@@ -1612,11 +1617,11 @@ impl MaskedHorizontalPlan {
                     }
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
-                    let st_chunk = TARGET_TILE_SIZE * slen;
-                    out.par_chunks_mut(TARGET_TILE_SIZE)
-                        .zip(stencils.par_chunks(st_chunk))
-                        .enumerate()
-                        .for_each(|(c_idx, (oc, sc))| eval_chunk(c_idx * TARGET_TILE_SIZE, oc, sc));
+                    par_chunks_mut(out, TARGET_TILE_SIZE, true, |start, oc| {
+                        let s_start = start * slen;
+                        let s_end = s_start + oc.len() * slen;
+                        eval_chunk(start, oc, &stencils[s_start..s_end]);
+                    });
                 } else {
                     eval_chunk(0, out, stencils);
                 }

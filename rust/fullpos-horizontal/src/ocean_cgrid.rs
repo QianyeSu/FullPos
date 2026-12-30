@@ -22,7 +22,10 @@
 
 use std::sync::{Arc, OnceLock};
 
-use rayon::prelude::*;
+use fullpos_core::streaming::{
+    par_all_range, par_any_range, par_chunks_mut, par_chunks_mut_2, par_chunks_mut_3,
+    par_for_each_vec, par_map_collect_with_scratch,
+};
 
 use fullpos_core::{
     fij_corner_to_z_lon, runtime_config, FullposError, FullposFloat, HealpixOrder, Result,
@@ -386,15 +389,12 @@ fn points_to_unit_xyz_par(lats_rad: &[f64], lons_rad: &[f64]) -> Vec<[f64; 3]> {
     let mut pts = vec![[0.0_f64; 3]; n];
     if should_parallelize(n) {
         let tile_pts = runtime_config::cgrid_tile_pts();
-        pts.par_chunks_mut(tile_pts)
-            .enumerate()
-            .for_each(|(c_idx, chunk)| {
-                let start = c_idx * tile_pts;
-                for (j, dst) in chunk.iter_mut().enumerate() {
-                    let idx = start + j;
-                    *dst = latlon_to_unit_xyz(lats_rad[idx], lons_rad[idx]);
-                }
-            });
+        par_chunks_mut(&mut pts, tile_pts, true, |start, chunk| {
+            for (j, dst) in chunk.iter_mut().enumerate() {
+                let idx = start + j;
+                *dst = latlon_to_unit_xyz(lats_rad[idx], lons_rad[idx]);
+            }
+        });
     } else {
         for i in 0..n {
             pts[i] = latlon_to_unit_xyz(lats_rad[i], lons_rad[i]);
@@ -486,7 +486,9 @@ pub fn infer_cgrid_geometry(
     validate_len_f64(t_lon_rad, npts, "t_lon_rad")?;
     let has_nonfinite = |s: &[f64]| {
         if should_parallelize(npts) {
-            s.par_iter().any(|v| !v.is_finite())
+            par_any_range(s.len(), 4_096, true, |start, end| {
+                s[start..end].iter().any(|v| !v.is_finite())
+            })
         } else {
             s.iter().any(|v| !v.is_finite())
         }
@@ -532,7 +534,9 @@ pub fn infer_cgrid_geometry(
         if let Some(s) = opt {
             validate_len_f64(s, npts, name)?;
             let bad = if should_parallelize(npts) {
-                s.par_iter().any(|v| !v.is_finite() || *v < 0.0)
+                par_any_range(s.len(), 4_096, true, |start, end| {
+                    s[start..end].iter().any(|v| !v.is_finite() || *v < 0.0)
+                })
             } else {
                 s.iter().any(|v| !v.is_finite() || *v < 0.0)
             };
@@ -555,11 +559,9 @@ pub fn infer_cgrid_geometry(
     }
 
     let nonneg_lon = if should_parallelize(npts) {
-        t_lon_rad
-            .par_iter()
-            .copied()
-            .reduce(|| f64::INFINITY, f64::min)
-            >= -1.0e-9
+        par_all_range(t_lon_rad.len(), 4_096, true, |start, end| {
+            t_lon_rad[start..end].iter().all(|&v| v >= -1.0e-9)
+        })
     } else {
         t_lon_rad.iter().copied().fold(f64::INFINITY, f64::min) >= -1.0e-9
     };
@@ -594,11 +596,14 @@ pub fn infer_cgrid_geometry(
             }
         };
         if par_rows {
-            pu.par_chunks_exact_mut(nx)
-                .zip(ula.par_chunks_exact_mut(nx))
-                .zip(ulo.par_chunks_exact_mut(nx))
-                .enumerate()
-                .for_each(|(j, ((p_r, a_r), o_r))| fill_u_row(j, p_r, a_r, o_r));
+            par_chunks_mut_3(
+                &mut pu,
+                &mut ula,
+                &mut ulo,
+                nx,
+                true,
+                |start, p_r, a_r, o_r| fill_u_row(start / nx, p_r, a_r, o_r),
+            );
         } else {
             for j in 0..ny {
                 let s = j * nx;
@@ -636,12 +641,14 @@ pub fn infer_cgrid_geometry(
             }
         };
         if par_rows {
-            pv[..interior]
-                .par_chunks_exact_mut(nx)
-                .zip(vla[..interior].par_chunks_exact_mut(nx))
-                .zip(vlo[..interior].par_chunks_exact_mut(nx))
-                .enumerate()
-                .for_each(|(j, ((p_r, a_r), o_r))| fill_v_row(j, p_r, a_r, o_r));
+            par_chunks_mut_3(
+                &mut pv[..interior],
+                &mut vla[..interior],
+                &mut vlo[..interior],
+                nx,
+                true,
+                |start, p_r, a_r, o_r| fill_v_row(start / nx, p_r, a_r, o_r),
+            );
         } else {
             for j in 0..(ny - 1) {
                 let s = j * nx;
@@ -703,12 +710,14 @@ pub fn infer_cgrid_geometry(
             }
         };
         if par_rows {
-            pf[..interior]
-                .par_chunks_exact_mut(nx)
-                .zip(fla[..interior].par_chunks_exact_mut(nx))
-                .zip(flo[..interior].par_chunks_exact_mut(nx))
-                .enumerate()
-                .for_each(|(j, ((p_r, a_r), o_r))| fill_f_row(j, p_r, a_r, o_r));
+            par_chunks_mut_3(
+                &mut pf[..interior],
+                &mut fla[..interior],
+                &mut flo[..interior],
+                nx,
+                true,
+                |start, p_r, a_r, o_r| fill_f_row(start / nx, p_r, a_r, o_r),
+            );
         } else {
             for j in 0..(ny - 1) {
                 let s = j * nx;
@@ -784,9 +793,7 @@ pub fn infer_cgrid_geometry(
                 }
             };
             if par_rows {
-                out.par_chunks_exact_mut(nx)
-                    .enumerate()
-                    .for_each(|(j, r)| fill_row(j, r));
+                par_chunks_mut(&mut out, nx, true, |start, r| fill_row(start / nx, r));
             } else {
                 for (j, r) in out.chunks_exact_mut(nx).enumerate() {
                     fill_row(j, r);
@@ -809,10 +816,9 @@ pub fn infer_cgrid_geometry(
                 }
             };
             if par_rows {
-                out[..interior]
-                    .par_chunks_exact_mut(nx)
-                    .enumerate()
-                    .for_each(|(j, r)| fill_row(j, r));
+                par_chunks_mut(&mut out[..interior], nx, true, |start, r| {
+                    fill_row(start / nx, r);
+                });
             } else {
                 for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
                     fill_row(j, r);
@@ -857,9 +863,7 @@ pub fn infer_cgrid_geometry(
                 }
             };
             if par_rows {
-                out.par_chunks_exact_mut(nx)
-                    .enumerate()
-                    .for_each(|(j, r)| fill_row(j, r));
+                par_chunks_mut(&mut out, nx, true, |start, r| fill_row(start / nx, r));
             } else {
                 for (j, r) in out.chunks_exact_mut(nx).enumerate() {
                     fill_row(j, r);
@@ -886,9 +890,7 @@ pub fn infer_cgrid_geometry(
                 }
             };
             if par_rows {
-                out.par_chunks_exact_mut(nx)
-                    .enumerate()
-                    .for_each(|(j, r)| fill_row(j, r));
+                par_chunks_mut(&mut out, nx, true, |start, r| fill_row(start / nx, r));
             } else {
                 for (j, r) in out.chunks_exact_mut(nx).enumerate() {
                     fill_row(j, r);
@@ -921,9 +923,7 @@ pub fn infer_cgrid_geometry(
                 }
             };
             if par_rows {
-                out.par_chunks_exact_mut(nx)
-                    .enumerate()
-                    .for_each(|(j, r)| fill_row(j, r));
+                par_chunks_mut(&mut out, nx, true, |start, r| fill_row(start / nx, r));
             } else {
                 for (j, r) in out.chunks_exact_mut(nx).enumerate() {
                     fill_row(j, r);
@@ -953,10 +953,9 @@ pub fn infer_cgrid_geometry(
                 }
             };
             if par_rows {
-                out[..interior]
-                    .par_chunks_exact_mut(nx)
-                    .enumerate()
-                    .for_each(|(j, r)| fill_row(j, r));
+                par_chunks_mut(&mut out[..interior], nx, true, |start, r| {
+                    fill_row(start / nx, r);
+                });
             } else {
                 for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
                     fill_row(j, r);
@@ -999,10 +998,9 @@ pub fn infer_cgrid_geometry(
                 }
             };
             if par_rows {
-                out[..interior]
-                    .par_chunks_exact_mut(nx)
-                    .enumerate()
-                    .for_each(|(j, r)| fill_row(j, r));
+                par_chunks_mut(&mut out[..interior], nx, true, |start, r| {
+                    fill_row(start / nx, r);
+                });
             } else {
                 for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
                     fill_row(j, r);
@@ -1040,10 +1038,9 @@ pub fn infer_cgrid_geometry(
                 }
             };
             if par_rows {
-                out[..interior]
-                    .par_chunks_exact_mut(nx)
-                    .enumerate()
-                    .for_each(|(j, r)| fill_row(j, r));
+                par_chunks_mut(&mut out[..interior], nx, true, |start, r| {
+                    fill_row(start / nx, r);
+                });
             } else {
                 for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
                     fill_row(j, r);
@@ -1100,9 +1097,7 @@ pub fn infer_cgrid_geometry(
                         }
                     };
                     if par_rows {
-                        out.par_chunks_exact_mut(nx)
-                            .enumerate()
-                            .for_each(|(j, r)| fill_row(j, r));
+                        par_chunks_mut(&mut out, nx, true, |start, r| fill_row(start / nx, r));
                     } else {
                         for (j, r) in out.chunks_exact_mut(nx).enumerate() {
                             fill_row(j, r);
@@ -1127,9 +1122,7 @@ pub fn infer_cgrid_geometry(
                         }
                     };
                     if par_rows {
-                        out.par_chunks_exact_mut(nx)
-                            .enumerate()
-                            .for_each(|(j, r)| fill_row(j, r));
+                        par_chunks_mut(&mut out, nx, true, |start, r| fill_row(start / nx, r));
                     } else {
                         for (j, r) in out.chunks_exact_mut(nx).enumerate() {
                             fill_row(j, r);
@@ -1160,9 +1153,7 @@ pub fn infer_cgrid_geometry(
                         }
                     };
                     if par_rows {
-                        out.par_chunks_exact_mut(nx)
-                            .enumerate()
-                            .for_each(|(j, r)| fill_row(j, r));
+                        par_chunks_mut(&mut out, nx, true, |start, r| fill_row(start / nx, r));
                     } else {
                         for (j, r) in out.chunks_exact_mut(nx).enumerate() {
                             fill_row(j, r);
@@ -1191,10 +1182,9 @@ pub fn infer_cgrid_geometry(
                         }
                     };
                     if par_rows {
-                        out[..interior]
-                            .par_chunks_exact_mut(nx)
-                            .enumerate()
-                            .for_each(|(j, r)| fill_row(j, r));
+                        par_chunks_mut(&mut out[..interior], nx, true, |start, r| {
+                            fill_row(start / nx, r);
+                        });
                     } else {
                         for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
                             fill_row(j, r);
@@ -1378,9 +1368,7 @@ pub fn cgrid_divergence<T: ZeroAllocFloat>(
     };
 
     if should_parallelize(total) {
-        out.par_chunks_exact_mut(nx)
-            .enumerate()
-            .for_each(|(r, dst)| eval_row(r, dst));
+        par_chunks_mut(&mut out, nx, true, |start, dst| eval_row(start / nx, dst));
     } else {
         for (r, dst) in out.chunks_exact_mut(nx).enumerate() {
             eval_row(r, dst);
@@ -1525,9 +1513,7 @@ pub fn cgrid_vorticity<T: ZeroAllocFloat>(
     };
 
     if should_parallelize(total) {
-        out.par_chunks_exact_mut(nx)
-            .enumerate()
-            .for_each(|(r, dst)| eval_row(r, dst));
+        par_chunks_mut(&mut out, nx, true, |start, dst| eval_row(start / nx, dst));
     } else {
         for (r, dst) in out.chunks_exact_mut(nx).enumerate() {
             eval_row(r, dst);
@@ -1884,11 +1870,9 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
     };
 
     if should_parallelize(total) {
-        u_out
-            .par_chunks_exact_mut(nx)
-            .zip(v_out.par_chunks_exact_mut(nx))
-            .enumerate()
-            .for_each(|(r, (du, dv))| eval_row(r, du, dv));
+        par_chunks_mut_2(&mut u_out, &mut v_out, nx, true, |start, du, dv| {
+            eval_row(start / nx, du, dv);
+        });
     } else {
         for (r, (du, dv)) in u_out
             .chunks_exact_mut(nx)
@@ -1934,9 +1918,7 @@ fn build_cgrid_face_vectors(grid: &CGridView<'_>, need_t_basis: bool) -> Result<
             }
         };
         if par {
-            out.par_chunks_exact_mut(nx)
-                .enumerate()
-                .for_each(|(j, r)| fill_row(j, r));
+            par_chunks_mut(&mut out, nx, true, |start, r| fill_row(start / nx, r));
         } else {
             for (j, r) in out.chunks_exact_mut(nx).enumerate() {
                 fill_row(j, r);
@@ -1958,10 +1940,9 @@ fn build_cgrid_face_vectors(grid: &CGridView<'_>, need_t_basis: bool) -> Result<
             }
         };
         if par {
-            out[..interior]
-                .par_chunks_exact_mut(nx)
-                .enumerate()
-                .for_each(|(j, r)| fill_row(j, r));
+            par_chunks_mut(&mut out[..interior], nx, true, |start, r| {
+                fill_row(start / nx, r);
+            });
         } else {
             for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
                 fill_row(j, r);
@@ -1986,10 +1967,11 @@ fn build_cgrid_face_vectors(grid: &CGridView<'_>, need_t_basis: bool) -> Result<
         *slot = [-slon, clon, 0.0, -slat * clon, -slat * slon, clat];
     };
     if par {
-        t_geo_e
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(g, slot)| fill_geo(g, slot));
+        par_chunks_mut(&mut t_geo_e, 4_096, true, |start, chunk| {
+            for (k, slot) in chunk.iter_mut().enumerate() {
+                fill_geo(start + k, slot);
+            }
+        });
     } else {
         for (g, slot) in t_geo_e.iter_mut().enumerate() {
             fill_geo(g, slot);
@@ -2014,9 +1996,11 @@ fn build_cgrid_face_vectors(grid: &CGridView<'_>, need_t_basis: bool) -> Result<
             ];
         };
         if par {
-            tb.par_iter_mut()
-                .enumerate()
-                .for_each(|(g, slot)| fill_tb(g, slot));
+            par_chunks_mut(&mut tb, 4_096, true, |start, chunk| {
+                for (k, slot) in chunk.iter_mut().enumerate() {
+                    fill_tb(start + k, slot);
+                }
+            });
         } else {
             for (g, slot) in tb.iter_mut().enumerate() {
                 fill_tb(g, slot);
@@ -2047,9 +2031,7 @@ fn build_cgrid_face_vectors(grid: &CGridView<'_>, need_t_basis: bool) -> Result<
         }
     };
     if par {
-        eu.par_chunks_exact_mut(nx)
-            .enumerate()
-            .for_each(|(j, r)| fill_eu_row(j, r));
+        par_chunks_mut(&mut eu, nx, true, |start, r| fill_eu_row(start / nx, r));
     } else {
         for (j, r) in eu.chunks_exact_mut(nx).enumerate() {
             fill_eu_row(j, r);
@@ -2068,10 +2050,9 @@ fn build_cgrid_face_vectors(grid: &CGridView<'_>, need_t_basis: bool) -> Result<
         }
     };
     if par {
-        ev[..interior]
-            .par_chunks_exact_mut(nx)
-            .enumerate()
-            .for_each(|(j, r)| fill_ev_row(j, r));
+        par_chunks_mut(&mut ev[..interior], nx, true, |start, r| {
+            fill_ev_row(start / nx, r);
+        });
     } else {
         for (j, r) in ev[..interior].chunks_exact_mut(nx).enumerate() {
             fill_ev_row(j, r);
@@ -2294,11 +2275,9 @@ fn agrid_to_cgrid_with_bases<T: ZeroAllocFloat>(
     };
 
     if should_parallelize(total) {
-        u_out
-            .par_chunks_exact_mut(nx)
-            .zip(v_out.par_chunks_exact_mut(nx))
-            .enumerate()
-            .for_each(|(r, (du, dv))| eval_row(r, du, dv));
+        par_chunks_mut_2(&mut u_out, &mut v_out, nx, true, |start, du, dv| {
+            eval_row(start / nx, du, dv);
+        });
     } else {
         for (r, (du, dv)) in u_out
             .chunks_exact_mut(nx)
@@ -2558,9 +2537,7 @@ fn build_curvilinear_quad_geom(spec: CurvilinearQuadSpec<'_>) -> Result<CellQuad
             }
         };
         if par {
-            out.par_chunks_exact_mut(nx)
-                .enumerate()
-                .for_each(|(j, r)| fill_row(j, r));
+            par_chunks_mut(&mut out, nx, true, |start, r| fill_row(start / nx, r));
         } else {
             for (j, r) in out.chunks_exact_mut(nx).enumerate() {
                 fill_row(j, r);
@@ -2581,10 +2558,9 @@ fn build_curvilinear_quad_geom(spec: CurvilinearQuadSpec<'_>) -> Result<CellQuad
             }
         };
         if par {
-            out[..interior]
-                .par_chunks_exact_mut(nx)
-                .enumerate()
-                .for_each(|(j, r)| fill_row(j, r));
+            par_chunks_mut(&mut out[..interior], nx, true, |start, r| {
+                fill_row(start / nx, r);
+            });
         } else {
             for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
                 fill_row(j, r);
@@ -2625,10 +2601,9 @@ fn build_curvilinear_quad_geom(spec: CurvilinearQuadSpec<'_>) -> Result<CellQuad
             }
         };
         if par {
-            out[..interior]
-                .par_chunks_exact_mut(nx)
-                .enumerate()
-                .for_each(|(j, r)| fill_row(j, r));
+            par_chunks_mut(&mut out[..interior], nx, true, |start, r| {
+                fill_row(start / nx, r);
+            });
         } else {
             for (j, r) in out[..interior].chunks_exact_mut(nx).enumerate() {
                 fill_row(j, r);
@@ -2752,13 +2727,16 @@ fn build_curvilinear_quad_geom(spec: CurvilinearQuadSpec<'_>) -> Result<CellQuad
     };
 
     if should_parallelize(npts) {
-        quads
-            .par_chunks_exact_mut(nx)
-            .zip(centers.par_chunks_exact_mut(nx))
-            .zip(bound_r.par_chunks_exact_mut(nx))
-            .zip(areas.par_chunks_exact_mut(nx))
+        let jobs: Vec<_> = quads
+            .chunks_exact_mut(nx)
+            .zip(centers.chunks_exact_mut(nx))
+            .zip(bound_r.chunks_exact_mut(nx))
+            .zip(areas.chunks_exact_mut(nx))
             .enumerate()
-            .for_each(|(j, (((q_r, c_r), r_r), a_r))| build_row(j, q_r, c_r, r_r, a_r));
+            .collect();
+        par_for_each_vec(jobs, true, |(j, (((q_r, c_r), r_r), a_r))| {
+            build_row(j, q_r, c_r, r_r, a_r);
+        });
     } else {
         for j in 0..ny {
             let s = j * nx;
@@ -2820,17 +2798,21 @@ fn build_conservative_grid_quad_geom(grid: &ConservativeGrid) -> Result<CellQuad
             };
 
             if should_parallelize(npts) {
-                centers
-                    .par_iter_mut()
-                    .zip(quads.par_iter_mut())
-                    .zip(bound_r.par_iter_mut())
-                    .enumerate()
-                    .for_each(|(idx, ((c, q), r))| {
-                        let (cc, qq, rr) = fill_pix(idx);
-                        *c = cc;
-                        *q = qq;
-                        *r = rr;
-                    });
+                par_chunks_mut_3(
+                    &mut centers,
+                    &mut quads,
+                    &mut bound_r,
+                    4_096,
+                    true,
+                    |start, c_c, q_c, r_c| {
+                        for k in 0..c_c.len() {
+                            let (cc, qq, rr) = fill_pix(start + k);
+                            c_c[k] = cc;
+                            q_c[k] = qq;
+                            r_c[k] = rr;
+                        }
+                    },
+                );
             } else {
                 for idx in 0..npts {
                     let (cc, qq, rr) = fill_pix(idx);
@@ -2982,17 +2964,17 @@ fn build_quad_overlap_csr(src: &CellQuadGeom, tgt: &CellQuadGeom) -> Result<CsrW
     };
 
     let rows: Vec<Vec<(u32, f64)>> = if should_parallelize(n_tgt) {
-        (0..n_tgt)
-            .into_par_iter()
-            .map_init(
-                || (KdScratch::new(), Vec::with_capacity(32)),
-                |(scratch, cand), t| {
-                    let mut entries = Vec::with_capacity(8);
-                    compute_row(t, scratch, cand, &mut entries);
-                    entries
-                },
-            )
-            .collect()
+        par_map_collect_with_scratch(
+            n_tgt,
+            64,
+            true,
+            || (KdScratch::new(), Vec::with_capacity(32)),
+            |t, (scratch, cand)| {
+                let mut entries = Vec::with_capacity(8);
+                compute_row(t, scratch, cand, &mut entries);
+                entries
+            },
+        )
     } else {
         let mut scratch = KdScratch::new();
         let mut cand = Vec::with_capacity(32);

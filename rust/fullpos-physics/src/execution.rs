@@ -2,9 +2,11 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_2, should_parallelize, try_par_chunks_mut,
+    try_par_for_each_range, STREAM_TILE_COLS,
+};
 use fullpos_core::{active_rayon_threads, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 /// Capability metadata exposed for runtime diagnostics and Python bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,15 +94,7 @@ pub(crate) fn eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) + Sync>(
     work_items: usize,
     f: F,
 ) {
-    if should_parallelize(work_items) {
-        out.par_chunks_mut(STREAM_TILE_COLS)
-            .enumerate()
-            .for_each(|(tile_idx, tile)| f(tile_idx * STREAM_TILE_COLS, tile));
-    } else {
-        for (tile_idx, tile) in out.chunks_mut(STREAM_TILE_COLS).enumerate() {
-            f(tile_idx * STREAM_TILE_COLS, tile);
-        }
-    }
+    par_chunks_mut(out, STREAM_TILE_COLS, should_parallelize(work_items), f);
 }
 
 /// Fallible variant of [`eval_chunks_1d`]: the first `Err` returned by `f` aborts the sweep.
@@ -110,15 +104,7 @@ pub(crate) fn try_eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) -> Result<()> +
     work_items: usize,
     f: F,
 ) -> Result<()> {
-    if should_parallelize(work_items) {
-        out.par_chunks_mut(STREAM_TILE_COLS)
-            .enumerate()
-            .try_for_each(|(tile_idx, tile)| f(tile_idx * STREAM_TILE_COLS, tile))
-    } else {
-        out.chunks_mut(STREAM_TILE_COLS)
-            .enumerate()
-            .try_for_each(|(tile_idx, tile)| f(tile_idx * STREAM_TILE_COLS, tile))
-    }
+    try_par_chunks_mut(out, STREAM_TILE_COLS, should_parallelize(work_items), f)
 }
 
 /// Evaluate `f(index)` across `0..n` in cache-resident `STREAM_TILE_COLS` tiles,
@@ -132,15 +118,14 @@ pub fn eval_pointwise_tiled<T: FullposFloat, F: Fn(usize) -> f64 + Sync>(
         return Ok(Vec::new());
     }
     let mut out = vec![T::ZERO; n];
-    if should_parallelize(n) {
-        out.par_chunks_mut(STREAM_TILE_COLS)
-            .enumerate()
-            .for_each(|(tile_idx, tile)| eval_tile(tile_idx, tile, &f));
-    } else {
-        for (tile_idx, tile) in out.chunks_mut(STREAM_TILE_COLS).enumerate() {
-            eval_tile(tile_idx, tile, &f);
-        }
-    }
+    par_chunks_mut(
+        &mut out,
+        STREAM_TILE_COLS,
+        should_parallelize(n),
+        |start, tile| {
+            eval_tile(start / STREAM_TILE_COLS, tile, &f);
+        },
+    );
     Ok(out)
 }
 
@@ -259,11 +244,12 @@ pub(crate) fn validate_top_down_field<T: FullposFloat>(
         }
         Ok(())
     };
-    if par {
-        (0..n_tiles).into_par_iter().try_for_each(check_tile)
-    } else {
-        (0..n_tiles).try_for_each(check_tile)
-    }
+    try_par_for_each_range(n_tiles, 1, par, |s, e| {
+        for tile_idx in s..e {
+            check_tile(tile_idx)?;
+        }
+        Ok(())
+    })
 }
 
 #[inline]
@@ -521,11 +507,12 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
             }
             Ok(())
         };
-        if par {
-            (0..n_tiles).into_par_iter().try_for_each(check_tile)?;
-        } else {
-            (0..n_tiles).try_for_each(check_tile)?;
-        }
+        try_par_for_each_range(n_tiles, 1, par, |s, e| {
+            for tile_idx in s..e {
+                check_tile(tile_idx)?;
+            }
+            Ok(())
+        })?;
     }
 
     let invalid_geom = has_invalid_geom.load(Ordering::Relaxed);
@@ -549,24 +536,16 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
                 VerticalOrder::Pressure => invalid_p,
                 VerticalOrder::HalfLevelPressure => invalid_half_p,
             };
-            let commit_pair = |(tile_idx, (d0, d1)): (usize, (&mut [f64], &mut [f64]))| {
-                let start = tile_idx * tile_cols;
-                commit_bottom_up_tile(chunk_levels, ncol, start, s0, d0, o0, inv0);
-                commit_bottom_up_tile(chunk_levels, ncol, start, s1, d1, o1, inv1);
-            };
-            if par {
-                f0.last_finite[..ncol]
-                    .par_chunks_mut(tile_cols)
-                    .zip(f1.last_finite[..ncol].par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .for_each(commit_pair);
-            } else {
-                f0.last_finite[..ncol]
-                    .chunks_mut(tile_cols)
-                    .zip(f1.last_finite[..ncol].chunks_mut(tile_cols))
-                    .enumerate()
-                    .for_each(commit_pair);
-            }
+            par_chunks_mut_2(
+                &mut f0.last_finite[..ncol],
+                &mut f1.last_finite[..ncol],
+                tile_cols,
+                par,
+                |start, d0, d1| {
+                    commit_bottom_up_tile(chunk_levels, ncol, start, s0, d0, o0, inv0);
+                    commit_bottom_up_tile(chunk_levels, ncol, start, s1, d1, o1, inv1);
+                },
+            );
         }
     }
     if let [rem] = pairs.into_remainder() {
@@ -577,20 +556,9 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
             VerticalOrder::Pressure => invalid_p,
             VerticalOrder::HalfLevelPressure => invalid_half_p,
         };
-        let commit_one = |(tile_idx, d0): (usize, &mut [f64])| {
-            commit_bottom_up_tile(chunk_levels, ncol, tile_idx * tile_cols, s0, d0, o0, inv0);
-        };
-        if par {
-            rem.last_finite[..ncol]
-                .par_chunks_mut(tile_cols)
-                .enumerate()
-                .for_each(commit_one);
-        } else {
-            rem.last_finite[..ncol]
-                .chunks_mut(tile_cols)
-                .enumerate()
-                .for_each(commit_one);
-        }
+        par_chunks_mut(&mut rem.last_finite[..ncol], tile_cols, par, |start, d0| {
+            commit_bottom_up_tile(chunk_levels, ncol, start, s0, d0, o0, inv0);
+        });
     }
     Ok(invalid_p || invalid_half_p)
 }

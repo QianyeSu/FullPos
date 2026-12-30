@@ -3,13 +3,13 @@
 
 use fullpos_core::constants::RATM;
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
+use fullpos_core::streaming::par_for_each_vec_with_scratch;
 use fullpos_core::thermo::foealfa_with_span;
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, gather_level_major_tile_f64, max_nan, min_nan,
     split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use super::{
     adaptive_tile_plan, compute_njkt_from_pressure, cuinin_col, dispatch_conv,
@@ -523,28 +523,17 @@ pub fn diagnose_cape_cin_batch_with_constants<T: FullposFloat>(
                 sub_off += sub_w;
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || {
-                    scratch_pool.checkout(|| {
-                        (
-                            CapeColScratch::new(nlev),
-                            CapeMicroTileScratch::new(max_micro_cap, nlev),
-                        )
-                    })
-                },
-                |state, tile| run_tile(state, tile),
-            );
-        } else {
-            let mut state = (
-                CapeColScratch::new(nlev),
-                CapeMicroTileScratch::new(max_micro_cap, nlev),
-            );
-            for tile in tiles {
-                run_tile(&mut state, tile);
-            }
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || {
+                (
+                    CapeColScratch::new(nlev),
+                    CapeMicroTileScratch::new(max_micro_cap, nlev),
+                )
+            },
+            |tile, state| run_tile(state, tile),
+        );
         Ok(out)
     })
 }
@@ -1282,16 +1271,12 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
                 tile.cape[lj] = T::from_f64(s.cape);
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || scratch_pool.checkout(|| CubasenScratch::new(nlev)),
-                |sc, tile| run_tile(sc, tile),
-            );
-        } else {
-            let mut sc = CubasenScratch::new(nlev);
-            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || CubasenScratch::new(nlev),
+            |tile, sc| run_tile(sc, tile),
+        );
         Ok(out)
     })
 }
@@ -1832,16 +1817,12 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                 tile.eis[lj] = T::from_f64(eis_val);
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || scratch_pool.checkout(|| VdfColScratch::new(nlev)),
-                |sc, tile| run_tile(sc, tile),
-            );
-        } else {
-            let mut sc = VdfColScratch::new(nlev);
-            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || VdfColScratch::new(nlev),
+            |tile, sc| run_tile(sc, tile),
+        );
         Ok(out)
     })
 }

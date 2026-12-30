@@ -42,11 +42,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_2, par_for_each_vec, par_map_collect,
+    par_map_collect_with_scratch,
+};
 use fullpos_core::{
     fij_corner_to_z_lon, runtime_config, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder,
     Result,
 };
-use rayon::prelude::*;
 
 use crate::digest::Digest256;
 use crate::fe::{FeConnectivity, FeMesh};
@@ -89,15 +92,9 @@ fn run_chunks_1<T: FullposFloat>(
     parallel: bool,
     f: &(dyn Fn(usize, &mut [T]) + Sync),
 ) {
-    if parallel {
-        out.par_chunks_mut(chunk_len)
-            .enumerate()
-            .for_each(|(c_idx, chunk)| f(c_idx, chunk));
-    } else {
-        for (c_idx, chunk) in out.chunks_mut(chunk_len).enumerate() {
-            f(c_idx, chunk);
-        }
-    }
+    par_chunks_mut(out, chunk_len, parallel, |start, chunk| {
+        f(start / chunk_len, chunk);
+    });
 }
 
 type DualSliceFn<'a, T> = dyn Fn(usize, &mut [T], &mut [T]) + Sync + 'a;
@@ -110,21 +107,9 @@ fn run_chunks_2<T: FullposFloat>(
     parallel: bool,
     f: &DualSliceFn<'_, T>,
 ) {
-    if parallel {
-        out_x
-            .par_chunks_mut(chunk_len)
-            .zip(out_y.par_chunks_mut(chunk_len))
-            .enumerate()
-            .for_each(|(c_idx, (cx, cy))| f(c_idx, cx, cy));
-    } else {
-        for (c_idx, (cx, cy)) in out_x
-            .chunks_mut(chunk_len)
-            .zip(out_y.chunks_mut(chunk_len))
-            .enumerate()
-        {
-            f(c_idx, cx, cy);
-        }
-    }
+    par_chunks_mut_2(out_x, out_y, chunk_len, parallel, |start, cx, cy| {
+        f(start / chunk_len, cx, cy);
+    });
 }
 
 /// Zero-allocation in-place 1-output parallel ring driver for `ReducedRingsPlan`.
@@ -151,13 +136,7 @@ fn run_rings_1<T: FullposFloat>(
             rem = tail;
         }
     }
-    if parallel {
-        slices.into_par_iter().for_each(|(r, dst)| f(r, dst));
-    } else {
-        for (r, dst) in slices {
-            f(r, dst);
-        }
-    }
+    par_for_each_vec(slices, parallel, |(r, dst)| f(r, dst));
 }
 
 /// Zero-allocation in-place 2-output parallel ring driver for `ReducedRingsPlan`.
@@ -191,13 +170,7 @@ fn run_rings_2<T: FullposFloat>(
             rem_y = ty;
         }
     }
-    if parallel {
-        slices.into_par_iter().for_each(|(r, dx, dy)| f(r, dx, dy));
-    } else {
-        for (r, dx, dy) in slices {
-            f(r, dx, dy);
-        }
-    }
+    par_for_each_vec(slices, parallel, |(r, dx, dy)| f(r, dx, dy));
 }
 
 #[inline]
@@ -4454,11 +4427,8 @@ impl MeshCsrPlan {
             }
             row
         };
-        let grad_rows: Vec<Vec<(u32, [f64; 2])>> = if should_parallelize(np) {
-            (0..np).into_par_iter().map(build_pix_grad).collect()
-        } else {
-            (0..np).map(build_pix_grad).collect()
-        };
+        let grad_rows: Vec<Vec<(u32, [f64; 2])>> =
+            par_map_collect(np, 256, should_parallelize(np), build_pix_grad);
 
         let mut grad = build_csr_pair_from_rows(grad_rows, true);
         let mut div = build_csr_pair_from_rows(div_rows, false);
@@ -5086,21 +5056,13 @@ impl MeshCsrPlan {
             Vec<(u32, [f64; 2])>,
             Vec<(u32, f64)>,
         );
-        let results: Vec<NodeStencils> = if should_parallelize(np) {
-            (0..np)
-                .into_par_iter()
-                .map_init(
-                    || (KdScratch::new(), Vec::with_capacity(k_query)),
-                    |(scratch, knn_buf), i| build_node(i, scratch, knn_buf),
-                )
-                .collect()
-        } else {
-            let mut scratch = KdScratch::new();
-            let mut knn_buf = Vec::with_capacity(k_query);
-            (0..np)
-                .map(|i| build_node(i, &mut scratch, &mut knn_buf))
-                .collect()
-        };
+        let results: Vec<NodeStencils> = par_map_collect_with_scratch(
+            np,
+            256,
+            should_parallelize(np),
+            || (KdScratch::new(), Vec::with_capacity(k_query)),
+            |i, (scratch, knn_buf)| build_node(i, scratch, knn_buf),
+        );
 
         let mut area_unit = Vec::with_capacity(np);
         let mut grad_rows = Vec::with_capacity(np);

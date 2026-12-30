@@ -17,8 +17,8 @@
     )
 )]
 
+use fullpos_core::streaming::par_for_each_vec;
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::constants::{
     use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
@@ -1124,11 +1124,11 @@ impl StreamingBudgetAccumulator {
             }
         };
 
-        if should_parallelize(self.ncol.saturating_mul(chunk_levels)) {
-            tile_refs.into_par_iter().for_each(run_strided_tile);
-        } else {
-            tile_refs.into_iter().for_each(run_strided_tile);
-        }
+        par_for_each_vec(
+            tile_refs,
+            should_parallelize(self.ncol.saturating_mul(chunk_levels)),
+            run_strided_tile,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1334,11 +1334,11 @@ impl StreamingBudgetAccumulator {
             }
         };
 
-        if should_parallelize(self.ncol.saturating_mul(chunk_levels)) {
-            tile_refs.into_par_iter().for_each(run_strided_tile);
-        } else {
-            tile_refs.into_iter().for_each(run_strided_tile);
-        }
+        par_for_each_vec(
+            tile_refs,
+            should_parallelize(self.ncol.saturating_mul(chunk_levels)),
+            run_strided_tile,
+        );
     }
 
     /// Reconstruct closed-form barotropic adjusted budgets from accumulated moments and `(du, dv)`.
@@ -2148,11 +2148,12 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
         }
     };
 
-    if should_parallelize(ncol.saturating_mul(chunk_levels)) {
-        tile_refs.into_par_iter().enumerate().for_each(run_tile);
-    } else {
-        tile_refs.into_iter().enumerate().for_each(run_tile);
-    }
+    let indexed: Vec<_> = tile_refs.into_iter().enumerate().collect();
+    par_for_each_vec(
+        indexed,
+        should_parallelize(ncol.saturating_mul(chunk_levels)),
+        run_tile,
+    );
 }
 
 struct BudgetMomentsTile<'a> {

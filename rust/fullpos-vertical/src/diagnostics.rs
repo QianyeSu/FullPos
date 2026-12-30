@@ -18,8 +18,11 @@
 
 use fullpos_core::constants::{RATM, RCS, RESTT, RLMLT, VP00};
 use fullpos_core::error::{FullposError, Result};
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_2, par_chunks_mut_with_scratch, par_for_each_vec_with_scratch,
+    try_par_chunks_mut_3, try_par_for_each_vec,
+};
 use fullpos_core::{eval_troplev_stability_hit, troplev_stability_col, FullposFloat};
-use rayon::prelude::*;
 
 use crate::constants::{
     default_custom_thermo, resolve_custom_thermo, CustomThermo, ThermoConstSource,
@@ -357,7 +360,7 @@ impl FloatSliceOut<'_> {
     }
 }
 
-fn dispatch_out_tiles<S, F>(
+fn dispatch_out_tiles<S: Send, F>(
     out: &mut FloatVecOut,
     parallel: bool,
     chunk_len: usize,
@@ -370,18 +373,32 @@ fn dispatch_out_tiles<S, F>(
     if parallel {
         match out {
             FloatVecOut::F32(v) => {
-                v.par_chunks_mut(chunk_len).enumerate().for_each_init(
+                par_chunks_mut_with_scratch(
+                    v,
+                    chunk_len,
+                    true,
                     init_scratch,
-                    |scratch, (ti, chunk)| {
-                        run_tile(scratch, ti * tile_cols, FloatSliceOut::F32(chunk));
+                    |start, chunk, scratch| {
+                        run_tile(
+                            scratch,
+                            (start / chunk_len) * tile_cols,
+                            FloatSliceOut::F32(chunk),
+                        );
                     },
                 );
             }
             FloatVecOut::F64(v) => {
-                v.par_chunks_mut(chunk_len).enumerate().for_each_init(
+                par_chunks_mut_with_scratch(
+                    v,
+                    chunk_len,
+                    true,
                     init_scratch,
-                    |scratch, (ti, chunk)| {
-                        run_tile(scratch, ti * tile_cols, FloatSliceOut::F64(chunk));
+                    |start, chunk, scratch| {
+                        run_tile(
+                            scratch,
+                            (start / chunk_len) * tile_cols,
+                            FloatSliceOut::F64(chunk),
+                        );
                     },
                 );
             }
@@ -1242,36 +1259,25 @@ fn troplev_impl(
     let _ = rev_1d;
 
     let mut out = vec![0_i32; ncol];
-    if should_parallelize(total) {
-        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        out.par_chunks_mut(tile_cols)
-            .enumerate()
-            .for_each(|(tile_idx, chunk)| {
-                troplev_run_tile(
-                    temperature,
-                    specific_humidity,
-                    pressure,
-                    nlev,
-                    pressure_is_1d,
-                    humidity_mode,
-                    thermo,
-                    tile_idx * tile_cols,
-                    chunk,
-                );
-            });
-    } else {
-        troplev_run_tile(
-            temperature,
-            specific_humidity,
-            pressure,
-            nlev,
-            pressure_is_1d,
-            humidity_mode,
-            thermo,
-            0,
-            &mut out,
-        );
-    }
+    let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+    par_chunks_mut(
+        &mut out,
+        tile_cols,
+        should_parallelize(total),
+        |start, chunk| {
+            troplev_run_tile(
+                temperature,
+                specific_humidity,
+                pressure,
+                nlev,
+                pressure_is_1d,
+                humidity_mode,
+                thermo,
+                start,
+                chunk,
+            );
+        },
+    );
     Ok(out)
 }
 
@@ -1417,70 +1423,62 @@ fn dispatch_tropopause_tiles(
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
         match (pressure_out, temp_out, geop_out) {
             (FloatVecOut::F32(p), FloatVecOut::F32(t), Some(FloatVecOut::F32(z))) => {
-                level_index
-                    .par_chunks_mut(tile_cols)
-                    .zip(p.par_chunks_mut(tile_cols))
-                    .zip(t.par_chunks_mut(tile_cols))
-                    .zip(z.par_chunks_mut(tile_cols))
+                let jobs: Vec<_> = level_index
+                    .chunks_mut(tile_cols)
+                    .zip(p.chunks_mut(tile_cols))
+                    .zip(t.chunks_mut(tile_cols))
+                    .zip(z.chunks_mut(tile_cols))
                     .enumerate()
-                    .try_for_each(|(ti, (((lc, pc), tc), zc))| {
-                        run_tile(
-                            ti * tile_cols,
-                            lc,
-                            FloatSliceOut::F32(pc),
-                            FloatSliceOut::F32(tc),
-                            Some(FloatSliceOut::F32(zc)),
-                        )
-                    })?;
+                    .collect();
+                try_par_for_each_vec(jobs, true, |(ti, (((lc, pc), tc), zc))| {
+                    run_tile(
+                        ti * tile_cols,
+                        lc,
+                        FloatSliceOut::F32(pc),
+                        FloatSliceOut::F32(tc),
+                        Some(FloatSliceOut::F32(zc)),
+                    )
+                })?;
             }
             (FloatVecOut::F32(p), FloatVecOut::F32(t), None) => {
-                level_index
-                    .par_chunks_mut(tile_cols)
-                    .zip(p.par_chunks_mut(tile_cols))
-                    .zip(t.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .try_for_each(|(ti, ((lc, pc), tc))| {
-                        run_tile(
-                            ti * tile_cols,
-                            lc,
-                            FloatSliceOut::F32(pc),
-                            FloatSliceOut::F32(tc),
-                            None,
-                        )
-                    })?;
+                try_par_chunks_mut_3(level_index, p, t, tile_cols, true, |start, lc, pc, tc| {
+                    run_tile(
+                        start,
+                        lc,
+                        FloatSliceOut::F32(pc),
+                        FloatSliceOut::F32(tc),
+                        None,
+                    )
+                })?;
             }
             (FloatVecOut::F64(p), FloatVecOut::F64(t), Some(FloatVecOut::F64(z))) => {
-                level_index
-                    .par_chunks_mut(tile_cols)
-                    .zip(p.par_chunks_mut(tile_cols))
-                    .zip(t.par_chunks_mut(tile_cols))
-                    .zip(z.par_chunks_mut(tile_cols))
+                let jobs: Vec<_> = level_index
+                    .chunks_mut(tile_cols)
+                    .zip(p.chunks_mut(tile_cols))
+                    .zip(t.chunks_mut(tile_cols))
+                    .zip(z.chunks_mut(tile_cols))
                     .enumerate()
-                    .try_for_each(|(ti, (((lc, pc), tc), zc))| {
-                        run_tile(
-                            ti * tile_cols,
-                            lc,
-                            FloatSliceOut::F64(pc),
-                            FloatSliceOut::F64(tc),
-                            Some(FloatSliceOut::F64(zc)),
-                        )
-                    })?;
+                    .collect();
+                try_par_for_each_vec(jobs, true, |(ti, (((lc, pc), tc), zc))| {
+                    run_tile(
+                        ti * tile_cols,
+                        lc,
+                        FloatSliceOut::F64(pc),
+                        FloatSliceOut::F64(tc),
+                        Some(FloatSliceOut::F64(zc)),
+                    )
+                })?;
             }
             (FloatVecOut::F64(p), FloatVecOut::F64(t), None) => {
-                level_index
-                    .par_chunks_mut(tile_cols)
-                    .zip(p.par_chunks_mut(tile_cols))
-                    .zip(t.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .try_for_each(|(ti, ((lc, pc), tc))| {
-                        run_tile(
-                            ti * tile_cols,
-                            lc,
-                            FloatSliceOut::F64(pc),
-                            FloatSliceOut::F64(tc),
-                            None,
-                        )
-                    })?;
+                try_par_chunks_mut_3(level_index, p, t, tile_cols, true, |start, lc, pc, tc| {
+                    run_tile(
+                        start,
+                        lc,
+                        FloatSliceOut::F64(pc),
+                        FloatSliceOut::F64(tc),
+                        None,
+                    )
+                })?;
             }
             _ => unreachable!("mismatched TropopauseResult output precisions"),
         }
@@ -5673,34 +5671,38 @@ fn fpcincape_impl(
     if should_parallelize(total) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
         macro_rules! run_par {
-            ($var:ident, $c:expr, $ci:expr, $lp:expr, $fp:expr, $ep:expr) => {
-                $c.par_chunks_mut(tile_cols)
-                    .zip($ci.par_chunks_mut(tile_cols))
-                    .zip(lcl_level.par_chunks_mut(tile_cols))
-                    .zip(lfc_level.par_chunks_mut(tile_cols))
-                    .zip(el_level.par_chunks_mut(tile_cols))
-                    .zip($lp.par_chunks_mut(tile_cols))
-                    .zip($fp.par_chunks_mut(tile_cols))
-                    .zip($ep.par_chunks_mut(tile_cols))
+            ($var:ident, $c:expr, $ci:expr, $lp:expr, $fp:expr, $ep:expr) => {{
+                let jobs: Vec<_> = $c
+                    .chunks_mut(tile_cols)
+                    .zip($ci.chunks_mut(tile_cols))
+                    .zip(lcl_level.chunks_mut(tile_cols))
+                    .zip(lfc_level.chunks_mut(tile_cols))
+                    .zip(el_level.chunks_mut(tile_cols))
+                    .zip($lp.chunks_mut(tile_cols))
+                    .zip($fp.chunks_mut(tile_cols))
+                    .zip($ep.chunks_mut(tile_cols))
                     .enumerate()
-                    .for_each_init(
-                        make_scratch,
-                        |worker, (ti, (((((((c, ci), ll), fl), el), lp), fp), ep))| {
-                            invoke(
-                                worker,
-                                ti * tile_cols,
-                                FloatSliceOut::$var(c),
-                                FloatSliceOut::$var(ci),
-                                ll,
-                                fl,
-                                el,
-                                FloatSliceOut::$var(lp),
-                                FloatSliceOut::$var(fp),
-                                FloatSliceOut::$var(ep),
-                            );
-                        },
-                    )
-            };
+                    .collect();
+                par_for_each_vec_with_scratch(
+                    jobs,
+                    true,
+                    make_scratch,
+                    |(ti, (((((((c, ci), ll), fl), el), lp), fp), ep)), worker| {
+                        invoke(
+                            worker,
+                            ti * tile_cols,
+                            FloatSliceOut::$var(c),
+                            FloatSliceOut::$var(ci),
+                            ll,
+                            fl,
+                            el,
+                            FloatSliceOut::$var(lp),
+                            FloatSliceOut::$var(fp),
+                            FloatSliceOut::$var(ep),
+                        );
+                    },
+                )
+            }};
         }
         match (
             &mut cape,
@@ -6072,39 +6074,43 @@ fn fpcica_tiled_impl(
     if should_parallelize(total) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
         macro_rules! run_par {
-            ($var:ident, $c:expr, $ci:expr, $lp:expr, $fp:expr, $ep:expr, $tc:expr, $ml:expr) => {
-                $c.par_chunks_mut(tile_cols)
-                    .zip($ci.par_chunks_mut(tile_cols))
-                    .zip(lcl_level.par_chunks_mut(tile_cols))
-                    .zip(lfc_level.par_chunks_mut(tile_cols))
-                    .zip(el_level.par_chunks_mut(tile_cols))
-                    .zip($lp.par_chunks_mut(tile_cols))
-                    .zip($fp.par_chunks_mut(tile_cols))
-                    .zip($ep.par_chunks_mut(tile_cols))
-                    .zip($tc.par_chunks_mut(tile_cols))
-                    .zip($ml.par_chunks_mut(tile_cols))
+            ($var:ident, $c:expr, $ci:expr, $lp:expr, $fp:expr, $ep:expr, $tc:expr, $ml:expr) => {{
+                let jobs: Vec<_> = $c
+                    .chunks_mut(tile_cols)
+                    .zip($ci.chunks_mut(tile_cols))
+                    .zip(lcl_level.chunks_mut(tile_cols))
+                    .zip(lfc_level.chunks_mut(tile_cols))
+                    .zip(el_level.chunks_mut(tile_cols))
+                    .zip($lp.chunks_mut(tile_cols))
+                    .zip($fp.chunks_mut(tile_cols))
+                    .zip($ep.chunks_mut(tile_cols))
+                    .zip($tc.chunks_mut(tile_cols))
+                    .zip($ml.chunks_mut(tile_cols))
                     .enumerate()
-                    .for_each_init(
-                        make_scratch,
-                        |worker, (ti, (((((((((c, ci), ll), fl), el), lp), fp), ep), tc), ml))| {
-                            fpcica_run_tile(
-                                &ctx,
-                                worker,
-                                ti * tile_cols,
-                                FloatSliceOut::$var(c),
-                                FloatSliceOut::$var(ci),
-                                ll,
-                                fl,
-                                el,
-                                FloatSliceOut::$var(lp),
-                                FloatSliceOut::$var(fp),
-                                FloatSliceOut::$var(ep),
-                                FloatSliceOut::$var(tc),
-                                FloatSliceOut::$var(ml),
-                            );
-                        },
-                    )
-            };
+                    .collect();
+                par_for_each_vec_with_scratch(
+                    jobs,
+                    true,
+                    make_scratch,
+                    |(ti, (((((((((c, ci), ll), fl), el), lp), fp), ep), tc), ml)), worker| {
+                        fpcica_run_tile(
+                            &ctx,
+                            worker,
+                            ti * tile_cols,
+                            FloatSliceOut::$var(c),
+                            FloatSliceOut::$var(ci),
+                            ll,
+                            fl,
+                            el,
+                            FloatSliceOut::$var(lp),
+                            FloatSliceOut::$var(fp),
+                            FloatSliceOut::$var(ep),
+                            FloatSliceOut::$var(tc),
+                            FloatSliceOut::$var(ml),
+                        );
+                    },
+                )
+            }};
         }
         match (
             &mut cape,
@@ -6492,28 +6498,14 @@ fn dispatch_2_out_tiles(
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
         match (a, b) {
             (FloatVecOut::F32(va), FloatVecOut::F32(vb)) => {
-                va.par_chunks_mut(tile_cols)
-                    .zip(vb.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .for_each(|(ti, (ca, cb))| {
-                        run_tile(
-                            ti * tile_cols,
-                            FloatSliceOut::F32(ca),
-                            FloatSliceOut::F32(cb),
-                        );
-                    });
+                par_chunks_mut_2(va, vb, tile_cols, true, |start, ca, cb| {
+                    run_tile(start, FloatSliceOut::F32(ca), FloatSliceOut::F32(cb));
+                });
             }
             (FloatVecOut::F64(va), FloatVecOut::F64(vb)) => {
-                va.par_chunks_mut(tile_cols)
-                    .zip(vb.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .for_each(|(ti, (ca, cb))| {
-                        run_tile(
-                            ti * tile_cols,
-                            FloatSliceOut::F64(ca),
-                            FloatSliceOut::F64(cb),
-                        );
-                    });
+                par_chunks_mut_2(va, vb, tile_cols, true, |start, ca, cb| {
+                    run_tile(start, FloatSliceOut::F64(ca), FloatSliceOut::F64(cb));
+                });
             }
             _ => unreachable!("mismatched 2-way output precisions"),
         }
@@ -6535,32 +6527,24 @@ fn dispatch_3_out_tiles(
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
         match (a, b, c) {
             (FloatVecOut::F32(va), FloatVecOut::F32(vb), FloatVecOut::F32(vc)) => {
-                va.par_chunks_mut(tile_cols)
-                    .zip(vb.par_chunks_mut(tile_cols))
-                    .zip(vc.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .try_for_each(|(ti, ((ca, cb), cc))| {
-                        run_tile(
-                            ti * tile_cols,
-                            FloatSliceOut::F32(ca),
-                            FloatSliceOut::F32(cb),
-                            FloatSliceOut::F32(cc),
-                        )
-                    })?;
+                try_par_chunks_mut_3(va, vb, vc, tile_cols, true, |start, ca, cb, cc| {
+                    run_tile(
+                        start,
+                        FloatSliceOut::F32(ca),
+                        FloatSliceOut::F32(cb),
+                        FloatSliceOut::F32(cc),
+                    )
+                })?;
             }
             (FloatVecOut::F64(va), FloatVecOut::F64(vb), FloatVecOut::F64(vc)) => {
-                va.par_chunks_mut(tile_cols)
-                    .zip(vb.par_chunks_mut(tile_cols))
-                    .zip(vc.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .try_for_each(|(ti, ((ca, cb), cc))| {
-                        run_tile(
-                            ti * tile_cols,
-                            FloatSliceOut::F64(ca),
-                            FloatSliceOut::F64(cb),
-                            FloatSliceOut::F64(cc),
-                        )
-                    })?;
+                try_par_chunks_mut_3(va, vb, vc, tile_cols, true, |start, ca, cb, cc| {
+                    run_tile(
+                        start,
+                        FloatSliceOut::F64(ca),
+                        FloatSliceOut::F64(cb),
+                        FloatSliceOut::F64(cc),
+                    )
+                })?;
             }
             _ => unreachable!("mismatched 3-way output precisions"),
         }

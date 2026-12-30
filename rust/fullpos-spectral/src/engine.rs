@@ -24,9 +24,12 @@ use std::sync::{Arc, OnceLock};
 
 use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
+use fullpos_core::streaming::{
+    par_chunks_mut, par_for_each_vec_with_scratch, try_par_chunks_mut_with_scratch,
+    try_par_for_each_vec_with_scratch, try_par_map_collect_with_scratch,
+};
 use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec, Result};
 use num_complex::Complex64;
-use rayon::prelude::*;
 
 use crate::fft::RingFftTable;
 use crate::filter::{
@@ -309,7 +312,7 @@ pub(crate) fn uv_sym_asym_pair_to_vordiv_m(
 /// larger wavenumber `k` first so per-task scratch sizes once without reallocating on `trunc - k`.
 pub(crate) fn map_wavenumbers_balanced<S, R, F>(trunc: usize, use_par: bool, f: F) -> Vec<R>
 where
-    S: Default,
+    S: Default + Send,
     R: Send + Default,
     F: Fn(&mut S, usize) -> R + Sync,
 {
@@ -322,13 +325,16 @@ where
     let half = len / 2;
     let (lo, rest) = out.split_at_mut(half);
     let (mid, hi) = rest.split_at_mut(len - 2 * half);
-    lo.par_iter_mut()
-        .zip(hi.par_iter_mut().rev())
+    let pairs: Vec<(usize, &mut R, &mut R)> = lo
+        .iter_mut()
+        .zip(hi.iter_mut().rev())
         .enumerate()
-        .for_each_init(S::default, |scratch, (k, (slot_lo, slot_hi))| {
-            *slot_lo = f(scratch, k);
-            *slot_hi = f(scratch, trunc - k);
-        });
+        .map(|(k, (slot_lo, slot_hi))| (k, slot_lo, slot_hi))
+        .collect();
+    par_for_each_vec_with_scratch(pairs, true, S::default, |(k, slot_lo, slot_hi), scratch| {
+        *slot_lo = f(scratch, k);
+        *slot_hi = f(scratch, trunc - k);
+    });
     if let Some(slot_mid) = mid.first_mut() {
         let mut scratch = S::default();
         *slot_mid = f(&mut scratch, half);
@@ -921,41 +927,23 @@ impl SpectralPlan {
         let npoints = grid.npoints;
         let use_par = should_parallelize(chunk_nfld.saturating_mul(npoints));
 
-        if use_par {
-            (0..nlat)
-                .into_par_iter()
-                .map_init(
-                    || (Vec::new(), Vec::new(), Vec::new()),
-                    |(ring_f64, spec_scratch, fft_scratch), jgl| {
-                        self.ftdir_single_lat(
-                            values,
-                            chunk_nfld,
-                            gm,
-                            jgl,
-                            ring_f64,
-                            spec_scratch,
-                            fft_scratch,
-                        )
-                    },
+        try_par_map_collect_with_scratch(
+            nlat,
+            1,
+            use_par,
+            || (Vec::new(), Vec::new(), Vec::new()),
+            |jgl, (ring_f64, spec_scratch, fft_scratch)| {
+                self.ftdir_single_lat(
+                    values,
+                    chunk_nfld,
+                    gm,
+                    jgl,
+                    ring_f64,
+                    spec_scratch,
+                    fft_scratch,
                 )
-                .collect()
-        } else {
-            let (mut ring_f64, mut spec_scratch, mut fft_scratch) =
-                (Vec::new(), Vec::new(), Vec::new());
-            (0..nlat)
-                .map(|jgl| {
-                    self.ftdir_single_lat(
-                        values,
-                        chunk_nfld,
-                        gm,
-                        jgl,
-                        &mut ring_f64,
-                        &mut spec_scratch,
-                        &mut fft_scratch,
-                    )
-                })
-                .collect()
-        }
+            },
+        )
     }
 
     /// Direct zonal FFT (`FTDIR`) for a wind pair `(u, v)` in ONE fused Rayon parallel pass
@@ -974,51 +962,28 @@ impl SpectralPlan {
         let use_par =
             should_parallelize(2_usize.saturating_mul(chunk_nfld).saturating_mul(npoints));
 
-        let mut all: Vec<Vec<Complex64>> = if use_par {
-            (0..2 * nlat)
-                .into_par_iter()
-                .map_init(
-                    || (Vec::new(), Vec::new(), Vec::new()),
-                    |(ring_f64, spec_scratch, fft_scratch), idx| {
-                        let (vals, jgl) = if idx < nlat {
-                            (u, idx)
-                        } else {
-                            (v, idx - nlat)
-                        };
-                        self.ftdir_single_lat(
-                            vals,
-                            chunk_nfld,
-                            gm,
-                            jgl,
-                            ring_f64,
-                            spec_scratch,
-                            fft_scratch,
-                        )
-                    },
+        let mut all: Vec<Vec<Complex64>> = try_par_map_collect_with_scratch(
+            2 * nlat,
+            1,
+            use_par,
+            || (Vec::new(), Vec::new(), Vec::new()),
+            |idx, (ring_f64, spec_scratch, fft_scratch)| {
+                let (vals, jgl) = if idx < nlat {
+                    (u, idx)
+                } else {
+                    (v, idx - nlat)
+                };
+                self.ftdir_single_lat(
+                    vals,
+                    chunk_nfld,
+                    gm,
+                    jgl,
+                    ring_f64,
+                    spec_scratch,
+                    fft_scratch,
                 )
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            let (mut ring_f64, mut spec_scratch, mut fft_scratch) =
-                (Vec::new(), Vec::new(), Vec::new());
-            (0..2 * nlat)
-                .map(|idx| {
-                    let (vals, jgl) = if idx < nlat {
-                        (u, idx)
-                    } else {
-                        (v, idx - nlat)
-                    };
-                    self.ftdir_single_lat(
-                        vals,
-                        chunk_nfld,
-                        gm,
-                        jgl,
-                        &mut ring_f64,
-                        &mut spec_scratch,
-                        &mut fft_scratch,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
+            },
+        )?;
         let fourier_v = all.split_off(nlat);
         Ok((all, fourier_v))
     }
@@ -1110,17 +1075,12 @@ impl SpectralPlan {
             }
         };
 
-        if use_par && chunk_nfld > 1 {
-            out_spec
-                .par_chunks_exact_mut(nspec2)
-                .enumerate()
-                .for_each(scatter_field);
-        } else {
-            out_spec
-                .chunks_exact_mut(nspec2)
-                .enumerate()
-                .for_each(scatter_field);
-        }
+        par_chunks_mut(
+            out_spec,
+            nspec2,
+            use_par && chunk_nfld > 1,
+            |start, chunk| scatter_field((start / nspec2, chunk)),
+        );
     }
 
     /// Inverse scalar Legendre transform (`LEINV` + `ASRE1B`) producing `fourier_by_m[m]`
@@ -1609,35 +1569,34 @@ impl SpectralPlan {
         // Large batch: parallelize directly over `(target, field)` with zero tile-descriptor
         // Vec allocation and cache-line-aligned tiling inside each field.
         if total_fields >= 2 * fullpos_core::active_rayon_threads() {
-            return targets
-                .par_iter_mut()
-                .flat_map(|target| {
-                    let fourier_by_m = target.fourier_by_m;
-                    let field_offset = target.field_offset;
-                    let fsc_mode = target.fsc_mode;
-                    let gm_power = target.gm_power;
-                    target.out_gp.par_chunks_exact_mut(npoints).enumerate().map(
-                        move |(f, field_out)| {
-                            (fourier_by_m, field_offset, fsc_mode, gm_power, f, field_out)
-                        },
+            let mut field_jobs = Vec::with_capacity(total_fields);
+            for target in targets.iter_mut() {
+                let fourier_by_m = target.fourier_by_m;
+                let field_offset = target.field_offset;
+                let fsc_mode = target.fsc_mode;
+                let gm_power = target.gm_power;
+                for (f, field_out) in target.out_gp.chunks_exact_mut(npoints).enumerate() {
+                    field_jobs.push((fourier_by_m, field_offset, fsc_mode, gm_power, f, field_out));
+                }
+            }
+            return try_par_for_each_vec_with_scratch(
+                field_jobs,
+                true,
+                || FtinvTileScratch::with_tile(lat_tile),
+                |(fourier_by_m, field_offset, fsc_mode, gm_power, f, field_out), scratch| {
+                    self.ftinv_field_tiled(
+                        fourier_by_m,
+                        field_offset,
+                        fsc_mode,
+                        gm,
+                        gm_power,
+                        f,
+                        field_out,
+                        lat_tile,
+                        scratch,
                     )
-                })
-                .try_for_each_init(
-                    || FtinvTileScratch::with_tile(lat_tile),
-                    |scratch, (fourier_by_m, field_offset, fsc_mode, gm_power, f, field_out)| {
-                        self.ftinv_field_tiled(
-                            fourier_by_m,
-                            field_offset,
-                            fsc_mode,
-                            gm,
-                            gm_power,
-                            f,
-                            field_out,
-                            lat_tile,
-                            scratch,
-                        )
-                    },
-                );
+                },
+            );
         }
 
         // Small/medium batch: flatten same-hemisphere tiles across all `(target, field)`
@@ -1690,9 +1649,11 @@ impl SpectralPlan {
             }
         }
 
-        tiles.into_par_iter().try_for_each_init(
+        try_par_for_each_vec_with_scratch(
+            tiles,
+            true,
             || FtinvTileScratch::with_tile(lat_tile),
-            |scratch, (fourier_by_m, field_offset, fsc_mode, gm_power, f, j0, k, tile_out)| {
+            |(fourier_by_m, field_offset, fsc_mode, gm_power, f, j0, k, tile_out), scratch| {
                 self.ftinv_lat_tile(
                     fourier_by_m,
                     field_offset,
@@ -2429,27 +2390,28 @@ impl SpectralPlan {
         }
 
         if chunk_nfld >= 2 * fullpos_core::active_rayon_threads() {
-            return out_gp
-                .par_chunks_exact_mut(npoints)
-                .enumerate()
-                .try_for_each_init(
-                    || (Vec::new(), Vec::new(), Vec::new()),
-                    |(spec_buf, fft_scratch, ring_f64), (f, field_out)| {
-                        for jgl in 0..nlat {
-                            let row_start = grid.row_offsets[jgl];
-                            let nloen = grid.nloen[jgl];
-                            synth_ring(
-                                f,
-                                jgl,
-                                &mut field_out[row_start..row_start + nloen],
-                                spec_buf,
-                                fft_scratch,
-                                ring_f64,
-                            )?;
-                        }
-                        Ok(())
-                    },
-                );
+            return try_par_chunks_mut_with_scratch(
+                out_gp,
+                npoints,
+                true,
+                || (Vec::new(), Vec::new(), Vec::new()),
+                |start, field_out, (spec_buf, fft_scratch, ring_f64)| {
+                    let f = start / npoints;
+                    for jgl in 0..nlat {
+                        let row_start = grid.row_offsets[jgl];
+                        let nloen = grid.nloen[jgl];
+                        synth_ring(
+                            f,
+                            jgl,
+                            &mut field_out[row_start..row_start + nloen],
+                            spec_buf,
+                            fft_scratch,
+                            ring_f64,
+                        )?;
+                    }
+                    Ok(())
+                },
+            );
         }
 
         let mut rings: Vec<(usize, usize, &mut [T])> =
@@ -2462,9 +2424,11 @@ impl SpectralPlan {
                 rest = tail;
             }
         }
-        rings.into_par_iter().try_for_each_init(
+        try_par_for_each_vec_with_scratch(
+            rings,
+            true,
             || (Vec::new(), Vec::new(), Vec::new()),
-            |(spec_buf, fft_scratch, ring_f64), (f, jgl, ring_out)| {
+            |(f, jgl, ring_out), (spec_buf, fft_scratch, ring_f64)| {
                 synth_ring(f, jgl, ring_out, spec_buf, fft_scratch, ring_f64)
             },
         )

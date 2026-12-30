@@ -8,8 +8,8 @@
 
 use core::fmt::Debug;
 
+use fullpos_core::streaming::{par_chunks_mut, par_map_collect};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::plan::should_parallelize;
 use crate::weights::CsrWeights;
@@ -149,24 +149,12 @@ fn build_linear_cols_and_weights<C: OneBasedIndex, W: FullposFloat>(
     col_1based: &[C],
     weights: &[W],
 ) -> (Vec<u32>, Vec<f64>) {
-    if should_parallelize(col_1based.len()) {
-        rayon::join(
-            || {
-                col_1based
-                    .par_iter()
-                    .map(|&c| c.to_zero_based().unwrap_or(0) as u32)
-                    .collect()
-            },
-            || weights.par_iter().map(|&w| w.to_f64()).collect(),
-        )
-    } else {
-        let col_idx = col_1based
-            .iter()
-            .map(|&c| c.to_zero_based().unwrap_or(0) as u32)
-            .collect();
-        let csr_weights = weights.iter().map(|&w| w.to_f64()).collect();
-        (col_idx, csr_weights)
-    }
+    let par = should_parallelize(col_1based.len());
+    let col_idx = par_map_collect(col_1based.len(), 2048, par, |i| {
+        col_1based[i].to_zero_based().unwrap_or(0) as u32
+    });
+    let csr_weights = par_map_collect(weights.len(), 2048, par, |i| weights[i].to_f64());
+    (col_idx, csr_weights)
 }
 
 #[inline]
@@ -497,10 +485,9 @@ pub fn csr_to_coo_1based<R: OneBasedIndex, C: OneBasedIndex>(
     if should_parallelize(nnz) {
         use std::sync::atomic::{AtomicBool, Ordering};
         let oob = AtomicBool::new(false);
-        col_1based
-            .par_iter_mut()
-            .zip(col_idx.par_iter())
-            .for_each(|(dst, &src_c)| {
+        par_chunks_mut(&mut col_1based, 4096, true, |start, chunk| {
+            let len = chunk.len();
+            for (dst, &src_c) in chunk.iter_mut().zip(&col_idx[start..start + len]) {
                 let c = src_c as usize;
                 if c >= n_src {
                     oob.store(true, Ordering::Relaxed);
@@ -509,7 +496,8 @@ pub fn csr_to_coo_1based<R: OneBasedIndex, C: OneBasedIndex>(
                 } else {
                     oob.store(true, Ordering::Relaxed);
                 }
-            });
+            }
+        });
         if oob.load(Ordering::Relaxed) {
             return Err(FullposError::InvalidArgument(format!(
                 "CSR column index out of bounds for n_src={n_src}"

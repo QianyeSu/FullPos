@@ -12,8 +12,10 @@
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use fullpos_core::constants::{DEG2RAD, RA, RAD2DEG};
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_2, par_chunks_mut_3, par_for_each_vec,
+};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::plan::should_parallelize;
 use crate::spatial::{wrap_lon_deg_0_360, wrap_lon_rad_pm_pi};
@@ -91,18 +93,13 @@ pub fn rotate_vector_field<T: FullposFloat>(
 
     if should_parallelize(n) {
         const CHUNK: usize = 4_096;
-        u_out
-            .par_chunks_mut(CHUNK)
-            .zip(v_out.par_chunks_mut(CHUNK))
-            .enumerate()
-            .for_each(|(ch, (u_c, v_c))| {
-                let start = ch * CHUNK;
-                for lj in 0..u_c.len() {
-                    let (ur, vr) = rotate_point(start + lj);
-                    u_c[lj] = ur;
-                    v_c[lj] = vr;
-                }
-            });
+        par_chunks_mut_2(&mut u_out, &mut v_out, CHUNK, true, |start, u_c, v_c| {
+            for lj in 0..u_c.len() {
+                let (ur, vr) = rotate_point(start + lj);
+                u_c[lj] = ur;
+                v_c[lj] = vr;
+            }
+        });
     } else {
         for i in 0..n {
             let (ur, vr) = rotate_point(i);
@@ -188,19 +185,21 @@ pub fn rotate_tensor_field<T: FullposFloat>(
 
     if should_parallelize(n) {
         const CHUNK: usize = 4_096;
-        o11.par_chunks_mut(CHUNK)
-            .zip(o12.par_chunks_mut(CHUNK))
-            .zip(o22.par_chunks_mut(CHUNK))
-            .enumerate()
-            .for_each(|(ch, ((c11, c12), c22))| {
-                let start = ch * CHUNK;
+        par_chunks_mut_3(
+            &mut o11,
+            &mut o12,
+            &mut o22,
+            CHUNK,
+            true,
+            |start, c11, c12, c22| {
                 for lj in 0..c11.len() {
                     let (r11, r12, r22) = rotate_point(start + lj);
                     c11[lj] = r11;
                     c12[lj] = r12;
                     c22[lj] = r22;
                 }
-            });
+            },
+        );
     } else {
         for i in 0..n {
             let (r11, r12, r22) = rotate_point(i);
@@ -251,9 +250,11 @@ pub fn scale_tensor_by_map_factor<T: FullposFloat>(
     };
 
     if should_parallelize(n) {
-        out.par_iter_mut()
-            .enumerate()
-            .for_each(|(i, dst)| *dst = scale_at(i));
+        par_chunks_mut(&mut out, 4_096, true, |start, chunk| {
+            for (k, dst) in chunk.iter_mut().enumerate() {
+                *dst = scale_at(start + k);
+            }
+        });
     } else {
         for (i, dst) in out.iter_mut().enumerate() {
             *dst = scale_at(i);
@@ -1374,15 +1375,11 @@ impl ProjectionSpec {
                 })
                 .collect();
             if should_parallelize(total) {
-                h_vec
-                    .par_chunks_mut(nx)
-                    .zip(k_vec.par_chunks_mut(nx))
-                    .enumerate()
-                    .for_each(|(iy, (h_row, k_row))| {
-                        let mf = mf_1d[iy];
-                        h_row.fill(mf);
-                        k_row.fill(mf);
-                    });
+                par_chunks_mut_2(&mut h_vec, &mut k_vec, nx, true, |start, h_row, k_row| {
+                    let mf = mf_1d[start / nx];
+                    h_row.fill(mf);
+                    k_row.fill(mf);
+                });
             } else {
                 for (iy, &mf) in mf_1d.iter().enumerate() {
                     let off = iy * nx;
@@ -1395,12 +1392,12 @@ impl ProjectionSpec {
 
         if should_parallelize(total) {
             const CHUNK: usize = 4_096;
-            h_vec
-                .par_chunks_mut(CHUNK)
-                .zip(k_vec.par_chunks_mut(CHUNK))
-                .enumerate()
-                .for_each(|(ch, (h_chunk, k_chunk))| {
-                    let base = ch * CHUNK;
+            par_chunks_mut_2(
+                &mut h_vec,
+                &mut k_vec,
+                CHUNK,
+                true,
+                |base, h_chunk, k_chunk| {
                     for (off, (h_slot, k_slot)) in
                         h_chunk.iter_mut().zip(k_chunk.iter_mut()).enumerate()
                     {
@@ -1412,7 +1409,8 @@ impl ProjectionSpec {
                         *h_slot = h;
                         *k_slot = k;
                     }
-                });
+                },
+            );
         } else {
             for idx in 0..total {
                 let iy = idx / nx;
@@ -1466,20 +1464,21 @@ impl ProjectionSpec {
                     mf_1d.push(k0 / phi.cos().max(1.0e-12));
                 }
                 if should_parallelize(total) {
-                    lats_deg
-                        .par_chunks_mut(nx)
-                        .zip(lons_deg.par_chunks_mut(nx))
-                        .zip(cos_alpha.par_chunks_mut(nx))
-                        .zip(sin_alpha.par_chunks_mut(nx))
-                        .zip(map_factor.par_chunks_mut(nx))
+                    let jobs: Vec<_> = lats_deg
+                        .chunks_mut(nx)
+                        .zip(lons_deg.chunks_mut(nx))
+                        .zip(cos_alpha.chunks_mut(nx))
+                        .zip(sin_alpha.chunks_mut(nx))
+                        .zip(map_factor.chunks_mut(nx))
                         .enumerate()
-                        .for_each(|(iy, ((((la_r, lo_r), ca_r), sa_r), mf_r))| {
-                            la_r.fill(lats_1d[iy]);
-                            lo_r.copy_from_slice(&lons_1d);
-                            ca_r.fill(1.0);
-                            sa_r.fill(0.0);
-                            mf_r.fill(mf_1d[iy]);
-                        });
+                        .collect();
+                    par_for_each_vec(jobs, true, |(iy, ((((la_r, lo_r), ca_r), sa_r), mf_r))| {
+                        la_r.fill(lats_1d[iy]);
+                        lo_r.copy_from_slice(&lons_1d);
+                        ca_r.fill(1.0);
+                        sa_r.fill(0.0);
+                        mf_r.fill(mf_1d[iy]);
+                    });
                 } else {
                     for iy in 0..ny {
                         let off = iy * nx;
@@ -1556,16 +1555,17 @@ impl ProjectionSpec {
                     }
                 };
                 if should_parallelize(total) {
-                    lats_deg
-                        .par_chunks_mut(nx)
-                        .zip(lons_deg.par_chunks_mut(nx))
-                        .zip(cos_alpha.par_chunks_mut(nx))
-                        .zip(sin_alpha.par_chunks_mut(nx))
-                        .zip(map_factor.par_chunks_mut(nx))
+                    let jobs: Vec<_> = lats_deg
+                        .chunks_mut(nx)
+                        .zip(lons_deg.chunks_mut(nx))
+                        .zip(cos_alpha.chunks_mut(nx))
+                        .zip(sin_alpha.chunks_mut(nx))
+                        .zip(map_factor.chunks_mut(nx))
                         .enumerate()
-                        .for_each(|(iy, ((((la_r, lo_r), ca_r), sa_r), mf_r))| {
-                            eval_rot_row(iy, la_r, lo_r, ca_r, sa_r, mf_r);
-                        });
+                        .collect();
+                    par_for_each_vec(jobs, true, |(iy, ((((la_r, lo_r), ca_r), sa_r), mf_r))| {
+                        eval_rot_row(iy, la_r, lo_r, ca_r, sa_r, mf_r);
+                    });
                 } else {
                     for iy in 0..ny {
                         let off = iy * nx;
@@ -1590,14 +1590,18 @@ impl ProjectionSpec {
 
                 if should_parallelize(total) {
                     const CHUNK: usize = 4_096;
-                    lats_deg
-                        .par_chunks_mut(CHUNK)
-                        .zip(lons_deg.par_chunks_mut(CHUNK))
-                        .zip(cos_alpha.par_chunks_mut(CHUNK))
-                        .zip(sin_alpha.par_chunks_mut(CHUNK))
-                        .zip(map_factor.par_chunks_mut(CHUNK))
+                    let jobs: Vec<_> = lats_deg
+                        .chunks_mut(CHUNK)
+                        .zip(lons_deg.chunks_mut(CHUNK))
+                        .zip(cos_alpha.chunks_mut(CHUNK))
+                        .zip(sin_alpha.chunks_mut(CHUNK))
+                        .zip(map_factor.chunks_mut(CHUNK))
                         .enumerate()
-                        .for_each(|(ch, ((((lat_c, lon_c), ca_c), sa_c), mf_c))| {
+                        .collect();
+                    par_for_each_vec(
+                        jobs,
+                        true,
+                        |(ch, ((((lat_c, lon_c), ca_c), sa_c), mf_c))| {
                             let start = ch * CHUNK;
                             for lj in 0..lat_c.len() {
                                 let (lat, lon, ca, sa, mf) = eval_cell(start + lj);
@@ -1607,7 +1611,8 @@ impl ProjectionSpec {
                                 sa_c[lj] = sa;
                                 mf_c[lj] = mf;
                             }
-                        });
+                        },
+                    );
                 } else {
                     for idx in 0..total {
                         let (lat, lon, ca, sa, mf) = eval_cell(idx);
@@ -1650,17 +1655,16 @@ impl ProjectionSpec {
 
         if should_parallelize(n) {
             const CHUNK: usize = 4_096;
-            xs.par_chunks_mut(CHUNK)
-                .zip(ys.par_chunks_mut(CHUNK))
-                .zip(lats_deg.par_chunks(CHUNK))
-                .zip(lons_deg.par_chunks(CHUNK))
-                .for_each(|(((x_chunk, y_chunk), lat_chunk), lon_chunk)| {
-                    for i in 0..x_chunk.len() {
-                        let (x, y) = prep.forward_point(lat_chunk[i], lon_chunk[i]);
-                        x_chunk[i] = x;
-                        y_chunk[i] = y;
-                    }
-                });
+            par_chunks_mut_2(&mut xs, &mut ys, CHUNK, true, |start, x_chunk, y_chunk| {
+                let len = x_chunk.len();
+                let lat_chunk = &lats_deg[start..start + len];
+                let lon_chunk = &lons_deg[start..start + len];
+                for i in 0..len {
+                    let (x, y) = prep.forward_point(lat_chunk[i], lon_chunk[i]);
+                    x_chunk[i] = x;
+                    y_chunk[i] = y;
+                }
+            });
         } else {
             for i in 0..n {
                 let (x, y) = prep.forward_point(lats_deg[i], lons_deg[i]);
@@ -1685,17 +1689,22 @@ impl ProjectionSpec {
         let mut lons = vec![0.0_f64; n];
         if should_parallelize(n) {
             const CHUNK: usize = 4_096;
-            lats.par_chunks_mut(CHUNK)
-                .zip(lons.par_chunks_mut(CHUNK))
-                .zip(xs.par_chunks(CHUNK))
-                .zip(ys.par_chunks(CHUNK))
-                .for_each(|(((lat_chunk, lon_chunk), x_chunk), y_chunk)| {
-                    for i in 0..lat_chunk.len() {
+            par_chunks_mut_2(
+                &mut lats,
+                &mut lons,
+                CHUNK,
+                true,
+                |start, lat_chunk, lon_chunk| {
+                    let len = lat_chunk.len();
+                    let x_chunk = &xs[start..start + len];
+                    let y_chunk = &ys[start..start + len];
+                    for i in 0..len {
                         let (lat, lon) = prep.inverse_latlon_only(x_chunk[i], y_chunk[i]);
                         lat_chunk[i] = lat;
                         lon_chunk[i] = lon;
                     }
-                });
+                },
+            );
         } else {
             for i in 0..n {
                 let (lat, lon) = prep.inverse_latlon_only(xs[i], ys[i]);

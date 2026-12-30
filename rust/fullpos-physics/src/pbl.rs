@@ -21,6 +21,7 @@ use fullpos_core::streaming::{
     ensure_not_consumed, reset_vec_with, should_parallelize, take_or_clone_vec, StreamDirection,
     StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
+use fullpos_core::streaming::{par_chunks_mut, par_chunks_mut_2, par_for_each_vec};
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
@@ -29,7 +30,6 @@ use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, min_nan, split_col_tiles, split_opt_col_tiles,
     ColTileMut, FullposError, FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use crate::execution::{
     adaptive_tile_plan, validate_and_update_bottom_up_chunks, validate_top_down_field,
@@ -1136,11 +1136,7 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
                 }
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
         self.tracker.done_count = self.tracker.done.iter().filter(|&&d| d != 0).count();
     }
 }
@@ -1449,11 +1445,7 @@ impl<T: FullposFloat> PblDispatch for EisBatchKernel<'_, T> {
                 tile.is_sc[lj] = sc;
             }
         };
-        if should_parallelize(ncol) {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        par_for_each_vec(tiles, should_parallelize(ncol), run_tile);
         Ok(())
     }
 }
@@ -1896,17 +1888,9 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
                 }
             }
         };
-        if par {
-            self.cols
-                .par_chunks_mut(tile_cols)
-                .enumerate()
-                .for_each(run_tile);
-        } else {
-            self.cols
-                .chunks_mut(tile_cols)
-                .enumerate()
-                .for_each(run_tile);
-        }
+        par_chunks_mut(&mut self.cols, tile_cols, par, |start, chunk| {
+            run_tile((start / tile_cols, chunk));
+        });
     }
 
     fn finalize_typed<C: ThermoConstSource, P: PblConstSource>(
@@ -2025,11 +2009,7 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
                 tile.inv_str[lj] = T::from_f64(best_str);
             }
         };
-        if should_parallelize(ncol) {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        par_for_each_vec(tiles, should_parallelize(ncol), run_tile);
 
         InversionStrengthBatch {
             eis,
@@ -2180,7 +2160,7 @@ struct ConvVelKernel<'a, T: FullposFloat> {
 }
 
 impl<T: FullposFloat> PblDispatch for ConvVelKernel<'_, T> {
-    fn run<C: ThermoConstSource, P: PblConstSource>(self, tc: C, _pc: P) -> Result<()> {
+    fn run<C: ThermoConstSource, P: PblConstSource>(mut self, tc: C, _pc: P) -> Result<()> {
         let ncol = self.khfl.len();
         let g = tc.g();
         let retv = tc.retv();
@@ -2204,19 +2184,13 @@ impl<T: FullposFloat> PblDispatch for ConvVelKernel<'_, T> {
                 *ws_dst = T::from_f64(ws);
             }
         };
-        if should_parallelize(ncol) {
-            self.khvfl_out
-                .par_chunks_mut(STREAM_TILE_COLS)
-                .zip(self.w_star_out.par_chunks_mut(STREAM_TILE_COLS))
-                .enumerate()
-                .for_each(run_tile);
-        } else {
-            self.khvfl_out
-                .chunks_mut(STREAM_TILE_COLS)
-                .zip(self.w_star_out.chunks_mut(STREAM_TILE_COLS))
-                .enumerate()
-                .for_each(run_tile);
-        }
+        par_chunks_mut_2(
+            &mut self.khvfl_out,
+            &mut self.w_star_out,
+            STREAM_TILE_COLS,
+            should_parallelize(ncol),
+            |start, k, w| run_tile((start / STREAM_TILE_COLS, (k, w))),
+        );
         Ok(())
     }
 }
@@ -2324,11 +2298,7 @@ impl<T: FullposFloat> PblDispatch for LayerRiKernel<'_, T> {
                 }
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
         Ok(())
     }
 }
@@ -2557,11 +2527,7 @@ impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
                 }
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
         Ok(())
     }
 }
@@ -2877,11 +2843,7 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
                 }
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
         Ok(())
     }
 }
@@ -3452,11 +3414,7 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                 any_below_zmax_top.store(true, Ordering::Relaxed);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
         self.tracker.done_count += newly_done.load(Ordering::Relaxed);
         if self.low_rows_active && !any_below_zmax_top.load(Ordering::Relaxed) {
             self.low_rows_active = false;
@@ -3565,11 +3523,7 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                 tile.tlt[lj] = T::from_f64(c.tl_top);
             }
         };
-        if should_parallelize(ncol) {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        par_for_each_vec(tiles, should_parallelize(ncol), run_tile);
 
         Ok(DuctingBatch {
             dndz_min,
@@ -3735,11 +3689,7 @@ impl<T: FullposFloat> PblDispatch for TofdKernel<'_, T> {
                 }
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
         Ok(())
     }
 }

@@ -20,8 +20,8 @@
 use core::cmp::Ordering;
 use core::f64::consts::PI;
 
+use fullpos_core::streaming::par_map_collect;
 use fullpos_core::{FullposError, Result, PAR_WORK_THRESHOLD};
-use rayon::prelude::*;
 
 use crate::plan::should_parallelize;
 
@@ -485,27 +485,10 @@ impl SphereKdTree {
             )));
         }
 
-        let pts: Vec<BuildPt> = if should_parallelize(n) {
-            lats_rad
-                .par_iter()
-                .zip(lons_rad.par_iter())
-                .enumerate()
-                .map(|(i, (&la, &lo))| BuildPt {
-                    xyz: latlon_to_unit_xyz(la, lo),
-                    orig_idx: i as u32,
-                })
-                .collect()
-        } else {
-            lats_rad
-                .iter()
-                .zip(lons_rad.iter())
-                .enumerate()
-                .map(|(i, (&la, &lo))| BuildPt {
-                    xyz: latlon_to_unit_xyz(la, lo),
-                    orig_idx: i as u32,
-                })
-                .collect()
-        };
+        let pts: Vec<BuildPt> = par_map_collect(n, 2048, should_parallelize(n), |i| BuildPt {
+            xyz: latlon_to_unit_xyz(lats_rad[i], lons_rad[i]),
+            orig_idx: i as u32,
+        });
         Self::build_from_build_pts(pts)
     }
 

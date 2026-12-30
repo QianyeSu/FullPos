@@ -11,9 +11,9 @@ use fullpos_core::constants::{
     RZSTPO, RZSTR2, RZSTRA, RZTROP,
 };
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
+use fullpos_core::streaming::par_for_each_vec_with_scratch;
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::convection::adaptive_tile_plan;
 use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
@@ -847,16 +847,12 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
                 }
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || scratch_pool.checkout(|| SpectralTileScratch::new(nlev)),
-                |sc, tile| run_tile(sc, tile),
-            );
-        } else {
-            let mut sc = SpectralTileScratch::new(nlev);
-            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || SpectralTileScratch::new(nlev),
+            |tile, sc| run_tile(sc, tile),
+        );
         Ok(out)
     })
 }

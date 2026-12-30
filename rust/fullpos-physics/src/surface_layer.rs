@@ -12,6 +12,7 @@ use core::f64::consts::{FRAC_PI_2, PI};
 use std::sync::OnceLock;
 
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
+use fullpos_core::streaming::par_chunks_mut_3;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
@@ -19,7 +20,6 @@ use fullpos_core::thermo_constants::{
 use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use crate::execution::adaptive_tile_plan;
 use crate::moist_thermo::{resolve_liquid_r2es, resolve_liquid_tetens, MoistThermoConstants};
@@ -1090,19 +1090,16 @@ pub fn sea_roughness_batch_with_surface_constants<T: FullposFloat>(
                     q_tile[lj] = T::from_f64(q);
                 }
             };
-        if par {
-            z0m.par_chunks_mut(tile_cols)
-                .zip(z0h.par_chunks_mut(tile_cols))
-                .zip(z0q.par_chunks_mut(tile_cols))
-                .enumerate()
-                .for_each(run_tile);
-        } else {
-            z0m.chunks_mut(tile_cols)
-                .zip(z0h.chunks_mut(tile_cols))
-                .zip(z0q.chunks_mut(tile_cols))
-                .enumerate()
-                .for_each(run_tile);
-        }
+        par_chunks_mut_3(
+            &mut z0m,
+            &mut z0h,
+            &mut z0q,
+            tile_cols,
+            par,
+            |start, m, h, q| {
+                run_tile((start / tile_cols, ((m, h), q)));
+            },
+        );
         Ok((z0m, z0h, z0q))
     })
 }
@@ -1490,11 +1487,7 @@ pub fn monin_obukhov_from_fluxes_batch_with_surface_constants<T: FullposFloat>(
                 tile.z0q[lj] = T::from_f64(res.z0q);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
 
         Ok(MoninObukhovFluxBatch {
             u_star,
@@ -2086,11 +2079,7 @@ pub fn monin_obukhov_from_profile_batch_with_surface_constants<T: FullposFloat>(
                 tile.psi_h[lj] = T::from_f64(res.psi_h);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
 
         Ok(MoninObukhovProfileBatch {
             u_star,
@@ -2586,11 +2575,7 @@ pub fn diagnose_screen_level_batch_with_surface_constants<T: FullposFloat>(
                 tile.q2m[lj] = T::from_f64(res.q2m);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
 
         Ok(ScreenLevelBatch {
             u10,
@@ -3044,11 +3029,7 @@ pub fn diagnose_ocean_skin_batch_with_surface_constants<T: FullposFloat>(
                 tile.u_star_air[lj] = T::from_f64(res.u_star_air);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
 
         Ok(OceanSkinBatch {
             t_skin,

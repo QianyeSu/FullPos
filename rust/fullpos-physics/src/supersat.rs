@@ -9,6 +9,7 @@
 //!   (`diagnose_cloud_satadj_*`)
 
 use fullpos_core::constants::{RCPD, RD, RTT};
+use fullpos_core::streaming::par_for_each_vec;
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo::saturation_vapor_pressure_scaled;
 use fullpos_core::thermo_constants::{
@@ -16,7 +17,6 @@ use fullpos_core::thermo_constants::{
     ThermodynamicConstants,
 };
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_nlev_min};
 use crate::execution::{validate_top_down_fields, VerticalOrder};
@@ -877,16 +877,18 @@ pub fn diagnose_cloud_supersatcheck_batch_with_constants<T: FullposFloat>(
             };
 
         if should_parallelize(n) {
-            out.t_adj
-                .par_chunks_mut(STREAM_TILE_COLS)
-                .zip(out.q_adj.par_chunks_mut(STREAM_TILE_COLS))
-                .zip(out.a_adj.par_chunks_mut(STREAM_TILE_COLS))
-                .zip(out.ql_adj.par_chunks_mut(STREAM_TILE_COLS))
-                .zip(out.qi_adj.par_chunks_mut(STREAM_TILE_COLS))
+            let tiles: Vec<_> = out
+                .t_adj
+                .chunks_mut(STREAM_TILE_COLS)
+                .zip(out.q_adj.chunks_mut(STREAM_TILE_COLS))
+                .zip(out.a_adj.chunks_mut(STREAM_TILE_COLS))
+                .zip(out.ql_adj.chunks_mut(STREAM_TILE_COLS))
+                .zip(out.qi_adj.chunks_mut(STREAM_TILE_COLS))
                 .enumerate()
-                .for_each(|(ti, ((((ot, oq), oa), ol), oi))| {
-                    eval_tile(ti * STREAM_TILE_COLS, ot, oq, oa, ol, oi);
-                });
+                .collect();
+            par_for_each_vec(tiles, true, |(ti, ((((ot, oq), oa), ol), oi))| {
+                eval_tile(ti * STREAM_TILE_COLS, ot, oq, oa, ol, oi);
+            });
         } else {
             for (ti, ((((ot, oq), oa), ol), oi)) in out
                 .t_adj
@@ -1160,11 +1162,7 @@ pub fn diagnose_supsat_batch_with_constants<T: FullposFloat>(
                 }
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
         Ok(out)
     })
 }
@@ -1646,11 +1644,7 @@ pub fn diagnose_cloud_satadj_batch_with_constants<T: FullposFloat>(
                 }
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
         Ok(out)
     })
 }

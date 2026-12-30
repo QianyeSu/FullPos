@@ -5,10 +5,10 @@
 
 use core::f64::consts::PI;
 
+use fullpos_core::streaming::par_chunks_mut;
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::{clamp_max_nan, clamp_min_nan, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len};
 use crate::moist_thermo::{tetens_liquid_ice_es_and_desu, MoistThermoConstants};
@@ -611,11 +611,7 @@ pub fn diagnose_surface_canopy_resistance_batch_with_constants<T: FullposFloat>(
             out_tile.weths[lj] = T::from_f64(res[8]);
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
 
     Ok(out)
 }
@@ -923,11 +919,7 @@ pub fn diagnose_surface_evap_partition_batch_with_constants<T: FullposFloat>(
             out_tile.csnw[lj] = T::from_f64(res[6]);
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
 
     Ok(out)
 }
@@ -1092,14 +1084,11 @@ pub fn diagnose_urban_canyon_albedo_batch_with_constants<T: FullposFloat>(
         }
     };
 
-    if should_parallelize(n) {
-        out.par_chunks_mut(STREAM_TILE_COLS)
-            .enumerate()
-            .for_each(|(ti, chunk)| eval_chunk(ti * STREAM_TILE_COLS, chunk));
-    } else {
-        for (ti, chunk) in out.chunks_mut(STREAM_TILE_COLS).enumerate() {
-            eval_chunk(ti * STREAM_TILE_COLS, chunk);
-        }
-    }
+    par_chunks_mut(
+        &mut out,
+        STREAM_TILE_COLS,
+        should_parallelize(n),
+        eval_chunk,
+    );
     Ok(out)
 }

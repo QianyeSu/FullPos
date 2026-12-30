@@ -22,7 +22,6 @@ mod tests;
 use fullpos_core::constants::RG;
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::execution::{validate_top_down_fields, VerticalOrder};
 use crate::moist_thermo::{
@@ -1206,11 +1205,7 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
                 }
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
         Ok(out)
     })
 }

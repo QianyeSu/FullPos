@@ -35,8 +35,8 @@
 
 use core::f64::consts::PI;
 
+use fullpos_core::streaming::par_chunks_mut;
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
-use rayon::prelude::*;
 
 /// Default Boyd (2005) / Termonia et al. (2012) dimensionless window width parameter `L`.
 pub const DEFAULT_BOYD_SCALE: f64 = 2.0;
@@ -649,12 +649,9 @@ impl LamEzonePlan {
                 let n_threads = fullpos_core::active_rayon_threads().max(1);
                 let rows_per_chunk = (ny / (n_threads * 2)).clamp(8, 64);
                 let chunk_elems = rows_per_chunk * nx_ext;
-                ci_rows
-                    .par_chunks_mut(chunk_elems)
-                    .enumerate()
-                    .for_each(|(c_idx, block)| {
-                        f(c_idx * rows_per_chunk, block);
-                    });
+                par_chunks_mut(ci_rows, chunk_elems, true, |start, block| {
+                    f(start / nx_ext, block);
+                });
             } else {
                 f(0, ci_rows);
             }
@@ -669,10 +666,9 @@ impl LamEzonePlan {
             f: F,
         ) {
             if par_rows && ey * nx_ext >= PAR_WORK_THRESHOLD {
-                ext_rows
-                    .par_chunks_exact_mut(nx_ext)
-                    .enumerate()
-                    .for_each(|(k, dst_row)| f(k, dst_row));
+                par_chunks_mut(ext_rows, nx_ext, true, |start, dst_row| {
+                    f(start / nx_ext, dst_row);
+                });
             } else {
                 for (k, dst_row) in ext_rows.chunks_exact_mut(nx_ext).enumerate() {
                     f(k, dst_row);
@@ -910,20 +906,11 @@ impl LamEzonePlan {
             && out_stride >= PAR_WORK_THRESHOLD
             && (!par_outer || (nfields < n_threads && out_stride >= 131_072));
 
-        if par_outer {
-            out.par_chunks_exact_mut(out_stride)
-                .enumerate()
-                .for_each(|(f, out_field)| {
-                    let in_field = &input[f * in_stride..(f + 1) * in_stride];
-                    self.extend_one_field(in_field, out_field, par_inner);
-                });
-        } else {
-            for f in 0..nfields {
-                let in_field = &input[f * in_stride..(f + 1) * in_stride];
-                let out_field = &mut out[f * out_stride..(f + 1) * out_stride];
-                self.extend_one_field(in_field, out_field, par_inner);
-            }
-        }
+        par_chunks_mut(out, out_stride, par_outer, |start, out_field| {
+            let f = start / out_stride;
+            let in_field = &input[f * in_stride..(f + 1) * in_stride];
+            self.extend_one_field(in_field, out_field, par_inner);
+        });
         Ok(())
     }
 
@@ -1071,17 +1058,15 @@ pub fn lam_crop_ci_domain_into<T: FullposFloat>(
             let n_threads = fullpos_core::active_rayon_threads().max(1);
             let rows_per_chunk = (ny_ci / (n_threads * 2)).clamp(8, 64);
             let chunk_elems = rows_per_chunk * nx_ci;
-            dst.par_chunks_mut(chunk_elems)
-                .enumerate()
-                .for_each(|(c_idx, block)| {
-                    let j0 = c_idx * rows_per_chunk;
-                    let nrows = block.len() / nx_ci;
-                    for r in 0..nrows {
-                        let src_row_start = (offset_y + j0 + r) * nx_ext + offset_x;
-                        block[r * nx_ci..(r + 1) * nx_ci]
-                            .copy_from_slice(&src[src_row_start..src_row_start + nx_ci]);
-                    }
-                });
+            par_chunks_mut(dst, chunk_elems, true, |start, block| {
+                let j0 = start / nx_ci;
+                let nrows = block.len() / nx_ci;
+                for r in 0..nrows {
+                    let src_row_start = (offset_y + j0 + r) * nx_ext + offset_x;
+                    block[r * nx_ci..(r + 1) * nx_ci]
+                        .copy_from_slice(&src[src_row_start..src_row_start + nx_ci]);
+                }
+            });
         } else {
             for j in 0..ny_ci {
                 let src_row_start = (offset_y + j) * nx_ext + offset_x;
@@ -1097,20 +1082,11 @@ pub fn lam_crop_ci_domain_into<T: FullposFloat>(
         && out_stride >= PAR_WORK_THRESHOLD
         && (!par_outer || (nfields < n_threads && out_stride >= 131_072));
 
-    if par_outer {
-        out.par_chunks_exact_mut(out_stride)
-            .enumerate()
-            .for_each(|(f, dst)| {
-                let src = &values[f * in_stride..(f + 1) * in_stride];
-                crop_one(src, dst, par_inner);
-            });
-    } else {
-        for f in 0..nfields {
-            let src = &values[f * in_stride..(f + 1) * in_stride];
-            let dst = &mut out[f * out_stride..(f + 1) * out_stride];
-            crop_one(src, dst, par_inner);
-        }
-    }
+    par_chunks_mut(out, out_stride, par_outer, |start, dst| {
+        let f = start / out_stride;
+        let src = &values[f * in_stride..(f + 1) * in_stride];
+        crop_one(src, dst, par_inner);
+    });
     Ok(())
 }
 

@@ -12,10 +12,10 @@
 
 use std::mem::MaybeUninit;
 
-use rayon::prelude::*;
-
 use crate::precision::{FullposFloat, PAR_WORK_THRESHOLD};
-use crate::streaming::{for_each_col_tile_work, should_parallelize};
+use crate::streaming::{
+    for_each_col_tile_work, par_all_range, par_chunks_mut, par_for_each_range, should_parallelize,
+};
 
 const MASK_PAR_THRESHOLD: usize = 16_384;
 const TRANSPOSE_BLOCK_2D: usize = 32;
@@ -33,40 +33,35 @@ pub fn apply_optional_mask_to_nan<T: FullposFloat>(
     mask: Option<&[bool]>,
 ) -> Option<Vec<T>> {
     let m = mask?;
-    let all_valid =
-        if m.len() >= MASK_PAR_THRESHOLD && crate::streaming::should_parallelize(m.len()) {
-            m.par_iter().all(|&ok| ok)
-        } else {
-            m.iter().all(|&ok| ok)
-        };
+    let all_valid = par_all_range(
+        m.len(),
+        MASK_PAR_THRESHOLD,
+        m.len() >= MASK_PAR_THRESHOLD && should_parallelize(m.len()),
+        |start, end| m[start..end].iter().all(|&ok| ok),
+    );
     if all_valid {
         return None;
     }
     let nan = T::from_f64(f64::NAN);
-    if values.len() >= MASK_PAR_THRESHOLD
-        && nsrc > 0
-        && crate::streaming::should_parallelize(values.len())
-    {
+    if values.len() >= MASK_PAR_THRESHOLD && nsrc > 0 && should_parallelize(values.len()) {
         let mut masked = vec![T::ZERO; values.len()];
         if m.len() == values.len() {
-            masked
-                .par_chunks_mut(MASK_PAR_THRESHOLD)
-                .zip(values.par_chunks(MASK_PAR_THRESHOLD))
-                .zip(m.par_chunks(MASK_PAR_THRESHOLD))
-                .for_each(|((dst_c, src_c), m_c)| {
-                    for ((dst, &v), &ok) in dst_c.iter_mut().zip(src_c.iter()).zip(m_c.iter()) {
-                        *dst = if ok { v } else { nan };
-                    }
-                });
+            par_chunks_mut(&mut masked, MASK_PAR_THRESHOLD, true, |start, dst_c| {
+                let end = start.saturating_add(dst_c.len());
+                let src_c = &values[start..end];
+                let m_c = &m[start..end];
+                for ((dst, &v), &ok) in dst_c.iter_mut().zip(src_c.iter()).zip(m_c.iter()) {
+                    *dst = if ok { v } else { nan };
+                }
+            });
         } else {
-            masked
-                .par_chunks_exact_mut(nsrc)
-                .zip(values.par_chunks_exact(nsrc))
-                .for_each(|(dst_row, src_row)| {
-                    for ((dst, &v), &ok) in dst_row.iter_mut().zip(src_row.iter()).zip(m.iter()) {
-                        *dst = if ok { v } else { nan };
-                    }
-                });
+            par_chunks_mut(&mut masked, nsrc, true, |start, dst_row| {
+                let end = start.saturating_add(dst_row.len());
+                let src_row = &values[start..end];
+                for ((dst, &v), &ok) in dst_row.iter_mut().zip(src_row.iter()).zip(m.iter()) {
+                    *dst = if ok { v } else { nan };
+                }
+            });
         }
         return Some(masked);
     }
@@ -781,10 +776,8 @@ pub unsafe fn stitch_bytes_into(
             0
         };
         if use_par {
-            let n_chunks = total_bytes.div_ceil(STITCH_CHUNK_BYTES);
-            (0..n_chunks).into_par_iter().for_each(|ci| {
-                let off = ci * STITCH_CHUNK_BYTES;
-                let len = (total_bytes - off).min(STITCH_CHUNK_BYTES);
+            par_for_each_range(total_bytes, STITCH_CHUNK_BYTES, true, |off, end| {
+                let len = end - off;
                 // SAFETY: `off + len <= total_bytes` and chunks `[off, off + len)` are disjoint across workers within caller-guaranteed non-overlapping bounds.
                 unsafe {
                     std::ptr::copy_nonoverlapping(src_p.add(off), dst_p.add(base_off + off), len);
@@ -818,11 +811,11 @@ pub unsafe fn stitch_bytes_into(
                 std::ptr::copy_nonoverlapping(src_p.add(s_off), dst_p.add(d_off), row_bytes);
             }
         };
-        if use_par {
-            (0..outer_count).into_par_iter().for_each(run_row);
-        } else {
-            (0..outer_count).for_each(run_row);
-        }
+        par_for_each_range(outer_count, 1, use_par, |s, e| {
+            for o in s..e {
+                run_row(o);
+            }
+        });
     }
 }
 

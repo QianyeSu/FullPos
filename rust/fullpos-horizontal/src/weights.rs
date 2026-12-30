@@ -8,8 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rayon::prelude::*;
-
+use fullpos_core::streaming::par_chunks_mut;
 use fullpos_core::{
     runtime_config, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result,
     PAR_WORK_THRESHOLD,
@@ -1441,23 +1440,11 @@ fn eval_csr_field<T: FullposFloat>(
     let n_tgt = out.len();
     if parallelize_inner && should_parallelize(n_tgt) {
         let tile = target_tile_size();
-        out.par_chunks_mut(tile)
-            .enumerate()
-            .for_each(|(c_idx, chunk)| {
-                eval_csr_field_range(
-                    row_ptr,
-                    col_idx,
-                    weights,
-                    nnz_u64,
-                    src,
-                    mask,
-                    c_idx * tile,
-                    chunk,
-                    mode,
-                    oob,
-                    bad_rp,
-                );
-            });
+        par_chunks_mut(out, tile, true, |start, chunk| {
+            eval_csr_field_range(
+                row_ptr, col_idx, weights, nnz_u64, src, mask, start, chunk, mode, oob, bad_rp,
+            );
+        });
     } else {
         eval_csr_field_range(
             row_ptr, col_idx, weights, nnz_u64, src, mask, 0, out, mode, oob, bad_rp,
@@ -1903,79 +1890,56 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
                     t0 += tile_len;
                     wave_rows += tile_len;
                 }
-                if should_parallelize(wave_rows.saturating_mul(nf)) && tile_meta.len() > 1 {
-                    tile_slices
-                        .par_chunks_exact_mut(nf)
-                        .zip(tile_meta.par_iter())
-                        .for_each(|(tile_outs, &(row_start, tile_len))| {
-                            eval_csr_tile_all_fields(
-                                row_ptr,
-                                col_idx,
-                                weights,
-                                nnz_u64,
-                                row_start,
-                                tile_len,
-                                val_slab,
-                                n_src,
-                                tile_outs,
-                                missing_mode,
-                                nan,
-                                &oob,
-                                &bad_rp,
-                            );
-                        });
-                } else {
-                    for (tile_outs, &(row_start, tile_len)) in
-                        tile_slices.chunks_exact_mut(nf).zip(tile_meta.iter())
-                    {
-                        eval_csr_tile_all_fields(
-                            row_ptr,
-                            col_idx,
-                            weights,
-                            nnz_u64,
-                            row_start,
-                            tile_len,
-                            val_slab,
-                            n_src,
-                            tile_outs,
-                            missing_mode,
-                            nan,
-                            &oob,
-                            &bad_rp,
-                        );
-                    }
-                }
+                let use_par =
+                    should_parallelize(wave_rows.saturating_mul(nf)) && tile_meta.len() > 1;
+                par_chunks_mut(&mut tile_slices, nf, use_par, |start, tile_outs| {
+                    let (row_start, tile_len) = tile_meta[start / nf];
+                    eval_csr_tile_all_fields(
+                        row_ptr,
+                        col_idx,
+                        weights,
+                        nnz_u64,
+                        row_start,
+                        tile_len,
+                        val_slab,
+                        n_src,
+                        tile_outs,
+                        missing_mode,
+                        nan,
+                        &oob,
+                        &bad_rp,
+                    );
+                });
             }
         }
     } else {
         let n_threads = fullpos_core::active_rayon_threads();
         if nfields > 1 && should_parallelize(out_len) {
             let par_inner = nfields < n_threads && n_tgt >= PAR_WORK_THRESHOLD;
-            out.par_chunks_exact_mut(n_tgt)
-                .zip(values.par_chunks_exact(n_src))
-                .enumerate()
-                .for_each(|(f, (out_f, src_f))| {
-                    let mask_f = src_mask.map(|m| {
-                        if per_field_mask {
-                            &m[f * n_src..(f + 1) * n_src]
-                        } else {
-                            m
-                        }
-                    });
-                    eval_csr_field(
-                        row_ptr,
-                        col_idx,
-                        weights,
-                        nnz_u64,
-                        src_f,
-                        mask_f,
-                        out_f,
-                        missing_mode,
-                        par_inner,
-                        &oob,
-                        &bad_rp,
-                    );
+            par_chunks_mut(out, n_tgt, true, |start, out_f| {
+                let f = start / n_tgt;
+                let src_f = &values[f * n_src..(f + 1) * n_src];
+                let mask_f = src_mask.map(|m| {
+                    if per_field_mask {
+                        &m[f * n_src..(f + 1) * n_src]
+                    } else {
+                        m
+                    }
                 });
+                eval_csr_field(
+                    row_ptr,
+                    col_idx,
+                    weights,
+                    nnz_u64,
+                    src_f,
+                    mask_f,
+                    out_f,
+                    missing_mode,
+                    par_inner,
+                    &oob,
+                    &bad_rp,
+                );
+            });
         } else {
             for (f, (out_f, src_f)) in out
                 .chunks_exact_mut(n_tgt)
@@ -2239,19 +2203,23 @@ pub fn apply_quadratic12_monotonic_stencil_batch<T: FullposFloat>(
     };
 
     if nfields == 1 {
-        if should_parallelize(n_tgt) {
-            out.par_iter_mut().enumerate().for_each(|(row, dst)| {
-                *dst = eval_row(values, src_mask, row);
-            });
-        } else {
-            for (row, dst) in out.iter_mut().enumerate() {
-                *dst = eval_row(values, src_mask, row);
-            }
-        }
-    } else if should_parallelize(out_len) {
-        out.par_chunks_mut(n_tgt)
-            .enumerate()
-            .for_each(|(f, out_f)| {
+        par_chunks_mut(
+            &mut out,
+            target_tile_size(),
+            should_parallelize(n_tgt),
+            |start, chunk| {
+                for (i, dst) in chunk.iter_mut().enumerate() {
+                    *dst = eval_row(values, src_mask, start + i);
+                }
+            },
+        );
+    } else {
+        par_chunks_mut(
+            &mut out,
+            n_tgt,
+            should_parallelize(out_len),
+            |start, out_f| {
+                let f = start / n_tgt;
                 let src_f = &values[f * n_src..(f + 1) * n_src];
                 let mask_row = src_mask.map(|m| {
                     if per_field_mask {
@@ -2263,22 +2231,8 @@ pub fn apply_quadratic12_monotonic_stencil_batch<T: FullposFloat>(
                 for (row, dst) in out_f.iter_mut().enumerate() {
                     *dst = eval_row(src_f, mask_row, row);
                 }
-            });
-    } else {
-        for f in 0..nfields {
-            let src_f = &values[f * n_src..(f + 1) * n_src];
-            let mask_row = src_mask.map(|m| {
-                if per_field_mask {
-                    &m[f * n_src..(f + 1) * n_src]
-                } else {
-                    m
-                }
-            });
-            let out_f = &mut out[f * n_tgt..(f + 1) * n_tgt];
-            for (row, dst) in out_f.iter_mut().enumerate() {
-                *dst = eval_row(src_f, mask_row, row);
-            }
-        }
+            },
+        );
     }
 
     if oob.load(Ordering::Relaxed) {

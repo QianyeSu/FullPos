@@ -7,9 +7,11 @@
 //!   isopycnal cross-chunk streaming using `ChunkSeamState`.
 
 use fullpos_core::runtime_config::stream_tile_cols;
-use fullpos_core::streaming::eval_gphpre_layer_fast;
+use fullpos_core::streaming::{
+    eval_gphpre_layer_fast, par_chunks_mut, par_chunks_mut_2, par_for_each_vec,
+    try_par_for_each_vec,
+};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::conservative_remap::{
     cw_edge_right, fclamp_fast, ppm_cell_coeffs_flags, ppm_sub_mean, ConservativeRemapConfig,
@@ -62,11 +64,7 @@ enum SrcHalfPressure<'a> {
 
 #[inline]
 fn dispatch_tiles<T: Send>(tiles: Vec<T>, use_par: bool, f: impl Fn(T) + Sync + Send) {
-    if use_par {
-        tiles.into_par_iter().for_each(f);
-    } else {
-        tiles.into_iter().for_each(f);
-    }
+    par_for_each_vec(tiles, use_par, f);
 }
 
 fn dispatch_tiles_try<T: Send>(
@@ -74,11 +72,7 @@ fn dispatch_tiles_try<T: Send>(
     use_par: bool,
     f: impl Fn(T) -> Result<()> + Sync + Send,
 ) -> Result<()> {
-    if use_par {
-        tiles.into_par_iter().try_for_each(f)
-    } else {
-        tiles.into_iter().try_for_each(f)
-    }
+    try_par_for_each_vec(tiles, use_par, f)
 }
 
 /// Cross-chunk conservative pressure-thickness vertical remapping accumulator (`1st-order` and `PPM`).
@@ -813,22 +807,15 @@ impl StreamingConservativeRemapAccumulator {
         let tile_w = stream_tile_cols().max(1);
         let tile_out_elems = tile_w * self.nout;
 
-        if should_parallelize(self.ncol * self.nout) {
-            num.par_chunks_mut(tile_out_elems)
-                .zip(den.par_chunks_mut(tile_out_elems))
-                .enumerate()
-                .for_each(|(t_idx, (num_tile, den_tile))| {
-                    self.finalize_remap_tile(t_idx, tile_w, num_tile, den_tile);
-                });
-        } else {
-            for (t_idx, (num_tile, den_tile)) in num
-                .chunks_mut(tile_out_elems)
-                .zip(den.chunks_mut(tile_out_elems))
-                .enumerate()
-            {
-                self.finalize_remap_tile(t_idx, tile_w, num_tile, den_tile);
-            }
-        }
+        par_chunks_mut_2(
+            num,
+            den,
+            tile_out_elems,
+            should_parallelize(self.ncol * self.nout),
+            |start, num_tile, den_tile| {
+                self.finalize_remap_tile(start / tile_out_elems, tile_w, num_tile, den_tile);
+            },
+        );
     }
 
     #[inline(never)]
@@ -4124,22 +4111,20 @@ impl StreamingOceanVerticalAccumulator {
                 method: OceanDepthMethod::Pchip,
                 ..
             } => {
-                if use_par {
-                    out.par_chunks_mut(tile_out_elems)
-                        .zip(assigned.par_chunks_mut(tile_out_elems))
-                        .enumerate()
-                        .for_each(|(t_idx, (out_tile, ass_tile))| {
-                            self.finalize_ocean_pchip_tile(t_idx, tile_w, out_tile, ass_tile);
-                        });
-                } else {
-                    for (t_idx, (out_tile, ass_tile)) in out
-                        .chunks_mut(tile_out_elems)
-                        .zip(assigned.chunks_mut(tile_out_elems))
-                        .enumerate()
-                    {
-                        self.finalize_ocean_pchip_tile(t_idx, tile_w, out_tile, ass_tile);
-                    }
-                }
+                par_chunks_mut_2(
+                    out,
+                    assigned,
+                    tile_out_elems,
+                    use_par,
+                    |start, out_tile, ass_tile| {
+                        self.finalize_ocean_pchip_tile(
+                            start / tile_out_elems,
+                            tile_w,
+                            out_tile,
+                            ass_tile,
+                        );
+                    },
+                );
             }
             OceanStreamMode::Depth {
                 method: OceanDepthMethod::Linear,
@@ -4153,65 +4138,44 @@ impl StreamingOceanVerticalAccumulator {
                     self.seam.coord_seam_slice(0)?
                 };
                 let prev_v = self.seam.field_seam_slice(0, 0)?;
-                if use_par {
-                    out.par_chunks_mut(tile_out_elems)
-                        .zip(assigned.par_chunks_mut(tile_out_elems))
-                        .enumerate()
-                        .for_each(|(t_idx, (out_tile, ass_tile))| {
-                            self.finalize_ocean_single_point_tile(
-                                t_idx, tile_w, is_iso, prev_coord, prev_v, out_tile, ass_tile,
-                            );
-                        });
-                } else {
-                    for (t_idx, (out_tile, ass_tile)) in out
-                        .chunks_mut(tile_out_elems)
-                        .zip(assigned.chunks_mut(tile_out_elems))
-                        .enumerate()
-                    {
+                par_chunks_mut_2(
+                    out,
+                    assigned,
+                    tile_out_elems,
+                    use_par,
+                    |start, out_tile, ass_tile| {
                         self.finalize_ocean_single_point_tile(
-                            t_idx, tile_w, is_iso, prev_coord, prev_v, out_tile, ass_tile,
+                            start / tile_out_elems,
+                            tile_w,
+                            is_iso,
+                            prev_coord,
+                            prev_v,
+                            out_tile,
+                            ass_tile,
                         );
-                    }
-                }
+                    },
+                );
             }
             OceanStreamMode::ConservativeDepth => {}
         }
         match self.mode {
             OceanStreamMode::ConservativeDepth => {
-                if use_par {
-                    out.par_chunks_mut(tile_out_elems)
-                        .zip(den.par_chunks(tile_out_elems))
-                        .for_each(|(out_tile, den_tile)| {
-                            finalize_ocean_cons_tile(out_tile, den_tile);
-                        });
-                } else {
-                    for (out_tile, den_tile) in out
-                        .chunks_mut(tile_out_elems)
-                        .zip(den.chunks(tile_out_elems))
-                    {
-                        finalize_ocean_cons_tile(out_tile, den_tile);
-                    }
-                }
+                par_chunks_mut(out, tile_out_elems, use_par, |start, out_tile| {
+                    finalize_ocean_cons_tile(out_tile, &den[start..start + out_tile.len()]);
+                });
             }
             OceanStreamMode::Depth { extrapolate, .. }
             | OceanStreamMode::Isopycnal { extrapolate, .. } => {
                 if extrapolate == OceanExtrapolateMode::Clamp {
-                    if use_par {
-                        out.par_chunks_mut(tile_out_elems)
-                            .zip(assigned.par_chunks(tile_out_elems))
-                            .enumerate()
-                            .for_each(|(t_idx, (out_tile, ass_tile))| {
-                                self.finalize_ocean_clamp_tile(t_idx, tile_w, out_tile, ass_tile);
-                            });
-                    } else {
-                        for (t_idx, (out_tile, ass_tile)) in out
-                            .chunks_mut(tile_out_elems)
-                            .zip(assigned.chunks(tile_out_elems))
-                            .enumerate()
-                        {
-                            self.finalize_ocean_clamp_tile(t_idx, tile_w, out_tile, ass_tile);
-                        }
-                    }
+                    par_chunks_mut(out, tile_out_elems, use_par, |start, out_tile| {
+                        let t_idx = start / tile_out_elems;
+                        self.finalize_ocean_clamp_tile(
+                            t_idx,
+                            tile_w,
+                            out_tile,
+                            &assigned[start..start + out_tile.len()],
+                        );
+                    });
                 }
             }
         }

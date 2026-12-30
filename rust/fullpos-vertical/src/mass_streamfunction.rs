@@ -21,8 +21,8 @@
 //! barotropic wind increment `(du, dv)` finalization.
 
 use fullpos_core::constants::RA;
+use fullpos_core::streaming::par_for_each_vec;
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::column_cumsum::{HybridGeom, Pressure1DGeom};
 use crate::column_integral::{BoundSpec, ZeroAllocFloat};
@@ -2218,45 +2218,46 @@ fn dispatch_msf_tiles<F>(
     match seam_bufs {
         Some((p_prev_buf, s_acc_buf, s_prev_buf)) => {
             if parallel {
-                if let Some((acc_psi, acc_cnt, _)) = p_prev_buf
-                    .par_chunks_mut(stream_tile)
-                    .zip(s_acc_buf.par_chunks_mut(stream_tile))
-                    .zip(s_prev_buf.par_chunks_mut(stream_tile))
-                    .zip(poison_plane.par_chunks_mut(stream_tile))
+                let batch_elems = min_tiles * stream_tile;
+                let n_batches = tile_count.div_ceil(min_tiles);
+                let mut partials: Vec<(Vec<f64>, Vec<u64>)> = (0..n_batches)
+                    .map(|_| (vec![0.0_f64; plane_out_len], vec![0_u64; plane_out_len]))
+                    .collect();
+                let jobs: Vec<_> = p_prev_buf
+                    .chunks_mut(batch_elems)
+                    .zip(s_acc_buf.chunks_mut(batch_elems))
+                    .zip(s_prev_buf.chunks_mut(batch_elems))
+                    .zip(poison_plane.chunks_mut(batch_elems))
+                    .zip(partials.iter_mut())
                     .enumerate()
-                    .with_min_len(min_tiles)
-                    .fold(
-                        || {
-                            (
-                                vec![0.0_f64; plane_out_len],
-                                vec![0_u64; plane_out_len],
-                                PtCursorBuf::new(stream_tile),
-                            )
-                        },
-                        |(mut acc_psi, mut acc_cnt, mut pt_cursor), (t, (((a, b), c), d))| {
+                    .collect();
+                par_for_each_vec(
+                    jobs,
+                    true,
+                    |(b_idx, ((((a_b, b_b), c_b), d_b), (acc_psi, acc_cnt)))| {
+                        let mut pt_cursor = PtCursorBuf::new(stream_tile);
+                        let t_base = b_idx * min_tiles;
+                        for (lt, (((a, b), c), d)) in a_b
+                            .chunks_mut(stream_tile)
+                            .zip(b_b.chunks_mut(stream_tile))
+                            .zip(c_b.chunks_mut(stream_tile))
+                            .zip(d_b.chunks_mut(stream_tile))
+                            .enumerate()
+                        {
                             process_tile(
-                                t,
+                                t_base + lt,
                                 a,
                                 b,
                                 c,
                                 d,
-                                &mut acc_psi,
-                                &mut acc_cnt,
+                                acc_psi,
+                                acc_cnt,
                                 pt_cursor.as_mut_slice(),
                             );
-                            (acc_psi, acc_cnt, pt_cursor)
-                        },
-                    )
-                    .reduce_with(|(mut p0, mut c0, cur), (p1, c1, _)| {
-                        for (a, b) in p0.iter_mut().zip(p1.iter()) {
-                            *a += *b;
                         }
-                        for (a, b) in c0.iter_mut().zip(c1.iter()) {
-                            *a += *b;
-                        }
-                        (p0, c0, cur)
-                    })
-                {
+                    },
+                );
+                for (acc_psi, acc_cnt) in partials {
                     for (dst, src) in psi_plane.iter_mut().zip(acc_psi.iter()) {
                         *dst += *src;
                     }
@@ -2288,49 +2289,40 @@ fn dispatch_msf_tiles<F>(
         }
         None => {
             if parallel {
-                if let Some((acc_psi, acc_cnt, _, _)) = poison_plane
-                    .par_chunks_mut(stream_tile)
+                let batch_elems = min_tiles * stream_tile;
+                let n_batches = tile_count.div_ceil(min_tiles);
+                let mut partials: Vec<(Vec<f64>, Vec<u64>)> = (0..n_batches)
+                    .map(|_| (vec![0.0_f64; plane_out_len], vec![0_u64; plane_out_len]))
+                    .collect();
+                let jobs: Vec<_> = poison_plane
+                    .chunks_mut(batch_elems)
+                    .zip(partials.iter_mut())
                     .enumerate()
-                    .with_min_len(min_tiles)
-                    .fold(
-                        || {
-                            (
-                                vec![0.0_f64; plane_out_len],
-                                vec![0_u64; plane_out_len],
-                                PtCursorBuf::new(stream_tile),
-                                vec![0.0_f64; 3 * stream_tile],
-                            )
-                        },
-                        |(mut acc_psi, mut acc_cnt, mut pt_cursor, mut scratch), (t, d)| {
-                            let tw = d.len();
-                            let (a, bc) = scratch.split_at_mut(stream_tile);
-                            let (b, c) = bc.split_at_mut(stream_tile);
-                            a[..tw].fill(0.0);
-                            b[..tw].fill(0.0);
-                            c[..tw].fill(0.0);
-                            process_tile(
-                                t,
-                                &mut a[..tw],
-                                &mut b[..tw],
-                                &mut c[..tw],
-                                d,
-                                &mut acc_psi,
-                                &mut acc_cnt,
-                                pt_cursor.as_mut_slice(),
-                            );
-                            (acc_psi, acc_cnt, pt_cursor, scratch)
-                        },
-                    )
-                    .reduce_with(|(mut p0, mut c0, cur, scr), (p1, c1, _, _)| {
-                        for (a, b) in p0.iter_mut().zip(p1.iter()) {
-                            *a += *b;
-                        }
-                        for (a, b) in c0.iter_mut().zip(c1.iter()) {
-                            *a += *b;
-                        }
-                        (p0, c0, cur, scr)
-                    })
-                {
+                    .collect();
+                par_for_each_vec(jobs, true, |(b_idx, (d_b, (acc_psi, acc_cnt)))| {
+                    let mut pt_cursor = PtCursorBuf::new(stream_tile);
+                    let mut scratch = vec![0.0_f64; 3 * stream_tile];
+                    let t_base = b_idx * min_tiles;
+                    for (lt, d) in d_b.chunks_mut(stream_tile).enumerate() {
+                        let tw = d.len();
+                        let (a, bc) = scratch.split_at_mut(stream_tile);
+                        let (b, c) = bc.split_at_mut(stream_tile);
+                        a[..tw].fill(0.0);
+                        b[..tw].fill(0.0);
+                        c[..tw].fill(0.0);
+                        process_tile(
+                            t_base + lt,
+                            &mut a[..tw],
+                            &mut b[..tw],
+                            &mut c[..tw],
+                            d,
+                            acc_psi,
+                            acc_cnt,
+                            pt_cursor.as_mut_slice(),
+                        );
+                    }
+                });
+                for (acc_psi, acc_cnt) in partials {
                     for (dst, src) in psi_plane.iter_mut().zip(acc_psi.iter()) {
                         *dst += *src;
                     }

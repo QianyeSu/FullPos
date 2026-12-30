@@ -14,8 +14,8 @@
 //! zero full-grid intermediate pressure buffers, and zero `unsafe`.
 
 use fullpos_core::constants::{RATM, RDTDZ1};
+use fullpos_core::streaming::{try_par_chunks_mut_with_scratch, try_par_for_each_vec_with_scratch};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::column_integral::ZeroAllocFloat;
 use crate::constants::{
@@ -518,9 +518,13 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
                 Ok(())
             };
         if should_parallelize(total_in) {
-            out.par_chunks_mut(vertical_tile)
-                .enumerate()
-                .try_for_each_init(make_scratch, run_tile)?;
+            try_par_chunks_mut_with_scratch(
+                &mut out,
+                vertical_tile,
+                true,
+                make_scratch,
+                |start, chunk, s| run_tile(s, (start / vertical_tile, chunk)),
+            )?;
         } else {
             let mut s = make_scratch();
             for (j, dst) in out.iter_mut().enumerate() {
@@ -579,16 +583,12 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             Ok(())
         };
 
-    if should_parallelize(total_in) {
-        tile_jobs
-            .into_par_iter()
-            .try_for_each_init(make_scratch, run_strided_tile)?;
-    } else {
-        let mut s = make_scratch();
-        for job in tile_jobs {
-            run_strided_tile(&mut s, job)?;
-        }
-    }
+    try_par_for_each_vec_with_scratch(
+        tile_jobs,
+        should_parallelize(total_in),
+        make_scratch,
+        |job, s| run_strided_tile(s, job),
+    )?;
 
     Ok(out)
 }
@@ -1777,16 +1777,12 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
             Ok(())
         };
 
-        if should_parallelize(work_items) {
-            tile_jobs
-                .into_par_iter()
-                .try_for_each_init(make_scratch, run_2d_tile)?;
-        } else {
-            let mut s = make_scratch();
-            for job in tile_jobs {
-                run_2d_tile(&mut s, job)?;
-            }
-        }
+        try_par_for_each_vec_with_scratch(
+            tile_jobs,
+            should_parallelize(work_items),
+            make_scratch,
+            |job, s| run_2d_tile(s, job),
+        )?;
 
         return Ok(Apache927Result {
             temperature: t_out,
@@ -1988,16 +1984,12 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         Ok(())
     };
 
-    if should_parallelize(work_items) {
-        tile_jobs
-            .into_par_iter()
-            .try_for_each_init(make_scratch, run_strided_tile)?;
-    } else {
-        let mut s = make_scratch();
-        for job in tile_jobs {
-            run_strided_tile(&mut s, job)?;
-        }
-    }
+    try_par_for_each_vec_with_scratch(
+        tile_jobs,
+        should_parallelize(work_items),
+        make_scratch,
+        |job, s| run_strided_tile(s, job),
+    )?;
 
     Ok(Apache927Result {
         temperature: t_out,

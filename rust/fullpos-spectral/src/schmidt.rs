@@ -23,12 +23,15 @@ use std::sync::{Arc, OnceLock};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
 use fullpos_core::constants::RA;
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_2, par_chunks_mut_3, par_for_each_vec,
+    try_par_chunks_mut_with_scratch, try_par_for_each_vec_with_scratch,
+};
 use fullpos_core::{
     clamp_min_nan, clamp_nan, nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec,
     Result,
 };
 use num_complex::Complex64;
-use rayon::prelude::*;
 
 use crate::engine::{global_spectral_cache, map_wavenumbers_balanced, should_parallelize};
 use crate::fft::RingFftTable;
@@ -558,17 +561,25 @@ pub fn schmidt_to_geographic(
     };
 
     if should_parallelize(n) {
-        lon_comp_deg
-            .par_iter()
-            .zip(lat_comp_deg.par_iter())
-            .zip(lon_deg.par_iter_mut().zip(lat_deg.par_iter_mut()))
-            .zip(
-                map_factor
-                    .par_iter_mut()
-                    .zip(cos_alpha.par_iter_mut())
-                    .zip(sin_alpha.par_iter_mut()),
-            )
-            .for_each(work);
+        const CHUNK: usize = 4_096;
+        let jobs: Vec<_> = lon_deg
+            .chunks_mut(CHUNK)
+            .zip(lat_deg.chunks_mut(CHUNK))
+            .zip(map_factor.chunks_mut(CHUNK))
+            .zip(cos_alpha.chunks_mut(CHUNK))
+            .zip(sin_alpha.chunks_mut(CHUNK))
+            .enumerate()
+            .map(|(c, ((((lg, latg), mf), ca), sa))| (c * CHUNK, lg, latg, mf, ca, sa))
+            .collect();
+        par_for_each_vec(jobs, true, |(start, lg, latg, mf, ca, sa)| {
+            let len = lg.len();
+            lon_comp_deg[start..start + len]
+                .iter()
+                .zip(lat_comp_deg[start..start + len].iter())
+                .zip(lg.iter_mut().zip(latg.iter_mut()))
+                .zip(mf.iter_mut().zip(ca.iter_mut()).zip(sa.iter_mut()))
+                .for_each(work);
+        });
     } else {
         lon_comp_deg
             .iter()
@@ -621,17 +632,25 @@ pub fn geographic_to_schmidt(
     };
 
     if should_parallelize(n) {
-        lon_geo_deg
-            .par_iter()
-            .zip(lat_geo_deg.par_iter())
-            .zip(lon_deg.par_iter_mut().zip(lat_deg.par_iter_mut()))
-            .zip(
-                map_factor
-                    .par_iter_mut()
-                    .zip(cos_alpha.par_iter_mut())
-                    .zip(sin_alpha.par_iter_mut()),
-            )
-            .for_each(work);
+        const CHUNK: usize = 4_096;
+        let jobs: Vec<_> = lon_deg
+            .chunks_mut(CHUNK)
+            .zip(lat_deg.chunks_mut(CHUNK))
+            .zip(map_factor.chunks_mut(CHUNK))
+            .zip(cos_alpha.chunks_mut(CHUNK))
+            .zip(sin_alpha.chunks_mut(CHUNK))
+            .enumerate()
+            .map(|(c, ((((lc, latc), mf), ca), sa))| (c * CHUNK, lc, latc, mf, ca, sa))
+            .collect();
+        par_for_each_vec(jobs, true, |(start, lc, latc, mf, ca, sa)| {
+            let len = lc.len();
+            lon_geo_deg[start..start + len]
+                .iter()
+                .zip(lat_geo_deg[start..start + len].iter())
+                .zip(lc.iter_mut().zip(latc.iter_mut()))
+                .zip(mf.iter_mut().zip(ca.iter_mut()).zip(sa.iter_mut()))
+                .for_each(work);
+        });
     } else {
         lon_geo_deg
             .iter()
@@ -729,18 +748,22 @@ pub fn schmidt_grid_coordinates_with_quad(
 
     if use_par && grid.is_regular {
         let nlon = grid.nloen[0];
-        lon_geo_deg
-            .par_chunks_mut(nlon)
-            .zip(lat_geo_deg.par_chunks_mut(nlon))
-            .zip(lon_comp_deg.par_chunks_mut(nlon))
-            .zip(lat_comp_deg.par_chunks_mut(nlon))
-            .zip(map_factor.par_chunks_mut(nlon))
-            .zip(cos_alpha.par_chunks_mut(nlon))
-            .zip(sin_alpha.par_chunks_mut(nlon))
+        let rings: Vec<_> = lon_geo_deg
+            .chunks_mut(nlon)
+            .zip(lat_geo_deg.chunks_mut(nlon))
+            .zip(lon_comp_deg.chunks_mut(nlon))
+            .zip(lat_comp_deg.chunks_mut(nlon))
+            .zip(map_factor.chunks_mut(nlon))
+            .zip(cos_alpha.chunks_mut(nlon))
+            .zip(sin_alpha.chunks_mut(nlon))
             .enumerate()
-            .for_each(|(jgl, ((((((lg, latg), lc), latc), mf), ca), sa))| {
-                process_ring(jgl, lg, latg, lc, latc, mf, ca, sa);
-            });
+            .map(|(jgl, ((((((lg, latg), lc), latc), mf), ca), sa))| {
+                (jgl, lg, latg, lc, latc, mf, ca, sa)
+            })
+            .collect();
+        par_for_each_vec(rings, true, |(jgl, lg, latg, lc, latc, mf, ca, sa)| {
+            process_ring(jgl, lg, latg, lc, latc, mf, ca, sa);
+        });
     } else if use_par {
         let mut r_lg = lon_geo_deg.as_mut_slice();
         let mut r_latg = lat_geo_deg.as_mut_slice();
@@ -767,11 +790,9 @@ pub fn schmidt_grid_coordinates_with_quad(
             r_sa = n_sa;
             rings.push((jgl, lg, latg, lc, latc, mf, ca, sa));
         }
-        rings
-            .into_par_iter()
-            .for_each(|(jgl, lg, latg, lc, latc, mf, ca, sa)| {
-                process_ring(jgl, lg, latg, lc, latc, mf, ca, sa);
-            });
+        par_for_each_vec(rings, true, |(jgl, lg, latg, lc, latc, mf, ca, sa)| {
+            process_ring(jgl, lg, latg, lc, latc, mf, ca, sa);
+        });
     } else {
         let mut off = 0_usize;
         for (jgl, &nlon) in grid.nloen.iter().enumerate() {
@@ -867,18 +888,22 @@ fn schmidt_grid_rotation_factors_with_quad(
     if use_par && grid.is_regular {
         let nlon = grid.nloen[0];
         if let Some(mf_vec) = map_factor.as_mut() {
-            cos_alpha
-                .par_chunks_mut(nlon)
-                .zip(sin_alpha.par_chunks_mut(nlon))
-                .zip(mf_vec.par_chunks_mut(nlon))
-                .enumerate()
-                .for_each(|(jgl, ((ca, sa), mf))| process_ring(jgl, ca, sa, Some(mf)));
+            par_chunks_mut_3(
+                &mut cos_alpha,
+                &mut sin_alpha,
+                mf_vec,
+                nlon,
+                true,
+                |start, ca, sa, mf| process_ring(start / nlon, ca, sa, Some(mf)),
+            );
         } else {
-            cos_alpha
-                .par_chunks_mut(nlon)
-                .zip(sin_alpha.par_chunks_mut(nlon))
-                .enumerate()
-                .for_each(|(jgl, (ca, sa))| process_ring(jgl, ca, sa, None));
+            par_chunks_mut_2(
+                &mut cos_alpha,
+                &mut sin_alpha,
+                nlon,
+                true,
+                |start, ca, sa| process_ring(start / nlon, ca, sa, None),
+            );
         }
     } else if use_par {
         let mut r_ca = cos_alpha.as_mut_slice();
@@ -899,9 +924,9 @@ fn schmidt_grid_rotation_factors_with_quad(
             };
             rings.push((jgl, ca, sa, mf));
         }
-        rings
-            .into_par_iter()
-            .for_each(|(jgl, ca, sa, mf)| process_ring(jgl, ca, sa, mf));
+        par_for_each_vec(rings, true, |(jgl, ca, sa, mf)| {
+            process_ring(jgl, ca, sa, mf);
+        });
     } else {
         let mut off = 0_usize;
         for (jgl, &nlon) in grid.nloen.iter().enumerate() {
@@ -931,23 +956,16 @@ pub fn schmidt_map_factor_geo(
         return Ok(vec![1.0_f64; n]);
     }
     let mut out = vec![0.0_f64; n];
-    if should_parallelize(n) {
-        lon_geo_deg
-            .par_iter()
-            .zip(lat_geo_deg.par_iter())
-            .zip(out.par_iter_mut())
-            .for_each(|((&lg, &latg), dst)| {
-                *dst = schmidt_map_factor_at_geo_point(lg.to_radians(), latg.to_radians(), params);
-            });
-    } else {
-        for i in 0..n {
-            out[i] = schmidt_map_factor_at_geo_point(
-                lon_geo_deg[i].to_radians(),
-                lat_geo_deg[i].to_radians(),
+    const CHUNK: usize = 4_096;
+    par_chunks_mut(&mut out, CHUNK, should_parallelize(n), |start, dst| {
+        for (i, slot) in dst.iter_mut().enumerate() {
+            *slot = schmidt_map_factor_at_geo_point(
+                lon_geo_deg[start + i].to_radians(),
+                lat_geo_deg[start + i].to_radians(),
                 params,
             );
         }
-    }
+    });
     Ok(out)
 }
 
@@ -1071,14 +1089,12 @@ pub fn schmidt_rotate_winds_into<T: FullposFloat, U: FullposFloat>(
     };
 
     if should_parallelize(total) && nfld > 1 {
-        u.par_chunks_exact(npts)
-            .zip(v.par_chunks_exact(npts))
-            .zip(
-                out_u
-                    .par_chunks_exact_mut(npts)
-                    .zip(out_v.par_chunks_exact_mut(npts)),
-            )
-            .for_each(rotate_field);
+        par_chunks_mut_2(out_u, out_v, npts, true, |start, u_dst, v_dst| {
+            rotate_field((
+                (&u[start..start + npts], &v[start..start + npts]),
+                (u_dst, v_dst),
+            ));
+        });
     } else if should_parallelize(total) && nfld == 1 {
         const CHUNK: usize = 4_096;
         let mf_opt = if scale_by_map_factor {
@@ -1086,51 +1102,46 @@ pub fn schmidt_rotate_winds_into<T: FullposFloat, U: FullposFloat>(
         } else {
             None
         };
-        out_u
-            .par_chunks_mut(CHUNK)
-            .zip(out_v.par_chunks_mut(CHUNK))
-            .enumerate()
-            .for_each(|(ch, (u_dst, v_dst))| {
-                let off = ch * CHUNK;
-                let end = off + u_dst.len();
-                let u_in = &u[off..end];
-                let v_in = &v[off..end];
-                let ca = &cos_alpha[off..end];
-                let sa = &sin_alpha[off..end];
-                if let Some(mf) = mf_opt {
-                    let m = &mf[off..end];
-                    if inverse {
-                        for i in 0..u_dst.len() {
-                            let g = m[i];
-                            let ui = u_in[i].to_f64() * g;
-                            let vi = v_in[i].to_f64() * g;
-                            let c = ca[i];
-                            let s = sgn * sa[i];
-                            u_dst[i] = U::from_f64(ui * c + vi * s);
-                            v_dst[i] = U::from_f64(-ui * s + vi * c);
-                        }
-                    } else {
-                        for i in 0..u_dst.len() {
-                            let inv_g = 1.0_f64 / m[i];
-                            let ui = u_in[i].to_f64();
-                            let vi = v_in[i].to_f64();
-                            let c = ca[i];
-                            let s = sgn * sa[i];
-                            u_dst[i] = U::from_f64((ui * c + vi * s) * inv_g);
-                            v_dst[i] = U::from_f64((-ui * s + vi * c) * inv_g);
-                        }
-                    }
-                } else {
+        par_chunks_mut_2(out_u, out_v, CHUNK, true, |off, u_dst, v_dst| {
+            let end = off + u_dst.len();
+            let u_in = &u[off..end];
+            let v_in = &v[off..end];
+            let ca = &cos_alpha[off..end];
+            let sa = &sin_alpha[off..end];
+            if let Some(mf) = mf_opt {
+                let m = &mf[off..end];
+                if inverse {
                     for i in 0..u_dst.len() {
-                        let ui = u_in[i].to_f64();
-                        let vi = v_in[i].to_f64();
+                        let g = m[i];
+                        let ui = u_in[i].to_f64() * g;
+                        let vi = v_in[i].to_f64() * g;
                         let c = ca[i];
                         let s = sgn * sa[i];
                         u_dst[i] = U::from_f64(ui * c + vi * s);
                         v_dst[i] = U::from_f64(-ui * s + vi * c);
                     }
+                } else {
+                    for i in 0..u_dst.len() {
+                        let inv_g = 1.0_f64 / m[i];
+                        let ui = u_in[i].to_f64();
+                        let vi = v_in[i].to_f64();
+                        let c = ca[i];
+                        let s = sgn * sa[i];
+                        u_dst[i] = U::from_f64((ui * c + vi * s) * inv_g);
+                        v_dst[i] = U::from_f64((-ui * s + vi * c) * inv_g);
+                    }
                 }
-            });
+            } else {
+                for i in 0..u_dst.len() {
+                    let ui = u_in[i].to_f64();
+                    let vi = v_in[i].to_f64();
+                    let c = ca[i];
+                    let s = sgn * sa[i];
+                    u_dst[i] = U::from_f64(ui * c + vi * s);
+                    v_dst[i] = U::from_f64(-ui * s + vi * c);
+                }
+            }
+        });
     } else {
         u.chunks_exact(npts)
             .zip(v.chunks_exact(npts))
@@ -1229,11 +1240,12 @@ fn apply_per_lat_power<T: FullposFloat>(
             off += nlon;
         }
     };
-    if should_parallelize(nfld.saturating_mul(npoints)) && nfld > 1 {
-        buf.par_chunks_exact_mut(npoints).for_each(scale_field);
-    } else {
-        buf.chunks_exact_mut(npoints).for_each(scale_field);
-    }
+    par_chunks_mut(
+        buf,
+        npoints,
+        should_parallelize(nfld.saturating_mul(npoints)) && nfld > 1,
+        |_start, field| scale_field(field),
+    );
 }
 
 /// Spectral fit of scalar field(s) `(nfld, npoints)` on a Schmidt computational Gaussian grid
@@ -2077,17 +2089,13 @@ fn build_vdtuv_specs(
             );
         }
     };
-    if should_parallelize(nfld.saturating_mul(nspec2_ext)) && nfld > 1 {
-        u_sp.par_chunks_mut(nspec2_ext)
-            .zip(v_sp.par_chunks_mut(nspec2_ext))
-            .enumerate()
-            .for_each(compute_field);
-    } else {
-        u_sp.chunks_mut(nspec2_ext)
-            .zip(v_sp.chunks_mut(nspec2_ext))
-            .enumerate()
-            .for_each(compute_field);
-    }
+    par_chunks_mut_2(
+        &mut u_sp,
+        &mut v_sp,
+        nspec2_ext,
+        should_parallelize(nfld.saturating_mul(nspec2_ext)) && nfld > 1,
+        |start, u_dst, v_dst| compute_field((start / nspec2_ext, (u_dst, v_dst))),
+    );
     (u_sp, v_sp, max_deg)
 }
 
@@ -2547,17 +2555,18 @@ fn eval_spectral_at_rings_with_cache<T: FullposFloat>(
 
         if use_par && tgt_grid.is_regular {
             let nlon = tgt_grid.nloen[0];
-            out_chunk
-                .par_chunks_mut(nlon)
-                .enumerate()
-                .try_for_each_init(
-                    || (Vec::new(), Vec::new(), Vec::new()),
-                    |scratch, (global_ring, ring_out)| {
-                        let f_loc = global_ring / nlat;
-                        let jgl = global_ring % nlat;
-                        run_fft_ring(f_loc, jgl, ring_out, scratch)
-                    },
-                )?;
+            try_par_chunks_mut_with_scratch(
+                out_chunk,
+                nlon,
+                true,
+                || (Vec::new(), Vec::new(), Vec::new()),
+                |start, ring_out, scratch| {
+                    let global_ring = start / nlon;
+                    let f_loc = global_ring / nlat;
+                    let jgl = global_ring % nlat;
+                    run_fft_ring(f_loc, jgl, ring_out, scratch)
+                },
+            )?;
         } else if use_par {
             let mut ring_jobs = Vec::with_capacity(cnt * nlat);
             let mut rem = out_chunk;
@@ -2568,9 +2577,11 @@ fn eval_spectral_at_rings_with_cache<T: FullposFloat>(
                     ring_jobs.push((f_loc, jgl, ring_out));
                 }
             }
-            ring_jobs.into_par_iter().try_for_each_init(
+            try_par_for_each_vec_with_scratch(
+                ring_jobs,
+                true,
                 || (Vec::new(), Vec::new(), Vec::new()),
-                |scratch, (f_loc, jgl, ring_out)| run_fft_ring(f_loc, jgl, ring_out, scratch),
+                |(f_loc, jgl, ring_out), scratch| run_fft_ring(f_loc, jgl, ring_out, scratch),
             )?;
         } else {
             let mut scratch = (Vec::new(), Vec::new(), Vec::new());
@@ -3140,17 +3151,9 @@ fn eval_scalar_at_points_into<T: FullposFloat>(
                 }
             };
 
-        if use_par {
-            task_out
-                .par_chunks_exact_mut(strips_per_task)
-                .enumerate()
-                .for_each(eval_task);
-        } else {
-            task_out
-                .chunks_exact_mut(strips_per_task)
-                .enumerate()
-                .for_each(eval_task);
-        }
+        par_chunks_mut(&mut task_out, strips_per_task, use_par, |start, chunk| {
+            eval_task((start / strips_per_task, chunk));
+        });
 
         for (task_idx, task_chunk) in task_out.chunks_exact(strips_per_task).enumerate() {
             let t_start = task_idx * task_tile;
@@ -3453,17 +3456,9 @@ fn eval_vordiv_at_points_into<T: FullposFloat>(
             }
         };
 
-        if use_par {
-            task_out
-                .par_chunks_exact_mut(strips_per_task)
-                .enumerate()
-                .for_each(eval_task);
-        } else {
-            task_out
-                .chunks_exact_mut(strips_per_task)
-                .enumerate()
-                .for_each(eval_task);
-        }
+        par_chunks_mut(&mut task_out, strips_per_task, use_par, |start, chunk| {
+            eval_task((start / strips_per_task, chunk));
+        });
 
         for (task_idx, task_chunk) in task_out.chunks_exact(strips_per_task).enumerate() {
             let t_start = task_idx * task_tile;
@@ -3845,21 +3840,21 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
         *l1 = pt.lon_rad;
         *m1 = pt.mu;
     };
-    if should_parallelize(npts_tgt) {
-        tgt_coords
-            .lon_geo_deg
-            .par_iter()
-            .zip(tgt_coords.lat_geo_deg.par_iter())
-            .zip(lon1_rad.par_iter_mut().zip(mu1_pts.par_iter_mut()))
-            .for_each(map_pt);
-    } else {
-        tgt_coords
-            .lon_geo_deg
-            .iter()
-            .zip(tgt_coords.lat_geo_deg.iter())
-            .zip(lon1_rad.iter_mut().zip(mu1_pts.iter_mut()))
-            .for_each(map_pt);
-    }
+    const CHUNK: usize = 4_096;
+    par_chunks_mut_2(
+        &mut lon1_rad,
+        &mut mu1_pts,
+        CHUNK,
+        should_parallelize(npts_tgt),
+        |start, l1, m1| {
+            let end = start + l1.len();
+            tgt_coords.lon_geo_deg[start..end]
+                .iter()
+                .zip(tgt_coords.lat_geo_deg[start..end].iter())
+                .zip(l1.iter_mut().zip(m1.iter_mut()))
+                .for_each(map_pt);
+        },
+    );
     let chunk_cap = choose_schmidt_field_chunk(nfld, &src_plan, RING_FIELD_CHUNK, 1);
     let mut spec_src = vec![0.0_f64; chunk_cap * nspec2];
     let mut src_f64 = Vec::new();
@@ -4294,13 +4289,24 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
         *latgr = latgr_v;
     };
     if should_parallelize(npts_tgt) {
-        tgt_coords
-            .lon_geo_deg
-            .par_iter()
-            .zip(tgt_coords.lat_geo_deg.par_iter())
-            .zip(lon1_rad.par_iter_mut().zip(mu1_pts.par_iter_mut()))
-            .zip(lon_geo_rad.par_iter_mut().zip(lat_geo_rad.par_iter_mut()))
-            .for_each(map_pt);
+        const CHUNK: usize = 4_096;
+        let jobs: Vec<_> = lon1_rad
+            .chunks_mut(CHUNK)
+            .zip(mu1_pts.chunks_mut(CHUNK))
+            .zip(lon_geo_rad.chunks_mut(CHUNK))
+            .zip(lat_geo_rad.chunks_mut(CHUNK))
+            .enumerate()
+            .map(|(c, (((l1, m1), lg), latg))| (c * CHUNK, l1, m1, lg, latg))
+            .collect();
+        par_for_each_vec(jobs, true, |(start, l1, m1, lg, latg)| {
+            let end = start + l1.len();
+            tgt_coords.lon_geo_deg[start..end]
+                .iter()
+                .zip(tgt_coords.lat_geo_deg[start..end].iter())
+                .zip(l1.iter_mut().zip(m1.iter_mut()))
+                .zip(lg.iter_mut().zip(latg.iter_mut()))
+                .for_each(map_pt);
+        });
     } else {
         tgt_coords
             .lon_geo_deg
@@ -4461,21 +4467,19 @@ fn rotate_comp_to_tgt_frame<T: FullposFloat>(
     } else {
         1.0_f64
     };
-    if should_parallelize(total) {
-        u_comp
-            .par_iter()
-            .zip(v_comp.par_iter())
-            .zip(out_u.par_iter_mut().zip(out_v.par_iter_mut()))
-            .for_each(|((&uc, &vc), (du, dv))| {
-                *du = T::from_f64(sign * uc);
-                *dv = T::from_f64(sign * vc);
-            });
-    } else {
-        for i in 0..total {
-            out_u[i] = T::from_f64(sign * u_comp[i]);
-            out_v[i] = T::from_f64(sign * v_comp[i]);
-        }
-    }
+    const CHUNK: usize = 4_096;
+    par_chunks_mut_2(
+        out_u,
+        out_v,
+        CHUNK,
+        should_parallelize(total),
+        |start, du_c, dv_c| {
+            for i in 0..du_c.len() {
+                du_c[i] = T::from_f64(sign * u_comp[start + i]);
+                dv_c[i] = T::from_f64(sign * v_comp[start + i]);
+            }
+        },
+    );
     Ok(())
 }
 

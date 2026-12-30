@@ -23,8 +23,11 @@
 //!   mixed-layer inversion handling (`FirstCrossing`, `DeepestCrossing`, `MonotoneEnvelope`),
 //!   surface outcropping, seafloor incropping, and bathymetry masking.
 
+use fullpos_core::streaming::{
+    par_chunks_mut, par_for_each_vec_with_scratch, try_par_chunks_mut,
+    try_par_chunks_mut_with_scratch, try_par_for_each_vec_with_scratch,
+};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::pp_chain::should_parallelize;
 
@@ -594,13 +597,9 @@ pub fn ocean_potential_density_typed<T: FullposFloat>(
         }
     };
 
-    if should_parallelize(n) {
-        out.par_chunks_mut(CHUNK)
-            .enumerate()
-            .for_each(|(ci, chunk)| run_chunk(ci * CHUNK, chunk));
-    } else {
-        run_chunk(0, &mut out);
-    }
+    par_chunks_mut(&mut out, CHUNK, should_parallelize(n), |start, chunk| {
+        run_chunk(start, chunk);
+    });
 
     Ok(out)
 }
@@ -1259,9 +1258,9 @@ pub fn ocean_vertical_interp_depth_strided<T: FullposFloat>(
 
         if should_parallelize(ncol * nlev.max(nout)) {
             let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-            out.par_chunks_mut(vertical_tile * nout)
-                .enumerate()
-                .try_for_each(|(ti, chunk)| run_tile(ti * vertical_tile, chunk))?;
+            try_par_chunks_mut(&mut out, vertical_tile * nout, true, |start, chunk| {
+                run_tile(start / nout, chunk)
+            })?;
         } else {
             run_tile(0, &mut out)?;
         }
@@ -1349,16 +1348,12 @@ pub fn ocean_vertical_interp_depth_strided<T: FullposFloat>(
         Ok(())
     };
 
-    if should_parallelize(n_outer * n_inner * nlev.max(nout)) {
-        tasks
-            .into_par_iter()
-            .try_for_each_init(make_bufs, run_strided_tile)?;
-    } else {
-        let mut bufs = make_bufs();
-        for task in tasks {
-            run_strided_tile(&mut bufs, task)?;
-        }
-    }
+    try_par_for_each_vec_with_scratch(
+        tasks,
+        should_parallelize(n_outer * n_inner * nlev.max(nout)),
+        make_bufs,
+        |task, bufs| run_strided_tile(bufs, task),
+    )?;
 
     Ok(out)
 }
@@ -1690,9 +1685,9 @@ pub fn ocean_conservative_remap_depth_strided<T: FullposFloat>(
 
         if should_parallelize(ncol * nlev.max(nout)) {
             let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-            out.par_chunks_mut(vertical_tile * nout)
-                .enumerate()
-                .try_for_each(|(ti, chunk)| run_tile(ti * vertical_tile, chunk))?;
+            try_par_chunks_mut(&mut out, vertical_tile * nout, true, |start, chunk| {
+                run_tile(start / nout, chunk)
+            })?;
         } else {
             run_tile(0, &mut out)?;
         }
@@ -1796,16 +1791,12 @@ pub fn ocean_conservative_remap_depth_strided<T: FullposFloat>(
         Ok(())
     };
 
-    if should_parallelize(n_outer * n_inner * nlev.max(nout)) {
-        tasks
-            .into_par_iter()
-            .try_for_each_init(make_bufs, run_tile)?;
-    } else {
-        let mut bufs = make_bufs();
-        for task in tasks {
-            run_tile(&mut bufs, task)?;
-        }
-    }
+    try_par_for_each_vec_with_scratch(
+        tasks,
+        should_parallelize(n_outer * n_inner * nlev.max(nout)),
+        make_bufs,
+        |task, bufs| run_tile(bufs, task),
+    )?;
 
     Ok(out)
 }
@@ -2029,9 +2020,9 @@ pub fn ocean_sigma_to_depth_strided<T: FullposFloat>(
         };
         if should_parallelize(n_outer * ns) {
             let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-            out.par_chunks_mut(vertical_tile * ns)
-                .enumerate()
-                .for_each(|(ti, chunk)| run_tile(ti * vertical_tile, chunk));
+            par_chunks_mut(&mut out, vertical_tile * ns, true, |start, chunk| {
+                run_tile(start / ns, chunk);
+            });
         } else {
             run_tile(0, &mut out);
         }
@@ -2064,16 +2055,12 @@ pub fn ocean_sigma_to_depth_strided<T: FullposFloat>(
             scatter_tile_out(&mut tile, z_tile, ns);
         };
 
-    if should_parallelize(n_outer * n_inner * ns) {
-        tasks
-            .into_par_iter()
-            .for_each_init(|| vec![0.0_f64; vertical_tile * ns], run_tile);
-    } else {
-        let mut z_tile = vec![0.0_f64; vertical_tile * ns];
-        for task in tasks {
-            run_tile(&mut z_tile, task);
-        }
-    }
+    par_for_each_vec_with_scratch(
+        tasks,
+        should_parallelize(n_outer * n_inner * ns),
+        || vec![0.0_f64; vertical_tile * ns],
+        |task, z_tile| run_tile(z_tile, task),
+    );
 
     Ok(out)
 }
@@ -2253,16 +2240,13 @@ pub fn ocean_vertical_interp_sigma_strided<T: FullposFloat>(
                 Ok(())
             };
 
-        if should_parallelize(n_outer * n_inner * nlev.max(nout)) {
-            out.par_chunks_mut(vertical_tile * nout)
-                .enumerate()
-                .try_for_each_init(make_bufs, run_inner1_tile)?;
-        } else {
-            let mut bufs = make_bufs();
-            for chunk in out.chunks_mut(vertical_tile * nout).enumerate() {
-                run_inner1_tile(&mut bufs, chunk)?;
-            }
-        }
+        try_par_chunks_mut_with_scratch(
+            &mut out,
+            vertical_tile * nout,
+            should_parallelize(n_outer * n_inner * nlev.max(nout)),
+            make_bufs,
+            |start, chunk, bufs| run_inner1_tile(bufs, (start / (vertical_tile * nout), chunk)),
+        )?;
         return Ok(out);
     }
 
@@ -2347,16 +2331,12 @@ pub fn ocean_vertical_interp_sigma_strided<T: FullposFloat>(
         Ok(())
     };
 
-    if should_parallelize(n_outer * n_inner * nlev.max(nout)) {
-        tasks
-            .into_par_iter()
-            .try_for_each_init(make_bufs, run_tile)?;
-    } else {
-        let mut bufs = make_bufs();
-        for task in tasks {
-            run_tile(&mut bufs, task)?;
-        }
-    }
+    try_par_for_each_vec_with_scratch(
+        tasks,
+        should_parallelize(n_outer * n_inner * nlev.max(nout)),
+        make_bufs,
+        |task, bufs| run_tile(bufs, task),
+    )?;
 
     Ok(out)
 }
@@ -2978,9 +2958,9 @@ pub fn ocean_vertical_interp_isopycnal_strided<T: FullposFloat>(
 
         if should_parallelize(ncol * nlev.max(nout)) {
             let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-            out.par_chunks_mut(vertical_tile * nout)
-                .enumerate()
-                .for_each(|(ti, chunk)| run_tile(ti * vertical_tile, chunk));
+            par_chunks_mut(&mut out, vertical_tile * nout, true, |start, chunk| {
+                run_tile(start / nout, chunk);
+            });
         } else {
             run_tile(0, &mut out);
         }
@@ -3086,14 +3066,12 @@ pub fn ocean_vertical_interp_isopycnal_strided<T: FullposFloat>(
             scatter_tile_out(&mut tile, &bufs.out_tile, nout);
         };
 
-    if should_parallelize(n_outer * n_inner * nlev.max(nout)) {
-        tasks.into_par_iter().for_each_init(make_bufs, run_tile);
-    } else {
-        let mut bufs = make_bufs();
-        for task in tasks {
-            run_tile(&mut bufs, task);
-        }
-    }
+    par_for_each_vec_with_scratch(
+        tasks,
+        should_parallelize(n_outer * n_inner * nlev.max(nout)),
+        make_bufs,
+        |task, bufs| run_tile(bufs, task),
+    );
 
     Ok(out)
 }

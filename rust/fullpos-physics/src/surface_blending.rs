@@ -5,12 +5,12 @@
 //! - `vdffblend.F90`: blending-height wind speed with optional ocean surface currents
 //!   (`diagnose_blending_wind_*`)
 
+use fullpos_core::streaming::{par_chunks_mut, par_chunks_mut_2};
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len, verify_nlev_min};
 use crate::execution::{validate_top_down_field, VerticalOrder};
@@ -374,19 +374,9 @@ pub fn diagnose_height_wind_batch_with_constants<T: FullposFloat>(
                 vz_tile[lj] = T::from_f64(vz);
             }
         };
-        if par {
-            out.u_z
-                .par_chunks_mut(tile_cols)
-                .zip(out.v_z.par_chunks_mut(tile_cols))
-                .enumerate()
-                .for_each(run_tile);
-        } else {
-            out.u_z
-                .chunks_mut(tile_cols)
-                .zip(out.v_z.chunks_mut(tile_cols))
-                .enumerate()
-                .for_each(run_tile);
-        }
+        par_chunks_mut_2(&mut out.u_z, &mut out.v_z, tile_cols, par, |start, u, v| {
+            run_tile((start / tile_cols, (u, v)))
+        });
         Ok(out)
     })
 }
@@ -546,11 +536,9 @@ pub fn diagnose_blending_wind_batch_with_constants<T: FullposFloat>(
                 *dst = T::from_f64(fblend);
             }
         };
-        if par {
-            out.par_chunks_mut(tile_cols).enumerate().for_each(run_tile);
-        } else {
-            out.chunks_mut(tile_cols).enumerate().for_each(run_tile);
-        }
+        par_chunks_mut(&mut out, tile_cols, par, |start, chunk| {
+            run_tile((start / tile_cols, chunk));
+        });
         Ok(out)
     })
 }

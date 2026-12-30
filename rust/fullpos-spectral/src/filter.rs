@@ -12,8 +12,8 @@ use std::sync::{Arc, OnceLock};
 
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, MatRef, Par};
+use fullpos_core::streaming::par_chunks_mut;
 use fullpos_core::{nspec2_for_truncation, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::engine::{map_wavenumbers_balanced, should_parallelize, ScratchMat};
 use crate::gauss::sugaw;
@@ -201,17 +201,12 @@ pub fn apply_cesaro_spectral_into<T: FullposFloat>(
         debug_assert_eq!(pos, nspec2);
     };
 
-    if should_parallelize(total) && nfld > 1 {
-        coeffs
-            .par_chunks_exact(nspec2)
-            .zip(out.par_chunks_exact_mut(nspec2))
-            .for_each(apply_field);
-    } else {
-        coeffs
-            .chunks_exact(nspec2)
-            .zip(out.chunks_exact_mut(nspec2))
-            .for_each(apply_field);
-    }
+    par_chunks_mut(
+        out,
+        nspec2,
+        should_parallelize(total) && nfld > 1,
+        |start, dst| apply_field((&coeffs[start..start + nspec2], dst)),
+    );
     Ok(())
 }
 
@@ -257,17 +252,12 @@ pub fn apply_cesaro_spectral<T: FullposFloat>(
         debug_assert_eq!(pos, nspec2);
     };
 
-    if should_parallelize(total) && nfld > 1 {
-        coeffs
-            .par_chunks_exact(nspec2)
-            .zip(out.par_chunks_exact_mut(nspec2))
-            .for_each(apply_field);
-    } else {
-        coeffs
-            .chunks_exact(nspec2)
-            .zip(out.chunks_exact_mut(nspec2))
-            .for_each(apply_field);
-    }
+    par_chunks_mut(
+        &mut out,
+        nspec2,
+        should_parallelize(total) && nfld > 1,
+        |start, dst| apply_field((&coeffs[start..start + nspec2], dst)),
+    );
 
     Ok(out)
 }
@@ -381,17 +371,12 @@ pub fn apply_bandpass_spectral_into<T: FullposFloat>(
         }
     };
 
-    if should_parallelize(total) && nfld > 1 {
-        coeffs
-            .par_chunks_exact(nspec2)
-            .zip(out.par_chunks_exact_mut(nspec2))
-            .for_each(apply_field);
-    } else {
-        coeffs
-            .chunks_exact(nspec2)
-            .zip(out.chunks_exact_mut(nspec2))
-            .for_each(apply_field);
-    }
+    par_chunks_mut(
+        out,
+        nspec2,
+        should_parallelize(total) && nfld > 1,
+        |start, dst| apply_field((&coeffs[start..start + nspec2], dst)),
+    );
     Ok(())
 }
 
@@ -692,17 +677,9 @@ fn apply_spectral_source_into<T: FullposFloat>(
             }
         };
 
-        if use_par && cnt > 1 {
-            out_chunk
-                .par_chunks_exact_mut(nspec2)
-                .enumerate()
-                .for_each(scatter_field);
-        } else {
-            out_chunk
-                .chunks_exact_mut(nspec2)
-                .enumerate()
-                .for_each(scatter_field);
-        }
+        par_chunks_mut(out_chunk, nspec2, use_par && cnt > 1, |start, dst| {
+            scatter_field((start / nspec2, dst));
+        });
 
         f0 = f1;
     }
