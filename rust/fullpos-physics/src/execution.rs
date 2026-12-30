@@ -147,8 +147,10 @@ pub fn eval_pointwise_tiled<T: FullposFloat, F: Fn(usize) -> f64 + Sync>(
 /// Physical vertical ordering convention for `(nlev, ncol)` top-down grids (`k = 0` at TOA).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VerticalOrder {
-    /// Pressure (`p`, `p_h`): finite levels must be non-decreasing with `k`.
+    /// Pressure (`p`): finite strictly positive levels (`v > 0.0`) must be non-decreasing with `k`.
     Pressure,
+    /// Half-level pressure (`p_h`, `p_half`, `paph`): finite non-negative levels (`v >= 0.0`) must be non-decreasing with `k`.
+    HalfLevelPressure,
     /// Geopotential (`geom`, `geom_h`): finite levels must be non-increasing with `k`.
     Geopotential,
 }
@@ -174,6 +176,7 @@ fn is_ordered_sample(order: VerticalOrder, v: f64) -> bool {
     v.is_finite()
         && match order {
             VerticalOrder::Pressure => v > 0.0,
+            VerticalOrder::HalfLevelPressure => v >= 0.0,
             VerticalOrder::Geopotential => true,
         }
 }
@@ -181,7 +184,7 @@ fn is_ordered_sample(order: VerticalOrder, v: f64) -> bool {
 #[inline(always)]
 fn violates_top_down(order: VerticalOrder, cur: f64, prev_upper: f64) -> bool {
     match order {
-        VerticalOrder::Pressure => cur < prev_upper,
+        VerticalOrder::Pressure | VerticalOrder::HalfLevelPressure => cur < prev_upper,
         VerticalOrder::Geopotential => cur > prev_upper,
     }
 }
@@ -268,6 +271,7 @@ fn check_bottom_up_tile<T: FullposFloat>(
     order: VerticalOrder,
     has_invalid_geom: &AtomicBool,
     has_invalid_p: &AtomicBool,
+    has_invalid_half_p: &AtomicBool,
 ) -> Result<()> {
     let w = prev.len();
     let mut tile_invalid = false;
@@ -338,6 +342,39 @@ fn check_bottom_up_tile<T: FullposFloat>(
                 has_invalid_p.store(true, Ordering::Relaxed);
             }
         }
+        VerticalOrder::HalfLevelPressure => {
+            for slot in prev.iter_mut() {
+                if !(*slot >= 0.0 && slot.is_finite()) {
+                    *slot = f64::NAN;
+                }
+            }
+            for lk in (0..chunk_levels).rev() {
+                let row = &slice[lk * ncol + start..lk * ncol + start + w];
+                for (lj, (v, slot)) in row.iter().zip(prev.iter_mut()).enumerate() {
+                    let cur = v.to_f64();
+                    if cur >= 0.0 && cur.is_finite() {
+                        let lower = *slot;
+                        if cur > lower {
+                            return Err(top_down_order_err(
+                                caller,
+                                k_start + lk,
+                                start + lj,
+                                field,
+                                "lower level",
+                                cur,
+                                lower,
+                            ));
+                        }
+                        *slot = cur;
+                    } else {
+                        tile_invalid = true;
+                    }
+                }
+            }
+            if tile_invalid {
+                has_invalid_half_p.store(true, Ordering::Relaxed);
+            }
+        }
     }
     Ok(())
 }
@@ -392,6 +429,22 @@ fn commit_bottom_up_tile<T: FullposFloat>(
                 }
             }
         }
+        VerticalOrder::HalfLevelPressure => {
+            for (lj, (slot, v)) in dst.iter_mut().zip(exit_row).enumerate() {
+                let f = v.to_f64();
+                if f >= 0.0 && f.is_finite() {
+                    *slot = f;
+                } else {
+                    for lk in 1..chunk_levels {
+                        let cur = slice[lk * ncol + start + lj].to_f64();
+                        if cur >= 0.0 && cur.is_finite() {
+                            *slot = cur;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -402,7 +455,8 @@ fn commit_bottom_up_tile<T: FullposFloat>(
 /// pairs via [`adaptive_tile_plan`] and `par_chunks_mut`.
 ///
 /// Returns `Ok(has_invalid_pressure)` where `has_invalid_pressure` is `true` iff any
-/// [`VerticalOrder::Pressure`] field in `fields` contained a non-finite or non-positive value.
+/// [`VerticalOrder::Pressure`] field in `fields` contained a non-finite or non-positive value,
+/// or any [`VerticalOrder::HalfLevelPressure`] field contained a non-finite or negative value.
 pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
     caller: &str,
     k_start: usize,
@@ -417,6 +471,7 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
     let n_tiles = ncol.div_ceil(tile_cols);
     let has_invalid_geom = AtomicBool::new(false);
     let has_invalid_p = AtomicBool::new(false);
+    let has_invalid_half_p = AtomicBool::new(false);
 
     {
         let ro_fields: &[BottomUpOrderField<'_, T>] = fields;
@@ -438,6 +493,7 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
                     f.order,
                     &has_invalid_geom,
                     &has_invalid_p,
+                    &has_invalid_half_p,
                 )?;
             }
             Ok(())
@@ -451,6 +507,7 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
 
     let invalid_geom = has_invalid_geom.load(Ordering::Relaxed);
     let invalid_p = has_invalid_p.load(Ordering::Relaxed);
+    let invalid_half_p = has_invalid_half_p.load(Ordering::Relaxed);
 
     let mut pairs = fields.chunks_exact_mut(2);
     for pair in pairs.by_ref() {
@@ -460,12 +517,14 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
             let inv0 = match o0 {
                 VerticalOrder::Geopotential => invalid_geom,
                 VerticalOrder::Pressure => invalid_p,
+                VerticalOrder::HalfLevelPressure => invalid_half_p,
             };
             let s1 = f1.slice;
             let o1 = f1.order;
             let inv1 = match o1 {
                 VerticalOrder::Geopotential => invalid_geom,
                 VerticalOrder::Pressure => invalid_p,
+                VerticalOrder::HalfLevelPressure => invalid_half_p,
             };
             let commit_pair = |(tile_idx, (d0, d1)): (usize, (&mut [f64], &mut [f64]))| {
                 let start = tile_idx * tile_cols;
@@ -493,6 +552,7 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
         let inv0 = match o0 {
             VerticalOrder::Geopotential => invalid_geom,
             VerticalOrder::Pressure => invalid_p,
+            VerticalOrder::HalfLevelPressure => invalid_half_p,
         };
         let commit_one = |(tile_idx, d0): (usize, &mut [f64])| {
             commit_bottom_up_tile(chunk_levels, ncol, tile_idx * tile_cols, s0, d0, o0, inv0);
@@ -509,7 +569,7 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
                 .for_each(commit_one);
         }
     }
-    Ok(invalid_p)
+    Ok(invalid_p || invalid_half_p)
 }
 
 #[cfg(test)]
@@ -633,5 +693,120 @@ mod tests {
         assert!(matches!(err, Err(FullposError::InvalidArgument(_))));
         assert_eq!(last_g, snapshot_g);
         assert_eq!(last_p, snapshot_p);
+    }
+
+    #[test]
+    fn half_level_pressure_ordering_accepts_zero_toa_and_rejects_interior_zero() {
+        // Valid top-down hybrid half-level pressure starting at 0.0 Pa at model top.
+        let valid_ph = [0.0_f64, 10_000.0, 50_000.0, 100_000.0];
+        assert!(validate_top_down_field(
+            "half_p_test",
+            "p_half",
+            &valid_ph,
+            4,
+            1,
+            VerticalOrder::HalfLevelPressure,
+        )
+        .is_ok());
+
+        // Interior 0.0 Pa breaks top-down monotonicity and must fail.
+        let interior_zero = [10_000.0_f64, 90_000.0, 0.0, 95_000.0];
+        assert!(matches!(
+            validate_top_down_field(
+                "half_p_test",
+                "p_half",
+                &interior_zero,
+                4,
+                1,
+                VerticalOrder::HalfLevelPressure,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        // Bottom-up 1-level streaming chunks: 0.0 Pa is committed across chunk seams,
+        // so an upper chunk with 10_000.0 Pa above 0.0 Pa fails atomically.
+        let mut last_ph = vec![100_000.0_f64];
+        let inv1 = validate_and_update_bottom_up_chunks(
+            "half_p_test",
+            2,
+            1,
+            1,
+            &mut [BottomUpOrderField {
+                name: "p_half_top",
+                slice: &[50_000.0_f64],
+                last_finite: &mut last_ph,
+                order: VerticalOrder::HalfLevelPressure,
+            }],
+        )
+        .unwrap();
+        assert!(!inv1);
+        assert_eq!(last_ph[0], 50_000.0);
+
+        let inv2 = validate_and_update_bottom_up_chunks(
+            "half_p_test",
+            1,
+            1,
+            1,
+            &mut [BottomUpOrderField {
+                name: "p_half_top",
+                slice: &[0.0_f64],
+                last_finite: &mut last_ph,
+                order: VerticalOrder::HalfLevelPressure,
+            }],
+        )
+        .unwrap();
+        assert!(!inv2);
+        assert_eq!(last_ph[0], 0.0);
+
+        let err = validate_and_update_bottom_up_chunks(
+            "half_p_test",
+            0,
+            1,
+            1,
+            &mut [BottomUpOrderField {
+                name: "p_half_top",
+                slice: &[10_000.0_f64],
+                last_finite: &mut last_ph,
+                order: VerticalOrder::HalfLevelPressure,
+            }],
+        );
+        assert!(matches!(err, Err(FullposError::InvalidArgument(_))));
+        assert_eq!(last_ph[0], 0.0);
+
+        // Valid 0.0 Pa at TOA (k = 0) succeeds and returns false (clean fast path).
+        let mut last_valid = vec![100_000.0_f64];
+        let inv_valid = validate_and_update_bottom_up_chunks(
+            "half_p_test",
+            0,
+            3,
+            1,
+            &mut [BottomUpOrderField {
+                name: "p_half_top",
+                slice: &[0.0_f64, 10_000.0, 50_000.0],
+                last_finite: &mut last_valid,
+                order: VerticalOrder::HalfLevelPressure,
+            }],
+        )
+        .unwrap();
+        assert!(!inv_valid);
+        assert_eq!(last_valid[0], 0.0);
+
+        // Negative half-level pressure flags invalid and retains lower valid exit value.
+        let mut last_neg = vec![100_000.0_f64];
+        let inv_neg = validate_and_update_bottom_up_chunks(
+            "half_p_test",
+            0,
+            2,
+            1,
+            &mut [BottomUpOrderField {
+                name: "p_half_top",
+                slice: &[-500.0_f64, 50_000.0],
+                last_finite: &mut last_neg,
+                order: VerticalOrder::HalfLevelPressure,
+            }],
+        )
+        .unwrap();
+        assert!(inv_neg);
+        assert_eq!(last_neg[0], 50_000.0);
     }
 }

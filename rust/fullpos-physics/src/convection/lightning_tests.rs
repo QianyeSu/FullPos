@@ -1418,3 +1418,177 @@ fn lightning_negative_p_half_top_poisons_only_affected_column() {
     assert!(zero_top.cloud_ice_kg_m2[0].is_finite() && zero_top.cloud_ice_kg_m2[0] > 0.0);
     assert!(zero_top.flash_total[0].is_finite() && zero_top.flash_total[0] > 0.0);
 }
+
+#[test]
+fn lightning_interior_zero_p_half_rejected_monolithic_and_streaming() {
+    let nlev = 3usize;
+    let ncol = 1usize;
+    let p = [15_000.0_f64, 35_000.0, 75_000.0];
+    let p_half_bad = [10_000.0_f64, 0.0, 50_000.0, 100_000.0];
+    let geoh = [12_000.0 * RG, 8_000.0 * RG, 4_000.0 * RG, 0.0];
+    let geof = [10_000.0 * RG, 6_000.0 * RG, 2_000.0 * RG];
+    let t = [230.0_f64, 255.0, 285.0];
+    let plu = [1.0e-3_f64, 2.0e-3, 1.0e-3];
+    let pmfu = [0.1_f64, 0.2, 0.1];
+    let pfplcl = [0.0_f64, 1.0e-4, 2.0e-4, 3.0e-4];
+    let pfplcn = [0.0_f64, 5.0e-5, 1.0e-4, 1.5e-4];
+    let pgaw = [1.0e-5_f64];
+    let cape = [1500.0_f64];
+    let ldcum = [true];
+    let ldland = [true];
+    let kcbot = [2_u32];
+    let kctop = [0_u32];
+
+    // Monolithic feed_chunk rejects interior 0.0 Pa half-level pressure.
+    let mut mono_acc = StreamingLightningAccumulator::new(
+        nlev,
+        ncol,
+        LightningMode::Lopez2005V1,
+        &p_half_bad[nlev * ncol..],
+        &geoh[nlev * ncol..],
+        &pgaw,
+        &cape,
+        &ldcum,
+        &ldland,
+        &kcbot,
+        &kctop,
+        None,
+        None,
+    )
+    .unwrap();
+    let err_mono = mono_acc.feed_chunk(
+        &p,
+        &t,
+        &plu,
+        &pmfu,
+        &p_half_bad[..nlev * ncol],
+        &geoh[..nlev * ncol],
+        &geof,
+        &pfplcl[ncol..],
+        &pfplcn[ncol..],
+        None,
+        0,
+        nlev,
+    );
+    assert!(matches!(err_mono, Err(FullposError::InvalidArgument(_))));
+
+    // 1-level bottom-up streaming chunks also reject across the chunk seam.
+    let mut stream_acc = StreamingLightningAccumulator::new(
+        nlev,
+        ncol,
+        LightningMode::Lopez2005V1,
+        &p_half_bad[nlev * ncol..],
+        &geoh[nlev * ncol..],
+        &pgaw,
+        &cape,
+        &ldcum,
+        &ldland,
+        &kcbot,
+        &kctop,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut stream_err = None;
+    for k in (0..nlev).rev() {
+        let res = stream_acc.feed_chunk(
+            &p[k..k + 1],
+            &t[k..k + 1],
+            &plu[k..k + 1],
+            &pmfu[k..k + 1],
+            &p_half_bad[k..k + 1],
+            &geoh[k..k + 1],
+            &geof[k..k + 1],
+            &pfplcl[k + 1..k + 2],
+            &pfplcn[k + 1..k + 2],
+            None,
+            k,
+            k + 1,
+        );
+        if let Err(e) = res {
+            stream_err = Some(e);
+            break;
+        }
+    }
+    assert!(matches!(stream_err, Some(FullposError::InvalidArgument(_))));
+
+    // Valid profile with p_half[0] == 0.0 matches monolithically and with 1-level chunks.
+    let p_half_ok = [0.0_f64, 25_000.0, 50_000.0, 100_000.0];
+    let mut ok_mono = StreamingLightningAccumulator::new(
+        nlev,
+        ncol,
+        LightningMode::Lopez2005V1,
+        &p_half_ok[nlev * ncol..],
+        &geoh[nlev * ncol..],
+        &pgaw,
+        &cape,
+        &ldcum,
+        &ldland,
+        &kcbot,
+        &kctop,
+        None,
+        None,
+    )
+    .unwrap();
+    ok_mono
+        .feed_chunk(
+            &p,
+            &t,
+            &plu,
+            &pmfu,
+            &p_half_ok[..nlev * ncol],
+            &geoh[..nlev * ncol],
+            &geof,
+            &pfplcl[ncol..],
+            &pfplcn[ncol..],
+            None,
+            0,
+            nlev,
+        )
+        .unwrap();
+    let res_mono = ok_mono.finalize().unwrap();
+
+    let mut ok_stream = StreamingLightningAccumulator::new(
+        nlev,
+        ncol,
+        LightningMode::Lopez2005V1,
+        &p_half_ok[nlev * ncol..],
+        &geoh[nlev * ncol..],
+        &pgaw,
+        &cape,
+        &ldcum,
+        &ldland,
+        &kcbot,
+        &kctop,
+        None,
+        None,
+    )
+    .unwrap();
+    for k in (0..nlev).rev() {
+        ok_stream
+            .feed_chunk(
+                &p[k..k + 1],
+                &t[k..k + 1],
+                &plu[k..k + 1],
+                &pmfu[k..k + 1],
+                &p_half_ok[k..k + 1],
+                &geoh[k..k + 1],
+                &geof[k..k + 1],
+                &pfplcl[k + 1..k + 2],
+                &pfplcn[k + 1..k + 2],
+                None,
+                k,
+                k + 1,
+            )
+            .unwrap();
+    }
+    let res_stream = ok_stream.finalize().unwrap();
+    assert_eq!(
+        res_mono.cloud_ice_kg_m2[0].to_bits(),
+        res_stream.cloud_ice_kg_m2[0].to_bits()
+    );
+    assert_eq!(
+        res_mono.flash_total[0].to_bits(),
+        res_stream.flash_total[0].to_bits()
+    );
+}

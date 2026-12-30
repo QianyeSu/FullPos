@@ -561,7 +561,7 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
                     name: "p_half_top",
                     slice: p_half_top,
                     last_finite: &mut self.last_p_half,
-                    order: VerticalOrder::Pressure,
+                    order: VerticalOrder::HalfLevelPressure,
                 },
                 BottomUpOrderField {
                     name: "geoh_top",
@@ -729,6 +729,12 @@ fn feed_lightning_mode<
                 }
 
                 let dp = c.prev_p_half - ph_top;
+                if !dp.is_finite() || dp < 0.0 {
+                    c.flags |= FLAG_POISONED;
+                    c.done = 1;
+                    tile_done += 1;
+                    continue;
+                }
                 let gh_bot = c.prev_geoh;
                 let dz_geo = gh_top - gh_bot;
 
@@ -1426,7 +1432,7 @@ pub fn diagnose_lightning_nox_batch_with_constants<T: FullposFloat>(
         "diagnose_lightning_nox_batch_with_constants",
         ncol,
         &[
-            ("p_half", p_half, nlev + 1, VerticalOrder::Pressure),
+            ("p_half", p_half, nlev + 1, VerticalOrder::HalfLevelPressure),
             ("geoh", geoh, nlev + 1, VerticalOrder::Geopotential),
             ("geof", geof, nlev, VerticalOrder::Geopotential),
         ],

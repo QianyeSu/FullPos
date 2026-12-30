@@ -750,7 +750,7 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
         ncol,
         &[
             ("p", p, nlev, VerticalOrder::Pressure),
-            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
             ("geom", geom, nlev, VerticalOrder::Geopotential),
         ],
     )?;
@@ -761,7 +761,7 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
             stpreh,
             nlev + 1,
             1,
-            VerticalOrder::Pressure,
+            VerticalOrder::HalfLevelPressure,
         )?;
         validate_top_down_field(caller, "stphi", stphi, nlev, 1, VerticalOrder::Geopotential)?;
     }

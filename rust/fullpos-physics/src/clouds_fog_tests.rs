@@ -2126,3 +2126,211 @@ fn test_sea_fog_rejects_negative_layer_dp_before_mutating_state() {
     assert!(res_zn.fog_lwp_kg_m2[0].is_finite());
     assert!(res_zn.fog_lwp_kg_m2[1].is_nan());
 }
+
+#[test]
+fn sea_fog_half_p_rejects_interior_zero_and_poisons_negative_half_pressure() {
+    let nlev = 3usize;
+    let ncol = 1usize;
+    let t = [278.0_f64, 281.0, 283.0];
+    let q = [0.005_f64, 0.007, 0.008];
+    let p = [50_000.0_f64, 85_000.0, 92_500.0];
+    let geom = [900.0 * RG, 400.0 * RG, 50.0 * RG];
+    let ql = [1.0e-4_f64, 4.0e-4, 5.0e-4];
+    let z = [0.0_f64; 3];
+    let cc = [0.8_f64, 0.9, 1.0];
+
+    // Interior 0.0 Pa creates negative dp = 0.0 - 90000.0 and breaks top-down ordering.
+    let ph_interior_zero = [10_000.0_f64, 90_000.0, 0.0, 95_000.0];
+    let err_half_p = diagnose_sea_fog_batch_with_constants(
+        &t,
+        &q,
+        &p,
+        &geom,
+        &ql,
+        &z,
+        &z,
+        &z,
+        &cc,
+        nlev,
+        ncol,
+        Some(&ph_interior_zero),
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    );
+    assert!(matches!(err_half_p, Err(FullposError::InvalidArgument(_))));
+
+    // Matching LayerDp derived from the same half-level pressures also returns InvalidArgument.
+    let dp_derived = [
+        ph_interior_zero[1] - ph_interior_zero[0],
+        ph_interior_zero[2] - ph_interior_zero[1],
+        ph_interior_zero[3] - ph_interior_zero[2],
+    ];
+    let err_layer_dp = diagnose_sea_fog_batch_with_constants(
+        &t,
+        &q,
+        &p,
+        &geom,
+        &ql,
+        &z,
+        &z,
+        &z,
+        &cc,
+        nlev,
+        ncol,
+        Some(&dp_derived),
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    );
+    assert!(matches!(
+        err_layer_dp,
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // Negative half-level pressure with positive adjacent difference poisons column to NaN.
+    let ph_neg = [-500.0_f64, -100.0, 90_000.0, 95_000.0];
+    let out_neg = diagnose_sea_fog_batch_with_constants(
+        &t,
+        &q,
+        &p,
+        &geom,
+        &ql,
+        &z,
+        &z,
+        &z,
+        &cc,
+        nlev,
+        ncol,
+        Some(&ph_neg),
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(out_neg.fog_lwp_kg_m2[0].is_nan());
+
+    // Valid hybrid half-level pressure with p_half[0] == 0.0 succeeds.
+    let ph_valid = [0.0_f64, 70_000.0, 90_000.0, 95_000.0];
+    let out_valid = diagnose_sea_fog_batch_with_constants(
+        &t,
+        &q,
+        &p,
+        &geom,
+        &ql,
+        &z,
+        &z,
+        &z,
+        &cc,
+        nlev,
+        ncol,
+        Some(&ph_valid),
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(out_valid.fog_lwp_kg_m2[0].is_finite() && out_valid.fog_lwp_kg_m2[0] > 0.0);
+}
+
+#[test]
+fn cloud_cover_poisons_negative_p_half_and_nonpositive_p_mid() {
+    let p_half_neg = [-1_000.0_f64, 0.0, 50_000.0, 100_000.0];
+    let p_mid_neg = [-500.0_f64, 25_000.0, 75_000.0];
+    let cc = [0.4_f64, 0.5, 0.3];
+    let t = [220.0_f64, 250.0, 280.0];
+
+    for scheme in [
+        CloudOverlapScheme::MaximumRandom,
+        CloudOverlapScheme::Maximum,
+        CloudOverlapScheme::Random,
+        CloudOverlapScheme::GeneralizedExponential,
+    ] {
+        let out = diagnose_cloud_cover_batch_with_constants(
+            &p_half_neg,
+            &cc,
+            3,
+            1,
+            scheme,
+            DecorrLatMode::Constant,
+            Some(&p_mid_neg),
+            Some(&t),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.tcc[0].is_nan()
+                && out.hcc[0].is_nan()
+                && out.mcc[0].is_nan()
+                && out.lcc[0].is_nan(),
+            "{scheme:?} failed to poison negative p_half / p_mid"
+        );
+    }
+
+    // Valid p_half starting at 0.0 Pa with nonpositive p_mid must poison GeneralizedExponential.
+    let p_half_valid = [0.0_f64, 30_000.0, 70_000.0, 100_000.0];
+    let p_mid_zero = [0.0_f64, 50_000.0, 85_000.0];
+    let out_pm_zero = diagnose_cloud_cover_batch_with_constants(
+        &p_half_valid,
+        &cc,
+        3,
+        1,
+        CloudOverlapScheme::GeneralizedExponential,
+        DecorrLatMode::Constant,
+        Some(&p_mid_zero),
+        Some(&t),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        out_pm_zero.tcc[0].is_nan()
+            && out_pm_zero.hcc[0].is_nan()
+            && out_pm_zero.mcc[0].is_nan()
+            && out_pm_zero.lcc[0].is_nan()
+    );
+
+    // Valid hybrid profile with p_half[0] == 0.0 and positive p_mid succeeds across all schemes.
+    let p_mid_valid = [15_000.0_f64, 50_000.0, 85_000.0];
+    for scheme in [
+        CloudOverlapScheme::MaximumRandom,
+        CloudOverlapScheme::Maximum,
+        CloudOverlapScheme::Random,
+        CloudOverlapScheme::GeneralizedExponential,
+    ] {
+        let out_ok = diagnose_cloud_cover_batch_with_constants(
+            &p_half_valid,
+            &cc,
+            3,
+            1,
+            scheme,
+            DecorrLatMode::Constant,
+            Some(&p_mid_valid),
+            Some(&t),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(out_ok.tcc[0].is_finite() && (0.0..=1.0).contains(&out_ok.tcc[0]));
+    }
+}

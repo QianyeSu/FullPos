@@ -929,6 +929,21 @@ impl CloudCoverColState {
             ..Default::default()
         }
     }
+
+    #[inline(always)]
+    fn poison(&mut self) {
+        self.one_minus_t = f64::NAN;
+        self.one_minus_h = f64::NAN;
+        self.one_minus_m = f64::NAN;
+        self.one_minus_l = f64::NAN;
+        self.max_t = f64::NAN;
+        self.max_h = f64::NAN;
+        self.max_m = f64::NAN;
+        self.max_l = f64::NAN;
+        self.prev_cc = f64::NAN;
+        self.prev_p_mid = f64::NAN;
+        self.prev_t = f64::NAN;
+    }
 }
 
 #[inline(always)]
@@ -1030,6 +1045,45 @@ fn validate_non_negative_dp<T: FullposFloat>(
             let dp_row = &dp[row..row + w];
             for (lj, v) in dp_row.iter().enumerate() {
                 let d = v.to_f64();
+                if d.is_finite() && d < 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "{caller}: layer pressure thickness dp must be non-negative, got {d} at level {}, col {}",
+                        k_start + lk,
+                        start + lj
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+    let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
+    if par {
+        (0..n_tiles).into_par_iter().try_for_each(check_tile)
+    } else {
+        (0..n_tiles).try_for_each(check_tile)
+    }
+}
+
+#[inline]
+fn validate_non_negative_half_p_dp<T: FullposFloat>(
+    caller: &str,
+    ph: &[T],
+    k_start: usize,
+    chunk_levels: usize,
+    ncol: usize,
+    par: bool,
+) -> Result<()> {
+    if chunk_levels == 0 || ncol == 0 {
+        return Ok(());
+    }
+    let check_tile = |tile_idx: usize| -> Result<()> {
+        let start = tile_idx * STREAM_TILE_COLS;
+        let w = (ncol - start).min(STREAM_TILE_COLS);
+        for lk in 0..chunk_levels {
+            let top_row = &ph[lk * ncol + start..lk * ncol + start + w];
+            let bot_row = &ph[(lk + 1) * ncol + start..(lk + 1) * ncol + start + w];
+            for (lj, (top, bot)) in top_row.iter().zip(bot_row.iter()).enumerate() {
+                let d = bot.to_f64() - top.to_f64();
                 if d.is_finite() && d < 0.0 {
                     return Err(FullposError::InvalidArgument(format!(
                         "{caller}: layer pressure thickness dp must be non-negative, got {d} at level {}, col {}",
@@ -1296,18 +1350,8 @@ fn feed_cloud_cover_scheme<
                 let idx = row_off + lj;
                 let cc_raw = cc[idx].to_f64();
                 let ph_top = p_half_top[idx].to_f64();
-                if !c.p_sfc.is_finite() || c.p_sfc <= 0.0 || !ph_top.is_finite() {
-                    c.one_minus_t = f64::NAN;
-                    c.one_minus_h = f64::NAN;
-                    c.one_minus_m = f64::NAN;
-                    c.one_minus_l = f64::NAN;
-                    c.max_t = f64::NAN;
-                    c.max_h = f64::NAN;
-                    c.max_m = f64::NAN;
-                    c.max_l = f64::NAN;
-                    c.prev_cc = f64::NAN;
-                    c.prev_p_mid = f64::NAN;
-                    c.prev_t = f64::NAN;
+                if !c.p_sfc.is_finite() || c.p_sfc <= 0.0 || !ph_top.is_finite() || ph_top < 0.0 {
+                    c.poison();
                     continue;
                 }
 
@@ -1364,8 +1408,13 @@ fn feed_cloud_cover_scheme<
                         1.0 - clamp_nan(cc_raw, 0.0, 1.0),
                     );
                 } else {
+                    let pm_opt = p_mid.map(|s| s[idx].to_f64());
+                    if pm_opt.is_some_and(|pm_k| !pm_k.is_finite() || pm_k <= 0.0) {
+                        c.poison();
+                        continue;
+                    }
                     let cc_clamped = clamp_nan(cc_raw, 0.0, 1.0);
-                    let pm_k = p_mid.map_or(ph_top, |s| s[idx].to_f64());
+                    let pm_k = pm_opt.unwrap_or(ph_top);
                     let t_k = t.map_or(tc.t_ref(), |s| s[idx].to_f64());
                     if k_glob == 0 {
                         c.one_minus_t = 1.0 - cc_clamped;
@@ -1373,6 +1422,10 @@ fn feed_cloud_cover_scheme<
                         c.one_minus_m = 1.0;
                         c.one_minus_l = 1.0;
                     } else {
+                        if !c.prev_p_mid.is_finite() || c.prev_p_mid <= 0.0 || pm_k <= 0.0 {
+                            c.poison();
+                            continue;
+                        }
                         let dz_km = zrog_km
                             * 0.5
                             * (c.prev_t + t_k)
@@ -3025,8 +3078,9 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                     ph,
                     self.tracker.nlev + 1,
                     ncol,
-                    VerticalOrder::Pressure,
+                    VerticalOrder::HalfLevelPressure,
                 )?;
+                validate_non_negative_half_p_dp(caller, ph, k_start, chunk_levels, ncol, par)?;
             }
             DpSlice::LayerDp(dp) => {
                 validate_non_negative_dp(caller, dp, k_start, chunk_levels, ncol, par)?;
@@ -3170,11 +3224,29 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                         let dp_opt = match dp_src {
                             DpSlice::LayerDp(s) => {
                                 let d = s[idx].to_f64();
-                                Some(if d.is_finite() { d } else { f64::NAN })
+                                Some(if d.is_finite() && d >= 0.0 {
+                                    d
+                                } else {
+                                    f64::NAN
+                                })
                             }
                             DpSlice::HalfP(ph) => {
-                                let dp = ph[idx + ncol].to_f64() - ph[idx].to_f64();
-                                Some(if dp.is_finite() { dp } else { f64::NAN })
+                                let ph_top = ph[idx].to_f64();
+                                let ph_bot = ph[idx + ncol].to_f64();
+                                let dp = ph_bot - ph_top;
+                                Some(
+                                    if ph_top.is_finite()
+                                        && ph_bot.is_finite()
+                                        && ph_top >= 0.0
+                                        && ph_bot >= 0.0
+                                        && dp.is_finite()
+                                        && dp >= 0.0
+                                    {
+                                        dp
+                                    } else {
+                                        f64::NAN
+                                    },
+                                )
                             }
                             DpSlice::None => None,
                         };

@@ -2598,7 +2598,7 @@ pub fn diagnose_turbulence_edr_batch_with_constants<T: FullposFloat>(
             g.paph,
             nlev + 1,
             ncol,
-            VerticalOrder::Pressure,
+            VerticalOrder::HalfLevelPressure,
         )?;
     }
     let mut edr_cat = vec![T::ZERO; n_total];
