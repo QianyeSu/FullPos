@@ -1454,6 +1454,510 @@ fn ducting_nonpositive_pressure_above_zmax_matches_nan_and_chunked_streaming() {
 }
 
 #[test]
+fn ducting_nonfinite_inputs_and_singularity_poison_only_affected_column() {
+    let g = DefaultThermo.g();
+    let retv = DefaultThermo.retv();
+    let nlev = 5;
+    let ncol = 2;
+    let z = [2000.0, 1400.0, 1000.0, 600.0, 50.0];
+    let p_healthy = [
+        80_000.0, 80_000.0, 86_000.0, 86_000.0, 90_000.0, 90_000.0, 94_500.0, 94_500.0, 100_500.0,
+        100_500.0,
+    ];
+    let t_healthy = [
+        276.0, 276.0, 281.0, 281.0, 287.0, 287.0, 285.0, 285.0, 289.0, 289.0,
+    ];
+    let q_healthy = [
+        0.002, 0.002, 0.0025, 0.0025, 0.002, 0.002, 0.015, 0.015, 0.010, 0.010,
+    ];
+    let mut geom_healthy = vec![0.0; nlev * ncol];
+    for k in 0..nlev {
+        for j in 0..ncol {
+            geom_healthy[k * ncol + j] = z[k] * g;
+        }
+    }
+
+    let ref_out = diagnose_refractivity_ducting_batch(
+        &t_healthy,
+        &q_healthy,
+        &p_healthy,
+        &geom_healthy,
+        nlev,
+        ncol,
+        true,
+        None,
+    )
+    .unwrap();
+    assert!(ref_out.duct_base_height[1] > 0.0);
+
+    let assert_poisoned_col0 = |out: &DuctingBatch<f64>, ref_b: &DuctingBatch<f64>| {
+        assert!(out.dndz_min[0].is_nan());
+        assert!(out.dndz_avg[0].is_nan());
+        assert!(out.duct_base_height[0].is_nan());
+        assert!(out.trapping_base_height[0].is_nan());
+        assert!(out.trapping_top_height[0].is_nan());
+
+        assert_eq!(out.dndz_min[1].to_bits(), ref_b.dndz_min[1].to_bits());
+        assert_eq!(out.dndz_avg[1].to_bits(), ref_b.dndz_avg[1].to_bits());
+        assert_eq!(
+            out.duct_base_height[1].to_bits(),
+            ref_b.duct_base_height[1].to_bits()
+        );
+        assert_eq!(
+            out.trapping_base_height[1].to_bits(),
+            ref_b.trapping_base_height[1].to_bits()
+        );
+        assert_eq!(
+            out.trapping_top_height[1].to_bits(),
+            ref_b.trapping_top_height[1].to_bits()
+        );
+    };
+
+    // Case 1: q = -1.0 / retv singularity, q = +/-Inf, t = +Inf, geom = +Inf, and duplicate height
+    // (zk == c.z_old) producing infinite zdndz inside the ducting search layer.
+    let target_k = 3usize;
+    let target_idx = target_k * ncol;
+
+    let cases: [([f64; 10], [f64; 10], Vec<f64>, bool); 6] = [
+        // q = -1.0 / retv hits 1.0 + retv * qk == 0.0 singularity
+        {
+            let mut q = q_healthy;
+            q[target_idx] = -1.0 / retv;
+            (t_healthy, q, geom_healthy.clone(), true)
+        },
+        // q = +Inf with all valid p (CHECK_INVALID_P == false branch)
+        {
+            let mut q = q_healthy;
+            q[target_idx] = f64::INFINITY;
+            (t_healthy, q, geom_healthy.clone(), true)
+        },
+        // q = -Inf with all valid p (CHECK_INVALID_P == false branch)
+        {
+            let mut q = q_healthy;
+            q[target_idx] = f64::NEG_INFINITY;
+            (t_healthy, q, geom_healthy.clone(), true)
+        },
+        // t = +Inf below zmax
+        {
+            let mut t = t_healthy;
+            t[target_idx] = f64::INFINITY;
+            (t, q_healthy, geom_healthy.clone(), true)
+        },
+        // geom = +Inf below zmax
+        {
+            let mut geom = geom_healthy.clone();
+            geom[target_idx] = f64::INFINITY;
+            (t_healthy, q_healthy, geom, false)
+        },
+        // duplicate height layer (zk == c.z_old) with distinct refractivity -> infinite zdndz
+        {
+            let mut geom = geom_healthy.clone();
+            geom[target_idx] = geom[(target_k + 1) * ncol];
+            (t_healthy, q_healthy, geom, false)
+        },
+    ];
+
+    for (t_case, q_case, geom_case, expect_refr_nan) in cases {
+        let mono = diagnose_refractivity_ducting_batch(
+            &t_case, &q_case, &p_healthy, &geom_case, nlev, ncol, true, None,
+        )
+        .unwrap();
+        assert_poisoned_col0(&mono, &ref_out);
+        let refr = mono.refractivity.as_ref().unwrap();
+        if expect_refr_nan {
+            assert!(refr[target_idx].is_nan());
+        } else {
+            assert!(refr[target_idx].is_finite());
+        }
+        assert!(refr[target_idx + 1].is_finite());
+
+        let mut acc = StreamingDuctingAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+        acc.feed_chunk(
+            &t_case[6..10],
+            &q_case[6..10],
+            &p_healthy[6..10],
+            &geom_case[6..10],
+            3,
+            5,
+        )
+        .unwrap();
+        acc.feed_chunk(
+            &t_case[0..6],
+            &q_case[0..6],
+            &p_healthy[0..6],
+            &geom_case[0..6],
+            0,
+            3,
+        )
+        .unwrap();
+        let streamed = acc.finalize().unwrap();
+        assert_poisoned_col0(&streamed, &ref_out);
+    }
+
+    // Verify diagnose_refractivity_ducting_batch_with_constants with custom constants at singularity
+    let custom_tc = ThermodynamicConstants {
+        g: 9.81,
+        ..ThermodynamicConstants::default()
+    };
+    let custom_pc = PblConstants {
+        duct_zmax_m: 3000.0,
+        ..PblConstants::default()
+    };
+    let ref_custom = diagnose_refractivity_ducting_batch_with_constants(
+        &t_healthy,
+        &q_healthy,
+        &p_healthy,
+        &geom_healthy,
+        nlev,
+        ncol,
+        true,
+        Some(&custom_tc),
+        Some(&custom_pc),
+    )
+    .unwrap();
+    let mut q_sing = q_healthy;
+    q_sing[target_idx] = -1.0 / custom_tc.retv;
+    let mono_custom = diagnose_refractivity_ducting_batch_with_constants(
+        &t_healthy,
+        &q_sing,
+        &p_healthy,
+        &geom_healthy,
+        nlev,
+        ncol,
+        true,
+        Some(&custom_tc),
+        Some(&custom_pc),
+    )
+    .unwrap();
+    assert_poisoned_col0(&mono_custom, &ref_custom);
+    assert!(mono_custom.refractivity.as_ref().unwrap()[target_idx].is_nan());
+}
+
+#[test]
+fn ducting_nonfinite_values_above_zmax_preserve_valid_columns() {
+    let g = DefaultThermo.g();
+    let retv = DefaultThermo.retv();
+    let zmax = DefaultPbl.duct_zmax_m();
+    let nlev = 6;
+    let ncol = 2;
+    let z = [zmax + 1000.0, 2000.0, 1400.0, 1000.0, 600.0, 50.0];
+    let p = [
+        65_000.0, 65_000.0, 80_000.0, 80_000.0, 86_000.0, 86_000.0, 90_000.0, 90_000.0, 94_500.0,
+        94_500.0, 100_500.0, 100_500.0,
+    ];
+    let t_healthy = [
+        268.0, 268.0, 276.0, 276.0, 281.0, 281.0, 284.0, 287.0, 287.0, 285.0, 290.0, 289.0,
+    ];
+    let q_healthy = [
+        0.001, 0.001, 0.002, 0.002, 0.003, 0.0025, 0.004, 0.002, 0.005, 0.015, 0.006, 0.010,
+    ];
+    let mut geom = vec![0.0; nlev * ncol];
+    for k in 0..nlev {
+        for j in 0..ncol {
+            geom[k * ncol + j] = z[k] * g;
+        }
+    }
+
+    let ref_healthy = diagnose_refractivity_ducting_batch(
+        &t_healthy, &q_healthy, &p, &geom, nlev, ncol, false, None,
+    )
+    .unwrap();
+
+    for (t_case, q_case) in [
+        {
+            let mut q = q_healthy;
+            q[0] = -1.0 / retv;
+            q[1] = -1.0 / retv;
+            (t_healthy, q)
+        },
+        {
+            let mut q = q_healthy;
+            q[0] = f64::INFINITY;
+            q[1] = f64::INFINITY;
+            (t_healthy, q)
+        },
+        {
+            let mut t = t_healthy;
+            t[0] = f64::INFINITY;
+            t[1] = f64::INFINITY;
+            (t, q_healthy)
+        },
+    ] {
+        let mono = diagnose_refractivity_ducting_batch(
+            &t_case, &q_case, &p, &geom, nlev, ncol, true, None,
+        )
+        .unwrap();
+        let refr = mono.refractivity.as_ref().unwrap();
+        assert!(refr[0].is_nan());
+        assert!(refr[1].is_nan());
+        assert!(refr[ncol..].iter().all(|v| v.is_finite()));
+
+        let mut acc = StreamingDuctingAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+        acc.feed_chunk(
+            &t_case[6..12],
+            &q_case[6..12],
+            &p[6..12],
+            &geom[6..12],
+            3,
+            6,
+        )
+        .unwrap();
+        acc.feed_chunk(&t_case[0..6], &q_case[0..6], &p[0..6], &geom[0..6], 0, 3)
+            .unwrap();
+        let streamed = acc.finalize().unwrap();
+
+        for j in 0..ncol {
+            for out in [&mono, &streamed] {
+                assert_eq!(out.dndz_min[j].to_bits(), ref_healthy.dndz_min[j].to_bits());
+                assert_eq!(out.dndz_avg[j].to_bits(), ref_healthy.dndz_avg[j].to_bits());
+                assert_eq!(
+                    out.duct_base_height[j].to_bits(),
+                    ref_healthy.duct_base_height[j].to_bits()
+                );
+                assert_eq!(
+                    out.trapping_base_height[j].to_bits(),
+                    ref_healthy.trapping_base_height[j].to_bits()
+                );
+                assert_eq!(
+                    out.trapping_top_height[j].to_bits(),
+                    ref_healthy.trapping_top_height[j].to_bits()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inversion_nonfinite_temperature_and_geopotential_poison_only_affected_column() {
+    let g = DefaultThermo.g();
+    let nlev = 5;
+    let ncol = 2;
+    let z = [
+        3050.0, 3100.0, 1500.0, 1500.0, 1100.0, 1100.0, 600.0, 600.0, 10.0, 10.0,
+    ];
+    let t_healthy = [
+        281.0, 273.0, 286.0, 284.0, 289.0, 287.0, 283.0, 291.0, 288.0, 298.0,
+    ];
+    let q = [
+        0.002, 0.002, 0.003, 0.004, 0.004, 0.006, 0.007, 0.010, 0.008, 0.014,
+    ];
+    let p = [
+        70_000.0, 70_000.0, 85_000.0, 85_000.0, 89_000.0, 89_000.0, 94_000.0, 94_000.0, 101_325.0,
+        101_000.0,
+    ];
+    let mut geom_healthy = vec![0.0; nlev * ncol];
+    for k in 0..nlev {
+        for j in 0..ncol {
+            geom_healthy[k * ncol + j] = z[k * ncol + j] * g;
+        }
+    }
+
+    let ref_out = diagnose_inversion_strength_batch(
+        &t_healthy,
+        &q,
+        &p,
+        &geom_healthy,
+        nlev,
+        ncol,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(ref_out.inversion_strength_k[0] > 0.0);
+
+    let assert_poisoned_col0 =
+        |out: &InversionStrengthBatch<f64>, ref_b: &InversionStrengthBatch<f64>| {
+            assert!(out.inversion_base_m[0].is_nan());
+            assert!(out.inversion_top_m[0].is_nan());
+            assert!(out.inversion_strength_k[0].is_nan());
+
+            assert_eq!(out.eis[1].to_bits(), ref_b.eis[1].to_bits());
+            assert_eq!(out.lts[1].to_bits(), ref_b.lts[1].to_bits());
+            assert_eq!(
+                out.inversion_base_m[1].to_bits(),
+                ref_b.inversion_base_m[1].to_bits()
+            );
+            assert_eq!(
+                out.inversion_top_m[1].to_bits(),
+                ref_b.inversion_top_m[1].to_bits()
+            );
+            assert_eq!(
+                out.inversion_strength_k[1].to_bits(),
+                ref_b.inversion_strength_k[1].to_bits()
+            );
+        };
+
+    // Level 2 (z = 1100 m) is strictly below inv_max_z = 3000 m.
+    let target_idx = 2 * ncol;
+    let cases: [([f64; 10], Vec<f64>); 4] = [
+        {
+            let mut t = t_healthy;
+            t[target_idx] = f64::INFINITY;
+            (t, geom_healthy.clone())
+        },
+        {
+            let mut t = t_healthy;
+            t[target_idx] = f64::NEG_INFINITY;
+            (t, geom_healthy.clone())
+        },
+        {
+            let mut geom = geom_healthy.clone();
+            geom[target_idx] = f64::INFINITY;
+            (t_healthy, geom)
+        },
+        {
+            let mut geom = geom_healthy.clone();
+            geom[target_idx] = f64::NEG_INFINITY;
+            (t_healthy, geom)
+        },
+    ];
+
+    for (t_case, geom_case) in cases {
+        let mono = diagnose_inversion_strength_batch(
+            &t_case, &q, &p, &geom_case, nlev, ncol, None, None, None, None,
+        )
+        .unwrap();
+        assert_poisoned_col0(&mono, &ref_out);
+
+        let mut acc =
+            StreamingInversionAccumulator::<f64>::new(nlev, ncol, None, None, None, None, None)
+                .unwrap();
+        acc.feed_chunk(
+            &t_case[6..10],
+            &q[6..10],
+            &p[6..10],
+            &geom_case[6..10],
+            3,
+            5,
+        )
+        .unwrap();
+        acc.feed_chunk(&t_case[0..6], &q[0..6], &p[0..6], &geom_case[0..6], 0, 3)
+            .unwrap();
+        let streamed = acc.finalize().unwrap();
+        assert_poisoned_col0(&streamed, &ref_out);
+    }
+
+    // Verify diagnose_inversion_strength_batch_with_constants with custom constants
+    let custom_pc = PblConstants {
+        inversion_search_max_z_m: 2500.0,
+        ..PblConstants::default()
+    };
+    let ref_custom = diagnose_inversion_strength_batch_with_constants(
+        &t_healthy,
+        &q,
+        &p,
+        &geom_healthy,
+        nlev,
+        ncol,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&custom_pc),
+    )
+    .unwrap();
+    let mut t_inf = t_healthy;
+    t_inf[target_idx] = f64::INFINITY;
+    let mono_custom = diagnose_inversion_strength_batch_with_constants(
+        &t_inf,
+        &q,
+        &p,
+        &geom_healthy,
+        nlev,
+        ncol,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&custom_pc),
+    )
+    .unwrap();
+    assert_poisoned_col0(&mono_custom, &ref_custom);
+}
+
+#[test]
+fn inversion_nonfinite_values_above_max_z_preserve_lower_inversion() {
+    let g = DefaultThermo.g();
+    let inv_max_z = DefaultPbl.inversion_search_max_z_m();
+    let nlev = 6;
+    let ncol = 1;
+    // Levels 0 and 1 are strictly above inv_max_z; levels 2..5 contain a valid inversion.
+    let z = [
+        inv_max_z + 1500.0,
+        inv_max_z + 500.0,
+        1500.0,
+        1100.0,
+        600.0,
+        10.0,
+    ];
+    let t_healthy = [270.0, 275.0, 286.0, 289.0, 283.0, 288.0];
+    let q = [0.001, 0.002, 0.003, 0.004, 0.007, 0.008];
+    let p = [55_000.0, 70_000.0, 85_000.0, 89_000.0, 94_000.0, 101_325.0];
+    let geom_healthy: Vec<f64> = z.iter().map(|&zi| zi * g).collect();
+
+    let ref_out = diagnose_inversion_strength_batch(
+        &t_healthy,
+        &q,
+        &p,
+        &geom_healthy,
+        nlev,
+        ncol,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(ref_out.inversion_strength_k[0] > 0.0);
+
+    for (t_case, geom_case) in [
+        {
+            let mut t = t_healthy;
+            t[0] = f64::INFINITY;
+            (t, geom_healthy.clone())
+        },
+        {
+            let mut geom = geom_healthy.clone();
+            geom[0] = f64::INFINITY;
+            (t_healthy, geom)
+        },
+    ] {
+        let mono = diagnose_inversion_strength_batch(
+            &t_case, &q, &p, &geom_case, nlev, ncol, None, None, None, None,
+        )
+        .unwrap();
+
+        let mut acc =
+            StreamingInversionAccumulator::<f64>::new(nlev, ncol, None, None, None, None, None)
+                .unwrap();
+        acc.feed_chunk(&t_case[3..6], &q[3..6], &p[3..6], &geom_case[3..6], 3, 6)
+            .unwrap();
+        acc.feed_chunk(&t_case[0..3], &q[0..3], &p[0..3], &geom_case[0..3], 0, 3)
+            .unwrap();
+        let streamed = acc.finalize().unwrap();
+
+        for out in [&mono, &streamed] {
+            assert_eq!(
+                out.inversion_base_m[0].to_bits(),
+                ref_out.inversion_base_m[0].to_bits()
+            );
+            assert_eq!(
+                out.inversion_top_m[0].to_bits(),
+                ref_out.inversion_top_m[0].to_bits()
+            );
+            assert_eq!(
+                out.inversion_strength_k[0].to_bits(),
+                ref_out.inversion_strength_k[0].to_bits()
+            );
+        }
+    }
+}
+
+#[test]
 fn streaming_pbl_and_ducting_lifecycle_guards() {
     let g = DefaultThermo.g();
     let nlev = 4;
@@ -1529,4 +2033,359 @@ fn streaming_pbl_and_ducting_lifecycle_guards() {
     assert!(done_early);
     let early_out = duct_early.finalize().unwrap();
     assert!(early_out.trapping_base_height[0] <= early_out.trapping_top_height[0]);
+}
+
+#[test]
+fn pbl_height_nonfinite_inputs_poison_only_affected_column() {
+    let g = DefaultThermo.g();
+    let retv = DefaultThermo.retv();
+    let nlev = 5;
+    let ncol = 2;
+    let u_base = [5.0; 10];
+    let v_base = [2.0; 10];
+    let t_base = [
+        260.0, 260.0, 270.0, 270.0, 285.0, 285.0, 290.0, 290.0, 292.0, 292.0,
+    ];
+    let q_base = [
+        1e-3, 1e-3, 2e-3, 2e-3, 5e-3, 5e-3, 1.2e-2, 1.2e-2, 1.5e-2, 1.5e-2,
+    ];
+    let z = [6500.0, 4000.0, 1500.0, 500.0, 50.0];
+    let mut geom_base = vec![0.0; nlev * ncol];
+    for k in 0..nlev {
+        for j in 0..ncol {
+            geom_base[k * ncol + j] = z[k] * g;
+        }
+    }
+    let khfl = [-0.15_f64, -0.15];
+    let kqfl = [-5.0e-5_f64, -5.0e-5];
+
+    let ref_out = diagnose_pbl_height_batch(
+        &u_base,
+        &v_base,
+        &t_base,
+        &q_base,
+        &geom_base,
+        nlev,
+        ncol,
+        Some(&khfl),
+        Some(&kqfl),
+        None,
+    )
+    .unwrap();
+    assert!(ref_out.blh[0].is_finite() && ref_out.blh[0] > 0.0);
+    assert!(ref_out.w_star.as_ref().unwrap()[0].is_finite());
+
+    let assert_poisoned_col0 = |out: &PblHeightBatch<f64>| {
+        assert!(out.blh[0].is_nan(), "expected NaN blh, got {}", out.blh[0]);
+        assert_eq!(out.blh[1].to_bits(), ref_out.blh[1].to_bits());
+        let ws = out.w_star.as_ref().unwrap();
+        let ref_ws = ref_out.w_star.as_ref().unwrap();
+        assert!(ws[0].is_nan(), "expected NaN w_star, got {}", ws[0]);
+        assert_eq!(ws[1].to_bits(), ref_ws[1].to_bits());
+    };
+
+    let sfc_idx = (nlev - 1) * ncol;
+    let upper_idx = (nlev - 2) * ncol;
+    let cases: [([f64; 10], [f64; 10], [f64; 10], [f64; 10], Vec<f64>); 11] = [
+        // Surface +Inf / -Inf temperature, humidity, geopotential, and NaN
+        {
+            let mut t = t_base;
+            t[sfc_idx] = f64::INFINITY;
+            (u_base, v_base, t, q_base, geom_base.clone())
+        },
+        {
+            let mut t = t_base;
+            t[sfc_idx] = f64::NEG_INFINITY;
+            (u_base, v_base, t, q_base, geom_base.clone())
+        },
+        {
+            let mut q = q_base;
+            q[sfc_idx] = f64::INFINITY;
+            (u_base, v_base, t_base, q, geom_base.clone())
+        },
+        {
+            let mut geom = geom_base.clone();
+            geom[sfc_idx] = f64::INFINITY;
+            (u_base, v_base, t_base, q_base, geom)
+        },
+        // Upper-level +/-Inf wind, temperature, humidity, virtual-temp singularity, geopotential
+        {
+            let mut u = u_base;
+            u[upper_idx] = f64::INFINITY;
+            (u, v_base, t_base, q_base, geom_base.clone())
+        },
+        {
+            let mut u = u_base;
+            u[upper_idx] = f64::NEG_INFINITY;
+            (u, v_base, t_base, q_base, geom_base.clone())
+        },
+        {
+            let mut v = v_base;
+            v[upper_idx] = f64::INFINITY;
+            (u_base, v, t_base, q_base, geom_base.clone())
+        },
+        {
+            let mut t = t_base;
+            t[upper_idx] = f64::INFINITY;
+            (u_base, v_base, t, q_base, geom_base.clone())
+        },
+        {
+            let mut q = q_base;
+            q[upper_idx] = f64::INFINITY;
+            (u_base, v_base, t_base, q, geom_base.clone())
+        },
+        {
+            let mut q = q_base;
+            q[upper_idx] = -1.0 / retv;
+            (u_base, v_base, t_base, q, geom_base.clone())
+        },
+        {
+            let mut geom = geom_base.clone();
+            geom[upper_idx] = f64::INFINITY;
+            (u_base, v_base, t_base, q_base, geom)
+        },
+    ];
+
+    for (u_c, v_c, t_c, q_c, g_c) in cases {
+        let mono = diagnose_pbl_height_batch(
+            &u_c,
+            &v_c,
+            &t_c,
+            &q_c,
+            &g_c,
+            nlev,
+            ncol,
+            Some(&khfl),
+            Some(&kqfl),
+            None,
+        )
+        .unwrap();
+        assert_poisoned_col0(&mono);
+
+        // Single-level chunks (chunk_levels == 1) and uneven splits match monolithic
+        for splits in [
+            vec![(4, 5), (3, 4), (2, 3), (1, 2), (0, 1)],
+            vec![(3, 5), (0, 3)],
+        ] {
+            let mut acc = StreamingPblHeightAccumulator::<f64>::new(nlev, ncol, None, None)
+                .unwrap()
+                .with_surface_fluxes(&khfl, &kqfl)
+                .unwrap();
+            for (ks, ke) in splits {
+                acc.feed_chunk(
+                    &u_c[ks * ncol..ke * ncol],
+                    &v_c[ks * ncol..ke * ncol],
+                    &t_c[ks * ncol..ke * ncol],
+                    &q_c[ks * ncol..ke * ncol],
+                    &g_c[ks * ncol..ke * ncol],
+                    ks,
+                    ke,
+                )
+                .unwrap();
+            }
+            let streamed = acc.finalize().unwrap();
+            assert_poisoned_col0(&streamed);
+        }
+    }
+
+    // Non-finite wind strictly above the Ri > Ri_crit crossing does not poison resolved BLH
+    let mut u_above = u_base;
+    u_above[0] = f64::INFINITY;
+    let out_above = diagnose_pbl_height_batch(
+        &u_above,
+        &v_base,
+        &t_base,
+        &q_base,
+        &geom_base,
+        nlev,
+        ncol,
+        Some(&khfl),
+        Some(&kqfl),
+        None,
+    )
+    .unwrap();
+    assert_eq!(out_above.blh[0].to_bits(), ref_out.blh[0].to_bits());
+    assert_eq!(
+        out_above.w_star.as_ref().unwrap()[0].to_bits(),
+        ref_out.w_star.as_ref().unwrap()[0].to_bits()
+    );
+}
+
+#[test]
+fn inversion_consecutive_nonfinite_heights_above_max_z_preserve_lower_inversion() {
+    let g = DefaultThermo.g();
+    let nlev = 5;
+    let ncol = 1;
+    let p = [25_000.0, 35_000.0, 47_000.0, 90_000.0, 100_000.0];
+    let t = [230.0, 245.0, 260.0, 295.0, 290.0];
+    let q = [1e-5, 1e-4, 5e-4, 8e-3, 1e-2];
+    let z_ref = [10_000.0, 8_000.0, 6_000.0, 1_000.0, 100.0];
+    let g_ref: Vec<f64> = z_ref.iter().map(|&zi| zi * g).collect();
+
+    let ref_out =
+        diagnose_inversion_strength_batch(&t, &q, &p, &g_ref, nlev, ncol, None, None, None, None)
+            .unwrap();
+    assert!((ref_out.inversion_strength_k[0] - 5.0).abs() < 1e-12);
+
+    // Consecutive NaN / +Inf heights strictly above inv_max_z preserve the 5 K lower inversion
+    for z_top in [
+        [f64::NAN, 8_000.0, 6_000.0, 1_000.0, 100.0],
+        [f64::NAN, f64::NAN, 6_000.0, 1_000.0, 100.0],
+        [f64::INFINITY, f64::INFINITY, 6_000.0, 1_000.0, 100.0],
+        [f64::NAN, f64::INFINITY, 6_000.0, 1_000.0, 100.0],
+    ] {
+        let g_case: Vec<f64> = z_top.iter().map(|&zi| zi * g).collect();
+        let mono = diagnose_inversion_strength_batch(
+            &t, &q, &p, &g_case, nlev, ncol, None, None, None, None,
+        )
+        .unwrap();
+        assert_eq!(
+            mono.inversion_strength_k[0].to_bits(),
+            ref_out.inversion_strength_k[0].to_bits()
+        );
+        assert_eq!(
+            mono.inversion_base_m[0].to_bits(),
+            ref_out.inversion_base_m[0].to_bits()
+        );
+        assert_eq!(
+            mono.inversion_top_m[0].to_bits(),
+            ref_out.inversion_top_m[0].to_bits()
+        );
+
+        for splits in [
+            vec![(4, 5), (3, 4), (2, 3), (1, 2), (0, 1)],
+            vec![(3, 5), (0, 3)],
+        ] {
+            let mut acc =
+                StreamingInversionAccumulator::<f64>::new(nlev, ncol, None, None, None, None, None)
+                    .unwrap();
+            for (ks, ke) in splits {
+                acc.feed_chunk(&t[ks..ke], &q[ks..ke], &p[ks..ke], &g_case[ks..ke], ks, ke)
+                    .unwrap();
+            }
+            let streamed = acc.finalize().unwrap();
+            assert_eq!(
+                streamed.inversion_strength_k[0].to_bits(),
+                ref_out.inversion_strength_k[0].to_bits()
+            );
+            assert_eq!(
+                streamed.inversion_base_m[0].to_bits(),
+                ref_out.inversion_base_m[0].to_bits()
+            );
+            assert_eq!(
+                streamed.inversion_top_m[0].to_bits(),
+                ref_out.inversion_top_m[0].to_bits()
+            );
+        }
+    }
+
+    // -Inf height even above a finite level > inv_max_z still poisons the inversion
+    for z_neg_inf in [
+        [f64::NEG_INFINITY, 8_000.0, 6_000.0, 1_000.0, 100.0],
+        [f64::NEG_INFINITY, f64::NAN, 6_000.0, 1_000.0, 100.0],
+    ] {
+        let g_case: Vec<f64> = z_neg_inf.iter().map(|&zi| zi * g).collect();
+        let mono = diagnose_inversion_strength_batch(
+            &t, &q, &p, &g_case, nlev, ncol, None, None, None, None,
+        )
+        .unwrap();
+        assert!(mono.inversion_strength_k[0].is_nan());
+        assert!(mono.inversion_base_m[0].is_nan());
+        assert!(mono.inversion_top_m[0].is_nan());
+    }
+
+    // reset() clears above_max_z so a subsequent corrupted column is properly poisoned
+    let mut acc =
+        StreamingInversionAccumulator::<f64>::new(nlev, ncol, None, None, None, None, None)
+            .unwrap();
+    let g_two_nan: Vec<f64> = [f64::NAN, f64::NAN, 6_000.0, 1_000.0, 100.0]
+        .iter()
+        .map(|&zi| zi * g)
+        .collect();
+    acc.feed_chunk(&t, &q, &p, &g_two_nan, 0, nlev).unwrap();
+    assert!((acc.finalize().unwrap().inversion_strength_k[0] - 5.0).abs() < 1e-12);
+    acc.reset();
+    let g_below_nan: Vec<f64> = [10_000.0, 8_000.0, f64::NAN, 1_000.0, 100.0]
+        .iter()
+        .map(|&zi| zi * g)
+        .collect();
+    acc.feed_chunk(&t, &q, &p, &g_below_nan, 0, nlev).unwrap();
+    assert!(acc.finalize().unwrap().inversion_strength_k[0].is_nan());
+}
+
+#[test]
+fn cat_ellrod_f3d_vanishing_theta_gradient_with_infinite_wind_derivative_returns_nan() {
+    let g = DefaultThermo.g();
+    let rkappa = DefaultThermo.rkappa();
+    let p_ref = DefaultPbl.eis_p_ref_pa();
+    let nlev = 3;
+    let ncol = 2;
+    let p = [
+        50_000.0_f64,
+        50_000.0,
+        70_000.0,
+        70_000.0,
+        90_000.0,
+        90_000.0,
+    ];
+    // Constant potential temperature (theta = 300 K) so d(theta)/dz == 0 and dT/dx == dT/dy == 0
+    let t: Vec<f64> = p
+        .iter()
+        .map(|&pk| 300.0_f64 * (pk / p_ref).powf(rkappa))
+        .collect();
+    let geom = [
+        5500.0 * g,
+        5500.0 * g,
+        3000.0 * g,
+        3000.0 * g,
+        1000.0 * g,
+        1000.0 * g,
+    ];
+    let u = [20.0, 20.0, 15.0, 15.0, 10.0, 10.0];
+    let v = [5.0; 6];
+    let mut dudx = [1e-5; 6];
+    dudx[2] = f64::INFINITY; // col 0 at middle level
+    let dvdx = [0.0; 6];
+    let vor = [1e-5; 6];
+    let div = [0.0; 6];
+    let dtdx = [0.0; 6];
+    let dtdy = [0.0; 6];
+
+    let out = diagnose_cat_ellrod_batch_with_constants(
+        &u,
+        &v,
+        &t,
+        &p,
+        &geom,
+        &dudx,
+        &dvdx,
+        &vor,
+        &div,
+        nlev,
+        ncol,
+        0,
+        None,
+        Some(&dtdx),
+        Some(&dtdy),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let f3d = out.f3d.as_ref().unwrap();
+    let mwt = out.edr_mwt.as_ref().unwrap();
+    assert!(
+        f3d[2].is_nan(),
+        "expected NaN f3d on +Inf dudx, got {}",
+        f3d[2]
+    );
+    assert!(
+        mwt[2].is_nan(),
+        "expected NaN mwt on +Inf dudx, got {}",
+        mwt[2]
+    );
+    assert_eq!(f3d[3], 0.0);
+    assert_eq!(mwt[3], 0.0);
 }

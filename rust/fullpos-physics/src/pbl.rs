@@ -684,6 +684,11 @@ fn check_chunk_slices<T>(
 }
 
 #[inline(always)]
+fn is_finite_fp(x: f64) -> bool {
+    x.abs() < f64::INFINITY
+}
+
+#[inline(always)]
 fn pow_pos_fast(x: f64, exp: f64) -> f64 {
     if x > 0.0 {
         fast_exp_f64(exp * fast_ln_f64(x))
@@ -1029,6 +1034,9 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
                 let k_glob = k_start + lk;
                 let row_off = lk * ncol + tile.start;
                 for lj in 0..width {
+                    if k_glob != nlev - 1 && tile.done[lj] != 0 {
+                        continue;
+                    }
                     let j = tile.start + lj;
                     let idx = row_off + lj;
                     let t_k = t[idx].to_f64();
@@ -1041,7 +1049,11 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
                         c.geom_bot = geom_k;
                         c.prev_geom = geom_k;
                         c.ri_prev = 0.0;
-                        if zsvbot.is_nan() {
+                        if !is_finite_fp(zsvbot)
+                            || !is_finite_fp(t_k)
+                            || !is_finite_fp(q_k)
+                            || !is_finite_fp(geom_k)
+                        {
                             tile.blh[lj] = T::from_f64(f64::NAN);
                             if let (Some(bf_slice), Some(ws_slice)) =
                                 (tile.bflux.as_deref_mut(), tile.w_star.as_deref_mut())
@@ -1082,21 +1094,17 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
                         }
                         continue;
                     }
-                    if tile.done[lj] != 0 {
-                        continue;
-                    }
                     let u_k = u[idx].to_f64();
                     let v_k = v[idx].to_f64();
                     let zsv = cpd * t_k * (1.0 + retv * q_k) + geom_k;
                     let zdud2 = clamp_min_nan(u_k * u_k + v_k * v_k, repdu2);
                     let zdroro = (zsv - c.zsvbotp) / (zsv - geom_k);
                     let zrilev = (geom_k - c.geom_bot) * zdroro / zdud2;
-                    if zrilev.is_nan()
-                        || geom_k.is_nan()
-                        || c.ri_prev.is_nan()
-                        || c.prev_geom.is_nan()
-                    {
+                    if !is_finite_fp(zrilev) || !is_finite_fp(zdud2) || !is_finite_fp(geom_k) {
                         tile.blh[lj] = T::from_f64(f64::NAN);
+                        if let Some(bf_slice) = tile.bflux.as_deref_mut() {
+                            bf_slice[lj] = f64::NAN;
+                        }
                         if let Some(ws_slice) = tile.w_star.as_deref_mut() {
                             ws_slice[lj] = T::from_f64(f64::NAN);
                         }
@@ -1836,42 +1844,55 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
                         c.inv_nan = 1;
                     }
 
-                    if (zk.is_nan()
-                        && (k_glob == nlev - 1 || c.prev_z <= inv_max_z || c.prev_z.is_nan()))
-                        || (tk.is_nan() && zk <= inv_max_z)
-                    {
-                        c.inv_nan = 1;
-                    }
-                    if c.inv_nan == 0 {
-                        if k_glob < nlev - 1 {
-                            if zk <= inv_max_z && tk > c.prev_t {
-                                if c.cur_inv_active == 0 {
-                                    c.cur_inv_active = 1;
-                                    c.cur_inv_base_z = c.prev_z;
-                                    c.cur_inv_base_t = c.prev_t;
+                    let mut next_prev_z = zk;
+                    if zk <= inv_max_z {
+                        if !(zk > f64::NEG_INFINITY && is_finite_fp(tk)) {
+                            c.inv_nan = 1;
+                        }
+                        if c.inv_nan == 0 {
+                            if k_glob < nlev - 1 {
+                                if tk > c.prev_t {
+                                    if c.cur_inv_active == 0 {
+                                        c.cur_inv_active = 1;
+                                        c.cur_inv_base_z = c.prev_z;
+                                        c.cur_inv_base_t = c.prev_t;
+                                    }
+                                } else if c.cur_inv_active != 0 {
+                                    let strength = c.prev_t - c.cur_inv_base_t;
+                                    if strength > c.best_inv_strength {
+                                        c.best_inv_strength = strength;
+                                        c.best_inv_base_z = c.cur_inv_base_z;
+                                        c.best_inv_top_z = c.prev_z;
+                                    }
+                                    c.cur_inv_active = 0;
                                 }
-                            } else if c.cur_inv_active != 0 {
-                                let strength = c.prev_t - c.cur_inv_base_t;
+                            }
+                            if k_glob == 0 && c.cur_inv_active != 0 {
+                                let strength = tk - c.cur_inv_base_t;
                                 if strength > c.best_inv_strength {
                                     c.best_inv_strength = strength;
                                     c.best_inv_base_z = c.cur_inv_base_z;
-                                    c.best_inv_top_z = c.prev_z;
+                                    c.best_inv_top_z = zk;
                                 }
                                 c.cur_inv_active = 0;
                             }
                         }
-                        if k_glob == 0 && c.cur_inv_active != 0 && zk <= inv_max_z {
-                            let strength = tk - c.cur_inv_base_t;
-                            if strength > c.best_inv_strength {
-                                c.best_inv_strength = strength;
-                                c.best_inv_base_z = c.cur_inv_base_z;
-                                c.best_inv_top_z = zk;
-                            }
-                            c.cur_inv_active = 0;
+                    } else if !(zk < f64::INFINITY) {
+                        if k_glob == nlev - 1 || !(c.prev_z > inv_max_z) {
+                            c.inv_nan = 1;
                         }
+                        next_prev_z = c.prev_z;
+                    } else if c.inv_nan == 0 && c.cur_inv_active != 0 {
+                        let strength = c.prev_t - c.cur_inv_base_t;
+                        if strength > c.best_inv_strength {
+                            c.best_inv_strength = strength;
+                            c.best_inv_base_z = c.cur_inv_base_z;
+                            c.best_inv_top_z = c.prev_z;
+                        }
+                        c.cur_inv_active = 0;
                     }
                     c.prev_t = tk;
-                    c.prev_z = zk;
+                    c.prev_z = next_prev_z;
                 }
             }
         };
@@ -2835,9 +2856,9 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
                             (dtdx_v * dtdx_v + dtdy_v * dtdy_v + dthetadz * dthetadz).sqrt();
                         let f3d_abs = if del_th < 1.0e-12 {
                             // A vanishing potential-temperature gradient zeroes the numerator
-                            // only when every wind derivative is defined.
+                            // only when every wind derivative is finite.
                             let derivs = [dudx_v, dudy, dvdx_v, dvdy, dudz, dvdz, dwdz];
-                            if derivs.iter().any(|d| d.is_nan()) {
+                            if derivs.iter().any(|&d| !is_finite_fp(d)) {
                                 f64::NAN
                             } else {
                                 0.0
@@ -3342,13 +3363,11 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                     let pk = p[idx].to_f64();
                     let zk = geom[idx].to_f64() * inv_g;
                     let invalid_sample = if CHECK_INVALID_P {
-                        !pk.is_finite()
-                            || pk <= 0.0
-                            || !tk.is_finite()
-                            || tk <= 0.0
-                            || !qk.is_finite()
+                        !(pk > 0.0 && pk < f64::INFINITY)
+                            || !(tk > 0.0 && tk < f64::INFINITY)
+                            || !is_finite_fp(qk)
                     } else {
-                        !(tk > 0.0 && tk.is_finite())
+                        !(tk > 0.0 && tk < f64::INFINITY)
                     };
                     let zn = if invalid_sample {
                         f64::NAN
@@ -3357,7 +3376,8 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                         c1 * pk / tk + c2 * ze / (tk * tk)
                     };
                     if let Some(rp) = tile.refr.as_mut() {
-                        rp.set_local(lk, lj, T::from_f64(zn));
+                        let zn_out = if is_finite_fp(zn) { zn } else { f64::NAN };
+                        rp.set_local(lk, lj, T::from_f64(zn_out));
                     }
                     if col_done {
                         continue;
@@ -3367,23 +3387,24 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                         lzp.set_local(rev_k, lj, zk);
                         lmp.set_local(rev_k, lj, zm);
                     }
-                    let level_nan = zn.is_nan() || zm.is_nan();
-                    if level_nan
-                        && (k_glob == nlev - 1 || zk <= zmax || zk.is_nan() || c.ll_duct != 0)
-                    {
-                        c.nan_corrupted = 1;
-                        col_done = true;
-                        tile.done[lj] = 1;
-                        tile_done += 1;
-                        continue;
-                    }
                     if k_glob == nlev - 1 {
+                        if !is_finite_fp(zm) {
+                            c.nan_corrupted = 1;
+                            col_done = true;
+                            tile.done[lj] = 1;
+                            tile_done += 1;
+                            continue;
+                        }
                         c.zm_surf = zm;
                         c.n_old = zn;
                         c.z_old = zk;
+                    } else if zk > zmax && zk < f64::INFINITY && c.ll_duct == 0 {
+                        c.n_old = zn;
+                        c.z_old = zk;
+                        continue;
                     } else {
                         let zdndz = (zn - c.n_old) / (zk - c.z_old);
-                        if zdndz.is_nan() && (zk <= zmax || zk.is_nan() || c.ll_duct != 0) {
+                        if !is_finite_fp(zm) || !is_finite_fp(zdndz) {
                             c.nan_corrupted = 1;
                             col_done = true;
                             tile.done[lj] = 1;
@@ -3419,7 +3440,7 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                         c.n_old = zn;
                         c.z_old = zk;
                     }
-                    if lk == 0 && !col_done && c.ll_duct == 0 && (zk <= zmax || zk.is_nan()) {
+                    if lk == 0 && !col_done && c.ll_duct == 0 && (zk <= zmax || !is_finite_fp(zk)) {
                         tile_below_zmax = true;
                     }
                 }
