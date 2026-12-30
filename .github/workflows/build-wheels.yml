@@ -22,8 +22,6 @@ on:
         description: "Build full cp310-cp315 matrix (otherwise cp312 smoke test)"
         type: boolean
         default: false
-  release:
-    types: [published]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name || github.run_id }}
@@ -34,7 +32,7 @@ permissions:
 
 env:
   PYTHONDONTWRITEBYTECODE: "1"
-  FULL_MATRIX: ${{ github.event_name == 'push' || github.event_name == 'release' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true) }}
+  FULL_MATRIX: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true) }}
 
 jobs:
   preflight:
@@ -51,7 +49,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_VALUE: ${{ github.ref }}
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           python3 -B - <<'PY'
@@ -67,7 +65,7 @@ jobs:
 
           event_name = os.environ.get("EVENT_NAME", "")
           ref_val = os.environ.get("GITHUB_REF_VALUE", "")
-          if event_name == "release" or ref_val.startswith("refs/tags/v"):
+          if event_name == "push" and ref_val.startswith("refs/tags/v"):
               tag = os.environ["RELEASE_TAG"]
               assert re.match(r"^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$", tag), f"Invalid release tag: {tag!r}"
               tag_ver = tag[1:]
@@ -155,15 +153,12 @@ jobs:
               INTERPS=()
               for tag in $TAGS; do
                 py="/opt/python/${tag}/bin/python"
-                if [ -x "$py" ]; then
-                  INTERPS+=("$py")
-                elif [ "$tag" = "cp312-cp312" ]; then
+                if [ ! -x "$py" ]; then
                   echo "Missing required interpreter $py" >&2
-                  ls -la /opt/python >&2
+                  ls -la /opt/python >&2 || true
                   exit 1
-                else
-                  echo "Skipping unavailable container ABI: $tag" >&2
                 fi
+                INTERPS+=("$py")
               done
               test "${#INTERPS[@]}" -gt 0
               /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
@@ -294,15 +289,12 @@ jobs:
               INTERPS=()
               for tag in $TAGS; do
                 py="/opt/python/${tag}/bin/python"
-                if [ -x "$py" ]; then
-                  INTERPS+=("$py")
-                elif [ "$tag" = "cp312-cp312" ]; then
+                if [ ! -x "$py" ]; then
                   echo "Missing required interpreter $py" >&2
-                  ls -la /opt/python >&2
+                  ls -la /opt/python >&2 || true
                   exit 1
-                else
-                  echo "Skipping unavailable container ABI: $tag" >&2
                 fi
+                INTERPS+=("$py")
               done
               test "${#INTERPS[@]}" -gt 0
               /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
@@ -616,7 +608,7 @@ jobs:
 
   verify-wheels:
     name: Verify binary-only wheels & source-leak guard
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [preflight, build_linux, build_linux_aarch64, build_macos, build_windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -647,16 +639,27 @@ jobs:
           assert not non_wheels, f"Forbidden non-wheel / sdist files present: {non_wheels}"
 
           names = [p.name for p in files]
-          required_globs = [
-              "*manylinux2014_x86_64*.whl",
-              "*manylinux2014_aarch64*.whl",
-              "*macosx_*_arm64.whl",
-              "*macosx_*_x86_64.whl",
-              "*win_amd64.whl",
-          ]
-          for pat in required_globs:
-              matched = [n for n in names if fnmatch.fnmatch(n, pat)]
-              assert matched, f"Missing required target wheels matching {pat!r}; found: {names}"
+          required_abis = ("cp310", "cp311", "cp312", "cp313", "cp314", "cp315")
+          required_platforms = (
+              ("manylinux2014_x86_64", "*manylinux2014_x86_64*"),
+              ("manylinux2014_aarch64", "*manylinux2014_aarch64*"),
+              ("macosx_*_arm64", "macosx_*_arm64"),
+              ("macosx_*_x86_64", "macosx_*_x86_64"),
+              ("win_amd64", "win_amd64"),
+          )
+          for platform_label, platform_pat in required_platforms:
+              for abi in required_abis:
+                  pat = f"*-{abi}-{abi}-{platform_pat}.whl"
+                  matched = [n for n in names if fnmatch.fnmatch(n, pat)]
+                  assert len(matched) == 1, (
+                      f"Expected exactly 1 wheel for platform={platform_label!r} abi={abi!r} "
+                      f"(pattern {pat!r}), got {len(matched)}: {matched}; all wheels: {names}"
+                  )
+          expected_count = len(required_platforms) * len(required_abis)
+          assert len(files) == expected_count, (
+              f"Expected {expected_count} wheels ({len(required_platforms)} platforms x "
+              f"{len(required_abis)} ABIs), found {len(files)}: {names}"
+          )
 
           forbidden_dirs = {"extern", "legacy", "tools"}
           forbidden_basenames = {"Cargo.toml", "VALIDATION.md", "CHANGELOG.md"}
@@ -711,7 +714,7 @@ jobs:
 
   attest-release:
     name: Attest verified wheels & SHA256SUMS.txt
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: verify-wheels
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -735,7 +738,7 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [verify-wheels, attest-release]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -765,7 +768,7 @@ jobs:
         id: release_notes
         shell: bash
         env:
-          TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
           OUT_FILE: ${{ runner.temp }}/release-notes.md
         run: |
@@ -812,8 +815,8 @@ jobs:
         if: steps.release_notes.outputs.has_notes == 'true'
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
-          tag_name: ${{ github.event.release.tag_name || github.ref_name }}
-          name: FullPos ${{ github.event.release.tag_name || github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          name: FullPos ${{ github.ref_name }}
           body_path: ${{ runner.temp }}/release-notes.md
           files: release-dist/*
           overwrite_files: true
@@ -822,14 +825,14 @@ jobs:
         if: steps.release_notes.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
-          tag_name: ${{ github.event.release.tag_name || github.ref_name }}
+          tag_name: ${{ github.ref_name }}
           files: release-dist/*
           overwrite_files: true
           generate_release_notes: true
 
   publish-pypi:
     name: Publish binary wheels to PyPI
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: publish-github-release
     runs-on: ubuntu-latest
     timeout-minutes: 10
