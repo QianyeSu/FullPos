@@ -490,3 +490,385 @@ def test_lazy_dask_surface_pressure_not_eagerly_probed(
         np.testing.assert_allclose(
             np.flip(stream_res, axis=0), ref_vv.values, rtol=1e-12, atol=1e-12
         )
+
+
+@pytest.mark.parametrize("nlev", [1, 8])
+@pytest.mark.parametrize("skipna", [False, True])
+@pytest.mark.parametrize("output", ["omega", "w", "sigma_dot"])
+@pytest.mark.parametrize("level_location", ["full", "half"])
+def test_vertical_velocity_reversed_hybrid_edge_cases_f64_parity(
+    nlev: int,
+    skipna: bool,
+    output: str,
+    level_location: str,
+) -> None:
+    rng = np.random.default_rng(314)
+    ak, bk = _sample_hybrid_grid(nlev)
+    ak_rev = ak[::-1].copy()
+    bk_rev = bk[::-1].copy()
+
+    # Test n_inner == 1 flat layout (axis=-1) with optional NaN layers and dlnps_dt=None
+    ncol = 6
+    div_td = rng.normal(0.0, 2.0e-5, size=(ncol, nlev))
+    ug_td = rng.normal(0.0, 1.0e-5, size=(ncol, nlev))
+    t_td = rng.uniform(220.0, 290.0, size=(ncol, nlev))
+    q_td = rng.uniform(0.0, 0.015, size=(ncol, nlev))
+    ps = rng.uniform(75_000.0, 102_000.0, size=(ncol,))
+
+    if skipna and nlev > 2:
+        div_td[1, 1] = np.nan
+        t_td[2, 2] = np.nan
+        q_td[2, 2] = np.nan
+
+    ref = vertical_velocity(
+        div_td,
+        u_grad_lnps=ug_td,
+        dlnps_dt=None,
+        temperature=t_td,
+        specific_humidity=q_td,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        output=output,
+        level_location=level_location,
+        skipna=skipna,
+        axis=-1,
+        auto_stream=False,
+    )
+    got = vertical_velocity(
+        div_td[:, ::-1].copy(),
+        u_grad_lnps=ug_td[:, ::-1].copy(),
+        dlnps_dt=None,
+        temperature=t_td[:, ::-1].copy(),
+        specific_humidity=q_td[:, ::-1].copy(),
+        hybrid_coefficients=(ak_rev, bk_rev),
+        surface_pressure=ps,
+        output=output,
+        level_location=level_location,
+        skipna=skipna,
+        axis=-1,
+        auto_stream=False,
+    )
+    np.testing.assert_allclose(
+        np.flip(got, axis=-1),
+        ref,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+
+
+@pytest.mark.parametrize("use_xarray", [False, True])
+def test_reversed_hybrid_float32_parity_vvel_and_msf(use_xarray: bool) -> None:
+    rng = np.random.default_rng(271)
+    grid = regular_latlon_grid(resolution=30.0)
+    nlev = 10
+    ak, bk = _sample_hybrid_grid(nlev)
+    ak_rev = ak[::-1].copy()
+    bk_rev = bk[::-1].copy()
+
+    div_td = rng.normal(0.0, 2.0e-5, size=(nlev, grid.nlat, grid.nlon)).astype(
+        np.float32
+    )
+    ug_td = rng.normal(0.0, 1.0e-5, size=(nlev, grid.nlat, grid.nlon)).astype(
+        np.float32
+    )
+    t_td = rng.uniform(220.0, 290.0, size=(nlev, grid.nlat, grid.nlon)).astype(
+        np.float32
+    )
+    wind_td = rng.normal(0.5, 3.0, size=(nlev, grid.nlat, grid.nlon)).astype(np.float32)
+    ps = rng.uniform(78_000.0, 102_000.0, size=(grid.nlat, grid.nlon))
+    targets = np.array([20_000.0, 50_000.0, 85_000.0], dtype=np.float64)
+
+    if use_xarray:
+        dims = ("hybrid", "latitude", "longitude")
+        sdims = ("latitude", "longitude")
+        div_td_in: Any = xr.DataArray(div_td, dims=dims)
+        ug_td_in: Any = xr.DataArray(ug_td, dims=dims)
+        t_td_in: Any = xr.DataArray(t_td, dims=dims)
+        div_bu_in: Any = xr.DataArray(div_td[::-1].copy(), dims=dims)
+        ug_bu_in: Any = xr.DataArray(ug_td[::-1].copy(), dims=dims)
+        t_bu_in: Any = xr.DataArray(t_td[::-1].copy(), dims=dims)
+        w_td_in: Any = xr.DataArray(wind_td, dims=dims)
+        w_bu_in: Any = xr.DataArray(wind_td[::-1].copy(), dims=dims)
+        ps_in: Any = xr.DataArray(ps, dims=sdims)
+        vv_kw: dict[str, Any] = {"vertical_dim": "hybrid"}
+        msf_kw: dict[str, Any] = {}
+    else:
+        div_td_in, ug_td_in, t_td_in = div_td, ug_td, t_td
+        div_bu_in = div_td[::-1].copy()
+        ug_bu_in = ug_td[::-1].copy()
+        t_bu_in = t_td[::-1].copy()
+        w_td_in = wind_td
+        w_bu_in = wind_td[::-1].copy()
+        ps_in = ps
+        vv_kw = {"axis": 0}
+        msf_kw = {"vertical_axis": 0}
+
+    for loc in ("full", "half"):
+        ref_vv = vertical_velocity(
+            div_td_in,
+            u_grad_lnps=ug_td_in,
+            temperature=t_td_in,
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=ps_in,
+            output="w",
+            level_location=loc,
+            auto_stream=False,
+            **vv_kw,
+        )
+        got_vv = vertical_velocity(
+            div_bu_in,
+            u_grad_lnps=ug_bu_in,
+            temperature=t_bu_in,
+            hybrid_coefficients=(ak_rev, bk_rev),
+            surface_pressure=ps_in,
+            output="w",
+            level_location=loc,
+            auto_stream=False,
+            **vv_kw,
+        )
+        assert np.asarray(got_vv).dtype == np.float32
+        np.testing.assert_allclose(
+            np.flip(np.asarray(got_vv), axis=0),
+            np.asarray(ref_vv),
+            rtol=1e-6,
+            atol=1e-6,
+            equal_nan=True,
+        )
+
+    ref_msf = mass_streamfunction(
+        w_td_in,
+        grid=grid,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_in,
+        target_pressures=targets,
+        auto_stream=False,
+        **msf_kw,
+    )
+    got_msf = mass_streamfunction(
+        w_bu_in,
+        grid=grid,
+        hybrid_coefficients=(ak_rev, bk_rev),
+        surface_pressure=ps_in,
+        target_pressures=targets,
+        auto_stream=False,
+        **msf_kw,
+    )
+    ref_vals = ref_msf.values if use_xarray else ref_msf[0]
+    got_vals = got_msf.values if use_xarray else got_msf[0]
+    np.testing.assert_allclose(
+        got_vals, ref_vals, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+
+@pytest.mark.parametrize("use_xarray", [False, True])
+@pytest.mark.parametrize("level_location", ["full", "half"])
+def test_vertical_velocity_reversed_hybrid_fused_uv_monolithic_zero_copy(
+    use_xarray: bool,
+    level_location: str,
+) -> None:
+    rng = np.random.default_rng(99)
+    grid = regular_latlon_grid(resolution=30.0)
+    nlev = 10
+    ak, bk = _sample_hybrid_grid(nlev)
+    ak_rev = ak[::-1].copy()
+    bk_rev = bk[::-1].copy()
+
+    div_td = rng.normal(0.0, 2.0e-5, size=(nlev, grid.nlat, grid.nlon))
+    u_td = rng.normal(0.0, 5.0, size=(nlev, grid.nlat, grid.nlon))
+    v_td = rng.normal(0.0, 5.0, size=(nlev, grid.nlat, grid.nlon))
+    t_td = rng.uniform(220.0, 290.0, size=(nlev, grid.nlat, grid.nlon))
+    ps = 100_000.0 + rng.normal(0.0, 1_500.0, size=(grid.nlat, grid.nlon))
+
+    if use_xarray:
+        dims = ("hybrid", "latitude", "longitude")
+        sdims = ("latitude", "longitude")
+        div_td_in: Any = xr.DataArray(div_td, dims=dims)
+        u_td_in: Any = xr.DataArray(u_td, dims=dims)
+        v_td_in: Any = xr.DataArray(v_td, dims=dims)
+        t_td_in: Any = xr.DataArray(t_td, dims=dims)
+        div_bu_in: Any = xr.DataArray(div_td[::-1].copy(), dims=dims)
+        u_bu_in: Any = xr.DataArray(u_td[::-1].copy(), dims=dims)
+        v_bu_in: Any = xr.DataArray(v_td[::-1].copy(), dims=dims)
+        t_bu_in: Any = xr.DataArray(t_td[::-1].copy(), dims=dims)
+        ps_in: Any = xr.DataArray(ps, dims=sdims)
+        loc_kw: dict[str, Any] = {"vertical_dim": "hybrid"}
+    else:
+        div_td_in, u_td_in, v_td_in, t_td_in = div_td, u_td, v_td, t_td
+        div_bu_in = div_td[::-1].copy()
+        u_bu_in = u_td[::-1].copy()
+        v_bu_in = v_td[::-1].copy()
+        t_bu_in = t_td[::-1].copy()
+        ps_in = ps
+        loc_kw = {"axis": 0}
+
+    ref = vertical_velocity(
+        div_td_in,
+        u=u_td_in,
+        v=v_td_in,
+        grid=grid,
+        temperature=t_td_in,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_in,
+        output="w",
+        level_location=level_location,
+        auto_stream=False,
+        **loc_kw,
+    )
+    got = vertical_velocity(
+        div_bu_in,
+        u=u_bu_in,
+        v=v_bu_in,
+        grid=grid,
+        temperature=t_bu_in,
+        hybrid_coefficients=(ak_rev, bk_rev),
+        surface_pressure=ps_in,
+        output="w",
+        level_location=level_location,
+        auto_stream=False,
+        **loc_kw,
+    )
+    np.testing.assert_allclose(
+        np.flip(np.asarray(got), axis=0),
+        np.asarray(ref),
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+
+
+def test_reversed_hybrid_monolithic_zero_copy_no_python_3d_flip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify monolithic reversed-hybrid paths forward original arrays zero-copy to Rust."""
+    import fullpos._vertical.mass_streamfunction as msf_mod
+    import fullpos._vertical.vertical_velocity as vv_mod
+
+    rng = np.random.default_rng(55)
+    grid = regular_latlon_grid(resolution=30.0)
+    nlev = 12
+    ak, bk = _sample_hybrid_grid(nlev)
+    ak_rev = ak[::-1].copy()
+    bk_rev = bk[::-1].copy()
+
+    div_bu = np.ascontiguousarray(
+        rng.normal(0.0, 2.0e-5, size=(nlev, grid.nlat, grid.nlon))
+    )
+    ug_bu = np.ascontiguousarray(
+        rng.normal(0.0, 1.0e-5, size=(nlev, grid.nlat, grid.nlon))
+    )
+    t_bu = np.ascontiguousarray(
+        rng.uniform(220.0, 290.0, size=(nlev, grid.nlat, grid.nlon))
+    )
+    q_bu = np.ascontiguousarray(
+        rng.uniform(0.0, 0.015, size=(nlev, grid.nlat, grid.nlon))
+    )
+    wind_bu = np.ascontiguousarray(
+        rng.normal(0.5, 3.0, size=(nlev, grid.nlat, grid.nlon))
+    )
+    ps = rng.uniform(78_000.0, 102_000.0, size=(grid.nlat, grid.nlon))
+    targets = np.array([20_000.0, 50_000.0, 85_000.0], dtype=np.float64)
+
+    vv_seen: list[dict[str, Any]] = []
+    orig_vv_native = vv_mod._native_col_fn("vertical_velocity_continuity")
+
+    def _spy_vv_native(div_arg: np.ndarray, **kwargs: Any) -> Any:
+        vv_seen.append({"div": div_arg, **kwargs})
+        return orig_vv_native(div_arg, **kwargs)
+
+    msf_seen: list[dict[str, Any]] = []
+    orig_msf_native = msf_mod._native_col_fn("mass_streamfunction_native")
+
+    def _spy_msf_native(w_arg: np.ndarray, **kwargs: Any) -> Any:
+        msf_seen.append({"w": w_arg, **kwargs})
+        return orig_msf_native(w_arg, **kwargs)
+
+    monkeypatch.setattr(
+        vv_mod,
+        "_native_col_fn",
+        lambda name: (
+            _spy_vv_native if name == "vertical_velocity_continuity" else orig_vv_native
+        ),
+    )
+    monkeypatch.setattr(
+        msf_mod,
+        "_native_col_fn",
+        lambda name: (
+            _spy_msf_native if name == "mass_streamfunction_native" else orig_msf_native
+        ),
+    )
+
+    # 1. NumPy vertical_velocity monolithic
+    vv_seen.clear()
+    vertical_velocity(
+        div_bu,
+        u_grad_lnps=ug_bu,
+        temperature=t_bu,
+        specific_humidity=q_bu,
+        hybrid_coefficients=(ak_rev, bk_rev),
+        surface_pressure=ps,
+        output="w",
+        axis=0,
+        auto_stream=False,
+    )
+    assert len(vv_seen) == 1
+    assert np.shares_memory(vv_seen[0]["div"], div_bu)
+    assert np.shares_memory(vv_seen[0]["u_grad_lnps"], ug_bu)
+    assert np.shares_memory(vv_seen[0]["temperature"], t_bu)
+    assert np.shares_memory(vv_seen[0]["specific_humidity"], q_bu)
+    np.testing.assert_array_equal(vv_seen[0]["ak"], ak_rev)
+    np.testing.assert_array_equal(vv_seen[0]["bk"], bk_rev)
+
+    # 2. xarray vertical_velocity monolithic
+    dims = ("hybrid", "latitude", "longitude")
+    sdims = ("latitude", "longitude")
+    vv_seen.clear()
+    vertical_velocity(
+        xr.DataArray(div_bu, dims=dims),
+        u_grad_lnps=xr.DataArray(ug_bu, dims=dims),
+        temperature=xr.DataArray(t_bu, dims=dims),
+        specific_humidity=xr.DataArray(q_bu, dims=dims),
+        hybrid_coefficients=(ak_rev, bk_rev),
+        surface_pressure=xr.DataArray(ps, dims=sdims),
+        output="w",
+        vertical_dim="hybrid",
+        auto_stream=False,
+    )
+    assert len(vv_seen) == 1
+    assert np.shares_memory(vv_seen[0]["div"], div_bu)
+    assert np.shares_memory(vv_seen[0]["u_grad_lnps"], ug_bu)
+    assert np.shares_memory(vv_seen[0]["temperature"], t_bu)
+    assert np.shares_memory(vv_seen[0]["specific_humidity"], q_bu)
+    np.testing.assert_array_equal(vv_seen[0]["ak"], ak_rev)
+    np.testing.assert_array_equal(vv_seen[0]["bk"], bk_rev)
+
+    # 3. NumPy mass_streamfunction monolithic
+    msf_seen.clear()
+    mass_streamfunction(
+        wind_bu,
+        grid=grid,
+        hybrid_coefficients=(ak_rev, bk_rev),
+        surface_pressure=ps,
+        target_pressures=targets,
+        vertical_axis=0,
+        auto_stream=False,
+    )
+    assert len(msf_seen) == 1
+    assert np.shares_memory(msf_seen[0]["w"], wind_bu)
+    np.testing.assert_array_equal(msf_seen[0]["ak"], ak_rev)
+    np.testing.assert_array_equal(msf_seen[0]["bk"], bk_rev)
+
+    # 4. xarray mass_streamfunction monolithic
+    msf_seen.clear()
+    mass_streamfunction(
+        xr.DataArray(wind_bu, dims=dims),
+        grid=grid,
+        hybrid_coefficients=(ak_rev, bk_rev),
+        surface_pressure=xr.DataArray(ps, dims=sdims),
+        target_pressures=targets,
+        auto_stream=False,
+    )
+    assert len(msf_seen) == 1
+    assert np.shares_memory(msf_seen[0]["w"], wind_bu)
+    np.testing.assert_array_equal(msf_seen[0]["ak"], ak_rev)
+    np.testing.assert_array_equal(msf_seen[0]["bk"], bk_rev)

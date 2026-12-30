@@ -563,7 +563,7 @@ pub(crate) fn validate_hybrid_monotonicity_range(
     let rev_max = check_at(ps_max)?;
     if rev_min != rev_max {
         return Err(invalid_arg(format!(
-            "hybrid half-level ordering reverses across surface pressure range [{ps_min}, {ps_max}]"
+            "hybrid half-level ordering reverses across surface pressure range [{ps_min}, {ps_max}] (differs across columns)"
         )));
     }
     Ok(rev_min)

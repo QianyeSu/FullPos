@@ -456,29 +456,6 @@ def _single_pass_stream_supported(
     return True
 
 
-def _flip_vvel_3d_inputs(
-    div_3d: np.ndarray,
-    ug_3d: np.ndarray | None,
-    fused_kw: dict[str, Any],
-    t_3d: np.ndarray | None,
-    q_3d: np.ndarray | None,
-) -> tuple[
-    np.ndarray, np.ndarray | None, dict[str, Any], np.ndarray | None, np.ndarray | None
-]:
-    """Reverse vertical axis (axis=1) of 3-D ``(n_outer, nlev, n_inner)`` continuity inputs."""
-    div_rev = np.ascontiguousarray(div_3d[:, ::-1, :])
-    ug_rev = None if ug_3d is None else np.ascontiguousarray(ug_3d[:, ::-1, :])
-    if "u" in fused_kw:
-        fused_rev = dict(fused_kw)
-        fused_rev["u"] = np.ascontiguousarray(fused_kw["u"][:, ::-1, :])
-        fused_rev["v"] = np.ascontiguousarray(fused_kw["v"][:, ::-1, :])
-    else:
-        fused_rev = fused_kw
-    t_rev = None if t_3d is None else np.ascontiguousarray(t_3d[:, ::-1, :])
-    q_rev = None if q_3d is None else np.ascontiguousarray(q_3d[:, ::-1, :])
-    return div_rev, ug_rev, fused_rev, t_rev, q_rev
-
-
 def _flatten_surface_dlnps_dt(
     val: Any,
     other_shape: tuple[int, ...],
@@ -744,10 +721,6 @@ def _vertical_velocity_impl(
                 hybrid_reversed=is_rev_hybrid,
             )
         )
-        if is_rev_hybrid and not can_stream:
-            assert ak is not None and bk is not None
-            ak = ak[::-1].copy()
-            bk = bk[::-1].copy()
         need_stream_grid = (div is None) or (
             coord_mode == "hybrid"
             and u_grad_lnps is None
@@ -1048,10 +1021,6 @@ def _vertical_velocity_impl(
                 p_vdim,
                 sel,
             )
-            if is_rev_hybrid:
-                div_3d, ug_3d, fused_kw, t_3d, q_3d = _flip_vvel_3d_inputs(
-                    div_3d, ug_3d, fused_kw, t_3d, q_3d
-                )
             res = fn(
                 div_3d,
                 u_grad_lnps=ug_3d,
@@ -1068,8 +1037,6 @@ def _vertical_velocity_impl(
             res_nd: np.ndarray = np.asarray(res, dtype=out_dtype).reshape(
                 outer_s + (out_nlev,) + inner_s
             )
-            if is_rev_hybrid:
-                res_nd = np.ascontiguousarray(np.flip(res_nd, axis=len(outer_s)))
             moved = (
                 res_nd
                 if len(outer_s) == v_pos
@@ -1273,17 +1240,6 @@ def _vertical_velocity_impl(
         norm_axis=norm_axis,
         nlev=nlev,
     )
-    is_rev_hybrid_np = False
-    if "ak" in coord_kw and "bk" in coord_kw:
-        is_rev_hybrid_np = hybrid_levels_reversed(
-            coord_kw["ak"], coord_kw["bk"], coord_kw.get("ps")
-        )
-        if is_rev_hybrid_np:
-            coord_kw["ak"] = coord_kw["ak"][::-1].copy()
-            coord_kw["bk"] = coord_kw["bk"][::-1].copy()
-            div_3d, ug_3d, fused_kw, t_3d, q_3d = _flip_vvel_3d_inputs(
-                div_3d, ug_3d, fused_kw, t_3d, q_3d
-            )
     out = _native_col_fn("vertical_velocity_continuity")(
         div_3d,
         u_grad_lnps=ug_3d,
@@ -1301,8 +1257,6 @@ def _vertical_velocity_impl(
     out_arr_np: np.ndarray = np.asarray(out).reshape(
         outer_shape + (out_nlev,) + inner_shape
     )
-    if is_rev_hybrid_np:
-        out_arr_np = np.ascontiguousarray(np.flip(out_arr_np, axis=len(outer_shape)))
     return out_arr_np
 
 

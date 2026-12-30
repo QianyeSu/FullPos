@@ -684,7 +684,6 @@ def _run_msf_da_branch(
     native_targets: np.ndarray | None,
     tc: Any,
     reverse_v: bool = False,
-    reverse_native_v: bool = False,
     stream_dir: str = "top_down",
 ) -> tuple[np.ndarray, np.ndarray]:
     if should_stream:
@@ -725,10 +724,7 @@ def _run_msf_da_branch(
             )
         return acc.finalize(_pre_flattened_bw=bw_flat)
 
-    da_native = (
-        da_ord.isel({vdim: slice(None, None, -1)}) if reverse_native_v else da_ord
-    )
-    raw_vals = np.asarray(da_native.values)
+    raw_vals = np.asarray(da_ord.values)
     w_contig = (
         raw_vals
         if (raw_vals.dtype == w_dtype and raw_vals.flags.c_contiguous)
@@ -989,7 +985,6 @@ def _mass_streamfunction_impl(
             return val
 
         reverse_stream_v = False
-        reverse_native_v = False
         if use_hybrid:
             resolved = _resolve_hybrid_coeffs_from_context(
                 da,
@@ -1045,17 +1040,11 @@ def _mass_streamfunction_impl(
                     if is_dask_array(norm_ps_probe)
                     else np.asarray(norm_ps_probe, dtype=np.float64)
                 )
-            if hybrid_levels_reversed(ak, bk, ps_probe):
-                ak_native = ak[::-1].copy()
-                bk_native = bk[::-1].copy()
-                reverse_native_v = True
-                stream_dir_xr = "bottom_up"
-            else:
-                ak_native = ak
-                bk_native = bk
-                stream_dir_xr = "top_down"
+            stream_dir_xr = (
+                "bottom_up" if hybrid_levels_reversed(ak, bk, ps_probe) else "top_down"
+            )
             stream_coord_kw: dict[str, Any] = {"hybrid_coefficients": (ak, bk)}
-            native_coord_kw: dict[str, Any] = {"ak": ak_native, "bk": bk_native}
+            native_coord_kw: dict[str, Any] = {"ak": ak, "bk": bk}
             stream_targets = tgt_pa_hyb
             native_targets: np.ndarray | None = tgt_pa_hyb
             p_out_coord = tgt_pa_hyb
@@ -1142,7 +1131,6 @@ def _mass_streamfunction_impl(
                 native_targets=native_targets,
                 tc=tc,
                 reverse_v=reverse_stream_v,
-                reverse_native_v=reverse_native_v,
                 stream_dir=stream_dir_xr,
             )
             n_ax = int(np.asarray(ax_coords).size)
@@ -1393,10 +1381,6 @@ def _mass_streamfunction_impl(
             raise ValueError(
                 "target_pressures is required for hybrid mass_streamfunction"
             )
-        if hybrid_levels_reversed(ak, bk, ps_flat):
-            ak = ak[::-1].copy()
-            bk = bk[::-1].copy()
-            w_in = np.ascontiguousarray(w_in[:, ::-1, :] if is_3d else w_in[::-1, :])
         coord_kw = {"ak": ak, "bk": bk, "ps": ps_flat, "target_pressures": tgt_pa_np_m}
     elif half_pressures is not None:
         coord_kw = {

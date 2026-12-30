@@ -3987,4 +3987,151 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn reversed_hybrid_monolithic_skipna_single_level_and_f32_parity() {
+        let tc = ThermodynamicConstants::default();
+        let lats: Vec<f64> = (0..4).map(|r| -45.0 + r as f64 * 30.0).collect();
+        let lons: Vec<f64> = (0..6).map(|c| c as f64 * 60.0).collect();
+        let hmap = MsfHorizontalMap::from_regular_2d(
+            &lats,
+            &lons,
+            MsfAxis::Meridional,
+            -90.0,
+            90.0,
+            1.0 / TWO_PI,
+            None,
+        )
+        .unwrap();
+        let npoints = hmap.npoints();
+        let n_outer = 2;
+        let ps: Vec<f64> = (0..n_outer * npoints)
+            .map(|j| 85_000.0 + (j % 7) as f64 * 2_500.0)
+            .collect();
+        let bw: Vec<f64> = (0..n_outer * npoints)
+            .map(|j| ((j % 5) as f64 - 2.0) * 0.1)
+            .collect();
+        let targets = [25_000.0_f64, 55_000.0, 85_000.0];
+
+        for nlev in [1_usize, 6_usize] {
+            let (ak_asc, bk_asc) = if nlev == 1 {
+                (vec![0.0_f64, 0.0], vec![0.0_f64, 1.0])
+            } else {
+                (
+                    vec![0.0_f64, 5_000.0, 15_000.0, 20_000.0, 15_000.0, 5_000.0, 0.0],
+                    vec![0.0_f64, 0.0, 0.05, 0.25, 0.55, 0.80, 1.0],
+                )
+            };
+            let ak_rev: Vec<f64> = ak_asc.iter().copied().rev().collect();
+            let bk_rev: Vec<f64> = bk_asc.iter().copied().rev().collect();
+
+            let mut wind_asc = vec![0.0_f64; n_outer * nlev * npoints];
+            for o in 0..n_outer {
+                for k in 0..nlev {
+                    for p in 0..npoints {
+                        wind_asc[(o * nlev + k) * npoints + p] =
+                            ((o + 1) as f64) * (((k + p) % 11) as f64 - 5.0) * 0.4;
+                    }
+                }
+            }
+            if nlev > 2 {
+                wind_asc[npoints + 2] = f64::NAN;
+                wind_asc[3 * npoints + 5] = f64::NAN;
+            }
+            let mut wind_rev = vec![0.0_f64; n_outer * nlev * npoints];
+            for o in 0..n_outer {
+                for k in 0..nlev {
+                    let kf = nlev - 1 - k;
+                    for p in 0..npoints {
+                        wind_rev[(o * nlev + kf) * npoints + p] =
+                            wind_asc[(o * nlev + k) * npoints + p];
+                    }
+                }
+            }
+
+            for skipna in [false, true] {
+                let ref_asc = mass_streamfunction_hybrid(
+                    &wind_asc,
+                    n_outer,
+                    nlev,
+                    &hmap,
+                    &ak_asc,
+                    &bk_asc,
+                    &ps,
+                    &targets,
+                    BelowSurfacePolicy::Mask,
+                    skipna,
+                    Some(&bw),
+                    &tc,
+                )
+                .unwrap();
+                let got_rev = mass_streamfunction_hybrid(
+                    &wind_rev,
+                    n_outer,
+                    nlev,
+                    &hmap,
+                    &ak_rev,
+                    &bk_rev,
+                    &ps,
+                    &targets,
+                    BelowSurfacePolicy::Mask,
+                    skipna,
+                    Some(&bw),
+                    &tc,
+                )
+                .unwrap();
+                for (i, (&a, &b)) in got_rev.iter().zip(ref_asc.iter()).enumerate() {
+                    if a.is_nan() && b.is_nan() {
+                        continue;
+                    }
+                    assert!(
+                        (a - b).abs() <= 1e-12 + 1e-11 * b.abs(),
+                        "mono rev msf f64 mismatch (nlev={nlev}, skipna={skipna}) idx={i}: {a} vs {b}"
+                    );
+                }
+
+                let wind_asc_f32: Vec<f32> = wind_asc.iter().map(|&v| v as f32).collect();
+                let wind_rev_f32: Vec<f32> = wind_rev.iter().map(|&v| v as f32).collect();
+                let ref_f32 = mass_streamfunction_hybrid(
+                    &wind_asc_f32,
+                    n_outer,
+                    nlev,
+                    &hmap,
+                    &ak_asc,
+                    &bk_asc,
+                    &ps,
+                    &targets,
+                    BelowSurfacePolicy::Mask,
+                    skipna,
+                    Some(&bw),
+                    &tc,
+                )
+                .unwrap();
+                let got_f32 = mass_streamfunction_hybrid(
+                    &wind_rev_f32,
+                    n_outer,
+                    nlev,
+                    &hmap,
+                    &ak_rev,
+                    &bk_rev,
+                    &ps,
+                    &targets,
+                    BelowSurfacePolicy::Mask,
+                    skipna,
+                    Some(&bw),
+                    &tc,
+                )
+                .unwrap();
+                for (i, (&a, &b)) in got_f32.iter().zip(ref_f32.iter()).enumerate() {
+                    if a.is_nan() && b.is_nan() {
+                        continue;
+                    }
+                    assert!(
+                        (a - b).abs() <= 1e-12 + 1e-11 * b.abs(),
+                        "mono rev msf f32 mismatch (nlev={nlev}, skipna={skipna}) idx={i}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
 }
