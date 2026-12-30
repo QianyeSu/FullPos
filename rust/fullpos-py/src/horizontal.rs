@@ -1384,7 +1384,8 @@ fn build_projection_spec(
                 dy,
                 x0,
                 y0,
-                earth_radius,
+                semi_major_axis: eff_a,
+                semi_minor_axis: eff_b,
             })
         }
         "mercator" | "merc" => Ok(ProjectionSpec::Mercator {
@@ -1397,7 +1398,8 @@ fn build_projection_spec(
             dy,
             x0,
             y0,
-            earth_radius,
+            semi_major_axis: eff_a,
+            semi_minor_axis: eff_b,
         }),
         "polar_stereographic" | "polar" | "stereographic" | "ps" => {
             Ok(ProjectionSpec::PolarStereographic {
@@ -1410,7 +1412,8 @@ fn build_projection_spec(
                 dy,
                 x0,
                 y0,
-                earth_radius,
+                semi_major_axis: eff_a,
+                semi_minor_axis: eff_b,
             })
         }
         "rotated_latlon" | "rotated_ll" | "rotated" => Ok(ProjectionSpec::RotatedLatLon {
