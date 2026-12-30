@@ -12,6 +12,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "pyproject.toml"
+      - "tools/verify_wheels.py"
       - ".github/docker/**"
       - ".github/workflows/build-wheels.yml"
   schedule:
@@ -513,7 +514,7 @@ jobs:
     name: Build Windows wheels (win_amd64)
     needs: preflight
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
-    runs-on: windows-2022
+    runs-on: windows-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -616,84 +617,21 @@ jobs:
       actions: read
       contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "wheels-*"
           path: dist-wheels
           merge-multiple: true
 
-      - name: Strict binary-only & source-leak guard
+      - name: Verify binary-only wheels, matrix completeness, size, typing stubs & source-leak guard
         shell: bash
         run: |
           set -euo pipefail
-          python3 -B - <<'PY'
-          import fnmatch
-          import pathlib
-          import zipfile
-
-          dist_dir = pathlib.Path("dist-wheels")
-          files = sorted(p for p in dist_dir.rglob("*") if p.is_file())
-          assert files, "No distribution files found in dist-wheels/"
-
-          non_wheels = [str(p) for p in files if not p.name.endswith(".whl")]
-          assert not non_wheels, f"Forbidden non-wheel / sdist files present: {non_wheels}"
-
-          names = [p.name for p in files]
-          required_abis = ("cp310", "cp311", "cp312", "cp313", "cp314", "cp315")
-          required_platforms = (
-              ("manylinux2014_x86_64", "*manylinux2014_x86_64*"),
-              ("manylinux2014_aarch64", "*manylinux2014_aarch64*"),
-              ("macosx_*_arm64", "macosx_*_arm64"),
-              ("macosx_*_x86_64", "macosx_*_x86_64"),
-              ("win_amd64", "win_amd64"),
-          )
-          for platform_label, platform_pat in required_platforms:
-              for abi in required_abis:
-                  pat = f"*-{abi}-{abi}-{platform_pat}.whl"
-                  matched = [n for n in names if fnmatch.fnmatch(n, pat)]
-                  assert len(matched) == 1, (
-                      f"Expected exactly 1 wheel for platform={platform_label!r} abi={abi!r} "
-                      f"(pattern {pat!r}), got {len(matched)}: {matched}; all wheels: {names}"
-                  )
-          expected_count = len(required_platforms) * len(required_abis)
-          assert len(files) == expected_count, (
-              f"Expected {expected_count} wheels ({len(required_platforms)} platforms x "
-              f"{len(required_abis)} ABIs), found {len(files)}: {names}"
-          )
-
-          forbidden_dirs = {"extern", "legacy", "tools"}
-          forbidden_basenames = {"Cargo.toml", "VALIDATION.md", "CHANGELOG.md"}
-          forbidden_meta_tokens = [
-              "gdou_" + "sugon",
-              "CargoRAM",
-              "/" + "Users/",
-              "/" + "Volumes/",
-              "ERA5_" + "Mass_Adjustment",
-          ]
-
-          for whl in files:
-              with zipfile.ZipFile(whl, "r") as zf:
-                  members = zf.namelist()
-                  bad_entries = []
-                  meta_members = []
-                  for member in members:
-                      pure = pathlib.PurePosixPath(member)
-                      if (
-                          member.endswith(".rs")
-                          or pure.name in forbidden_basenames
-                          or any(part in forbidden_dirs for part in pure.parts)
-                      ):
-                          bad_entries.append(member)
-                      if len(pure.parts) == 2 and pure.parts[0].endswith(".dist-info") and pure.parts[1] == "METADATA":
-                          meta_members.append(member)
-                  assert not bad_entries, f"Source/internal files leaked into {whl.name}: {bad_entries}"
-                  assert len(meta_members) == 1, f"Expected single METADATA in {whl.name}, got {meta_members}"
-                  metadata = zf.read(meta_members[0]).decode("utf-8")
-                  leaked_tokens = [tok for tok in forbidden_meta_tokens if tok in metadata]
-                  assert not leaked_tokens, f"Forbidden strings leaked into {whl.name} METADATA: {leaked_tokens}"
-
-          print(f"BINARY_ONLY_SOURCE_GUARD_OK wheels={len(files)}")
-          PY
+          python3 -B tools/verify_wheels.py --release dist-wheels
 
       - name: Generate SHA256SUMS.txt
         shell: bash
