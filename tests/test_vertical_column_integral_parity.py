@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -809,3 +811,369 @@ def test_issue_281_monolithic_diagnose_ivt_parity(skipna: bool, axis: int) -> No
     np.testing.assert_allclose(ub_f, ub_g, rtol=1e-12, atol=1e-12, equal_nan=True)
     np.testing.assert_allclose(vb_f, vb_g, rtol=1e-12, atol=1e-12, equal_nan=True)
     np.testing.assert_allclose(mb_f, mb_g, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+@pytest.mark.parametrize("chunks", [{"level": 2}, {"time": 1, "level": 2}])
+def test_xarray_auto_stream_reversed_3d_half_pressures_parity(
+    chunks: dict[str, int],
+) -> None:
+    xr = pytest.importorskip("xarray")
+    # 5 half-levels -> 4 full levels, bottom-to-top (decreasing pressure)
+    p_half_asc = np.array(
+        [10_000.0, 35_000.0, 60_000.0, 82_000.0, 100_000.0], dtype=np.float64
+    )
+    p_half_desc = p_half_asc[::-1].copy()
+
+    # Shape: (time=2, level=4, y=2, x=2) with spatially varying 3D/4D half_pressures
+    offsets = np.array(
+        [
+            [[0.0, 200.0], [-150.0, 100.0]],
+            [[300.0, -100.0], [50.0, -200.0]],
+        ],
+        dtype=np.float64,
+    )
+    ph_desc_arr = p_half_desc[None, :, None, None] + offsets[:, None, :, :]
+    ph_asc_arr = ph_desc_arr[:, ::-1, :, :].copy()
+    # Add a boundary NaN in one column to also exercise nanmedian direction detection
+    ph_desc_arr[0, 0, 0, 0] = np.nan
+    ph_asc_arr[0, -1, 0, 0] = np.nan
+
+    rng = np.random.default_rng(42)
+    q_arr = rng.uniform(1e-3, 1.5e-2, size=(2, 4, 2, 2))
+    u_arr = rng.uniform(-15.0, 20.0, size=(2, 4, 2, 2))
+    v_arr = rng.uniform(-10.0, 15.0, size=(2, 4, 2, 2))
+    ps_arr = np.full((2, 2, 2), 95_000.0, dtype=np.float64)
+
+    q_da = xr.DataArray(q_arr, dims=("time", "level", "y", "x"))
+    u_da = xr.DataArray(u_arr, dims=("time", "level", "y", "x"))
+    v_da = xr.DataArray(v_arr, dims=("time", "level", "y", "x"))
+    ph_desc_da = xr.DataArray(ph_desc_arr, dims=("time", "half_level", "y", "x"))
+    ps_da = xr.DataArray(ps_arr, dims=("time", "y", "x"))
+
+    # column_integral
+    ref_ci = fp.column_integral(
+        q_da,
+        half_pressures=ph_desc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        auto_stream=False,
+    )
+    got_ci = fp.column_integral(
+        q_da,
+        half_pressures=ph_desc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        chunks=chunks,
+        auto_stream=True,
+    )
+    np.testing.assert_allclose(
+        got_ci.values, ref_ci.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # diagnose_tcwv
+    ref_tcwv = fp.diagnose_tcwv(
+        q_da,
+        half_pressures=ph_desc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        auto_stream=False,
+    )
+    got_tcwv = fp.diagnose_tcwv(
+        q_da,
+        half_pressures=ph_desc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        chunks=chunks,
+        auto_stream=True,
+    )
+    np.testing.assert_allclose(
+        got_tcwv.values, ref_tcwv.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # diagnose_ivt
+    ref_ivt = fp.diagnose_ivt(
+        q_da,
+        u_da,
+        v_da,
+        half_pressures=ph_desc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        auto_stream=False,
+    )
+    got_ivt = fp.diagnose_ivt(
+        q_da,
+        u_da,
+        v_da,
+        half_pressures=ph_desc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        chunks=chunks,
+        auto_stream=True,
+    )
+    assert set(got_ivt.data_vars) == set(ref_ivt.data_vars)
+    for var_name in ref_ivt.data_vars:
+        np.testing.assert_allclose(
+            got_ivt[var_name].values,
+            ref_ivt[var_name].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
+
+    # Sanity check against ascending orientation on non-NaN columns
+    q_asc_da = xr.DataArray(
+        q_arr[:, ::-1, :, :].copy(), dims=("time", "level", "y", "x")
+    )
+    ph_asc_da = xr.DataArray(ph_asc_arr, dims=("time", "half_level", "y", "x"))
+    ref_asc_ci = fp.column_integral(
+        q_asc_da,
+        half_pressures=ph_asc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        auto_stream=False,
+    )
+    np.testing.assert_allclose(
+        got_ci.values, ref_asc_ci.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+
+@pytest.mark.parametrize("masked_endpoint", ["top", "bottom", "staggered"])
+@pytest.mark.parametrize("skipna", [True, False])
+def test_reversed_nd_half_pressures_all_nan_endpoint_streaming_parity(
+    masked_endpoint: str,
+    skipna: bool,
+) -> None:
+    """Reversed 3D/4D half_pressures with all-NaN endpoint or staggered slices match monolithic."""
+    xr = pytest.importorskip("xarray")
+    p_half_asc = np.array(
+        [0.0, 25_000.0, 55_000.0, 85_000.0, 101_325.0], dtype=np.float64
+    )
+    ph_rev = np.broadcast_to(p_half_asc[::-1][None, :, None, None], (2, 5, 3, 2)).copy()
+    if masked_endpoint == "top":
+        ph_rev[:, -1, :, :] = np.nan
+    elif masked_endpoint == "bottom":
+        ph_rev[:, 0, :, :] = np.nan
+    else:
+        # Staggered mountain/valley masks: col group A has lower pressure near index 0 and NaN
+        # at the top; col group B has NaN at index 0 and higher pressure at the top, yet every
+        # column is strictly decreasing with level index.
+        ph_rev[:, :, :, 0] = np.array([50_000.0, 40_000.0, 30_000.0, np.nan, np.nan])[
+            None, :, None
+        ]
+        ph_rev[:, :, :, 1] = np.array([np.nan, np.nan, 95_000.0, 80_000.0, 65_000.0])[
+            None, :, None
+        ]
+
+    rng = np.random.default_rng(7)
+    t_np = rng.uniform(220.0, 295.0, size=(2, 4, 3, 2))
+    q_np = rng.uniform(1e-4, 1e-2, size=(2, 4, 3, 2))
+    u_np = rng.uniform(-12.0, 18.0, size=(2, 4, 3, 2))
+    v_np = rng.uniform(-8.0, 10.0, size=(2, 4, 3, 2))
+
+    t_da = xr.DataArray(t_np, dims=("time", "level", "y", "x"))
+    q_da = xr.DataArray(q_np, dims=("time", "level", "y", "x"))
+    u_da = xr.DataArray(u_np, dims=("time", "level", "y", "x"))
+    v_da = xr.DataArray(v_np, dims=("time", "level", "y", "x"))
+    ph_da = xr.DataArray(ph_rev, dims=("time", "half_level", "y", "x"))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+
+        # 1. xarray DataArray parity: monolithic vs auto_stream (chunks=1, chunks=2) vs tight budget
+        ref_ci_da = fp.column_integral(
+            q_da, half_pressures=ph_da, skipna=skipna, auto_stream=False
+        )
+        ref_tcwv_da = fp.diagnose_tcwv(
+            q_da, half_pressures=ph_da, skipna=skipna, auto_stream=False
+        )
+        ref_ivt_da = fp.diagnose_ivt(
+            q_da, u_da, v_da, half_pressures=ph_da, skipna=skipna, auto_stream=False
+        )
+        ref_en_da = fp.diagnose_column_energy(
+            t_da, q_da, half_pressures=ph_da, skipna=skipna, auto_stream=False
+        )
+
+        for chunk_spec in ({"level": 1}, {"level": 2}, {"time": 1, "level": 2}):
+            got_ci_da = fp.column_integral(
+                q_da,
+                half_pressures=ph_da,
+                skipna=skipna,
+                auto_stream=True,
+                chunks=chunk_spec,
+            )
+            np.testing.assert_allclose(
+                got_ci_da.values,
+                ref_ci_da.values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
+            )
+            got_tcwv_da = fp.diagnose_tcwv(
+                q_da,
+                half_pressures=ph_da,
+                skipna=skipna,
+                auto_stream=True,
+                chunks=chunk_spec,
+            )
+            np.testing.assert_allclose(
+                got_tcwv_da.values,
+                ref_tcwv_da.values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
+            )
+            got_ivt_da = fp.diagnose_ivt(
+                q_da,
+                u_da,
+                v_da,
+                half_pressures=ph_da,
+                skipna=skipna,
+                auto_stream=True,
+                chunks=chunk_spec,
+            )
+            for name in ref_ivt_da.data_vars:
+                np.testing.assert_allclose(
+                    got_ivt_da[name].values,
+                    ref_ivt_da[name].values,
+                    rtol=1e-11,
+                    atol=1e-12,
+                    equal_nan=True,
+                )
+            got_en_da = fp.diagnose_column_energy(
+                t_da,
+                q_da,
+                half_pressures=ph_da,
+                skipna=skipna,
+                auto_stream=True,
+                chunks=chunk_spec,
+            )
+            for name in ref_en_da.data_vars:
+                np.testing.assert_allclose(
+                    got_en_da[name].values,
+                    ref_en_da[name].values,
+                    rtol=1e-11,
+                    atol=1e-12,
+                    equal_nan=True,
+                )
+
+        with fp.resource_budget(max_mem="1 KiB"):
+            got_ci_bdg = fp.column_integral(q_da, half_pressures=ph_da, skipna=skipna)
+            got_tcwv_bdg = fp.diagnose_tcwv(q_da, half_pressures=ph_da, skipna=skipna)
+            got_ivt_bdg = fp.diagnose_ivt(
+                q_da, u_da, v_da, half_pressures=ph_da, skipna=skipna
+            )
+            got_en_bdg = fp.diagnose_column_energy(
+                t_da, q_da, half_pressures=ph_da, skipna=skipna
+            )
+        np.testing.assert_allclose(
+            got_ci_bdg.values, ref_ci_da.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            got_tcwv_bdg.values,
+            ref_tcwv_da.values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
+        )
+        for name in ref_ivt_da.data_vars:
+            np.testing.assert_allclose(
+                got_ivt_bdg[name].values,
+                ref_ivt_da[name].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
+            )
+        for name in ref_en_da.data_vars:
+            np.testing.assert_allclose(
+                got_en_bdg[name].values,
+                ref_en_da[name].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
+            )
+
+        # 2. NumPy ndarray parity (axis=1): monolithic vs auto_stream (chunks=1, chunks=2) vs budget
+        ref_ci_np = fp.column_integral(
+            q_np, half_pressures=ph_rev, axis=1, skipna=skipna, auto_stream=False
+        )
+        ref_tcwv_np = fp.diagnose_tcwv(
+            q_np, half_pressures=ph_rev, axis=1, skipna=skipna, auto_stream=False
+        )
+        ref_ivt_np = fp.diagnose_ivt(
+            q_np,
+            u_np,
+            v_np,
+            half_pressures=ph_rev,
+            axis=1,
+            skipna=skipna,
+            auto_stream=False,
+        )
+        ref_en_np = fp.diagnose_column_energy(
+            t_np, q_np, half_pressures=ph_rev, axis=1, skipna=skipna, auto_stream=False
+        )
+
+        for chunk_n in (1, 2):
+            got_ci_np = fp.column_integral(
+                q_np,
+                half_pressures=ph_rev,
+                axis=1,
+                skipna=skipna,
+                auto_stream=True,
+                chunks=chunk_n,
+            )
+            np.testing.assert_allclose(
+                got_ci_np, ref_ci_np, rtol=1e-11, atol=1e-12, equal_nan=True
+            )
+            got_tcwv_np = fp.diagnose_tcwv(
+                q_np,
+                half_pressures=ph_rev,
+                axis=1,
+                skipna=skipna,
+                auto_stream=True,
+                chunks=chunk_n,
+            )
+            np.testing.assert_allclose(
+                got_tcwv_np, ref_tcwv_np, rtol=1e-11, atol=1e-12, equal_nan=True
+            )
+            got_ivt_np = fp.diagnose_ivt(
+                q_np,
+                u_np,
+                v_np,
+                half_pressures=ph_rev,
+                axis=1,
+                skipna=skipna,
+                auto_stream=True,
+                chunks=chunk_n,
+            )
+            for got_part, ref_part in zip(got_ivt_np, ref_ivt_np, strict=True):
+                np.testing.assert_allclose(
+                    got_part, ref_part, rtol=1e-11, atol=1e-12, equal_nan=True
+                )
+            got_en_np = fp.diagnose_column_energy(
+                t_np,
+                q_np,
+                half_pressures=ph_rev,
+                axis=1,
+                skipna=skipna,
+                auto_stream=True,
+                chunks=chunk_n,
+            )
+            for got_part, ref_part in zip(got_en_np, ref_en_np, strict=True):
+                np.testing.assert_allclose(
+                    got_part, ref_part, rtol=1e-11, atol=1e-12, equal_nan=True
+                )
+
+        with fp.resource_budget(max_mem="1 KiB"):
+            got_ci_np_bdg = fp.column_integral(
+                q_np, half_pressures=ph_rev, axis=1, skipna=skipna
+            )
+            got_en_np_bdg = fp.diagnose_column_energy(
+                t_np, q_np, half_pressures=ph_rev, axis=1, skipna=skipna
+            )
+        np.testing.assert_allclose(
+            got_ci_np_bdg, ref_ci_np, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+        for got_part, ref_part in zip(got_en_np_bdg, ref_en_np, strict=True):
+            np.testing.assert_allclose(
+                got_part, ref_part, rtol=1e-11, atol=1e-12, equal_nan=True
+            )

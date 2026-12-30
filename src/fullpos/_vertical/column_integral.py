@@ -1286,6 +1286,109 @@ def _create_column_acc(
     return factory(mode, ncol, coord_arg, ps=ps_arg, **extra_kw, **common_kw)
 
 
+def _extract_level_slice(
+    p_obj: Any,
+    p_vdim: str | None,
+    norm_axis: int | None,
+    idx: int,
+) -> np.ndarray:
+    """Return a zero-copy view (when NumPy-backed) of a single vertical pressure slice."""
+    if p_vdim is not None:
+        sub = p_obj.isel({p_vdim: idx})
+        raw = sub.data if isinstance(sub.data, np.ndarray) else np.asarray(sub.values)
+        return np.asarray(raw)
+    assert norm_axis is not None
+    sl = (slice(None),) * norm_axis + (idx,)
+    return np.asarray(p_obj[sl])
+
+
+def _nd_pressure_levels_reversed(
+    p_obj: Any,
+    *,
+    p_vdim: str | None,
+    norm_axis: int | None,
+) -> bool:
+    """Return ``True`` when N-D pressure decreases with level index without All-NaN warnings."""
+    if p_vdim is not None:
+        n_v = int(p_obj.sizes[p_vdim])
+    else:
+        assert norm_axis is not None
+        n_v = int(p_obj.shape[norm_axis])
+    if n_v < 2:
+        return False
+
+    def _vote(
+        a: np.ndarray,
+        fa: np.ndarray,
+        b: np.ndarray,
+        fb: np.ndarray,
+    ) -> bool | None:
+        both = fa & fb
+        if not both.any():
+            return None
+        lt = int(np.count_nonzero(both & (b < a)))
+        gt = int(np.count_nonzero(both & (b > a)))
+        if lt != gt:
+            return lt > gt
+        return None
+
+    # Fast path: compare endpoint slices directly without float copies or O(N log N) sorting.
+    a0 = _extract_level_slice(p_obj, p_vdim, norm_axis, 0)
+    if a0.size == 0:
+        return False
+    f0 = np.isfinite(a0)
+    a1 = _extract_level_slice(p_obj, p_vdim, norm_axis, n_v - 1)
+    f1 = np.isfinite(a1)
+    verdict = _vote(a0, f0, a1, f1)
+    if verdict is not None:
+        return verdict
+
+    # Cold fallback: endpoint slice(s) are all-non-finite or have disjoint finite columns.
+    k_lo = 0
+    while not f0.any():
+        k_lo += 1
+        if k_lo >= n_v - 1:
+            return False
+        a0 = _extract_level_slice(p_obj, p_vdim, norm_axis, k_lo)
+        f0 = np.isfinite(a0)
+
+    k_hi = n_v - 1
+    while not f1.any():
+        k_hi -= 1
+        if k_hi <= k_lo:
+            return False
+        a1 = _extract_level_slice(p_obj, p_vdim, norm_axis, k_hi)
+        f1 = np.isfinite(a1)
+
+    verdict = _vote(a0, f0, a1, f1)
+    if verdict is not None:
+        return verdict
+
+    # Staggered column masks: track per-column first and last finite levels across k_lo..=k_hi.
+    first_val = np.where(f0, np.asarray(a0, dtype=np.float64), np.nan)
+    has_first = f0.copy()
+    last_val = first_val.copy()
+    has_pair = np.zeros_like(has_first)
+    for k in range(k_lo + 1, k_hi + 1):
+        ak = a1 if k == k_hi else _extract_level_slice(p_obj, p_vdim, norm_axis, k)
+        fk = f1 if k == k_hi else np.isfinite(ak)
+        if not fk.any():
+            continue
+        new_first = fk & ~has_first
+        if new_first.any():
+            first_val[new_first] = ak[new_first]
+            has_first |= new_first
+        update_last = fk & ~new_first
+        if update_last.any():
+            last_val[update_last] = ak[update_last]
+            has_pair |= update_last
+    if not has_pair.any():
+        return False
+    lt = int(np.count_nonzero(has_pair & (last_val < first_val)))
+    gt = int(np.count_nonzero(has_pair & (last_val > first_val)))
+    return lt > gt
+
+
 def _resolve_column_stream_dir(
     *,
     coord_mode: str,
@@ -1305,17 +1408,7 @@ def _resolve_column_stream_dir(
         p_arr = np.asarray(p_obj, dtype=np.float64)
         is_rev = pressure_levels_reversed(p_arr)
         return ("top_down" if is_rev else "bottom_up", is_rev)
-    if p_vdim is not None:
-        p0 = _flatten_surface(p_obj.isel({p_vdim: 0}))
-        p1 = _flatten_surface(p_obj.isel({p_vdim: -1}))
-    else:
-        assert norm_axis is not None
-        sl0 = (slice(None),) * norm_axis + (0,)
-        sl1 = (slice(None),) * norm_axis + (-1,)
-        p0 = np.asarray(p_obj[sl0], dtype=np.float64)
-        p1 = np.asarray(p_obj[sl1], dtype=np.float64)
-    assert p0 is not None and p1 is not None
-    is_rev = bool(np.nanmedian(p1) < np.nanmedian(p0))
+    is_rev = _nd_pressure_levels_reversed(p_obj, p_vdim=p_vdim, norm_axis=norm_axis)
     if not need_bottom_up:
         return ("top_down", is_rev)
     return ("top_down" if is_rev else "bottom_up", is_rev)
@@ -1406,6 +1499,14 @@ def _run_column_integral_da_values(
             outer_shape, inner_shape, nlev, ncol = _da_block_dims(block, vertical_dim)
             ps_sel = _slice_aligned(ps, selection)
             ps_arg = _flatten_surface(ps_sel) if ps_sel is not None else None
+            p_blk_base = None if p_1d else _slice_aligned(p_obj, selection)
+            stream_dir, reversed_p = _resolve_column_stream_dir(
+                coord_mode=coord_mode,
+                p_1d=p_1d,
+                p_obj=p_obj if p_1d else p_blk_base,
+                p_vdim=p_vdim,
+                need_bottom_up=False,
+            )
             acc = _create_column_acc(
                 "generic",
                 coord_mode=coord_mode,
@@ -1422,12 +1523,13 @@ def _run_column_integral_da_values(
                 input_itemsize=out_dtype.itemsize,
                 divide_by_g=divide_by_g,
                 skipna=skipna,
+                reversed_p=reversed_p,
+                direction=stream_dir,
             )
-            p_blk_base = None if p_1d else _slice_aligned(p_obj, selection)
             for k_start, k_stop in _iter_adaptive_vertical_ranges(
                 acc,
                 nlev=nlev,
-                direction="top_down",
+                direction=stream_dir,
                 explicit_chunk_levels=v_chunk_explicit,
                 storage_chunk_levels=storage_chunk_levels,
             ):
@@ -2494,6 +2596,14 @@ def diagnose_ivt(
                     outer_shape, inner_shape, nlev, ncol = _da_block_dims(qb, vdim)
                     ps_sel = _slice_aligned(ps, selection)
                     ps_arg = _flatten_surface(ps_sel) if ps_sel is not None else None
+                    p_blk_base = None if p_1d else _slice_aligned(p_obj, selection)
+                    stream_dir, reversed_p = _resolve_column_stream_dir(
+                        coord_mode=coord_mode,
+                        p_1d=p_1d,
+                        p_obj=p_obj if p_1d else p_blk_base,
+                        p_vdim=p_vdim,
+                        need_bottom_up=False,
+                    )
                     acc = _create_column_acc(
                         "ivt",
                         coord_mode=coord_mode,
@@ -2509,12 +2619,13 @@ def diagnose_ivt(
                         constants=tc,
                         input_itemsize=out_dtype.itemsize,
                         skipna=skipna,
+                        reversed_p=reversed_p,
+                        direction=stream_dir,
                     )
-                    p_blk_base = None if p_1d else _slice_aligned(p_obj, selection)
                     for k_start, k_stop in _iter_adaptive_vertical_ranges(
                         acc,
                         nlev=nlev,
-                        direction="top_down",
+                        direction=stream_dir,
                         explicit_chunk_levels=v_chunk_explicit,
                         storage_chunk_levels=storage_chunk_levels,
                     ):
