@@ -11,6 +11,7 @@
 
 use fullpos_core::constants::RDAY;
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
+use fullpos_core::streaming::par_for_each_vec_with_scratch;
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo::clamp_min_nan;
 use fullpos_core::thermo_constants::{
@@ -20,7 +21,6 @@ use fullpos_core::{
     active_rayon_threads, clamp_nan, max_nan, min_nan, split_col_tiles, ColTileMut, FullposError,
     FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
 use crate::execution::{validate_top_down_field, VerticalOrder};
@@ -1339,18 +1339,12 @@ fn run_mcica_tiled<T: FullposFloat>(
             mcica_column_core(lj, lat, lon, has_nonfinite, scratch, &params, &mut tile);
         }
     };
-    if par {
-        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-        tiles.into_par_iter().for_each_init(
-            || scratch_pool.checkout(|| ColScratch::new(nlev)),
-            |scratch, tile| run_tile(scratch, tile),
-        );
-    } else {
-        let mut scratch = ColScratch::new(nlev);
-        tiles
-            .into_iter()
-            .for_each(|tile| run_tile(&mut scratch, tile));
-    }
+    par_for_each_vec_with_scratch(
+        tiles,
+        par,
+        || ColScratch::new(nlev),
+        |tile, scratch| run_tile(scratch, tile),
+    );
 
     Ok(McicaBatch {
         kncldy,

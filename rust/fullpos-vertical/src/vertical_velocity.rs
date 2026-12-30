@@ -11,9 +11,11 @@
 use std::any::TypeId;
 
 use fullpos_core::constants::RATM;
-use fullpos_core::streaming::eval_thin_alph_over_eps;
+use fullpos_core::streaming::{
+    eval_thin_alph_over_eps, par_chunks_mut, par_chunks_mut_with_scratch,
+    try_par_chunks_mut_with_scratch, try_par_for_each_vec,
+};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::column_cumsum::{
     boundary_zero_index, for_each_cumsum_k, step_cumsum_state, write_half_step_index,
@@ -283,7 +285,7 @@ pub(crate) fn collect_strided_out_tiles_mut(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn dispatch_strided_out_tiles<S>(
+pub(crate) fn dispatch_strided_out_tiles<S: Send>(
     out: &mut FloatOutBuf,
     n_outer: usize,
     out_nlev: usize,
@@ -302,18 +304,13 @@ pub(crate) fn dispatch_strided_out_tiles<S>(
         let tile_cols = (n_inner - col_start).min(tile_w);
         run_tile(sc, o, col_start, tile_cols, out_rows)
     };
-    if par {
-        flat_out
-            .par_chunks_exact_mut(out_nlev)
-            .enumerate()
-            .try_for_each_init(make_scratch, exec)
-    } else {
-        let mut sc = make_scratch();
-        flat_out
-            .chunks_exact_mut(out_nlev)
-            .enumerate()
-            .try_for_each(|item| exec(&mut sc, item))
-    }
+    try_par_chunks_mut_with_scratch(
+        &mut flat_out,
+        out_nlev,
+        par,
+        make_scratch,
+        |start, out_rows, sc| exec(sc, (start / out_nlev, out_rows)),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -677,32 +674,26 @@ fn vertical_velocity_strided_core(
                     };
                 match &mut out {
                     FloatOutBuf::F32(v) => {
-                        if parallel {
-                            v.par_chunks_mut(chunk_elems)
-                                .enumerate()
-                                .for_each_init(make_scratch, |sc, (t, c)| {
-                                    run_chunk(sc, t, FloatOutSlice::F32(c))
-                                });
-                        } else {
-                            let mut sc = make_scratch();
-                            for (t, c) in v.chunks_mut(chunk_elems).enumerate() {
-                                run_chunk(&mut sc, t, FloatOutSlice::F32(c));
-                            }
-                        }
+                        par_chunks_mut_with_scratch(
+                            v,
+                            chunk_elems,
+                            parallel,
+                            make_scratch,
+                            |start, c, sc| {
+                                run_chunk(sc, start / chunk_elems, FloatOutSlice::F32(c))
+                            },
+                        );
                     }
                     FloatOutBuf::F64(v) => {
-                        if parallel {
-                            v.par_chunks_mut(chunk_elems)
-                                .enumerate()
-                                .for_each_init(make_scratch, |sc, (t, c)| {
-                                    run_chunk(sc, t, FloatOutSlice::F64(c))
-                                });
-                        } else {
-                            let mut sc = make_scratch();
-                            for (t, c) in v.chunks_mut(chunk_elems).enumerate() {
-                                run_chunk(&mut sc, t, FloatOutSlice::F64(c));
-                            }
-                        }
+                        par_chunks_mut_with_scratch(
+                            v,
+                            chunk_elems,
+                            parallel,
+                            make_scratch,
+                            |start, c, sc| {
+                                run_chunk(sc, start / chunk_elems, FloatOutSlice::F64(c))
+                            },
+                        );
                     }
                 }
             } else {
@@ -1032,32 +1023,26 @@ fn vertical_velocity_strided_core(
                 let chunk_elems = tile_w * out_nlev;
                 match &mut out {
                     FloatOutBuf::F32(v) => {
-                        if parallel {
-                            v.par_chunks_mut(chunk_elems)
-                                .enumerate()
-                                .try_for_each_init(make_scratch, |sc, (t, c)| {
-                                    run_flat_chunk(sc, t, FloatOutSlice::F32(c))
-                                })?;
-                        } else {
-                            let mut sc = make_scratch();
-                            for (t, c) in v.chunks_mut(chunk_elems).enumerate() {
-                                run_flat_chunk(&mut sc, t, FloatOutSlice::F32(c))?;
-                            }
-                        }
+                        try_par_chunks_mut_with_scratch(
+                            v,
+                            chunk_elems,
+                            parallel,
+                            make_scratch,
+                            |start, c, sc| {
+                                run_flat_chunk(sc, start / chunk_elems, FloatOutSlice::F32(c))
+                            },
+                        )?;
                     }
                     FloatOutBuf::F64(v) => {
-                        if parallel {
-                            v.par_chunks_mut(chunk_elems)
-                                .enumerate()
-                                .try_for_each_init(make_scratch, |sc, (t, c)| {
-                                    run_flat_chunk(sc, t, FloatOutSlice::F64(c))
-                                })?;
-                        } else {
-                            let mut sc = make_scratch();
-                            for (t, c) in v.chunks_mut(chunk_elems).enumerate() {
-                                run_flat_chunk(&mut sc, t, FloatOutSlice::F64(c))?;
-                            }
-                        }
+                        try_par_chunks_mut_with_scratch(
+                            v,
+                            chunk_elems,
+                            parallel,
+                            make_scratch,
+                            |start, c, sc| {
+                                run_flat_chunk(sc, start / chunk_elems, FloatOutSlice::F64(c))
+                            },
+                        )?;
                     }
                 }
             } else {
@@ -1948,39 +1933,21 @@ impl StreamingVerticalVelocityState {
             })?;
             if n_inner == 1 {
                 let tile_elems = tile_w * chunk_levels;
-                if par {
-                    buf.par_chunks_mut(tile_elems)
-                        .zip(ps_s.par_chunks(tile_w))
-                        .enumerate()
-                        .for_each(|(t_idx, (dst_tile, ps_tile))| {
-                            run_flat_eff_tile(
-                                hyb,
-                                ks,
-                                chunk_levels,
-                                t_idx * tile_w,
-                                dst_tile,
-                                div_in,
-                                ug,
-                                ps_tile,
-                            );
-                        });
-                } else {
-                    buf.chunks_mut(tile_elems)
-                        .zip(ps_s.chunks(tile_w))
-                        .enumerate()
-                        .for_each(|(t_idx, (dst_tile, ps_tile))| {
-                            run_flat_eff_tile(
-                                hyb,
-                                ks,
-                                chunk_levels,
-                                t_idx * tile_w,
-                                dst_tile,
-                                div_in,
-                                ug,
-                                ps_tile,
-                            );
-                        });
-                }
+                par_chunks_mut(&mut buf, tile_elems, par, |start, dst_tile| {
+                    let t_idx = start / tile_elems;
+                    let col_start = t_idx * tile_w;
+                    let col_end = (col_start + tile_w).min(ps_s.len());
+                    run_flat_eff_tile(
+                        hyb,
+                        ks,
+                        chunk_levels,
+                        col_start,
+                        dst_tile,
+                        div_in,
+                        ug,
+                        &ps_s[col_start..col_end],
+                    );
+                });
             } else {
                 let (mut flat_tiles, tiles_per_row) = collect_strided_slice_tiles_mut(
                     &mut buf,
@@ -1989,67 +1956,37 @@ impl StreamingVerticalVelocityState {
                     n_inner,
                     tile_w,
                 )?;
-                if par {
-                    flat_tiles
-                        .par_chunks_exact_mut(chunk_levels)
-                        .enumerate()
-                        .for_each(|(tile_idx, rows)| {
-                            run_strided_eff_tile(
-                                tile_idx,
-                                tiles_per_row,
-                                rows,
-                                hyb,
-                                ps_s,
-                                div_in,
-                                ug,
-                                ks,
-                                chunk_levels,
-                                n_inner,
-                                tile_w,
-                            );
-                        });
-                } else {
-                    flat_tiles
-                        .chunks_exact_mut(chunk_levels)
-                        .enumerate()
-                        .for_each(|(tile_idx, rows)| {
-                            run_strided_eff_tile(
-                                tile_idx,
-                                tiles_per_row,
-                                rows,
-                                hyb,
-                                ps_s,
-                                div_in,
-                                ug,
-                                ks,
-                                chunk_levels,
-                                n_inner,
-                                tile_w,
-                            );
-                        });
-                }
+                par_chunks_mut(&mut flat_tiles, chunk_levels, par, |start, rows| {
+                    run_strided_eff_tile(
+                        start / chunk_levels,
+                        tiles_per_row,
+                        rows,
+                        hyb,
+                        ps_s,
+                        div_in,
+                        ug,
+                        ks,
+                        chunk_levels,
+                        n_inner,
+                        tile_w,
+                    );
+                });
             }
         } else {
             match div_in {
                 FloatSlice::F64(s) => {
                     if par {
-                        buf.par_chunks_mut(tile_w)
-                            .zip(s.par_chunks(tile_w))
-                            .for_each(|(dst, src)| dst.copy_from_slice(src));
+                        par_chunks_mut(&mut buf, tile_w, true, |start, dst| {
+                            dst.copy_from_slice(&s[start..start + dst.len()]);
+                        });
                     } else {
                         buf.copy_from_slice(s);
                     }
                 }
                 FloatSlice::F32(s) => {
-                    if par {
-                        buf.par_chunks_mut(tile_w)
-                            .zip(s.par_chunks(tile_w))
-                            .for_each(|(dst, src)| widen_f32_tile(dst, src));
-                    } else {
-                        buf.chunks_mut(tile_w)
-                            .zip(s.chunks(tile_w))
-                            .for_each(|(dst, src)| widen_f32_tile(dst, src));
-                    }
+                    par_chunks_mut(&mut buf, tile_w, par, |start, dst| {
+                        widen_f32_tile(dst, &s[start..start + dst.len()]);
+                    });
                 }
             }
         }
@@ -2605,104 +2542,69 @@ fn emit_hybrid_chunk_impl(
         collect_seam_tiles_mut(prev_s, prev_ug, prev_t, prev_q, n_outer, n_inner, tile_w)?;
     if n_inner == 1 {
         let out_tiles = collect_flat_out_tiles_mut(out, tile_w * out_chunk_nlev);
-        if par {
-            seam_tiles
-                .into_par_iter()
-                .zip(out_tiles.into_par_iter())
-                .enumerate()
-                .try_for_each(|(t_idx, (seam_tile, out_tile))| {
-                    run_hybrid_flat_tile(
-                        t_idx,
-                        seam_tile,
-                        out_tile,
-                        hyb,
-                        ps_s,
-                        dlnps_dt,
-                        vc,
-                        has_zero_top,
-                        config,
-                        s_half_chunk,
-                        div_in,
-                        ug_in,
-                        t_in,
-                        q_in,
-                        ks,
-                        chunk_levels,
-                        s_chunk_nlev,
-                        out_chunk_nlev,
-                        is_first_chunk,
-                        is_last_chunk,
-                        tile_w,
-                        thermo,
-                    )
-                })?;
-        } else {
-            seam_tiles
-                .into_iter()
-                .zip(out_tiles)
-                .enumerate()
-                .try_for_each(|(t_idx, (seam_tile, out_tile))| {
-                    run_hybrid_flat_tile(
-                        t_idx,
-                        seam_tile,
-                        out_tile,
-                        hyb,
-                        ps_s,
-                        dlnps_dt,
-                        vc,
-                        has_zero_top,
-                        config,
-                        s_half_chunk,
-                        div_in,
-                        ug_in,
-                        t_in,
-                        q_in,
-                        ks,
-                        chunk_levels,
-                        s_chunk_nlev,
-                        out_chunk_nlev,
-                        is_first_chunk,
-                        is_last_chunk,
-                        tile_w,
-                        thermo,
-                    )
-                })?;
-        }
+        let jobs: Vec<_> = seam_tiles.into_iter().zip(out_tiles).enumerate().collect();
+        try_par_for_each_vec(jobs, par, |(t_idx, (seam_tile, out_tile))| {
+            run_hybrid_flat_tile(
+                t_idx,
+                seam_tile,
+                out_tile,
+                hyb,
+                ps_s,
+                dlnps_dt,
+                vc,
+                has_zero_top,
+                config,
+                s_half_chunk,
+                div_in,
+                ug_in,
+                t_in,
+                q_in,
+                ks,
+                chunk_levels,
+                s_chunk_nlev,
+                out_chunk_nlev,
+                is_first_chunk,
+                is_last_chunk,
+                tile_w,
+                thermo,
+            )
+        })?;
     } else {
         let (mut flat_out, tiles_per_row) =
             collect_strided_out_tiles_mut(out, n_outer, out_chunk_nlev, n_inner, tile_w)?;
         if par {
-            flat_out
-                .par_chunks_exact_mut(out_chunk_nlev)
-                .zip(seam_tiles.into_par_iter())
+            let jobs: Vec<_> = flat_out
+                .chunks_exact_mut(out_chunk_nlev)
+                .zip(seam_tiles)
                 .enumerate()
-                .try_for_each(|(tile_idx, (out_rows, seam_tile))| {
-                    run_hybrid_strided_tile(
-                        tile_idx,
-                        tiles_per_row,
-                        out_rows,
-                        seam_tile,
-                        hyb,
-                        ps_s,
-                        dlnps_dt,
-                        vc,
-                        has_zero_top,
-                        config,
-                        s_half_chunk,
-                        div_in,
-                        ug_in,
-                        t_in,
-                        q_in,
-                        ks,
-                        chunk_levels,
-                        s_chunk_nlev,
-                        is_first_chunk,
-                        is_last_chunk,
-                        n_inner,
-                        tile_w,
-                        thermo,
-                    )
-                })?;
+                .collect();
+            try_par_for_each_vec(jobs, true, |(tile_idx, (out_rows, seam_tile))| {
+                run_hybrid_strided_tile(
+                    tile_idx,
+                    tiles_per_row,
+                    out_rows,
+                    seam_tile,
+                    hyb,
+                    ps_s,
+                    dlnps_dt,
+                    vc,
+                    has_zero_top,
+                    config,
+                    s_half_chunk,
+                    div_in,
+                    ug_in,
+                    t_in,
+                    q_in,
+                    ks,
+                    chunk_levels,
+                    s_chunk_nlev,
+                    is_first_chunk,
+                    is_last_chunk,
+                    n_inner,
+                    tile_w,
+                    thermo,
+                )
+            })?;
         } else {
             flat_out
                 .chunks_exact_mut(out_chunk_nlev)
@@ -3182,86 +3084,57 @@ fn emit_pressure_chunk_impl(
     )?;
     if n_inner == 1 {
         let out_tiles = collect_flat_out_tiles_mut(out, tile_w * out_chunk_nlev);
-        if par {
-            seam_tiles
-                .into_par_iter()
-                .zip(out_tiles.into_par_iter())
-                .enumerate()
-                .try_for_each(|(t_idx, (seam_tile, out_tile))| {
-                    run_pressure_flat_tile(
-                        t_idx,
-                        seam_tile,
-                        out_tile,
-                        p1d,
-                        config,
-                        s_half_chunk,
-                        t_in,
-                        q_in,
-                        ks,
-                        chunk_levels,
-                        s_chunk_nlev,
-                        out_chunk_nlev,
-                        is_first_chunk,
-                        is_last_chunk,
-                        tile_w,
-                        thermo,
-                    )
-                })?;
-        } else {
-            seam_tiles
-                .into_iter()
-                .zip(out_tiles)
-                .enumerate()
-                .try_for_each(|(t_idx, (seam_tile, out_tile))| {
-                    run_pressure_flat_tile(
-                        t_idx,
-                        seam_tile,
-                        out_tile,
-                        p1d,
-                        config,
-                        s_half_chunk,
-                        t_in,
-                        q_in,
-                        ks,
-                        chunk_levels,
-                        s_chunk_nlev,
-                        out_chunk_nlev,
-                        is_first_chunk,
-                        is_last_chunk,
-                        tile_w,
-                        thermo,
-                    )
-                })?;
-        }
+        let jobs: Vec<_> = seam_tiles.into_iter().zip(out_tiles).enumerate().collect();
+        try_par_for_each_vec(jobs, par, |(t_idx, (seam_tile, out_tile))| {
+            run_pressure_flat_tile(
+                t_idx,
+                seam_tile,
+                out_tile,
+                p1d,
+                config,
+                s_half_chunk,
+                t_in,
+                q_in,
+                ks,
+                chunk_levels,
+                s_chunk_nlev,
+                out_chunk_nlev,
+                is_first_chunk,
+                is_last_chunk,
+                tile_w,
+                thermo,
+            )
+        })?;
     } else {
         let (mut flat_out, tiles_per_row) =
             collect_strided_out_tiles_mut(out, n_outer, out_chunk_nlev, n_inner, tile_w)?;
         if par {
-            flat_out
-                .par_chunks_exact_mut(out_chunk_nlev)
-                .zip(seam_tiles.into_par_iter())
+            let jobs: Vec<_> = flat_out
+                .chunks_exact_mut(out_chunk_nlev)
+                .zip(seam_tiles)
                 .enumerate()
-                .try_for_each(|(tile_idx, (out_rows, seam_tile))| {
-                    run_pressure_strided_tile(
-                        tile_idx,
-                        tiles_per_row,
-                        out_rows,
-                        seam_tile,
-                        p1d,
-                        config,
-                        s_half_chunk,
-                        t_in,
-                        q_in,
-                        ks,
-                        chunk_levels,
-                        s_chunk_nlev,
-                        is_first_chunk,
-                        is_last_chunk,
-                        n_inner,
-                        tile_w,
-                        thermo,
-                    )
-                })?;
+                .collect();
+            try_par_for_each_vec(jobs, true, |(tile_idx, (out_rows, seam_tile))| {
+                run_pressure_strided_tile(
+                    tile_idx,
+                    tiles_per_row,
+                    out_rows,
+                    seam_tile,
+                    p1d,
+                    config,
+                    s_half_chunk,
+                    t_in,
+                    q_in,
+                    ks,
+                    chunk_levels,
+                    s_chunk_nlev,
+                    is_first_chunk,
+                    is_last_chunk,
+                    n_inner,
+                    tile_w,
+                    thermo,
+                )
+            })?;
         } else {
             flat_out
                 .chunks_exact_mut(out_chunk_nlev)

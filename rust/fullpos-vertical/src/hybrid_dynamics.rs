@@ -21,12 +21,12 @@
 //! - `extern/fullpos/upstream/arpifs/adiab/gptco3.F90`
 
 use fullpos_core::constants::{RCVD, RD, RHYDR0};
+use fullpos_core::streaming::try_par_for_each_vec;
 use fullpos_core::streaming::{
     ensure_not_consumed, eval_thin_alph_over_eps, reset_vec_with, take_or_clone_vec,
     StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::constants::{
     use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
@@ -355,14 +355,7 @@ fn dispatch_tile_work<W: Send, F>(work_items: usize, tiles: Vec<W>, f: F) -> Res
 where
     F: Fn(W) -> Result<()> + Send + Sync,
 {
-    if should_parallelize(work_items) && tiles.len() > 1 {
-        tiles.into_par_iter().try_for_each(f)
-    } else {
-        for tile in tiles {
-            f(tile)?;
-        }
-        Ok(())
-    }
+    try_par_for_each_vec(tiles, should_parallelize(work_items), f)
 }
 
 fn check_batch_finite<T: FullposFloat>(expected: usize, checks: &[(&str, &[T])]) -> Result<()> {

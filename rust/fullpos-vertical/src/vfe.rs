@@ -13,9 +13,11 @@
 //! - Tile-reused scratch buffers (`VerderfeScratch`) with zero per-column heap
 //!   allocations in hot loops.
 
-use fullpos_core::streaming::STREAM_TILE_COLS;
+use fullpos_core::streaming::{
+    try_par_chunks_mut, try_par_for_each_range_dyn, try_par_for_each_vec_with_scratch,
+    STREAM_TILE_COLS,
+};
 use fullpos_core::{FullposError, Result};
-use rayon::prelude::*;
 
 use crate::pp_chain::should_parallelize;
 
@@ -257,10 +259,9 @@ fn validate_f64_slice(
     }
     if check_finite {
         if should_parallelize(slice.len()) {
-            slice
-                .par_chunks(VALIDATE_CHUNK)
-                .enumerate()
-                .try_for_each(|(ci, c)| validate_f64_chunk(c, ci * VALIDATE_CHUNK, name))?;
+            try_par_for_each_range_dyn(slice.len(), VALIDATE_CHUNK, true, &|start, end| {
+                validate_f64_chunk(&slice[start..end], start, name)
+            })?;
         } else {
             validate_f64_chunk(slice, 0, name)?;
         }
@@ -284,18 +285,18 @@ fn validate_vfe_slice(
         match slice {
             VfeSlice::F64(s) => {
                 if should_parallelize(s.len()) {
-                    s.par_chunks(VALIDATE_CHUNK)
-                        .enumerate()
-                        .try_for_each(|(ci, c)| validate_f64_chunk(c, ci * VALIDATE_CHUNK, name))?;
+                    try_par_for_each_range_dyn(s.len(), VALIDATE_CHUNK, true, &|start, end| {
+                        validate_f64_chunk(&s[start..end], start, name)
+                    })?;
                 } else {
                     validate_f64_chunk(s, 0, name)?;
                 }
             }
             VfeSlice::F32(s) => {
                 if should_parallelize(s.len()) {
-                    s.par_chunks(VALIDATE_CHUNK)
-                        .enumerate()
-                        .try_for_each(|(ci, c)| validate_f32_chunk(c, ci * VALIDATE_CHUNK, name))?;
+                    try_par_for_each_range_dyn(s.len(), VALIDATE_CHUNK, true, &|start, end| {
+                        validate_f32_chunk(&s[start..end], start, name)
+                    })?;
                 } else {
                     validate_f32_chunk(s, 0, name)?;
                 }
@@ -638,17 +639,12 @@ pub fn verderfe_batch(
                     None,
                 )
             };
-            if should_parallelize(work_items) && ncol > tile_cols {
-                out64
-                    .par_chunks_mut(tile_out_elems)
-                    .enumerate()
-                    .try_for_each(run)
-            } else {
-                out64
-                    .chunks_mut(tile_out_elems)
-                    .enumerate()
-                    .try_for_each(run)
-            }
+            try_par_chunks_mut(
+                out64,
+                tile_out_elems,
+                should_parallelize(work_items) && ncol > tile_cols,
+                |start, out_tile| run((start / tile_out_elems, out_tile)),
+            )
         }
         VfeSliceMut::F32(out32) => {
             let run = |(tile_idx, out_tile): (usize, &mut [f32])| -> Result<()> {
@@ -670,17 +666,12 @@ pub fn verderfe_batch(
                     Some(out_tile),
                 )
             };
-            if should_parallelize(work_items) && ncol > tile_cols {
-                out32
-                    .par_chunks_mut(tile_out_elems)
-                    .enumerate()
-                    .try_for_each(run)
-            } else {
-                out32
-                    .chunks_mut(tile_out_elems)
-                    .enumerate()
-                    .try_for_each(run)
-            }
+            try_par_chunks_mut(
+                out32,
+                tile_out_elems,
+                should_parallelize(work_items) && ncol > tile_cols,
+                |start, out_tile| run((start / tile_out_elems, out_tile)),
+            )
         }
     }
 }
@@ -990,45 +981,23 @@ pub fn verderfe_level_major_batch(
     let make_scratch =
         || VerderfeLmScratch::new(tile_cols, nlev, delph, delph_shared, rdelpf, rdelpf_shared);
 
-    if should_parallelize(work_items) && tiles.len() > 1 {
-        tiles
-            .into_par_iter()
-            .try_for_each_init(make_scratch, |sc, mut out_tile| {
-                verderfe_level_major_tile_inner(
-                    ncol,
-                    nlev,
-                    deta_ratio,
-                    delph,
-                    delph_shared,
-                    rdelpf,
-                    rdelpf_shared,
-                    pin,
-                    pcorr,
-                    config,
-                    &mut out_tile,
-                    sc,
-                )
-            })
-    } else {
-        let mut sc = make_scratch();
-        for mut out_tile in tiles {
-            verderfe_level_major_tile_inner(
-                ncol,
-                nlev,
-                deta_ratio,
-                delph,
-                delph_shared,
-                rdelpf,
-                rdelpf_shared,
-                pin,
-                pcorr,
-                config,
-                &mut out_tile,
-                &mut sc,
-            )?;
-        }
-        Ok(())
-    }
+    let parallel = should_parallelize(work_items) && tiles.len() > 1;
+    try_par_for_each_vec_with_scratch(tiles, parallel, make_scratch, |mut out_tile, sc| {
+        verderfe_level_major_tile_inner(
+            ncol,
+            nlev,
+            deta_ratio,
+            delph,
+            delph_shared,
+            rdelpf,
+            rdelpf_shared,
+            pin,
+            pcorr,
+            config,
+            &mut out_tile,
+            sc,
+        )
+    })
 }
 
 /// Convenience `f32` wrapper for [`verderfe_batch`] (executes single `f64` inner solver).
@@ -1213,32 +1182,12 @@ where
     let tile_cols = adaptive_tile_cols(ncol, work_items, effective_tile_cols(ncol));
     let par = should_parallelize(work_items) && ncol > tile_cols;
     match pouts {
-        VfeSliceMut::F64(out64) => {
-            let run = |(ti, out_tile): (usize, &mut [f64])| {
-                tile_fn(ti * tile_cols, out_tile.len(), Some(out_tile), None)
-            };
-            if par {
-                out64
-                    .par_chunks_mut(tile_cols)
-                    .enumerate()
-                    .try_for_each(run)
-            } else {
-                out64.chunks_mut(tile_cols).enumerate().try_for_each(run)
-            }
-        }
-        VfeSliceMut::F32(out32) => {
-            let run = |(ti, out_tile): (usize, &mut [f32])| {
-                tile_fn(ti * tile_cols, out_tile.len(), None, Some(out_tile))
-            };
-            if par {
-                out32
-                    .par_chunks_mut(tile_cols)
-                    .enumerate()
-                    .try_for_each(run)
-            } else {
-                out32.chunks_mut(tile_cols).enumerate().try_for_each(run)
-            }
-        }
+        VfeSliceMut::F64(out64) => try_par_chunks_mut(out64, tile_cols, par, |start, out_tile| {
+            tile_fn(start, out_tile.len(), Some(out_tile), None)
+        }),
+        VfeSliceMut::F32(out32) => try_par_chunks_mut(out32, tile_cols, par, |start, out_tile| {
+            tile_fn(start, out_tile.len(), None, Some(out_tile))
+        }),
     }
 }
 

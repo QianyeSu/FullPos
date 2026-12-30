@@ -4,13 +4,13 @@
 //! - `surfseb_ctl_mod.F90` (`SURFSEB_CTL`)
 //! - `sppgust_mod.F90` (`SPPGUST`)
 
+use fullpos_core::streaming::{par_chunks_mut, par_chunks_mut_3};
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::{
     split_col_tiles, wind_gust_turbulent_term_with_ratio, ColTileMut, FullposError, FullposFloat,
     Result,
 };
-use rayon::prelude::*;
 
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len};
 
@@ -290,19 +290,16 @@ pub fn diagnose_surface_kinematic_fluxes_batch_with_constants<T: FullposFloat>(
             kq_t[lj] = T::from_f64(out.kqfl);
         }
     };
-    if par {
-        kmfl.par_chunks_mut(tile_cols)
-            .zip(khfl.par_chunks_mut(tile_cols))
-            .zip(kqfl.par_chunks_mut(tile_cols))
-            .enumerate()
-            .for_each(run_tile);
-    } else {
-        kmfl.chunks_mut(tile_cols)
-            .zip(khfl.chunks_mut(tile_cols))
-            .zip(kqfl.chunks_mut(tile_cols))
-            .enumerate()
-            .for_each(run_tile);
-    }
+    par_chunks_mut_3(
+        &mut kmfl,
+        &mut khfl,
+        &mut kqfl,
+        tile_cols,
+        par,
+        |start, m, h, q| {
+            run_tile((start / tile_cols, ((m, h), q)));
+        },
+    );
 
     Ok(SurfaceKinematicFluxesBatch { kmfl, khfl, kqfl })
 }
@@ -670,11 +667,7 @@ pub fn diagnose_skin_conductivity_batch_with_constants<T: FullposFloat>(
             tile.write_col_f64(lj, &out_col[..ntiles]);
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
 
     Ok(out)
 }
@@ -1183,11 +1176,7 @@ pub fn diagnose_surface_energy_balance_batch_with_constants<T: FullposFloat>(
             out_tile.g0.write_col_f64(lj, &o_g0[..ntiles]);
         }
     };
-    if par {
-        out_tiles.into_par_iter().for_each(run_tile);
-    } else {
-        out_tiles.into_iter().for_each(run_tile);
-    }
+    fullpos_core::streaming::par_for_each_vec(out_tiles, par, run_tile);
 
     Ok(out)
 }
@@ -1317,14 +1306,11 @@ pub fn diagnose_surface_gust_batch_with_constants<T: FullposFloat>(
         }
     };
 
-    if should_parallelize(n) {
-        out.par_chunks_mut(STREAM_TILE_COLS)
-            .enumerate()
-            .for_each(|(ti, chunk)| eval_chunk(ti * STREAM_TILE_COLS, chunk));
-    } else {
-        for (ti, chunk) in out.chunks_mut(STREAM_TILE_COLS).enumerate() {
-            eval_chunk(ti * STREAM_TILE_COLS, chunk);
-        }
-    }
+    par_chunks_mut(
+        &mut out,
+        STREAM_TILE_COLS,
+        should_parallelize(n),
+        eval_chunk,
+    );
     Ok(out)
 }

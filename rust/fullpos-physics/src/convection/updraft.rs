@@ -3,12 +3,12 @@
 //! and convective cloud radiation diagnostics (`CUCCDIA`).
 
 use fullpos_core::fast_math::fast_exp_f64;
+use fullpos_core::streaming::{par_chunks_mut_3, par_for_each_vec_with_scratch};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, gather_level_major_tile, gather_level_major_tile_f64,
     max_nan, min_nan, split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use super::{
     adaptive_tile_plan, compute_njkt_from_pressure, dispatch_conv, resolved_rlptrc_with,
@@ -993,18 +993,12 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
                 sub_off += sub_w;
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || scratch_pool.checkout(|| AscentMicroTileScratch::new(max_micro_cap, nlev)),
-                |mt, tile| run_tile(mt, tile),
-            );
-        } else {
-            let mut mt = AscentMicroTileScratch::new(max_micro_cap, nlev);
-            for tile in tiles {
-                run_tile(&mut mt, tile);
-            }
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || AscentMicroTileScratch::new(max_micro_cap, nlev),
+            |tile, mt| run_tile(mt, tile),
+        );
         Ok(out)
     })
 }
@@ -1204,21 +1198,14 @@ pub fn diagnose_convective_cloud_diag_batch_with_constants<T: FullposFloat>(
                     }
                 }
             };
-            if par {
-                arprc
-                    .par_chunks_mut(tile_cols)
-                    .zip(ktopc.par_chunks_mut(tile_cols))
-                    .zip(kbasec.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .for_each(run_tile);
-            } else {
-                arprc
-                    .chunks_mut(tile_cols)
-                    .zip(ktopc.chunks_mut(tile_cols))
-                    .zip(kbasec.chunks_mut(tile_cols))
-                    .enumerate()
-                    .for_each(run_tile);
-            }
+            par_chunks_mut_3(
+                &mut arprc,
+                &mut ktopc,
+                &mut kbasec,
+                tile_cols,
+                par,
+                |start, a, kt, kb| run_tile((start / tile_cols, ((a, kt), kb))),
+            );
         }
         Ok(ConvectiveCloudDiagBatch {
             arprc,

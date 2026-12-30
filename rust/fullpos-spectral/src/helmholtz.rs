@@ -26,9 +26,11 @@
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Par};
 use fullpos_core::constants::RA;
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_2, par_chunks_mut_3, par_map_collect,
+};
 use fullpos_core::{nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec, Result};
 use num_complex::Complex64;
-use rayon::prelude::*;
 
 use crate::engine::{
     assemble_nh_sh_fourier_m, map_wavenumbers_balanced, should_parallelize,
@@ -160,17 +162,12 @@ pub fn apply_inverse_laplacian_into<T: FullposFloat>(
         }
     };
 
-    if should_parallelize(nfld.saturating_mul(nspec2)) && nfld > 1 {
-        coeffs
-            .par_chunks_exact(nspec2)
-            .zip(out.par_chunks_exact_mut(nspec2))
-            .for_each(apply_field);
-    } else {
-        coeffs
-            .chunks_exact(nspec2)
-            .zip(out.chunks_exact_mut(nspec2))
-            .for_each(apply_field);
-    }
+    par_chunks_mut(
+        out,
+        nspec2,
+        should_parallelize(nfld.saturating_mul(nspec2)) && nfld > 1,
+        |start, dst| apply_field((&coeffs[start..start + nspec2], dst)),
+    );
     Ok(())
 }
 
@@ -216,17 +213,12 @@ pub fn apply_laplacian_into<T: FullposFloat>(
         }
     };
 
-    if should_parallelize(nfld.saturating_mul(nspec2)) && nfld > 1 {
-        coeffs
-            .par_chunks_exact(nspec2)
-            .zip(out.par_chunks_exact_mut(nspec2))
-            .for_each(apply_field);
-    } else {
-        coeffs
-            .chunks_exact(nspec2)
-            .zip(out.chunks_exact_mut(nspec2))
-            .for_each(apply_field);
-    }
+    par_chunks_mut(
+        out,
+        nspec2,
+        should_parallelize(nfld.saturating_mul(nspec2)) && nfld > 1,
+        |start, dst| apply_field((&coeffs[start..start + nspec2], dst)),
+    );
     Ok(())
 }
 
@@ -307,25 +299,20 @@ pub fn fpuv2kp_spectral<T: FullposFloat>(
         debug_assert_eq!(pos, nspec2);
     };
 
-    if should_parallelize(total.saturating_mul(2)) && nfld > 1 {
-        vorticity
-            .par_chunks_exact(nspec2)
-            .zip(divergence.par_chunks_exact(nspec2))
-            .zip(
-                psi.par_chunks_exact_mut(nspec2)
-                    .zip(chi.par_chunks_exact_mut(nspec2)),
-            )
-            .for_each(|((v, d), (p, c))| apply_field(v, d, p, c));
-    } else {
-        vorticity
-            .chunks_exact(nspec2)
-            .zip(divergence.chunks_exact(nspec2))
-            .zip(
-                psi.chunks_exact_mut(nspec2)
-                    .zip(chi.chunks_exact_mut(nspec2)),
-            )
-            .for_each(|((v, d), (p, c))| apply_field(v, d, p, c));
-    }
+    par_chunks_mut_2(
+        &mut psi,
+        &mut chi,
+        nspec2,
+        should_parallelize(total.saturating_mul(2)) && nfld > 1,
+        |start, p, c| {
+            apply_field(
+                &vorticity[start..start + nspec2],
+                &divergence[start..start + nspec2],
+                p,
+                c,
+            );
+        },
+    );
 
     Ok((psi, chi))
 }
@@ -454,11 +441,12 @@ pub fn spectral_norms<T: FullposFloat>(
         (r, tot, en, rn, em)
     };
 
-    let per_field: Vec<_> = if should_parallelize(nfld.saturating_mul(nspec2)) && nfld > 1 {
-        (0..nfld).into_par_iter().map(compute_field).collect()
-    } else {
-        (0..nfld).map(compute_field).collect()
-    };
+    let per_field = par_map_collect(
+        nfld,
+        1,
+        should_parallelize(nfld.saturating_mul(nspec2)) && nfld > 1,
+        compute_field,
+    );
 
     for (f, (r, tot, en, rn, em)) in per_field.into_iter().enumerate() {
         rms[f] = r;
@@ -584,29 +572,23 @@ pub fn kinetic_energy_spectrum_spectral<T: FullposFloat>(
             }
         };
 
-    if should_parallelize(total_in.saturating_mul(2)) && nfld > 1 {
-        vor_spec
-            .par_chunks_exact(nspec2)
-            .zip(div_spec.par_chunks_exact(nspec2))
-            .zip(
-                total
-                    .par_chunks_exact_mut(stride)
-                    .zip(rotational.par_chunks_exact_mut(stride))
-                    .zip(divergent.par_chunks_exact_mut(stride)),
-            )
-            .for_each(|((v, d), ((t, r), dv))| compute_field(v, d, t, r, dv));
-    } else {
-        vor_spec
-            .chunks_exact(nspec2)
-            .zip(div_spec.chunks_exact(nspec2))
-            .zip(
-                total
-                    .chunks_exact_mut(stride)
-                    .zip(rotational.chunks_exact_mut(stride))
-                    .zip(divergent.chunks_exact_mut(stride)),
-            )
-            .for_each(|((v, d), ((t, r), dv))| compute_field(v, d, t, r, dv));
-    }
+    par_chunks_mut_3(
+        &mut total,
+        &mut rotational,
+        &mut divergent,
+        stride,
+        should_parallelize(total_in.saturating_mul(2)) && nfld > 1,
+        |start, t, r, dv| {
+            let f = start / stride;
+            compute_field(
+                &vor_spec[f * nspec2..(f + 1) * nspec2],
+                &div_spec[f * nspec2..(f + 1) * nspec2],
+                t,
+                r,
+                dv,
+            );
+        },
+    );
 
     Ok((total, rotational, divergent))
 }
@@ -908,17 +890,17 @@ impl SpectralPlan {
                     *dst = T::from_f64(0.5_f64 * (uf * uf + vf * vf));
                 }
             };
-            if should_parallelize(expected) && nfld > 1 {
-                u.par_chunks_exact(npoints)
-                    .zip(v.par_chunks_exact(npoints))
-                    .zip(ke_buf.par_chunks_exact_mut(npoints))
-                    .for_each(compute_ke);
-            } else {
-                u.chunks_exact(npoints)
-                    .zip(v.chunks_exact(npoints))
-                    .zip(ke_buf.chunks_exact_mut(npoints))
-                    .for_each(compute_ke);
-            }
+            par_chunks_mut(
+                ke_buf,
+                npoints,
+                should_parallelize(expected) && nfld > 1,
+                |start, dst| {
+                    compute_ke((
+                        (&u[start..start + npoints], &v[start..start + npoints]),
+                        dst,
+                    ));
+                },
+            );
         }
 
         // Assign compact slot indices for requested scalar (no FSC) and vector (FSC * racthe) groups.
@@ -1637,21 +1619,14 @@ impl SpectralPlan {
                     }
                 };
 
-            if use_par && cnt > 1 {
-                tot_chunk
-                    .par_chunks_exact_mut(stride)
-                    .zip(rot_chunk.par_chunks_exact_mut(stride))
-                    .zip(div_chunk.par_chunks_exact_mut(stride))
-                    .enumerate()
-                    .for_each(|(lp, ((t, r), d))| reduce_field(lp, t, r, d));
-            } else {
-                tot_chunk
-                    .chunks_exact_mut(stride)
-                    .zip(rot_chunk.chunks_exact_mut(stride))
-                    .zip(div_chunk.chunks_exact_mut(stride))
-                    .enumerate()
-                    .for_each(|(lp, ((t, r), d))| reduce_field(lp, t, r, d));
-            }
+            par_chunks_mut_3(
+                tot_chunk,
+                rot_chunk,
+                div_chunk,
+                stride,
+                use_par && cnt > 1,
+                |start, t, r, d| reduce_field(start / stride, t, r, d),
+            );
 
             p0 = p1;
         }

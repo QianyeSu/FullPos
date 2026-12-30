@@ -22,6 +22,9 @@ use fullpos_core::streaming::{
     ensure_not_consumed, reset_vec_with, should_parallelize, take_or_clone_vec, StreamDirection,
     StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_2, par_for_each_vec, try_par_for_each_range,
+};
 use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
@@ -30,7 +33,6 @@ use fullpos_core::thermo_constants::{
 use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use crate::aerosol::AerosolExtinctionModel;
 use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
@@ -1058,11 +1060,12 @@ fn validate_non_negative_dp<T: FullposFloat>(
         Ok(())
     };
     let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
-    if par {
-        (0..n_tiles).into_par_iter().try_for_each(check_tile)
-    } else {
-        (0..n_tiles).try_for_each(check_tile)
-    }
+    try_par_for_each_range(n_tiles, 1, par, |s, e| {
+        for ti in s..e {
+            check_tile(ti)?;
+        }
+        Ok(())
+    })
 }
 
 #[inline]
@@ -1124,11 +1127,12 @@ fn validate_top_down_p_geom<T: FullposFloat>(
     };
 
     let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
-    if par {
-        (0..n_tiles).into_par_iter().try_for_each(check_tile)
-    } else {
-        (0..n_tiles).try_for_each(check_tile)
-    }
+    try_par_for_each_range(n_tiles, 1, par, |s, e| {
+        for ti in s..e {
+            check_tile(ti)?;
+        }
+        Ok(())
+    })
 }
 
 #[inline]
@@ -1318,11 +1322,12 @@ fn validate_top_down_cloud_cover_pressure<T: FullposFloat>(
     };
 
     let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
-    if par {
-        (0..n_tiles).into_par_iter().try_for_each(check_tile)?;
-    } else {
-        (0..n_tiles).try_for_each(check_tile)?;
-    }
+    try_par_for_each_range(n_tiles, 1, par, |s, e| {
+        for ti in s..e {
+            check_tile(ti)?;
+        }
+        Ok(())
+    })?;
     Ok(has_invalid.load(Ordering::Relaxed))
 }
 
@@ -1509,13 +1514,9 @@ fn feed_cloud_cover_scheme<
             );
         }
     };
-    if par {
-        cols.par_chunks_mut(tile_cols)
-            .enumerate()
-            .for_each(run_tile);
-    } else {
-        cols.chunks_mut(tile_cols).enumerate().for_each(run_tile);
-    }
+    par_chunks_mut(cols, tile_cols, par, |start, chunk| {
+        run_tile((start / tile_cols, chunk));
+    });
 }
 
 impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
@@ -2204,19 +2205,13 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
                     }
                 }
             };
-        if par {
-            self.cols
-                .par_chunks_mut(tile_cols)
-                .zip(self.tracker.done.par_chunks_mut(tile_cols))
-                .enumerate()
-                .for_each(run_tile);
-        } else {
-            self.cols
-                .chunks_mut(tile_cols)
-                .zip(self.tracker.done.chunks_mut(tile_cols))
-                .enumerate()
-                .for_each(run_tile);
-        }
+        par_chunks_mut_2(
+            &mut self.cols,
+            &mut self.tracker.done,
+            tile_cols,
+            par,
+            |start, c, d| run_tile((start / tile_cols, (c, d))),
+        );
         self.tracker.done_count = self.tracker.done.iter().filter(|&&d| d != 0).count();
     }
 }
@@ -2420,19 +2415,13 @@ pub fn diagnose_precip_type_batch_with_constants<T: FullposFloat>(
                 *fz_dst = T::from_f64(fz);
             }
         };
-        if should_parallelize(ncol) {
-            precip_type
-                .par_chunks_mut(STREAM_TILE_COLS)
-                .zip(freezing_rain_flux.par_chunks_mut(STREAM_TILE_COLS))
-                .enumerate()
-                .for_each(run_tile);
-        } else {
-            precip_type
-                .chunks_mut(STREAM_TILE_COLS)
-                .zip(freezing_rain_flux.chunks_mut(STREAM_TILE_COLS))
-                .enumerate()
-                .for_each(run_tile);
-        }
+        par_chunks_mut_2(
+            &mut precip_type,
+            &mut freezing_rain_flux,
+            STREAM_TILE_COLS,
+            should_parallelize(ncol),
+            |start, pt, fr| run_tile((start / STREAM_TILE_COLS, (pt, fr))),
+        );
     });
     Ok(PrecipTypeBatch {
         precip_type,
@@ -2667,11 +2656,7 @@ fn run_visibility_kernel<T: FullposFloat, E: ExtSource>(
                 tile.vis_regime[lj] = reg;
             }
         };
-        if should_parallelize(ncol) {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        par_for_each_vec(tiles, should_parallelize(ncol), run_tile);
     });
     Ok(VisibilityBatch {
         vis_all,
@@ -3380,19 +3365,13 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                     any_active.store(true, Ordering::Relaxed);
                 }
             };
-        if par {
-            self.cols
-                .par_chunks_mut(tile_cols)
-                .zip(self.tracker.done.par_chunks_mut(tile_cols))
-                .enumerate()
-                .for_each(run_tile);
-        } else {
-            self.cols
-                .chunks_mut(tile_cols)
-                .zip(self.tracker.done.chunks_mut(tile_cols))
-                .enumerate()
-                .for_each(run_tile);
-        }
+        par_chunks_mut_2(
+            &mut self.cols,
+            &mut self.tracker.done,
+            tile_cols,
+            par,
+            |start, c, d| run_tile((start / tile_cols, (c, d))),
+        );
         if any_active.load(Ordering::Relaxed) {
             self.tracker.done_count = self.tracker.done.iter().filter(|&&d| d != 0).count();
         }

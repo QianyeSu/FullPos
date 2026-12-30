@@ -19,8 +19,10 @@
 use std::any::Any;
 
 use fullpos_core::constants::DEFAULT_GUST_STAB_RATIO;
+use fullpos_core::streaming::{
+    par_for_each_vec, try_par_chunks_mut_with_scratch, try_par_for_each_vec_with_scratch,
+};
 use fullpos_core::{wind_gust_turbulent_term_with_ratio, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
@@ -836,7 +838,7 @@ fn record_fz_sample(
 }
 
 #[allow(clippy::type_complexity)]
-fn run_3_out_tiles<C: Sync, S>(
+fn run_3_out_tiles<C: Sync, S: Send>(
     out_a: &mut OutBuf,
     out_b: &mut OutBuf,
     out_c: &mut OutBuf,
@@ -864,9 +866,11 @@ fn run_3_out_tiles<C: Sync, S>(
             .enumerate()
             .map(|(tile_idx, ((a, b), c))| (tile_idx * tile_cols, a, b, c))
             .collect();
-        tiles.into_par_iter().try_for_each_init(
+        try_par_for_each_vec_with_scratch(
+            tiles,
+            true,
             init_sc,
-            |sc, (global_start, mut a, mut b, mut c)| {
+            |(global_start, mut a, mut b, mut c), sc| {
                 run_chunk(ctx, global_start, &mut a, &mut b, &mut c, sc)
             },
         )
@@ -2299,13 +2303,15 @@ fn diagnose_wind_gust_core(
 
     let gust_chunk = fullpos_core::runtime_config::gust_chunk_size();
     if should_parallelize(n) {
-        let chunks: Vec<_> = out.as_mut().into_chunks(gust_chunk);
-        chunks
-            .into_par_iter()
+        let chunks: Vec<_> = out
+            .as_mut()
+            .into_chunks(gust_chunk)
+            .into_iter()
             .enumerate()
-            .for_each(|(idx, mut chunk)| {
-                run_wind_gust_chunk(&ctx, idx * gust_chunk, &mut chunk);
-            });
+            .collect();
+        par_for_each_vec(chunks, true, |(idx, mut chunk)| {
+            run_wind_gust_chunk(&ctx, idx * gust_chunk, &mut chunk);
+        });
     } else {
         run_wind_gust_chunk(&ctx, 0, &mut out.as_mut());
     }
@@ -2881,17 +2887,14 @@ fn run_i32_tiles<C: Sync>(
     init_sc: impl Fn() -> WeatherTileScratch + Send + Sync,
     run_chunk: fn(&C, usize, &mut [i32], &mut WeatherTileScratch) -> Result<()>,
 ) -> Result<()> {
-    if should_parallelize(total_cols * nlev) {
-        let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        out.par_chunks_mut(tile_cols)
-            .enumerate()
-            .try_for_each_init(init_sc, |sc, (tile_idx, chunk)| {
-                run_chunk(ctx, tile_idx * tile_cols, chunk, sc)
-            })
-    } else {
-        let mut sc = init_sc();
-        run_chunk(ctx, 0, out, &mut sc)
-    }
+    let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
+    try_par_chunks_mut_with_scratch(
+        out,
+        tile_cols,
+        should_parallelize(total_cols * nlev),
+        init_sc,
+        |start, chunk, sc| run_chunk(ctx, start, chunk, sc),
+    )
 }
 
 #[inline]
@@ -3814,9 +3817,11 @@ fn run_cloud_tiles<C: Sync>(
                         (tile_idx * tile_cols, b, c, ba, ca, Some(pb_s), Some(pc_s))
                     })
                     .collect();
-                tiles.into_par_iter().try_for_each_init(
+                try_par_for_each_vec_with_scratch(
+                    tiles,
+                    true,
                     init_sc,
-                    |sc, (gs, mut b, mut c, mut ba, mut ca, mut pb_s, mut pc_s)| {
+                    |(gs, mut b, mut c, mut ba, mut ca, mut pb_s, mut pc_s), sc| {
                         run_chunk(
                             ctx, gs, &mut b, &mut c, &mut ba, &mut ca, &mut pb_s, &mut pc_s, sc,
                         )
@@ -3832,9 +3837,11 @@ fn run_cloud_tiles<C: Sync>(
                     .enumerate()
                     .map(|(tile_idx, (((b, c), ba), ca))| (tile_idx * tile_cols, b, c, ba, ca))
                     .collect();
-                tiles.into_par_iter().try_for_each_init(
+                try_par_for_each_vec_with_scratch(
+                    tiles,
+                    true,
                     init_sc,
-                    |sc, (gs, mut b, mut c, mut ba, mut ca)| {
+                    |(gs, mut b, mut c, mut ba, mut ca), sc| {
                         let mut pb_none = None;
                         let mut pc_none = None;
                         run_chunk(

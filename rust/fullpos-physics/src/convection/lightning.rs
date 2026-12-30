@@ -12,14 +12,15 @@
 //! - `StreamingLightningAccumulator`: `StreamDirection::BottomUp` `O(ncol)` accumulator
 //!   implementing [`fullpos_core::streaming::StreamingAccumulator`].
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use fullpos_core::constants::{RA, RDAYI, RNAVO, RPI};
+use fullpos_core::streaming::par_chunks_mut;
 use fullpos_core::streaming::{
     ensure_not_consumed, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
     STREAM_TILE_COLS,
 };
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::execution::{
     validate_and_update_bottom_up_chunks, validate_top_down_fields, BottomUpOrderField,
@@ -821,14 +822,11 @@ fn feed_lightning_mode<
         tile_done
     };
 
-    if par {
-        cols.par_chunks_mut(tile_cols)
-            .enumerate()
-            .map(run_tile)
-            .sum()
-    } else {
-        cols.chunks_mut(tile_cols).enumerate().map(run_tile).sum()
-    }
+    let total = AtomicUsize::new(0);
+    par_chunks_mut(cols, tile_cols, par, |start, chunk| {
+        total.fetch_add(run_tile((start / tile_cols, chunk)), Ordering::Relaxed);
+    });
+    total.into_inner()
 }
 
 #[inline]
@@ -1383,11 +1381,7 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
             }
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
     Ok(())
 }
 

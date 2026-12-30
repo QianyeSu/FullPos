@@ -27,8 +27,11 @@
 
 use std::sync::{Arc, OnceLock};
 
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_with_scratch, par_for_each_vec_with_scratch, par_map_collect,
+    par_map_collect_with_scratch,
+};
 use fullpos_core::{runtime_config, FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
-use rayon::prelude::*;
 
 use crate::nonlinear::MissingValueMode;
 use crate::plan::{mix64, should_parallelize, validate_batch_and_mask, BoundedLruCache};
@@ -327,15 +330,11 @@ fn build_masked_subtree(
             map.push(i as u32);
         }
     }
-    let coords: Vec<[f64; 3]> = if should_parallelize(mask.len()) {
-        map.par_iter()
-            .map(|&i| latlon_to_unit_xyz(lats[i as usize], lons[i as usize]))
-            .collect()
-    } else {
-        map.iter()
-            .map(|&i| latlon_to_unit_xyz(lats[i as usize], lons[i as usize]))
-            .collect()
-    };
+    let coords: Vec<[f64; 3]> =
+        par_map_collect(map.len(), 2048, should_parallelize(mask.len()), |k| {
+            let i = map[k] as usize;
+            latlon_to_unit_xyz(lats[i], lons[i])
+        });
     let tree = SphereKdTree::build_from_xyz(coords)?;
     Ok(Some((tree, map)))
 }
@@ -372,12 +371,13 @@ fn assign_pass1_unified(
             }
         };
         if should_parallelize(n_src) {
-            assigned_tgt
-                .par_chunks_mut(VORONOI_BUILD_CHUNK)
-                .enumerate()
-                .for_each_init(KdScratch::new, |scratch, (ci, chunk)| {
-                    run_chunk(scratch, ci * VORONOI_BUILD_CHUNK, chunk)
-                });
+            par_chunks_mut_with_scratch(
+                &mut assigned_tgt,
+                VORONOI_BUILD_CHUNK,
+                true,
+                KdScratch::new,
+                |start, chunk, scratch| run_chunk(scratch, start, chunk),
+            );
         } else {
             let mut scratch = KdScratch::new();
             run_chunk(&mut scratch, 0, &mut assigned_tgt);
@@ -388,37 +388,33 @@ fn assign_pass1_unified(
     // MIR `NClosestOrNearest(1, tol_m)` tie-tolerance path: primary goes in `assigned_tgt`,
     // rare equidistant extras collected lock-free per chunk.
     let overflow: Vec<(u32, u32)> = if should_parallelize(n_src) {
-        assigned_tgt
-            .par_chunks_mut(VORONOI_BUILD_CHUNK)
+        let mut extras: Vec<Vec<(u32, u32)>> =
+            vec![Vec::new(); n_src.div_ceil(VORONOI_BUILD_CHUNK)];
+        let jobs: Vec<_> = assigned_tgt
+            .chunks_mut(VORONOI_BUILD_CHUNK)
+            .zip(extras.iter_mut())
             .enumerate()
-            .map_init(
-                || (KdScratch::new(), Vec::<(u32, f64)>::with_capacity(8)),
-                |(scratch, buf), (ci, chunk)| {
-                    let start = ci * VORONOI_BUILD_CHUNK;
-                    let mut local_extra = Vec::new();
-                    for (local_j, slot) in chunk.iter_mut().enumerate() {
-                        let j = start + local_j;
-                        let q = latlon_to_unit_xyz(src_lats[j], src_lons[j]);
-                        pick_nearest_or_mir_ties(
-                            tgt_tree,
-                            q,
-                            max_chord2,
-                            mir_tol_unit,
-                            scratch,
-                            buf,
-                        );
-                        if let Some(&(first_ti, _)) = buf.first() {
-                            *slot = first_ti;
-                            for &(extra_ti, _) in &buf[1..] {
-                                local_extra.push((extra_ti, j as u32));
-                            }
+            .map(|(ci, (chunk, local_extra))| (ci * VORONOI_BUILD_CHUNK, chunk, local_extra))
+            .collect();
+        par_for_each_vec_with_scratch(
+            jobs,
+            true,
+            || (KdScratch::new(), Vec::<(u32, f64)>::with_capacity(8)),
+            |(start, chunk, local_extra), (scratch, buf)| {
+                for (local_j, slot) in chunk.iter_mut().enumerate() {
+                    let j = start + local_j;
+                    let q = latlon_to_unit_xyz(src_lats[j], src_lons[j]);
+                    pick_nearest_or_mir_ties(tgt_tree, q, max_chord2, mir_tol_unit, scratch, buf);
+                    if let Some(&(first_ti, _)) = buf.first() {
+                        *slot = first_ti;
+                        for &(extra_ti, _) in &buf[1..] {
+                            local_extra.push((extra_ti, j as u32));
                         }
                     }
-                    local_extra
-                },
-            )
-            .flatten()
-            .collect()
+                }
+            },
+        );
+        extras.into_iter().flatten().collect()
     } else {
         let mut scratch = KdScratch::new();
         let mut buf = Vec::with_capacity(8);
@@ -508,22 +504,25 @@ fn assign_pass1_strict_lsm(
     };
 
     let overflow: Vec<(u32, u32)> = if should_parallelize(n_src) {
-        assigned_tgt
-            .par_chunks_mut(VORONOI_BUILD_CHUNK)
+        let mut extras: Vec<Vec<(u32, u32)>> =
+            vec![Vec::new(); n_src.div_ceil(VORONOI_BUILD_CHUNK)];
+        let jobs: Vec<_> = assigned_tgt
+            .chunks_mut(VORONOI_BUILD_CHUNK)
+            .zip(extras.iter_mut())
             .enumerate()
-            .map_init(
-                || (KdScratch::new(), Vec::<(u32, f64)>::with_capacity(8)),
-                |(scratch, buf), (ci, chunk)| {
-                    let start = ci * VORONOI_BUILD_CHUNK;
-                    let mut local_extra = Vec::new();
-                    for (local_j, slot) in chunk.iter_mut().enumerate() {
-                        query_one(start + local_j, scratch, buf, slot, &mut local_extra);
-                    }
-                    local_extra
-                },
-            )
-            .flatten()
-            .collect()
+            .map(|(ci, (chunk, local_extra))| (ci * VORONOI_BUILD_CHUNK, chunk, local_extra))
+            .collect();
+        par_for_each_vec_with_scratch(
+            jobs,
+            true,
+            || (KdScratch::new(), Vec::<(u32, f64)>::with_capacity(8)),
+            |(start, chunk, local_extra), (scratch, buf)| {
+                for (local_j, slot) in chunk.iter_mut().enumerate() {
+                    query_one(start + local_j, scratch, buf, slot, local_extra);
+                }
+            },
+        );
+        extras.into_iter().flatten().collect()
     } else {
         let mut scratch = KdScratch::new();
         let mut buf = Vec::with_capacity(8);
@@ -588,20 +587,26 @@ fn assign_pass2_unassigned(
         };
 
         let pairs: Vec<(u32, u32)> = if should_parallelize(unassigned_tgts.len()) {
-            unassigned_tgts
-                .par_chunks(VORONOI_BUILD_CHUNK)
-                .map_init(
-                    || (KdScratch::new(), Vec::<(u32, f64)>::with_capacity(8)),
-                    |(scratch, buf), chunk| {
-                        let mut local = Vec::with_capacity(chunk.len());
-                        for &ti in chunk {
-                            run_one(ti, scratch, buf, &mut local);
-                        }
-                        local
-                    },
-                )
-                .flatten()
-                .collect()
+            let n_chunks = unassigned_tgts.len().div_ceil(VORONOI_BUILD_CHUNK);
+            par_map_collect_with_scratch(
+                n_chunks,
+                1,
+                true,
+                || (KdScratch::new(), Vec::<(u32, f64)>::with_capacity(8)),
+                |ci, (scratch, buf)| {
+                    let s = ci * VORONOI_BUILD_CHUNK;
+                    let e = (s + VORONOI_BUILD_CHUNK).min(unassigned_tgts.len());
+                    let chunk = &unassigned_tgts[s..e];
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for &ti in chunk {
+                        run_one(ti, scratch, buf, &mut local);
+                    }
+                    local
+                },
+            )
+            .into_iter()
+            .flatten()
+            .collect()
         } else {
             let mut scratch = KdScratch::new();
             let mut buf = Vec::with_capacity(8);
@@ -617,31 +622,30 @@ fn assign_pass2_unassigned(
     // Unified source k-d tree (verbatim MIR VoronoiMethod.cc:98-122)
     let src_tree = SphereKdTree::build(src_lats, src_lons)?;
     let pairs: Vec<(u32, u32)> = if should_parallelize(unassigned_tgts.len()) {
-        unassigned_tgts
-            .par_chunks(VORONOI_BUILD_CHUNK)
-            .map_init(
-                || (KdScratch::new(), Vec::<(u32, f64)>::with_capacity(8)),
-                |(scratch, buf), chunk| {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for &ti in chunk {
-                        let q = latlon_to_unit_xyz(tgt_lats[ti as usize], tgt_lons[ti as usize]);
-                        pick_nearest_or_mir_ties(
-                            &src_tree,
-                            q,
-                            max_chord2,
-                            mir_tol_unit,
-                            scratch,
-                            buf,
-                        );
-                        for &(j, _) in buf.iter() {
-                            local.push((ti, j));
-                        }
+        let n_chunks = unassigned_tgts.len().div_ceil(VORONOI_BUILD_CHUNK);
+        par_map_collect_with_scratch(
+            n_chunks,
+            1,
+            true,
+            || (KdScratch::new(), Vec::<(u32, f64)>::with_capacity(8)),
+            |ci, (scratch, buf)| {
+                let s = ci * VORONOI_BUILD_CHUNK;
+                let e = (s + VORONOI_BUILD_CHUNK).min(unassigned_tgts.len());
+                let chunk = &unassigned_tgts[s..e];
+                let mut local = Vec::with_capacity(chunk.len());
+                for &ti in chunk {
+                    let q = latlon_to_unit_xyz(tgt_lats[ti as usize], tgt_lons[ti as usize]);
+                    pick_nearest_or_mir_ties(&src_tree, q, max_chord2, mir_tol_unit, scratch, buf);
+                    for &(j, _) in buf.iter() {
+                        local.push((ti, j));
                     }
-                    local
-                },
-            )
-            .flatten()
-            .collect()
+                }
+                local
+            },
+        )
+        .into_iter()
+        .flatten()
+        .collect()
     } else {
         let mut scratch = KdScratch::new();
         let mut buf = Vec::with_capacity(8);
@@ -1137,37 +1141,40 @@ impl VoronoiPlan {
         if nfields > 1 && should_parallelize(total_work) {
             let par_inner = nfields < n_threads && field_work >= PAR_WORK_THRESHOLD;
             if par_inner {
-                out.par_chunks_exact_mut(self.n_tgt)
-                    .zip(values.par_chunks_exact(self.n_src))
-                    .for_each(|(out_f, src_f)| {
-                        self.apply_field_into(src_f, out_f, eff_stat, missing_mode, true);
-                    });
+                par_chunks_mut(&mut out, self.n_tgt, true, |start, out_f| {
+                    let f = start / self.n_tgt;
+                    let src_f = &values[f * self.n_src..(f + 1) * self.n_src];
+                    self.apply_field_into(src_f, out_f, eff_stat, missing_mode, true);
+                });
             } else {
                 // Allocate per-worker scratch ONCE across all fields in the batch!
-                out.par_chunks_exact_mut(self.n_tgt)
-                    .zip(values.par_chunks_exact(self.n_src))
-                    .for_each_init(
-                        || StatScratch::for_stat(stat_kind, false),
-                        |scratch, (out_f, src_f)| {
-                            eval_stats_range_with_mode(
-                                &self.row_ptr,
-                                &self.src_idx,
-                                &self.weights,
-                                self.has_zero_weight_row,
-                                src_f,
-                                None,
-                                out_f,
-                                0,
-                                stat_kind,
-                                0.5,
-                                self.disambiguate_max,
-                                false,
-                                missing_mode,
-                                false,
-                                scratch,
-                            );
-                        },
-                    );
+                par_chunks_mut_with_scratch(
+                    &mut out,
+                    self.n_tgt,
+                    true,
+                    || StatScratch::for_stat(stat_kind, false),
+                    |start, out_f, scratch| {
+                        let f = start / self.n_tgt;
+                        let src_f = &values[f * self.n_src..(f + 1) * self.n_src];
+                        eval_stats_range_with_mode(
+                            &self.row_ptr,
+                            &self.src_idx,
+                            &self.weights,
+                            self.has_zero_weight_row,
+                            src_f,
+                            None,
+                            out_f,
+                            0,
+                            stat_kind,
+                            0.5,
+                            self.disambiguate_max,
+                            false,
+                            missing_mode,
+                            false,
+                            scratch,
+                        );
+                    },
+                );
             }
         } else if nfields > 1 {
             let mut scratch = StatScratch::for_stat(stat_kind, false);
@@ -1224,9 +1231,12 @@ impl VoronoiPlan {
             let tile = (self.n_tgt / (fullpos_core::active_rayon_threads() * 4).max(1))
                 .clamp(min_tile.min(max_tile), max_tile);
             if self.n_tgt > tile {
-                out.par_chunks_mut(tile).enumerate().for_each_init(
+                par_chunks_mut_with_scratch(
+                    out,
+                    tile,
+                    true,
                     || StatScratch::for_stat(stat_kind, false),
-                    |scratch, (ti, chunk)| {
+                    |start, chunk, scratch| {
                         eval_stats_range_with_mode(
                             &self.row_ptr,
                             &self.src_idx,
@@ -1235,7 +1245,7 @@ impl VoronoiPlan {
                             src,
                             None,
                             chunk,
-                            ti * tile,
+                            start,
                             stat_kind,
                             0.5,
                             self.disambiguate_max,

@@ -1,11 +1,11 @@
 //! Pure-Rust ECMWF OpenIFS CY49R1 subgrid-scale orographic (SSO) gravity wave drag
 //! and low-level flow blocking kernels (`gwsetup.F90`, `gwprofil.F90`, `gwdrag.F90`).
 
+use fullpos_core::streaming::par_for_each_vec_with_scratch;
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{
     gather_level_major_tile_f64, split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use crate::convection::adaptive_tile_plan;
 use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
@@ -825,28 +825,17 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
                 sub_off += sub_w;
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || {
-                    scratch_pool.checkout(|| {
-                        (
-                            SsoColScratch::new(nlev),
-                            SsoSetupMicroTileScratch::new(max_micro_cap, nlev),
-                        )
-                    })
-                },
-                |state, tile| run_tile(state, tile),
-            );
-        } else {
-            let mut state = (
-                SsoColScratch::new(nlev),
-                SsoSetupMicroTileScratch::new(max_micro_cap, nlev),
-            );
-            for tile in tiles {
-                run_tile(&mut state, tile);
-            }
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || {
+                (
+                    SsoColScratch::new(nlev),
+                    SsoSetupMicroTileScratch::new(max_micro_cap, nlev),
+                )
+            },
+            |tile, state| run_tile(state, tile),
+        );
         Ok(out)
     })
 }
@@ -1044,16 +1033,12 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
                 tau_tile.write_col_f64(lj, &sc.tau_col);
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || scratch_pool.checkout(|| GwprofilScratch::new(nlev)),
-                |sc, tile| run_tile(sc, tile),
-            );
-        } else {
-            let mut sc = GwprofilScratch::new(nlev);
-            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || GwprofilScratch::new(nlev),
+            |tile, sc| run_tile(sc, tile),
+        );
         Ok(out)
     })
 }
@@ -1374,28 +1359,17 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                 sub_off += sub_w;
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || {
-                    scratch_pool.checkout(|| {
-                        (
-                            SsoColScratch::new(nlev),
-                            SsoDragMicroTileScratch::new(max_micro_cap, nlev),
-                        )
-                    })
-                },
-                |state, tile| run_tile(state, tile),
-            );
-        } else {
-            let mut state = (
-                SsoColScratch::new(nlev),
-                SsoDragMicroTileScratch::new(max_micro_cap, nlev),
-            );
-            for tile in tiles {
-                run_tile(&mut state, tile);
-            }
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || {
+                (
+                    SsoColScratch::new(nlev),
+                    SsoDragMicroTileScratch::new(max_micro_cap, nlev),
+                )
+            },
+            |tile, state| run_tile(state, tile),
+        );
         Ok(out)
     })
 }

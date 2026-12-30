@@ -29,8 +29,11 @@
 
 use std::sync::{Arc, OnceLock};
 
+use fullpos_core::streaming::{
+    par_chunks_mut, par_for_each_vec, par_map_collect, try_par_for_each_range_dyn,
+    try_par_for_each_vec_with_scratch,
+};
 use fullpos_core::{runtime_config, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{
@@ -616,19 +619,9 @@ fn compute_node_xyz_on_figure(
             latlon_to_figure_xyz(lat, lon, semi_major, semi_minor)
         }
     };
-    if should_parallelize(n) {
-        lats_rad
-            .par_iter()
-            .zip(lons_rad.par_iter())
-            .map(|(&lat, &lon)| map_pt(lat, lon))
-            .collect()
-    } else {
-        lats_rad
-            .iter()
-            .zip(lons_rad.iter())
-            .map(|(&lat, &lon)| map_pt(lat, lon))
-            .collect()
-    }
+    par_map_collect(n, 2048, should_parallelize(n), |i| {
+        map_pt(lats_rad[i], lons_rad[i])
+    })
 }
 
 /// Exact `Atlas Quad3D::validate()` convexity test.
@@ -701,11 +694,12 @@ fn validate_mesh_quads(connectivity: &FeConnectivity, node_xyz: &[[f64; 3]]) -> 
         }
         Ok(())
     };
-    if should_parallelize(n_cells) {
-        (0..n_cells).into_par_iter().try_for_each(check_cell)
-    } else {
-        (0..n_cells).try_for_each(check_cell)
-    }
+    try_par_for_each_range_dyn(n_cells, 2048, should_parallelize(n_cells), &|start, end| {
+        for e in start..end {
+            check_cell(e)?;
+        }
+        Ok(())
+    })
 }
 
 /// Compute `MIR 1.30.2` `CalculateCellLongestDiagonal` (maximum great-circle edge or diagonal
@@ -762,10 +756,15 @@ fn calculate_longest_diagonal_sq_from_xyz(
     };
 
     if should_parallelize(n_cells) {
-        (0..n_cells)
-            .into_par_iter()
-            .map(cell_max_d2)
-            .reduce(|| 0.0_f64, f64::max)
+        let tile = 2048;
+        let n_tiles = n_cells.div_ceil(tile);
+        par_map_collect(n_tiles, 1, true, |t| {
+            let s = t * tile;
+            let e = (s + tile).min(n_cells);
+            (s..e).map(cell_max_d2).fold(0.0_f64, f64::max)
+        })
+        .into_iter()
+        .fold(0.0_f64, f64::max)
     } else {
         (0..n_cells).map(cell_max_d2).fold(0.0_f64, f64::max)
     }
@@ -1697,15 +1696,22 @@ impl FePlan {
 
         let (n_valid, max_diag_d2, max_bound_r2) = if should_parallelize(n_cells) {
             let tile = adaptive_fe_tile(n_cells);
-            cell_centroids
-                .par_chunks_mut(tile)
-                .zip(cell_bound_r2.par_chunks_mut(tile))
+            let mut tile_stats = vec![(0_usize, 0.0_f64, 0.0_f64); n_cells.div_ceil(tile)];
+            let jobs: Vec<_> = cell_centroids
+                .chunks_mut(tile)
+                .zip(cell_bound_r2.chunks_mut(tile))
+                .zip(tile_stats.iter_mut())
                 .enumerate()
-                .map(|(chunk_idx, (c_s, r_s))| eval_tile(chunk_idx * tile, c_s, r_s))
-                .reduce(
-                    || (0_usize, 0.0_f64, 0.0_f64),
-                    |a, b| (a.0 + b.0, a.1.max(b.1), a.2.max(b.2)),
-                )
+                .map(|(chunk_idx, ((c_s, r_s), stat))| (chunk_idx * tile, c_s, r_s, stat))
+                .collect();
+            par_for_each_vec(jobs, true, |(start, c_s, r_s, stat)| {
+                *stat = eval_tile(start, c_s, r_s);
+            });
+            tile_stats
+                .into_iter()
+                .fold((0_usize, 0.0_f64, 0.0_f64), |a, b| {
+                    (a.0 + b.0, a.1.max(b.1), a.2.max(b.2))
+                })
         } else {
             eval_tile(0, &mut cell_centroids, &mut cell_bound_r2)
         };
@@ -1984,17 +1990,25 @@ impl FePlan {
 
         let (n_projected, n_missing, all_quads, all_tris) = if should_parallelize(n_tgt) {
             let build_tile = runtime_config::fe_build_tile_size();
-            let counts: Vec<(usize, usize, bool, bool)> = stencil_idx
-                .par_chunks_mut(build_tile)
-                .zip(stencil_w.par_chunks_mut(build_tile))
+            let mut counts = vec![(0_usize, 0_usize, true, true); n_tgt.div_ceil(build_tile)];
+            let jobs: Vec<_> = stencil_idx
+                .chunks_mut(build_tile)
+                .zip(stencil_w.chunks_mut(build_tile))
+                .zip(counts.iter_mut())
                 .enumerate()
-                .map_init(
-                    FeBuildScratch::default,
-                    |scratch, (tile_id, (idx_tile, w_tile))| {
-                        project_tile(scratch, tile_id * build_tile, idx_tile, w_tile)
-                    },
-                )
-                .collect::<Result<Vec<_>>>()?;
+                .map(|(tile_id, ((idx_tile, w_tile), out_cnt))| {
+                    (tile_id * build_tile, idx_tile, w_tile, out_cnt)
+                })
+                .collect();
+            try_par_for_each_vec_with_scratch(
+                jobs,
+                true,
+                FeBuildScratch::default,
+                |(start, idx_tile, w_tile, out_cnt), scratch| {
+                    *out_cnt = project_tile(scratch, start, idx_tile, w_tile)?;
+                    Ok(())
+                },
+            )?;
             counts.into_iter().fold(
                 (0_usize, 0_usize, true, true),
                 |(p, m, aq, at), (dp, dm, dq, dt)| (p + dp, m + dm, aq && dq, at && dt),
@@ -2332,13 +2346,17 @@ impl FePlan {
         let kind = self.stencil_kind;
         if should_parallelize(self.n_tgt) {
             let tile = adaptive_fe_tile(self.n_tgt);
-            self.stencil_idx
-                .par_chunks(tile)
-                .zip(self.stencil_w.par_chunks(tile))
-                .zip(out.par_chunks_mut(tile))
-                .for_each(|((idx_c, w_c), out_c)| {
-                    Self::apply_range_into(values, idx_c, w_c, out_c, kind, mode);
-                });
+            par_chunks_mut(out, tile, true, |start, out_c| {
+                let end = start + out_c.len();
+                Self::apply_range_into(
+                    values,
+                    &self.stencil_idx[start..end],
+                    &self.stencil_w[start..end],
+                    out_c,
+                    kind,
+                    mode,
+                );
+            });
         } else {
             Self::apply_range_into(values, &self.stencil_idx, &self.stencil_w, out, kind, mode);
         }
@@ -2392,19 +2410,18 @@ impl FePlan {
         let total_work = nfields.saturating_mul(self.n_tgt);
         if should_parallelize(total_work) {
             if nfields >= fullpos_core::active_rayon_threads() {
-                values
-                    .par_chunks_exact(self.n_src)
-                    .zip(out.par_chunks_exact_mut(self.n_tgt))
-                    .for_each(|(src_f, out_f)| {
-                        Self::apply_range_into(
-                            src_f,
-                            &self.stencil_idx,
-                            &self.stencil_w,
-                            out_f,
-                            kind,
-                            mode,
-                        );
-                    });
+                par_chunks_mut(out, self.n_tgt, true, |start, out_f| {
+                    let f = start / self.n_tgt;
+                    let src_f = &values[f * self.n_src..(f + 1) * self.n_src];
+                    Self::apply_range_into(
+                        src_f,
+                        &self.stencil_idx,
+                        &self.stencil_w,
+                        out_f,
+                        kind,
+                        mode,
+                    );
+                });
             } else {
                 // Single parallel dispatch across all `(field, target_tile)` slices (1 Rayon
                 // barrier instead of `nfields` sequential barriers!).
@@ -2424,7 +2441,7 @@ impl FePlan {
                         tasks.push((src_f, t_id * tile, out_c));
                     }
                 }
-                tasks.into_par_iter().for_each(|(src_f, start, out_c)| {
+                par_for_each_vec(tasks, true, |(src_f, start, out_c)| {
                     let end = start + out_c.len();
                     Self::apply_range_into(
                         src_f,

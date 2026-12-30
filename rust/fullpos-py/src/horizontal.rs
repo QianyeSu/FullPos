@@ -18,8 +18,6 @@ use fullpos_core::{
 use fullpos_horizontal::{
     apply_conservative_2nd_batch_with_mode as rs_apply_conservative_2nd_batch_with_mode,
     apply_conservative_2nd_single_with_mode as rs_apply_conservative_2nd_single_with_mode,
-    apply_conservative_batch_with_mode as rs_apply_conservative_batch_with_mode,
-    apply_conservative_single_with_mode as rs_apply_conservative_single_with_mode,
     apply_csr_batch as rs_apply_csr_batch, apply_csr_into_slice as rs_apply_csr_into_slice,
     apply_knn_batch_with_options as rs_apply_knn_batch_with_options,
     apply_knn_single_with_options as rs_apply_knn_single_with_options,
@@ -57,14 +55,14 @@ use fullpos_horizontal::{
     modify_precipitation_field_batch as rs_modify_precipitation_field_batch,
     rotate_tensor_field as rs_rotate_tensor_field, rotate_vector_field as rs_rotate_vector_field,
     validate_unrotated_lambert_south_pole, AchmtOptions, ClipFieldOptions, ConservativeGrid,
-    CsrWeights, DistanceWeighting, FeMesh, FeOptions, FePlan, FeProjectionFail, FeQuadMode,
-    Fphor12Mode, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod,
-    HorizontalSurfaceConstants as RustHorizontalSurfaceConstants, InterpolationMethod, KnnOptions,
-    KnnPick, LsmWeightConfig, MaskedApplyOptions, MassWeightDpInput, MissingValueMode,
-    MonotonicMode, OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec,
-    SimRefMaxOptions, SimReflectivityConfig, SlopeLimiter, SourceRowGrid, SpaceViewSweep,
-    VoronoiConfig, VoronoiStat, ZeroAllocFloat, DEFAULT_CLIMATE_FILTER_DELTA_M,
-    DEFAULT_LSM_WEIGHT_ADJUSTMENT,
+    ConservativePlan, CsrWeights, DistanceWeighting, FeMesh, FeOptions, FePlan, FeProjectionFail,
+    FeQuadMode, Fphor12Mode, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs, HaloKernelInputs,
+    HealpixInterpMethod, HorizontalSurfaceConstants as RustHorizontalSurfaceConstants,
+    InterpolationMethod, KnnOptions, KnnPick, LsmWeightConfig, MaskedApplyOptions,
+    MassWeightDpInput, MissingValueMode, MonotonicMode, OrographyCorrectionOptions,
+    PhysicalFieldKind, PolarMode, ProjectionSpec, SimRefMaxOptions, SimReflectivityConfig,
+    SlopeLimiter, SourceRowGrid, SpaceViewSweep, VoronoiConfig, VoronoiStat, ZeroAllocFloat,
+    DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT,
 };
 use numpy::{
     PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
@@ -3002,7 +3000,70 @@ fn grid_cell_areas<'py>(
     Ok(into_pyarray1(py, areas))
 }
 
-fn apply_conservative_typed<'py, T: FfiFloat>(
+trait ConservativePlanFloat: FfiFloat {
+    fn apply_plan_single(
+        plan: &ConservativePlan,
+        values: &[Self],
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+    ) -> fullpos_core::Result<Vec<Self>>;
+
+    fn apply_plan_batch(
+        plan: &ConservativePlan,
+        values: &[Self],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+    ) -> fullpos_core::Result<Vec<Self>>;
+}
+
+impl ConservativePlanFloat for f32 {
+    #[inline]
+    fn apply_plan_single(
+        plan: &ConservativePlan,
+        values: &[Self],
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+    ) -> fullpos_core::Result<Vec<Self>> {
+        plan.apply_single_with_mode_f32(values, src_mask, missing_mode)
+    }
+
+    #[inline]
+    fn apply_plan_batch(
+        plan: &ConservativePlan,
+        values: &[Self],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+    ) -> fullpos_core::Result<Vec<Self>> {
+        plan.apply_batch_with_mode_f32(values, nfields, src_mask, missing_mode)
+    }
+}
+
+impl ConservativePlanFloat for f64 {
+    #[inline]
+    fn apply_plan_single(
+        plan: &ConservativePlan,
+        values: &[Self],
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+    ) -> fullpos_core::Result<Vec<Self>> {
+        plan.apply_single_with_mode_f64(values, src_mask, missing_mode)
+    }
+
+    #[inline]
+    fn apply_plan_batch(
+        plan: &ConservativePlan,
+        values: &[Self],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+    ) -> fullpos_core::Result<Vec<Self>> {
+        plan.apply_batch_with_mode_f64(values, nfields, src_mask, missing_mode)
+    }
+}
+
+fn apply_conservative_typed<'py, T: ConservativePlanFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src: &ConservativeGrid,
@@ -3022,10 +3083,11 @@ fn apply_conservative_typed<'py, T: FfiFloat>(
     )?;
     let mask_b = borrow_src_mask_for_shape(py, src_mask, nfields_opt, n_src)?;
     let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
-    let out = detach_scoped(py, || match nfields_opt {
-        None => rs_apply_conservative_single_with_mode(val_s, src, tgt, mask_s, missing_mode),
-        Some(nf) => {
-            rs_apply_conservative_batch_with_mode(val_s, nf, src, tgt, mask_s, missing_mode)
+    let out = detach_scoped(py, || {
+        let plan = global_conservative_cache().get_or_build(src, tgt)?;
+        match nfields_opt {
+            None => T::apply_plan_single(&plan, val_s, mask_s, missing_mode),
+            Some(nf) => T::apply_plan_batch(&plan, val_s, nf, mask_s, missing_mode),
         }
     })
     .map_err(error_to_py)?;

@@ -1,8 +1,11 @@
 //! Stateful cross-chunk column integral accumulators (`column_integral`, `diagnose_tcwv`,
 //! `diagnose_ivt`, `diagnose_column_energy`, and chunked geopotential reconstruction).
 
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_3, par_for_each_vec, par_for_each_vec_with_scratch,
+    try_par_for_each_range_dyn, try_par_for_each_vec_with_scratch,
+};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::column_integral::{
     step_energy_layer, step_ivt_coupled_layer, step_scalar_layer, BoundSpec, ColumnEnergyResult,
@@ -954,16 +957,9 @@ impl StreamingColumnIntegralAccumulator {
                 p_bottom,
                 ps_opt,
             };
-            if parallelize {
-                tiles
-                    .into_par_iter()
-                    .try_for_each_init(TileScratch::new, |s, t| run_scalar_tile_1d(s, t, &ctx))?;
-            } else {
-                let mut scratch = TileScratch::new();
-                for tile in tiles {
-                    run_scalar_tile_1d(&mut scratch, tile, &ctx)?;
-                }
-            }
+            try_par_for_each_vec_with_scratch(tiles, parallelize, TileScratch::new, |t, s| {
+                run_scalar_tile_1d(s, t, &ctx)
+            })?;
         } else {
             let tiles = collect_tiles_strided(
                 acc0,
@@ -994,16 +990,9 @@ impl StreamingColumnIntegralAccumulator {
                 p_bottom,
                 ps_opt,
             };
-            if parallelize {
-                tiles
-                    .into_par_iter()
-                    .for_each_init(TileScratch::new, |s, t| run_scalar_tile_strided(s, t, &ctx));
-            } else {
-                let mut scratch = TileScratch::new();
-                for tile in tiles {
-                    run_scalar_tile_strided(&mut scratch, tile, &ctx);
-                }
-            }
+            par_for_each_vec_with_scratch(tiles, parallelize, TileScratch::new, |t, s| {
+                run_scalar_tile_strided(s, t, &ctx)
+            });
         }
         self.level_mask.commit_range(k_start, k_stop);
         self.levels_accumulated += chunk_levels;
@@ -1092,18 +1081,9 @@ impl StreamingColumnIntegralAccumulator {
                     v_curr_buf,
                     stream_tile,
                 );
-                if parallelize {
-                    tiles
-                        .into_par_iter()
-                        .for_each_init(TileScratch::new, |s, t| {
-                            run_seam_scalar_tile_1d(s, t, &ctx)
-                        });
-                } else {
-                    let mut scratch = TileScratch::new();
-                    for tile in tiles {
-                        run_seam_scalar_tile_1d(&mut scratch, tile, &ctx);
-                    }
-                }
+                par_for_each_vec_with_scratch(tiles, parallelize, TileScratch::new, |t, s| {
+                    run_seam_scalar_tile_1d(s, t, &ctx)
+                });
             } else {
                 let tiles = collect_seam_tiles_strided(
                     acc0,
@@ -1118,18 +1098,9 @@ impl StreamingColumnIntegralAccumulator {
                     n_inner,
                     stream_tile,
                 );
-                if parallelize {
-                    tiles
-                        .into_par_iter()
-                        .for_each_init(TileScratch::new, |s, t| {
-                            run_seam_scalar_tile_strided(s, t, &ctx)
-                        });
-                } else {
-                    let mut scratch = TileScratch::new();
-                    for tile in tiles {
-                        run_seam_scalar_tile_strided(&mut scratch, tile, &ctx);
-                    }
-                }
+                par_for_each_vec_with_scratch(tiles, parallelize, TileScratch::new, |t, s| {
+                    run_seam_scalar_tile_strided(s, t, &ctx)
+                });
             }
 
             let pop = (self.levels_accumulated + chunk_levels).min(2);
@@ -1243,16 +1214,9 @@ impl StreamingColumnIntegralAccumulator {
                 None,
                 stream_tile,
             );
-            if parallelize {
-                tiles
-                    .into_par_iter()
-                    .try_for_each_init(TileScratch::new, |s, t| run_ivt_tile_1d(s, t, &ctx))?;
-            } else {
-                let mut scratch = TileScratch::new();
-                for tile in tiles {
-                    run_ivt_tile_1d(&mut scratch, tile, &ctx)?;
-                }
-            }
+            try_par_for_each_vec_with_scratch(tiles, parallelize, TileScratch::new, |t, s| {
+                run_ivt_tile_1d(s, t, &ctx)
+            })?;
         } else {
             let tiles = collect_tiles_strided(
                 acc0,
@@ -1271,16 +1235,9 @@ impl StreamingColumnIntegralAccumulator {
                 n_inner,
                 stream_tile,
             );
-            if parallelize {
-                tiles
-                    .into_par_iter()
-                    .try_for_each_init(TileScratch::new, |s, t| run_ivt_tile_strided(s, t, &ctx))?;
-            } else {
-                let mut scratch = TileScratch::new();
-                for tile in tiles {
-                    run_ivt_tile_strided(&mut scratch, tile, &ctx)?;
-                }
-            }
+            try_par_for_each_vec_with_scratch(tiles, parallelize, TileScratch::new, |t, s| {
+                run_ivt_tile_strided(s, t, &ctx)
+            })?;
         }
         self.level_mask.commit_range(k_start, k_stop);
         self.levels_accumulated += chunk_levels;
@@ -1519,18 +1476,9 @@ impl StreamingColumnIntegralAccumulator {
                     opt_nonempty(last_t),
                     stream_tile,
                 );
-                if parallelize {
-                    tiles
-                        .into_par_iter()
-                        .try_for_each_init(TileScratch::new, |s, t| {
-                            run_energy_tile_1d(s, t, &ctx)
-                        })?;
-                } else {
-                    let mut scratch = TileScratch::new();
-                    for tile in tiles {
-                        run_energy_tile_1d(&mut scratch, tile, &ctx)?;
-                    }
-                }
+                try_par_for_each_vec_with_scratch(tiles, parallelize, TileScratch::new, |t, s| {
+                    run_energy_tile_1d(s, t, &ctx)
+                })?;
             } else {
                 let tiles = collect_tiles_strided(
                     acc0,
@@ -1549,18 +1497,9 @@ impl StreamingColumnIntegralAccumulator {
                     n_inner,
                     stream_tile,
                 );
-                if parallelize {
-                    tiles
-                        .into_par_iter()
-                        .try_for_each_init(TileScratch::new, |s, t| {
-                            run_energy_tile_strided(s, t, &ctx)
-                        })?;
-                } else {
-                    let mut scratch = TileScratch::new();
-                    for tile in tiles {
-                        run_energy_tile_strided(&mut scratch, tile, &ctx)?;
-                    }
-                }
+                try_par_for_each_vec_with_scratch(tiles, parallelize, TileScratch::new, |t, s| {
+                    run_energy_tile_strided(s, t, &ctx)
+                })?;
             }
         }
 
@@ -1665,30 +1604,28 @@ impl StreamingColumnIntegralAccumulator {
         };
 
         if should_parallelize(self.ncol) {
-            acc0.par_chunks_mut(tile_w)
-                .zip(any0.par_chunks_mut(tile_w))
-                .zip(nan0.par_chunks_mut(tile_w))
-                .zip(col_flags.par_chunks_mut(tile_w))
-                .zip(col_state.par_chunks(tile_w))
-                .zip(p_prev.par_chunks(tile_w))
-                .zip(p_curr.par_chunks(tile_w))
-                .zip(v_curr.par_chunks(tile_w))
+            let jobs: Vec<_> = acc0
+                .chunks_mut(tile_w)
+                .zip(any0.chunks_mut(tile_w))
+                .zip(nan0.chunks_mut(tile_w))
+                .zip(col_flags.chunks_mut(tile_w))
                 .enumerate()
-                .for_each(
-                    |(t_idx, (((((((a0_t, y0_t), n0_t), f_t), st_t), pp_t), pc_t), vc_t))| {
-                        run_tile(
-                            t_idx * tile_w,
-                            a0_t,
-                            y0_t,
-                            n0_t,
-                            f_t,
-                            st_t,
-                            pp_t,
-                            pc_t,
-                            vc_t,
-                        );
-                    },
+                .collect();
+            par_for_each_vec(jobs, true, |(t_idx, (((a0_t, y0_t), n0_t), f_t))| {
+                let start = t_idx * tile_w;
+                let end = start + a0_t.len();
+                run_tile(
+                    start,
+                    a0_t,
+                    y0_t,
+                    n0_t,
+                    f_t,
+                    &col_state[start..end],
+                    &p_prev[start..end],
+                    &p_curr[start..end],
+                    &v_curr[start..end],
                 );
+            });
         } else {
             run_tile(
                 0, acc0, any0, nan0, col_flags, col_state, p_prev, p_curr, v_curr,
@@ -2041,49 +1978,34 @@ fn finish_col_vec_in_place(
             || (skipna
                 && ((f & COL_FLAG_ANY_VALID_P) == 0 || ((f & COL_FLAG_ANY_W) != 0 && a == 0)))
     };
-    if should_parallelize(raw.len()) {
-        raw.par_chunks_mut(tile_w)
-            .zip(any.par_chunks(tile_w))
-            .zip(nan.par_chunks(tile_w))
-            .zip(col_flags.par_chunks(tile_w))
-            .for_each(|(((r_t, a_t), n_t), f_t)| {
-                for j in 0..r_t.len() {
-                    r_t[j] = if is_bad(n_t[j], a_t[j], f_t[j]) {
-                        f64::NAN
-                    } else {
-                        r_t[j] * inv_g
-                    };
-                }
-            });
-    } else {
-        for j in 0..raw.len() {
-            raw[j] = if is_bad(nan[j], any[j], col_flags[j]) {
+    let par = should_parallelize(raw.len());
+    par_chunks_mut(&mut raw, tile_w, par, |start, r_t| {
+        for lj in 0..r_t.len() {
+            let j = start + lj;
+            r_t[lj] = if is_bad(nan[j], any[j], col_flags[j]) {
                 f64::NAN
             } else {
-                raw[j] * inv_g
+                r_t[lj] * inv_g
             };
         }
-    }
+    });
     raw
 }
 
 fn compute_ivt_magnitude(u: &[f64], v: &[f64]) -> Vec<f64> {
     let mut mag = vec![0.0_f64; u.len()];
     let tile_w = fullpos_core::runtime_config::stream_tile_cols();
-    if should_parallelize(u.len()) {
-        mag.par_chunks_mut(tile_w)
-            .zip(u.par_chunks(tile_w))
-            .zip(v.par_chunks(tile_w))
-            .for_each(|((m_t, u_t), v_t)| {
-                for j in 0..m_t.len() {
-                    m_t[j] = u_t[j].hypot(v_t[j]);
-                }
-            });
-    } else {
-        for j in 0..u.len() {
-            mag[j] = u[j].hypot(v[j]);
-        }
-    }
+    par_chunks_mut(
+        &mut mag,
+        tile_w,
+        should_parallelize(u.len()),
+        |start, m_t| {
+            for lj in 0..m_t.len() {
+                let j = start + lj;
+                m_t[lj] = u[j].hypot(v[j]);
+            }
+        },
+    );
     mag
 }
 
@@ -2096,28 +2018,21 @@ fn merge_channel(
     src_nan: &[u8],
 ) {
     let tile_w = fullpos_core::runtime_config::stream_tile_cols();
-    if should_parallelize(dst_acc.len()) {
-        dst_acc
-            .par_chunks_mut(tile_w)
-            .zip(dst_any.par_chunks_mut(tile_w))
-            .zip(dst_nan.par_chunks_mut(tile_w))
-            .zip(src_acc.par_chunks(tile_w))
-            .zip(src_any.par_chunks(tile_w))
-            .zip(src_nan.par_chunks(tile_w))
-            .for_each(|(((((da, dy), dn), sa), sy), sn)| {
-                for j in 0..da.len() {
-                    da[j] += sa[j];
-                    dy[j] |= sy[j];
-                    dn[j] |= sn[j];
-                }
-            });
-    } else {
-        for j in 0..dst_acc.len() {
-            dst_acc[j] += src_acc[j];
-            dst_any[j] |= src_any[j];
-            dst_nan[j] |= src_nan[j];
-        }
-    }
+    par_chunks_mut_3(
+        dst_acc,
+        dst_any,
+        dst_nan,
+        tile_w,
+        should_parallelize(dst_acc.len()),
+        |start, da, dy, dn| {
+            for lj in 0..da.len() {
+                let j = start + lj;
+                da[lj] += src_acc[j];
+                dy[lj] |= src_any[j];
+                dn[lj] |= src_nan[j];
+            }
+        },
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -2753,11 +2668,12 @@ pub(crate) fn validate_half_pressures_typed<P: FullposFloat>(
             let col = &p_s[j * n_half..(j + 1) * n_half];
             check_col_fast(col, reversed)
         };
-        if parallelize {
-            (0..ncol).into_par_iter().try_for_each(check_col)
-        } else {
-            (0..ncol).try_for_each(check_col)
-        }
+        try_par_for_each_range_dyn(ncol, 64, parallelize, &|start, end| {
+            for j in start..end {
+                check_col(j)?;
+            }
+            Ok(())
+        })
     } else {
         let n_inner_tiles = n_inner.div_ceil(VALIDATE_HALF_P_TILE_COLS);
         let total_tiles = n_outer.saturating_mul(n_inner_tiles);
@@ -2807,11 +2723,12 @@ pub(crate) fn validate_half_pressures_typed<P: FullposFloat>(
             }
             Ok(())
         };
-        if parallelize {
-            (0..total_tiles).into_par_iter().try_for_each(check_tile)
-        } else {
-            (0..total_tiles).try_for_each(check_tile)
-        }
+        try_par_for_each_range_dyn(total_tiles, 1, parallelize, &|start, end| {
+            for tile_id in start..end {
+                check_tile(tile_id)?;
+            }
+            Ok(())
+        })
     }
 }
 

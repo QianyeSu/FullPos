@@ -4469,7 +4469,7 @@ pub fn repack_contiguous_tiles(
     tile_shape: &[usize],
     itemsize: usize,
 ) -> Result<Vec<(Vec<usize>, Vec<u8>)>> {
-    use rayon::prelude::*;
+    use crate::streaming::par_map_collect;
 
     if block_shape.len() != tile_shape.len() {
         return Err(FullposError::dim_mismatch(
@@ -4572,12 +4572,9 @@ pub fn repack_contiguous_tiles(
         }
         (starts, buf)
     };
+    let par = coords.len() > 1 && crate::streaming::should_parallelize(src.len());
     let out: Vec<(Vec<usize>, Vec<u8>)> =
-        if coords.len() > 1 && crate::streaming::should_parallelize(src.len()) {
-            coords.into_par_iter().map(pack_tile).collect()
-        } else {
-            coords.into_iter().map(pack_tile).collect()
-        };
+        par_map_collect(coords.len(), 1, par, |ci| pack_tile(coords[ci].clone()));
 
     Ok(out)
 }

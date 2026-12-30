@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
 use fullpos_core::streaming::StreamingMemoryEstimate;
+use fullpos_core::streaming::{par_chunks_mut, par_for_each_range_dyn};
 use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec};
 use numpy::ndarray::{
     Array2, Array3, ArrayD, ArrayView1, ArrayView2, ArrayView3, ArrayViewD, IxDyn, ShapeBuilder,
@@ -21,7 +22,6 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple};
 #[cfg(feature = "physics")]
 use pyo3::types::{PyBytes, PyString};
-use rayon::prelude::*;
 
 // ============================================================================
 // Float Element Trait & Precision Dispatch Macros
@@ -1568,17 +1568,9 @@ fn init_vec_chunks<T: Copy + Send + Sync>(
     }
     let mut dst: Vec<T> = Vec::with_capacity(total);
     let uninit = &mut dst.spare_capacity_mut()[..total];
-    if use_par {
-        uninit
-            .par_chunks_mut(chunk_len)
-            .enumerate()
-            .for_each(|(ci, chunk)| fill_chunk(ci, chunk));
-    } else {
-        uninit
-            .chunks_mut(chunk_len)
-            .enumerate()
-            .for_each(|(ci, chunk)| fill_chunk(ci, chunk));
-    }
+    par_chunks_mut(uninit, chunk_len, use_par, |start, chunk| {
+        fill_chunk(start / chunk_len, chunk);
+    });
     // SAFETY: `fill_chunk` initializes every slot in `0..total`.
     unsafe { dst.set_len(total) };
     dst
@@ -1595,13 +1587,11 @@ fn init_vec_strips<T: Copy + Send + Sync>(
     }
     let mut dst: Vec<T> = Vec::with_capacity(total);
     let dst_ptr = SendMutUninitPtr(dst.spare_capacity_mut()[..total].as_mut_ptr());
-    if use_par {
-        (0..n_strips)
-            .into_par_iter()
-            .for_each(|s| fill_strip(s, dst_ptr));
-    } else {
-        (0..n_strips).for_each(|s| fill_strip(s, dst_ptr));
-    }
+    par_for_each_range_dyn(n_strips, 1, use_par, &|start, end| {
+        for s in start..end {
+            fill_strip(s, dst_ptr);
+        }
+    });
     // SAFETY: `fill_strip` partitions `0..total` into disjoint initialized strips.
     unsafe { dst.set_len(total) };
     dst

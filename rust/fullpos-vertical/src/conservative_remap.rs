@@ -16,8 +16,8 @@
 //!   transpose allocations.
 //! - Zero-branch all-finite column fast path plus segment-isolated `NaN` / masked layer handling.
 
+use fullpos_core::streaming::{try_par_chunks_mut_with_scratch, try_par_for_each_vec_with_scratch};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::column_integral::ZeroAllocFloat;
 use crate::pp_chain::should_parallelize;
@@ -1969,18 +1969,15 @@ fn execute_conservative_remap_strided<T: ZeroAllocFloat, P: FullposFloat>(
                 Ok(())
             };
 
-        if should_parallelize(ncol * nlev.max(nout)) {
-            let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-            out.par_chunks_mut(vertical_tile * nout)
-                .enumerate()
-                .try_for_each_init(
-                    || TileScratch::new(nlev, nout, ppm_mode, !src_is_1d, !tgt_is_1d),
-                    |scratch, (tile_idx, chunk)| run_tile(scratch, tile_idx * vertical_tile, chunk),
-                )?;
-        } else {
-            let mut scratch = TileScratch::new(nlev, nout, ppm_mode, !src_is_1d, !tgt_is_1d);
-            run_tile(&mut scratch, 0, &mut out)?;
-        }
+        let parallel = should_parallelize(ncol * nlev.max(nout));
+        let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
+        try_par_chunks_mut_with_scratch(
+            &mut out,
+            vertical_tile * nout,
+            parallel,
+            || TileScratch::new(nlev, nout, ppm_mode, !src_is_1d, !tgt_is_1d),
+            |start, chunk, scratch| run_tile(scratch, start / nout, chunk),
+        )?;
         return Ok(out);
     }
 
@@ -2044,37 +2041,23 @@ fn execute_conservative_remap_strided<T: ZeroAllocFloat, P: FullposFloat>(
         Ok(())
     };
 
-    if should_parallelize(ncol * nlev.max(nout)) {
-        tiles.into_par_iter().try_for_each_init(
-            || {
-                StridedTileBufs::<T, P>::new(
-                    nlev,
-                    nout,
-                    ppm_mode,
-                    !src_is_1d,
-                    !tgt_is_1d,
-                    need_tile_ps,
-                    need_tile_pt,
-                    strided_tile,
-                )
-            },
-            run_strided_tile,
-        )?;
-    } else {
-        let mut bufs = StridedTileBufs::<T, P>::new(
-            nlev,
-            nout,
-            ppm_mode,
-            !src_is_1d,
-            !tgt_is_1d,
-            need_tile_ps,
-            need_tile_pt,
-            strided_tile,
-        );
-        for tile in tiles {
-            run_strided_tile(&mut bufs, tile)?;
-        }
-    }
+    try_par_for_each_vec_with_scratch(
+        tiles,
+        should_parallelize(ncol * nlev.max(nout)),
+        || {
+            StridedTileBufs::<T, P>::new(
+                nlev,
+                nout,
+                ppm_mode,
+                !src_is_1d,
+                !tgt_is_1d,
+                need_tile_ps,
+                need_tile_pt,
+                strided_tile,
+            )
+        },
+        |tile, bufs| run_strided_tile(bufs, tile),
+    )?;
 
     Ok(out)
 }

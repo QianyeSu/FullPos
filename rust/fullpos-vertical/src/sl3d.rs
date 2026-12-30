@@ -17,8 +17,11 @@
 
 use core::f64::consts::{FRAC_PI_2, PI};
 
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_with_scratch, par_for_each_vec, par_for_each_vec_with_scratch,
+    par_map_collect,
+};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 const TWO_PI: f64 = 2.0 * PI;
 const WENO_EPS_MAX: f64 = 100.0 * f64::EPSILON;
@@ -909,25 +912,18 @@ impl SplineThomas {
         let nlev = self.setup.nlev;
         let stride_c = nlev + 2;
         debug_assert_eq!(coeffs.len(), stride_c * npts_horiz);
-        if fullpos_core::streaming::should_parallelize(npts_horiz.saturating_mul(nlev)) {
-            coeffs.par_chunks_mut(stride_c).enumerate().for_each_init(
-                || vec![0.0_f64; stride_c],
-                |tmp, (col, out_c)| {
-                    self.solve_column(field, npts_horiz, col, tmp);
-                    for (dst, &v) in out_c.iter_mut().zip(tmp.iter()) {
-                        *dst = T::from_f64(v);
-                    }
-                },
-            );
-        } else {
-            let mut tmp = vec![0.0_f64; stride_c];
-            for (col, out_c) in coeffs.chunks_mut(stride_c).enumerate() {
-                self.solve_column(field, npts_horiz, col, &mut tmp);
+        par_chunks_mut_with_scratch(
+            coeffs,
+            stride_c,
+            fullpos_core::streaming::should_parallelize(npts_horiz.saturating_mul(nlev)),
+            || vec![0.0_f64; stride_c],
+            |start, out_c, tmp| {
+                self.solve_column(field, npts_horiz, start / stride_c, tmp);
                 for (dst, &v) in out_c.iter_mut().zip(tmp.iter()) {
                     *dst = T::from_f64(v);
                 }
-            }
-        }
+            },
+        );
     }
 }
 
@@ -1910,9 +1906,9 @@ pub fn apply_qm_limiter<T: FullposFloat>(
 
     let par = ncol > QM_TILE_COLS && fullpos_core::streaming::should_parallelize(total);
     if par {
-        let mut tiles = split_level_col_tiles_mut(&mut out, nlev, ncol, QM_TILE_COLS);
-        tiles.par_iter_mut().for_each(|(t0, out_rows)| {
-            run_tile(*t0, out_rows);
+        let tiles = split_level_col_tiles_mut(&mut out, nlev, ncol, QM_TILE_COLS);
+        par_for_each_vec(tiles, true, |(t0, mut out_rows)| {
+            run_tile(t0, &mut out_rows);
         });
     } else {
         for t0 in (0..ncol).step_by(QM_TILE_COLS) {
@@ -3465,11 +3461,13 @@ impl Sl3dPlan {
             }
         };
         if par {
-            let mut tiles = split_level_col_tiles_mut(dst, nlev_out, ncol_out, QM_TILE_COLS);
-            tiles.par_iter_mut().for_each_init(
+            let tiles = split_level_col_tiles_mut(dst, nlev_out, ncol_out, QM_TILE_COLS);
+            par_for_each_vec_with_scratch(
+                tiles,
+                true,
                 || vec![0.0_f64; scratch_len],
-                |scratch, (t0, out_rows)| {
-                    run_tile(*t0, out_rows, scratch);
+                |(t0, mut out_rows), scratch| {
+                    run_tile(t0, &mut out_rows, scratch);
                 },
             );
         } else {
@@ -3533,19 +3531,12 @@ impl Sl3dPlan {
                         pt.pdver,
                     )
                 };
-                if par {
-                    dst.par_chunks_mut(256)
-                        .zip(pts.par_chunks(256))
-                        .for_each(|(oc, pc)| {
-                            for (o, pt) in oc.iter_mut().zip(pc.iter()) {
-                                write_sl3d_out(o, eval_lin(pt), add);
-                            }
-                        });
-                } else {
-                    for (o, pt) in dst.iter_mut().zip(pts.iter()) {
+                par_chunks_mut(dst, 256, par, |start, oc| {
+                    let len = oc.len();
+                    for (o, pt) in oc.iter_mut().zip(pts[start..start + len].iter()) {
                         write_sl3d_out(o, eval_lin(pt), add);
                     }
-                }
+                });
             }
             Sl3dPlanStorage::Cubic(pts) => {
                 let pts = &pts[pt_start..pt_end];
@@ -3560,19 +3551,12 @@ impl Sl3dPlan {
                         val
                     }
                 };
-                if par {
-                    dst.par_chunks_mut(256)
-                        .zip(pts.par_chunks(256))
-                        .for_each(|(oc, pc)| {
-                            for (o, pt) in oc.iter_mut().zip(pc.iter()) {
-                                write_sl3d_out(o, eval_c(pt), add);
-                            }
-                        });
-                } else {
-                    for (o, pt) in dst.iter_mut().zip(pts.iter()) {
+                par_chunks_mut(dst, 256, par, |start, oc| {
+                    let len = oc.len();
+                    for (o, pt) in oc.iter_mut().zip(pts[start..start + len].iter()) {
                         write_sl3d_out(o, eval_c(pt), add);
                     }
-                }
+                });
             }
             Sl3dPlanStorage::Weno(pts) => {
                 let pts = &pts[pt_start..pt_end];
@@ -3586,19 +3570,12 @@ impl Sl3dPlan {
                         val
                     }
                 };
-                if par {
-                    dst.par_chunks_mut(256)
-                        .zip(pts.par_chunks(256))
-                        .for_each(|(oc, pc)| {
-                            for (o, pt) in oc.iter_mut().zip(pc.iter()) {
-                                write_sl3d_out(o, eval_w(pt), add);
-                            }
-                        });
-                } else {
-                    for (o, pt) in dst.iter_mut().zip(pts.iter()) {
+                par_chunks_mut(dst, 256, par, |start, oc| {
+                    let len = oc.len();
+                    for (o, pt) in oc.iter_mut().zip(pts[start..start + len].iter()) {
                         write_sl3d_out(o, eval_w(pt), add);
                     }
-                }
+                });
             }
             Sl3dPlanStorage::Vspcqm(pts) => {
                 let pts = &pts[pt_start..pt_end];
@@ -3627,23 +3604,18 @@ impl Sl3dPlan {
                         val
                     }
                 };
-                if par {
-                    dst.par_chunks_mut(256)
-                        .zip(pts.par_chunks(256))
-                        .for_each_init(
-                            || vec![0.0_f64; scratch_len],
-                            |scratch, (oc, pc)| {
-                                for (o, pt) in oc.iter_mut().zip(pc.iter()) {
-                                    write_sl3d_out(o, eval_v(pt, scratch), add);
-                                }
-                            },
-                        );
-                } else {
-                    let mut scratch = vec![0.0_f64; scratch_len];
-                    for (o, pt) in dst.iter_mut().zip(pts.iter()) {
-                        write_sl3d_out(o, eval_v(pt, &mut scratch), add);
-                    }
-                }
+                par_chunks_mut_with_scratch(
+                    dst,
+                    256,
+                    par,
+                    || vec![0.0_f64; scratch_len],
+                    |start, oc, scratch| {
+                        let len = oc.len();
+                        for (o, pt) in oc.iter_mut().zip(pts[start..start + len].iter()) {
+                            write_sl3d_out(o, eval_v(pt, scratch), add);
+                        }
+                    },
+                );
             }
         }
         Ok(())
@@ -3666,34 +3638,16 @@ fn build_plan_storage<T: FullposFloat>(
     let par = fullpos_core::streaming::should_parallelize(n_pts);
     match method {
         Sl3dMethod::Linear => {
-            let pts = if par {
-                (0..n_pts)
-                    .into_par_iter()
-                    .map(|i| {
-                        build_linear_plan_point(
-                            grid,
-                            vspec,
-                            (target_lats_rad[i], target_lons_rad[i], target_levels[i]),
-                            bounds,
-                            comad,
-                            i,
-                        )
-                    })
-                    .collect()
-            } else {
-                (0..n_pts)
-                    .map(|i| {
-                        build_linear_plan_point(
-                            grid,
-                            vspec,
-                            (target_lats_rad[i], target_lons_rad[i], target_levels[i]),
-                            bounds,
-                            comad,
-                            i,
-                        )
-                    })
-                    .collect()
-            };
+            let pts = par_map_collect(n_pts, 256, par, |i| {
+                build_linear_plan_point(
+                    grid,
+                    vspec,
+                    (target_lats_rad[i], target_lons_rad[i], target_levels[i]),
+                    bounds,
+                    comad,
+                    i,
+                )
+            });
             Sl3dPlanStorage::Linear(pts)
         }
         Sl3dMethod::Cubic | Sl3dMethod::CubicQm => {
@@ -3733,11 +3687,7 @@ fn build_plan_storage<T: FullposFloat>(
                     },
                 }
             };
-            let pts = if par {
-                (0..n_pts).into_par_iter().map(mk).collect()
-            } else {
-                (0..n_pts).map(mk).collect()
-            };
+            let pts = par_map_collect(n_pts, 256, par, mk);
             Sl3dPlanStorage::Cubic(pts)
         }
         Sl3dMethod::Weno => {
@@ -3783,11 +3733,7 @@ fn build_plan_storage<T: FullposFloat>(
                     },
                 }
             };
-            let pts = if par {
-                (0..n_pts).into_par_iter().map(mk).collect()
-            } else {
-                (0..n_pts).map(mk).collect()
-            };
+            let pts = par_map_collect(n_pts, 256, par, mk);
             Sl3dPlanStorage::Weno(pts)
         }
         Sl3dMethod::Vspcqm => {
@@ -3824,11 +3770,7 @@ fn build_plan_storage<T: FullposFloat>(
                     },
                 }
             };
-            let pts = if par {
-                (0..n_pts).into_par_iter().map(mk).collect()
-            } else {
-                (0..n_pts).map(mk).collect()
-            };
+            let pts = par_map_collect(n_pts, 256, par, mk);
             Sl3dPlanStorage::Vspcqm(pts)
         }
     }
@@ -4002,14 +3944,13 @@ fn interpolate_many_fused_into<T: FullposFloat>(
             if let Some((nlev_out, ncol_out, zrveta)) = conserving {
                 let par_tiles = par && ncol_out > QM_TILE_COLS;
                 if par_tiles {
-                    let mut tiles =
-                        split_level_col_tiles_mut(dst, nlev_out, ncol_out, QM_TILE_COLS);
-                    tiles.par_iter_mut().for_each(|(t0, out_rows)| {
+                    let tiles = split_level_col_tiles_mut(dst, nlev_out, ncol_out, QM_TILE_COLS);
+                    par_for_each_vec(tiles, true, |(t0, mut out_rows)| {
                         let tile_len = out_rows[0].len();
                         let mut zsurpl = [0.0_f64; QM_TILE_COLS];
                         for (k, out_row) in out_rows.iter_mut().enumerate() {
                             let r_k = zrveta[k];
-                            let row_base = k * ncol_out + *t0;
+                            let row_base = k * ncol_out + t0;
                             for lj in 0..tile_len {
                                 let (val, zmin, zmax, has_bounds) = eval_one_raw(row_base + lj);
                                 let limited = ilmc_apply_raw_step(
@@ -4049,32 +3990,19 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                         }
                     }
                 }
-            } else if par {
-                const CHUNK: usize = 256;
-                dst.par_chunks_mut(CHUNK)
-                    .enumerate()
-                    .for_each(|(chunk_idx, out_chunk)| {
-                        let base = chunk_idx * CHUNK;
-                        for (local_i, o) in out_chunk.iter_mut().enumerate() {
-                            let (val, zmin, zmax, has_bounds) = eval_one_raw(base + local_i);
-                            let v = if has_bounds {
-                                val.clamp(zmin, zmax)
-                            } else {
-                                val
-                            };
-                            write_sl3d_out(o, v, add);
-                        }
-                    });
             } else {
-                for (i, o) in dst.iter_mut().enumerate() {
-                    let (val, zmin, zmax, has_bounds) = eval_one_raw(i);
-                    let v = if has_bounds {
-                        val.clamp(zmin, zmax)
-                    } else {
-                        val
-                    };
-                    write_sl3d_out(o, v, add);
-                }
+                const CHUNK: usize = 256;
+                par_chunks_mut(dst, CHUNK, par, |base, out_chunk| {
+                    for (local_i, o) in out_chunk.iter_mut().enumerate() {
+                        let (val, zmin, zmax, has_bounds) = eval_one_raw(base + local_i);
+                        let v = if has_bounds {
+                            val.clamp(zmin, zmax)
+                        } else {
+                            val
+                        };
+                        write_sl3d_out(o, v, add);
+                    }
+                });
             }
         }
         return Ok(());
@@ -4134,15 +4062,17 @@ fn interpolate_many_fused_into<T: FullposFloat>(
         if let Some((nlev_out, ncol_out, zrveta)) = conserving {
             let par_tiles = par && ncol_out > QM_TILE_COLS;
             if par_tiles {
-                let mut tiles = split_level_col_tiles_mut(dst, nlev_out, ncol_out, QM_TILE_COLS);
-                tiles.par_iter_mut().for_each_init(
+                let tiles = split_level_col_tiles_mut(dst, nlev_out, ncol_out, QM_TILE_COLS);
+                par_for_each_vec_with_scratch(
+                    tiles,
+                    true,
                     || vec![0.0_f64; scratch_len],
-                    |scratch, (t0, out_rows)| {
+                    |(t0, mut out_rows), scratch| {
                         let tile_len = out_rows[0].len();
                         let mut zsurpl = [0.0_f64; QM_TILE_COLS];
                         for (k, out_row) in out_rows.iter_mut().enumerate() {
                             let r_k = zrveta[k];
-                            let row_base = k * ncol_out + *t0;
+                            let row_base = k * ncol_out + t0;
                             for lj in 0..tile_len {
                                 let (val, zmin, zmax, has_bounds) =
                                     eval_one_raw(row_base + lj, scratch);
@@ -4185,11 +4115,13 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                     }
                 }
             }
-        } else if par {
-            dst.par_chunks_mut(256).enumerate().for_each_init(
+        } else {
+            par_chunks_mut_with_scratch(
+                dst,
+                256,
+                par,
                 || vec![0.0_f64; scratch_len],
-                |scratch, (chunk_idx, out_chunk)| {
-                    let base = chunk_idx * 256;
+                |base, out_chunk, scratch| {
                     for (local_i, o) in out_chunk.iter_mut().enumerate() {
                         let (val, zmin, zmax, has_bounds) = eval_one_raw(base + local_i, scratch);
                         let v = if has_bounds {
@@ -4201,17 +4133,6 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                     }
                 },
             );
-        } else {
-            let mut scratch = vec![0.0_f64; scratch_len];
-            for (i, o) in dst.iter_mut().enumerate() {
-                let (val, zmin, zmax, has_bounds) = eval_one_raw(i, &mut scratch);
-                let v = if has_bounds {
-                    val.clamp(zmin, zmax)
-                } else {
-                    val
-                };
-                write_sl3d_out(o, v, add);
-            }
         }
         return Ok(());
     }
@@ -4343,21 +4264,16 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                     }
                 }
             };
-        let mut tiles =
-            split_multi_level_col_tiles_mut(out_slices, nlev_out, ncol_out, QM_TILE_COLS);
+        let tiles = split_multi_level_col_tiles_mut(out_slices, nlev_out, ncol_out, QM_TILE_COLS);
         let par_tiles = par && ncol_out > QM_TILE_COLS;
-        if par_tiles {
-            tiles
-                .par_iter_mut()
-                .for_each_init(init_tile, |tile, (t0, out_rows_per_field)| {
-                    eval_multi_tile(*t0, out_rows_per_field, tile);
-                });
-        } else {
-            let mut tile = init_tile();
-            for (t0, out_rows_per_field) in &mut tiles {
-                eval_multi_tile(*t0, out_rows_per_field, &mut tile);
-            }
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par_tiles,
+            init_tile,
+            |(t0, mut out_rows_per_field), tile| {
+                eval_multi_tile(t0, &mut out_rows_per_field, tile);
+            },
+        );
         return Ok(());
     }
 
@@ -4448,13 +4364,16 @@ fn interpolate_many_fused_into<T: FullposFloat>(
                 })?);
             }
         }
-        flat_bundles
-            .par_chunks_mut(n_fields)
-            .enumerate()
-            .for_each_init(init_tile, |tile, (chunk_idx, bundle)| {
+        par_chunks_mut_with_scratch(
+            &mut flat_bundles,
+            n_fields,
+            true,
+            init_tile,
+            |start, bundle, tile| {
                 let len = bundle[0].len();
-                eval_chunk_tiled(chunk_idx * CHUNK, len, bundle, tile);
-            });
+                eval_chunk_tiled((start / n_fields) * CHUNK, len, bundle, tile);
+            },
+        );
     } else {
         let mut tile = init_tile();
         eval_chunk_tiled(0, n_pts, out_slices, &mut tile);

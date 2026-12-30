@@ -17,13 +17,15 @@ use fullpos_core::constants::{
     ES_TRIPLE_POINT, R3IES, R3LES, R4IES, R4LES, RD, RDTDZ1, RG, RTICE_OFFSET, RTSUR, RTT, RV,
 };
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_2, par_chunks_mut_with_scratch, par_for_each_vec,
+};
 use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::conservative_fct::{FloatSliceIn, OwnedFloatVec};
 use crate::plan::should_parallelize;
@@ -792,42 +794,45 @@ fn correct_surface_orography_impl<T: FullposFloat>(
         let q2m_tiles = fullpos_core::split_opt_col_tiles(q2m_out.as_deref_mut(), 1, n, CHUNK)?;
         let rh2m_tiles = fullpos_core::split_opt_col_tiles(rh2m_out.as_deref_mut(), 1, n, CHUNK)?;
 
-        sp_tiles
-            .into_par_iter()
+        let jobs: Vec<_> = sp_tiles
+            .into_iter()
             .zip(t2m_tiles)
             .zip(ts_tiles)
             .zip(q2m_tiles)
             .zip(rh2m_tiles)
             .enumerate()
-            .for_each(
-                |(c, ((((mut sp_t, mut t2m_t), mut ts_t), mut q2m_t), mut rh2m_t))| {
-                    let start = c * CHUNK;
-                    let tile_len = (n - start).min(CHUNK);
-                    let mut sp_s = sp_t.as_mut().map(|t| t.level_mut(0));
-                    let mut t2m_s = t2m_t.as_mut().map(|t| t.level_mut(0));
-                    let mut ts_s = ts_t.as_mut().map(|t| t.level_mut(0));
-                    let mut q2m_s = q2m_t.as_mut().map(|t| t.level_mut(0));
-                    let mut rh2m_s = rh2m_t.as_mut().map(|t| t.level_mut(0));
-                    for lj in 0..tile_len {
-                        let (v_sp, v_t2m, v_ts, v_q2m, v_rh2m) = compute_point(start + lj);
-                        if let Some(ref mut s) = sp_s {
-                            s[lj] = T::from_f64(v_sp);
-                        }
-                        if let Some(ref mut s) = t2m_s {
-                            s[lj] = T::from_f64(v_t2m);
-                        }
-                        if let Some(ref mut s) = ts_s {
-                            s[lj] = T::from_f64(v_ts);
-                        }
-                        if let Some(ref mut s) = q2m_s {
-                            s[lj] = T::from_f64(v_q2m);
-                        }
-                        if let Some(ref mut s) = rh2m_s {
-                            s[lj] = T::from_f64(v_rh2m);
-                        }
+            .collect();
+        par_for_each_vec(
+            jobs,
+            true,
+            |(c, ((((mut sp_t, mut t2m_t), mut ts_t), mut q2m_t), mut rh2m_t))| {
+                let start = c * CHUNK;
+                let tile_len = (n - start).min(CHUNK);
+                let mut sp_s = sp_t.as_mut().map(|t| t.level_mut(0));
+                let mut t2m_s = t2m_t.as_mut().map(|t| t.level_mut(0));
+                let mut ts_s = ts_t.as_mut().map(|t| t.level_mut(0));
+                let mut q2m_s = q2m_t.as_mut().map(|t| t.level_mut(0));
+                let mut rh2m_s = rh2m_t.as_mut().map(|t| t.level_mut(0));
+                for lj in 0..tile_len {
+                    let (v_sp, v_t2m, v_ts, v_q2m, v_rh2m) = compute_point(start + lj);
+                    if let Some(ref mut s) = sp_s {
+                        s[lj] = T::from_f64(v_sp);
                     }
-                },
-            );
+                    if let Some(ref mut s) = t2m_s {
+                        s[lj] = T::from_f64(v_t2m);
+                    }
+                    if let Some(ref mut s) = ts_s {
+                        s[lj] = T::from_f64(v_ts);
+                    }
+                    if let Some(ref mut s) = q2m_s {
+                        s[lj] = T::from_f64(v_q2m);
+                    }
+                    if let Some(ref mut s) = rh2m_s {
+                        s[lj] = T::from_f64(v_rh2m);
+                    }
+                }
+            },
+        );
     } else {
         for i in 0..n {
             let (v_sp, v_t2m, v_ts, v_q2m, v_rh2m) = compute_point(i);
@@ -1008,15 +1013,11 @@ pub fn fphor12_clip<T: FullposFloat>(
     };
 
     let mut out = vec![T::ZERO; n];
-    if should_parallelize(n) {
-        out.par_iter_mut().enumerate().for_each(|(i, dst)| {
-            *dst = apply_at(i);
-        });
-    } else {
-        for (i, dst) in out.iter_mut().enumerate() {
-            *dst = apply_at(i);
+    par_chunks_mut(&mut out, 4096, should_parallelize(n), |start, chunk| {
+        for (k, dst) in chunk.iter_mut().enumerate() {
+            *dst = apply_at(start + k);
         }
-    }
+    });
     Ok(out)
 }
 
@@ -1847,14 +1848,19 @@ fn diagnose_surface_achmt_impl<T: FullposFloat>(
 
     const CHUNK: usize = 4_096;
     if should_parallelize(n) {
-        t2m.par_chunks_mut(CHUNK)
-            .zip(q2m.par_chunks_mut(CHUNK))
-            .zip(rh2m.par_chunks_mut(CHUNK))
-            .zip(u10m.par_chunks_mut(CHUNK))
-            .zip(v10m.par_chunks_mut(CHUNK))
-            .zip(wind_speed_10m.par_chunks_mut(CHUNK))
+        let jobs: Vec<_> = t2m
+            .chunks_mut(CHUNK)
+            .zip(q2m.chunks_mut(CHUNK))
+            .zip(rh2m.chunks_mut(CHUNK))
+            .zip(u10m.chunks_mut(CHUNK))
+            .zip(v10m.chunks_mut(CHUNK))
+            .zip(wind_speed_10m.chunks_mut(CHUNK))
             .enumerate()
-            .for_each(|(c, (((((t_c, q_c), rh_c), u_c), v_c), ff_c))| {
+            .collect();
+        par_for_each_vec(
+            jobs,
+            true,
+            |(c, (((((t_c, q_c), rh_c), u_c), v_c), ff_c))| {
                 let start = c * CHUNK;
                 for lj in 0..t_c.len() {
                     let (vt, vq, vrh, vu, vv, vff) = compute_point(start + lj);
@@ -1865,7 +1871,8 @@ fn diagnose_surface_achmt_impl<T: FullposFloat>(
                     v_c[lj] = T::from_f64(vv);
                     ff_c[lj] = T::from_f64(vff);
                 }
-            });
+            },
+        );
     } else {
         for i in 0..n {
             let (vt, vq, vrh, vu, vv, vff) = compute_point(i);
@@ -2032,21 +2039,20 @@ fn fpmodprec_field_into<T: FullposFloat>(
     if parallelize_rows && should_parallelize(grid.npoints) && grid.nlat > 1 {
         if grid.is_regular {
             let nlon = grid.nloen[0];
-            out.par_chunks_exact_mut(nlon)
-                .enumerate()
-                .for_each(|(r, out_row)| fpmodprec_eval_row(src, grid, r, out_row));
+            par_chunks_mut(out, nlon, true, |start, out_row| {
+                fpmodprec_eval_row(src, grid, start / nlon, out_row);
+            });
         } else {
-            let mut row_slices: Vec<&mut [T]> = Vec::with_capacity(grid.nlat);
+            let mut row_slices: Vec<(usize, &mut [T])> = Vec::with_capacity(grid.nlat);
             let mut rem = out;
-            for &n in &grid.nloen {
+            for (r, &n) in grid.nloen.iter().enumerate() {
                 let (head, tail) = rem.split_at_mut(n);
-                row_slices.push(head);
+                row_slices.push((r, head));
                 rem = tail;
             }
-            row_slices
-                .into_par_iter()
-                .enumerate()
-                .for_each(|(r, out_row)| fpmodprec_eval_row(src, grid, r, out_row));
+            par_for_each_vec(row_slices, true, |(r, out_row)| {
+                fpmodprec_eval_row(src, grid, r, out_row);
+            });
         }
     } else {
         for r in 0..grid.nlat {
@@ -2107,9 +2113,10 @@ pub fn modify_precipitation_field_batch<T: FullposFloat>(
     let n_threads = fullpos_core::active_rayon_threads();
     if nfields > 1 && should_parallelize(expected) {
         let par_rows = nfields < n_threads;
-        out.par_chunks_exact_mut(grid.npoints)
-            .zip(values.par_chunks_exact(grid.npoints))
-            .for_each(|(out_f, src_f)| fpmodprec_field_into(src_f, grid, out_f, par_rows));
+        par_chunks_mut(&mut out, grid.npoints, true, |start, out_f| {
+            let src_f = &values[start..start + grid.npoints];
+            fpmodprec_field_into(src_f, grid, out_f, par_rows);
+        });
     } else {
         for (out_f, src_f) in out
             .chunks_exact_mut(grid.npoints)
@@ -2357,14 +2364,11 @@ fn run_sim_ref_max_typed<O: ZeroAllocFloat>(
             ))
         };
         if should_parallelize(expected) {
-            out.par_chunks_mut(64)
-                .enumerate()
-                .for_each(|(cidx, chunk)| {
-                    let c0 = cidx * 64;
-                    for (local, dst) in chunk.iter_mut().enumerate() {
-                        *dst = eval_direct(c0 + local);
-                    }
-                });
+            par_chunks_mut(out, 64, true, |c0, chunk| {
+                for (local, dst) in chunk.iter_mut().enumerate() {
+                    *dst = eval_direct(c0 + local);
+                }
+            });
         } else {
             for (col, dst) in out.iter_mut().enumerate() {
                 *dst = eval_direct(col);
@@ -2405,15 +2409,18 @@ fn run_sim_ref_max_typed<O: ZeroAllocFloat>(
                 }
             };
         if should_parallelize(expected) {
-            out.par_chunks_mut(tile_cols).enumerate().for_each_init(
+            par_chunks_mut_with_scratch(
+                out,
+                tile_cols,
+                true,
                 || {
                     (
                         vec![0.0_f64; tile_cols * nlev],
                         vec![0.0_f64; tile_cols * nlev],
                     )
                 },
-                |(simr_tile, geo_tile), (tidx, chunk)| {
-                    eval_tile(tidx * tile_cols, chunk, simr_tile, geo_tile);
+                |start, chunk, (simr_tile, geo_tile)| {
+                    eval_tile(start, chunk, simr_tile, geo_tile);
                 },
             );
         } else {
@@ -3002,32 +3009,7 @@ pub fn diagnose_simulated_reflectivity<T: ZeroAllocFloat>(
     if should_parallelize(n) {
         match (mmh_out.as_deref_mut(), dbz_out.as_deref_mut()) {
             (Some(m_vec), Some(d_vec)) => {
-                m_vec
-                    .par_chunks_mut(CHUNK)
-                    .zip(d_vec.par_chunks_mut(CHUNK))
-                    .enumerate()
-                    .for_each(|(c, (mc, dc))| {
-                        eval_sim_refl_chunk(
-                            &prep,
-                            temperature,
-                            pressure,
-                            specific_humidity,
-                            cloud_liquid,
-                            rain,
-                            cloud_ice,
-                            snow,
-                            graupel,
-                            r_moist,
-                            c * CHUNK,
-                            Some(mc),
-                            Some(dc),
-                            true,
-                            true,
-                        );
-                    });
-            }
-            (Some(m_vec), None) => {
-                m_vec.par_chunks_mut(CHUNK).enumerate().for_each(|(c, mc)| {
+                par_chunks_mut_2(m_vec, d_vec, CHUNK, true, |start, mc, dc| {
                     eval_sim_refl_chunk(
                         &prep,
                         temperature,
@@ -3039,7 +3021,28 @@ pub fn diagnose_simulated_reflectivity<T: ZeroAllocFloat>(
                         snow,
                         graupel,
                         r_moist,
-                        c * CHUNK,
+                        start,
+                        Some(mc),
+                        Some(dc),
+                        true,
+                        true,
+                    );
+                });
+            }
+            (Some(m_vec), None) => {
+                par_chunks_mut(m_vec, CHUNK, true, |start, mc| {
+                    eval_sim_refl_chunk(
+                        &prep,
+                        temperature,
+                        pressure,
+                        specific_humidity,
+                        cloud_liquid,
+                        rain,
+                        cloud_ice,
+                        snow,
+                        graupel,
+                        r_moist,
+                        start,
                         Some(mc),
                         None,
                         true,
@@ -3048,7 +3051,7 @@ pub fn diagnose_simulated_reflectivity<T: ZeroAllocFloat>(
                 });
             }
             (None, Some(d_vec)) => {
-                d_vec.par_chunks_mut(CHUNK).enumerate().for_each(|(c, dc)| {
+                par_chunks_mut(d_vec, CHUNK, true, |start, dc| {
                     eval_sim_refl_chunk(
                         &prep,
                         temperature,
@@ -3060,7 +3063,7 @@ pub fn diagnose_simulated_reflectivity<T: ZeroAllocFloat>(
                         snow,
                         graupel,
                         r_moist,
-                        c * CHUNK,
+                        start,
                         None,
                         Some(dc),
                         false,

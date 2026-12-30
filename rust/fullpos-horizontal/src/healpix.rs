@@ -15,11 +15,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_2, par_chunks_mut_with_scratch, par_map_collect,
+};
 use fullpos_core::{
     healpix_reorder_batch, runtime_config, FullposError, FullposFloat, HealpixGridSpec,
     HealpixOrder, Result, PAR_WORK_THRESHOLD,
 };
-use rayon::prelude::*;
 
 use crate::digest::Digest256;
 use crate::plan::{
@@ -333,15 +335,11 @@ impl HealpixPlan {
                 };
                 if use_par {
                     let target_tile = runtime_config::horizontal_target_tile_size();
-                    indices
-                        .par_chunks_mut(target_tile)
-                        .enumerate()
-                        .for_each(|(c_idx, chunk)| {
-                            let base = c_idx * target_tile;
-                            for (k, dst) in chunk.iter_mut().enumerate() {
-                                *dst = eval_idx(base + k);
-                            }
-                        });
+                    par_chunks_mut(&mut indices, target_tile, true, |base, chunk| {
+                        for (k, dst) in chunk.iter_mut().enumerate() {
+                            *dst = eval_idx(base + k);
+                        }
+                    });
                 } else {
                     for (i, dst) in indices.iter_mut().enumerate() {
                         *dst = eval_idx(i);
@@ -500,24 +498,19 @@ impl HealpixPlan {
             SepHpLonTable { col0, col1, frac }
         };
 
-        let ring_tables: Vec<SepHpLonTable> =
-            if should_parallelize(ring_keys.len().saturating_mul(n_tlon)) {
-                ring_keys.par_iter().map(build_ring).collect()
-            } else {
-                ring_keys.iter().map(build_ring).collect()
-            };
+        let ring_tables: Vec<SepHpLonTable> = par_map_collect(
+            ring_keys.len(),
+            16,
+            should_parallelize(ring_keys.len().saturating_mul(n_tlon)),
+            |i| build_ring(&ring_keys[i]),
+        );
 
         let max_ring_nlon = rows.iter().map(|r| r.n_n.max(r.n_s)).max().unwrap_or(0);
         let ring_to_nest_lut = if source.order == HealpixOrder::Nested {
             let np = source.npoints;
-            let lut: Vec<u32> = if should_parallelize(np) {
-                (0..np)
-                    .into_par_iter()
-                    .map(|r| source.ring_to_nest(r) as u32)
-                    .collect()
-            } else {
-                (0..np).map(|r| source.ring_to_nest(r) as u32).collect()
-            };
+            let lut: Vec<u32> = par_map_collect(np, 2048, should_parallelize(np), |r| {
+                source.ring_to_nest(r) as u32
+            });
             Some(lut)
         } else {
             None
@@ -570,18 +563,19 @@ impl HealpixPlan {
 
         if use_par {
             let target_tile = runtime_config::horizontal_target_tile_size();
-            indices
-                .par_chunks_mut(target_tile)
-                .zip(weights.par_chunks_mut(target_tile))
-                .enumerate()
-                .for_each(|(c_idx, (i_c, w_c))| {
-                    let base = c_idx * target_tile;
+            par_chunks_mut_2(
+                &mut indices,
+                &mut weights,
+                target_tile,
+                true,
+                |base, i_c, w_c| {
                     for k in 0..i_c.len() {
                         let (idx, w) = fill_pt(base + k);
                         i_c[k] = idx;
                         w_c[k] = w;
                     }
-                });
+                },
+            );
         } else {
             for i in 0..n_targets {
                 let (idx, w) = fill_pt(i);
@@ -621,10 +615,13 @@ impl HealpixPlan {
                 if let Some(lut) = ring_to_nest_lut.as_deref() {
                     if par_strips {
                         let strip_elems = SEPARABLE_STRIP_ROWS * n_tlon;
-                        out.par_chunks_mut(strip_elems).enumerate().for_each_init(
+                        par_chunks_mut_with_scratch(
+                            out,
+                            strip_elems,
+                            true,
                             || NestedRingScratch::<T>::new(*max_ring_nlon),
-                            |scratch, (strip_idx, out_strip)| {
-                                let base_ty = strip_idx * SEPARABLE_STRIP_ROWS;
+                            |start, out_strip, scratch| {
+                                let base_ty = start / n_tlon;
                                 for (ly, out_row) in out_strip.chunks_exact_mut(n_tlon).enumerate()
                                 {
                                     let row = &rows[base_ty + ly];
@@ -665,15 +662,12 @@ impl HealpixPlan {
                     };
                     if par_strips {
                         let strip_elems = SEPARABLE_STRIP_ROWS * n_tlon;
-                        out.par_chunks_mut(strip_elems).enumerate().for_each(
-                            |(strip_idx, out_strip)| {
-                                let base_ty = strip_idx * SEPARABLE_STRIP_ROWS;
-                                for (ly, out_row) in out_strip.chunks_exact_mut(n_tlon).enumerate()
-                                {
-                                    eval_row(base_ty + ly, out_row);
-                                }
-                            },
-                        );
+                        par_chunks_mut(out, strip_elems, true, |start, out_strip| {
+                            let base_ty = start / n_tlon;
+                            for (ly, out_row) in out_strip.chunks_exact_mut(n_tlon).enumerate() {
+                                eval_row(base_ty + ly, out_row);
+                            }
+                        });
                     } else {
                         for (ty, out_row) in out.chunks_exact_mut(n_tlon).enumerate() {
                             eval_row(ty, out_row);
@@ -695,10 +689,10 @@ impl HealpixPlan {
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
                     let target_tile = runtime_config::horizontal_target_tile_size();
-                    out.par_chunks_mut(target_tile)
-                        .zip(indices.par_chunks(target_tile))
-                        .zip(weights.par_chunks(target_tile))
-                        .for_each(|((o_c, i_c), w_c)| eval_chunk(o_c, i_c, w_c));
+                    par_chunks_mut(out, target_tile, true, |start, o_c| {
+                        let end = start + o_c.len();
+                        eval_chunk(o_c, &indices[start..end], &weights[start..end]);
+                    });
                 } else {
                     eval_chunk(out, indices, weights);
                 }
@@ -715,9 +709,10 @@ impl HealpixPlan {
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
                     let target_tile = runtime_config::horizontal_target_tile_size();
-                    out.par_chunks_mut(target_tile)
-                        .zip(indices.par_chunks(target_tile))
-                        .for_each(|(o_c, i_c)| eval_chunk(o_c, i_c));
+                    par_chunks_mut(out, target_tile, true, |start, o_c| {
+                        let end = start + o_c.len();
+                        eval_chunk(o_c, &indices[start..end]);
+                    });
                 } else {
                     eval_chunk(out, indices);
                 }
@@ -766,30 +761,33 @@ impl HealpixPlan {
                     max_ring_nlon,
                 } = &self.kernel
                 {
-                    out.par_chunks_exact_mut(self.n_targets)
-                        .zip(values.par_chunks_exact(nsrc))
-                        .for_each_init(
-                            || NestedRingScratch::<T>::new(*max_ring_nlon),
-                            |scratch, (out_f, src_f)| {
-                                apply_sep_nested_seq_with_scratch(
-                                    rows,
-                                    ring_tables,
-                                    lut,
-                                    *n_tlon,
-                                    src_f,
-                                    out_f,
-                                    scratch,
-                                );
-                            },
-                        );
+                    par_chunks_mut_with_scratch(
+                        &mut out,
+                        self.n_targets,
+                        true,
+                        || NestedRingScratch::<T>::new(*max_ring_nlon),
+                        |start, out_f, scratch| {
+                            let f = start / self.n_targets;
+                            let src_f = &values[f * nsrc..(f + 1) * nsrc];
+                            apply_sep_nested_seq_with_scratch(
+                                rows,
+                                ring_tables,
+                                lut,
+                                *n_tlon,
+                                src_f,
+                                out_f,
+                                scratch,
+                            );
+                        },
+                    );
                     return Ok(out);
                 }
             }
-            out.par_chunks_exact_mut(self.n_targets)
-                .zip(values.par_chunks_exact(nsrc))
-                .for_each(|(out_f, src_f)| {
-                    self.apply_field_into(src_f, out_f, par_inner);
-                });
+            par_chunks_mut(&mut out, self.n_targets, true, |start, out_f| {
+                let f = start / self.n_targets;
+                let src_f = &values[f * nsrc..(f + 1) * nsrc];
+                self.apply_field_into(src_f, out_f, par_inner);
+            });
         } else if nfields > 1 {
             if let HealpixPlanKernel::SeparableRingBilinear {
                 n_tlon,
@@ -1034,18 +1032,19 @@ pub fn healpix_pixel_latlon_rad(spec: HealpixGridSpec) -> (Vec<f64>, Vec<f64>) {
             let mut nest_lons = vec![0.0_f64; np];
             if should_parallelize(np) {
                 let target_tile = runtime_config::horizontal_target_tile_size();
-                nest_lats
-                    .par_chunks_mut(target_tile)
-                    .zip(nest_lons.par_chunks_mut(target_tile))
-                    .enumerate()
-                    .for_each(|(c_idx, (la_c, lo_c))| {
-                        let base = c_idx * target_tile;
+                par_chunks_mut_2(
+                    &mut nest_lats,
+                    &mut nest_lons,
+                    target_tile,
+                    true,
+                    |base, la_c, lo_c| {
                         for k in 0..la_c.len() {
                             let r = spec.nest_to_ring(base + k);
                             la_c[k] = ring_lats[r];
                             lo_c[k] = ring_lons[r];
                         }
-                    });
+                    },
+                );
             } else {
                 for n in 0..np {
                     let r = spec.nest_to_ring(n);

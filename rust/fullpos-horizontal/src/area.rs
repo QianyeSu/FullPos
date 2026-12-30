@@ -19,7 +19,7 @@
 //! All kernels are native `f32`/`f64`, Rayon-parallel, 100% safe Rust (`zero unsafe`),
 //! and use [`ZeroAllocFloat`] (`alloc_zeroed`/`calloc`) for large output buffers.
 
-use rayon::prelude::*;
+use fullpos_core::streaming::{par_chunks_mut, par_for_each_vec, par_map_collect};
 
 use fullpos_core::{runtime_config, FullposError, HealpixGridSpec, HealpixOrder, Result};
 
@@ -74,15 +74,16 @@ pub fn wrap_longitudes_into(lons: &[f64], west: f64) -> Result<Vec<f64>> {
     }
     let lon_tol = runtime_config::area_lon_tol();
     if should_parallelize(n) {
-        out.par_iter_mut()
-            .zip(lons.par_iter())
-            .for_each(|(dst, &lon)| {
+        par_chunks_mut(&mut out, 4_096, true, |start, dst_chunk| {
+            let len = dst_chunk.len();
+            for (dst, &lon) in dst_chunk.iter_mut().zip(&lons[start..start + len]) {
                 *dst = if lon.is_finite() {
                     wrap_lon_from_west_tol(lon, west, lon_tol)
                 } else {
                     lon
                 };
-            });
+            }
+        });
     } else {
         for (dst, &lon) in out.iter_mut().zip(lons.iter()) {
             *dst = if lon.is_finite() {
@@ -549,16 +550,15 @@ pub fn crop_regular_2d_batch<T: ZeroAllocFloat>(
     let lon_indices = &plan.lon_indices;
 
     if should_parallelize(total_out) {
-        out.par_chunks_mut(out_nlon)
-            .enumerate()
-            .for_each(|(global_row, dst_row)| {
-                let frame = global_row / out_nlat;
-                let r_out = global_row % out_nlat;
-                let r_src = lat_indices[r_out];
-                let src_off = frame * in_frame_len + r_src * nlon;
-                let src_row = &values[src_off..src_off + nlon];
-                gather_regular_row(src_row, dst_row, lon_runs, lon_indices);
-            });
+        par_chunks_mut(&mut out, out_nlon, true, |start, dst_row| {
+            let global_row = start / out_nlon;
+            let frame = global_row / out_nlat;
+            let r_out = global_row % out_nlat;
+            let r_src = lat_indices[r_out];
+            let src_off = frame * in_frame_len + r_src * nlon;
+            let src_row = &values[src_off..src_off + nlon];
+            gather_regular_row(src_row, dst_row, lon_runs, lon_indices);
+        });
     } else {
         for frame in 0..n_outer {
             let in_base = frame * in_frame_len;
@@ -676,12 +676,9 @@ pub fn roll_regular_longitude_batch<T: ZeroAllocFloat>(
     };
 
     if should_parallelize(total) {
-        out.par_chunks_mut(nlon)
-            .enumerate()
-            .for_each(|(row_idx, dst_row)| {
-                let off = row_idx * nlon;
-                copy_row(&values[off..off + nlon], dst_row);
-            });
+        par_chunks_mut(&mut out, nlon, true, |off, dst_row| {
+            copy_row(&values[off..off + nlon], dst_row);
+        });
     } else {
         for (dst_row, src_row) in out.chunks_exact_mut(nlon).zip(values.chunks_exact(nlon)) {
             copy_row(src_row, dst_row);
@@ -1022,16 +1019,15 @@ pub fn crop_reduced_gaussian_batch<T: ZeroAllocFloat>(
 
     let rows = &plan.rows;
     if n_outer >= 4 && should_parallelize(total_out) {
-        out.par_chunks_mut(out_npts)
-            .enumerate()
-            .for_each(|(frame, dst_frame)| {
-                let src_frame = &values[frame * npts_in..(frame + 1) * npts_in];
-                for r in rows {
-                    let src_ring = &src_frame[r.src_row_offset..r.src_row_offset + r.n_ring];
-                    let dst_ring = &mut dst_frame[r.out_row_offset..r.out_row_offset + r.count];
-                    gather_reduced_row(src_ring, dst_ring, r.k_start, r.count);
-                }
-            });
+        par_chunks_mut(&mut out, out_npts, true, |start, dst_frame| {
+            let frame = start / out_npts;
+            let src_frame = &values[frame * npts_in..(frame + 1) * npts_in];
+            for r in rows {
+                let src_ring = &src_frame[r.src_row_offset..r.src_row_offset + r.n_ring];
+                let dst_ring = &mut dst_frame[r.out_row_offset..r.out_row_offset + r.count];
+                gather_reduced_row(src_ring, dst_ring, r.k_start, r.count);
+            }
+        });
     } else if rows_contiguous && should_parallelize(total_out) {
         for frame in 0..n_outer {
             let src_frame = &values[frame * npts_in..(frame + 1) * npts_in];
@@ -1042,7 +1038,7 @@ pub fn crop_reduced_gaussian_batch<T: ZeroAllocFloat>(
                 slices.push((r, head));
                 rest = tail;
             }
-            slices.into_par_iter().for_each(|(r, dst_ring)| {
+            par_for_each_vec(slices, true, |(r, dst_ring)| {
                 let src_ring = &src_frame[r.src_row_offset..r.src_row_offset + r.n_ring];
                 gather_reduced_row(src_ring, dst_ring, r.k_start, r.count);
             });
@@ -1096,9 +1092,7 @@ pub fn materialize_reduced_gaussian_crop_coords(
             lat_rest = lt;
             lon_rest = nt;
         }
-        pairs
-            .into_par_iter()
-            .for_each(|(r, dlat, dlon)| fill_row(r, dlat, dlon));
+        par_for_each_vec(pairs, true, |(r, dlat, dlon)| fill_row(r, dlat, dlon));
     } else {
         for r in &plan.rows {
             let dlat = &mut out_lats[r.out_row_offset..r.out_row_offset + r.count];
@@ -1195,16 +1189,15 @@ pub fn shift_reduced_gaussian_longitude_batch<T: ZeroAllocFloat>(
     let mut out = T::vec_zeroed(total);
     if total > 0 {
         if n_outer >= 4 && should_parallelize(total) {
-            out.par_chunks_mut(npts)
-                .enumerate()
-                .for_each(|(frame, dst_frame)| {
-                    let src_frame = &values[frame * npts..(frame + 1) * npts];
-                    for r in &rings {
-                        let src_ring = &src_frame[r.row_offset..r.row_offset + r.n];
-                        let dst_ring = &mut dst_frame[r.row_offset..r.row_offset + r.n];
-                        gather_reduced_row(src_ring, dst_ring, r.shift, r.n);
-                    }
-                });
+            par_chunks_mut(&mut out, npts, true, |start, dst_frame| {
+                let frame = start / npts;
+                let src_frame = &values[frame * npts..(frame + 1) * npts];
+                for r in &rings {
+                    let src_ring = &src_frame[r.row_offset..r.row_offset + r.n];
+                    let dst_ring = &mut dst_frame[r.row_offset..r.row_offset + r.n];
+                    gather_reduced_row(src_ring, dst_ring, r.shift, r.n);
+                }
+            });
         } else if should_parallelize(total) {
             for frame in 0..n_outer {
                 let src_frame = &values[frame * npts..(frame + 1) * npts];
@@ -1215,7 +1208,7 @@ pub fn shift_reduced_gaussian_longitude_batch<T: ZeroAllocFloat>(
                     slices.push((r, head));
                     rest = tail;
                 }
-                slices.into_par_iter().for_each(|(r, dst_ring)| {
+                par_for_each_vec(slices, true, |(r, dst_ring)| {
                     let src_ring = &src_frame[r.row_offset..r.row_offset + r.n];
                     gather_reduced_row(src_ring, dst_ring, r.shift, r.n);
                 });
@@ -1252,9 +1245,7 @@ pub fn shift_reduced_gaussian_longitude_batch<T: ZeroAllocFloat>(
                 slices.push((r, head));
                 rest = tail;
             }
-            slices
-                .into_par_iter()
-                .for_each(|(r, dst)| fill_ring_lons(r, dst));
+            par_for_each_vec(slices, true, |(r, dst)| fill_ring_lons(r, dst));
         } else {
             for r in &rings {
                 fill_ring_lons(r, &mut lons[r.row_offset..r.row_offset + r.n]);
@@ -1296,12 +1287,13 @@ pub fn plan_indexed_1d_crop(
 
     let (indices, out_lats, out_lons) = if should_parallelize(n) {
         const CHUNK: usize = 4_096;
-        let chunks: Vec<(Vec<usize>, Vec<f64>, Vec<f64>)> = lats
-            .par_chunks(CHUNK)
-            .zip(lons.par_chunks(CHUNK))
-            .enumerate()
-            .map(|(cidx, (lat_c, lon_c))| {
+        let nchunks = n.div_ceil(CHUNK);
+        let chunks: Vec<(Vec<usize>, Vec<f64>, Vec<f64>)> =
+            par_map_collect(nchunks, 1, true, |cidx| {
                 let base = cidx * CHUNK;
+                let end = (base + CHUNK).min(n);
+                let lat_c = &lats[base..end];
+                let lon_c = &lons[base..end];
                 let mut idxs = Vec::new();
                 let mut lts = Vec::new();
                 let mut lns = Vec::new();
@@ -1315,8 +1307,7 @@ pub fn plan_indexed_1d_crop(
                     }
                 }
                 (idxs, lts, lns)
-            })
-            .collect();
+            });
         let total: usize = chunks.iter().map(|c| c.0.len()).sum();
         let mut idxs = Vec::with_capacity(total);
         let mut lts = Vec::with_capacity(total);
@@ -1393,9 +1384,8 @@ pub fn plan_healpix_crop(
             if should_parallelize(np) {
                 const CHUNK: usize = 4_096;
                 let nchunks = np.div_ceil(CHUNK);
-                let chunks: Vec<(Vec<usize>, Vec<f64>, Vec<f64>)> = (0..nchunks)
-                    .into_par_iter()
-                    .map(|cidx| {
+                let chunks: Vec<(Vec<usize>, Vec<f64>, Vec<f64>)> =
+                    par_map_collect(nchunks, 1, true, |cidx| {
                         let start = cidx * CHUNK;
                         let end = (start + CHUNK).min(np);
                         let mut idxs = Vec::new();
@@ -1416,8 +1406,7 @@ pub fn plan_healpix_crop(
                             }
                         }
                         (idxs, lts, lns)
-                    })
-                    .collect();
+                    });
                 let total: usize = chunks.iter().map(|c| c.0.len()).sum();
                 let mut idxs = Vec::with_capacity(total);
                 let mut lts = Vec::with_capacity(total);
@@ -1481,27 +1470,24 @@ pub fn crop_indexed_1d_batch<T: ZeroAllocFloat>(
     }
 
     if n_outer >= 4 && should_parallelize(total_out) {
-        out.par_chunks_mut(out_npts)
-            .enumerate()
-            .for_each(|(frame, dst)| {
-                let src = &values[frame * npts_in..(frame + 1) * npts_in];
-                for (slot, &idx) in dst.iter_mut().zip(indices.iter()) {
-                    *slot = src[idx];
-                }
-            });
+        par_chunks_mut(&mut out, out_npts, true, |start, dst| {
+            let frame = start / out_npts;
+            let src = &values[frame * npts_in..(frame + 1) * npts_in];
+            for (slot, &idx) in dst.iter_mut().zip(indices.iter()) {
+                *slot = src[idx];
+            }
+        });
     } else if should_parallelize(total_out) {
         const TILE: usize = 4_096;
         for frame in 0..n_outer {
             let src = &values[frame * npts_in..(frame + 1) * npts_in];
             let dst_frame = &mut out[frame * out_npts..(frame + 1) * out_npts];
-            dst_frame
-                .par_chunks_mut(TILE)
-                .zip(indices.par_chunks(TILE))
-                .for_each(|(dst_chunk, idx_chunk)| {
-                    for (slot, &idx) in dst_chunk.iter_mut().zip(idx_chunk.iter()) {
-                        *slot = src[idx];
-                    }
-                });
+            par_chunks_mut(dst_frame, TILE, true, |start, dst_chunk| {
+                let len = dst_chunk.len();
+                for (slot, &idx) in dst_chunk.iter_mut().zip(&indices[start..start + len]) {
+                    *slot = src[idx];
+                }
+            });
         }
     } else {
         for frame in 0..n_outer {
@@ -1606,23 +1592,24 @@ pub fn plan_2d_bbox_crop(
     let mut full_inside = vec![false; npts];
 
     if should_parallelize(npts) {
-        full_inside
-            .par_chunks_mut(nx)
-            .zip(row_any.par_iter_mut())
+        let jobs: Vec<_> = full_inside
+            .chunks_mut(nx)
+            .zip(row_any.iter_mut())
             .enumerate()
-            .for_each(|(j, (dst_row, r_flag))| {
-                let off = j * nx;
-                let lat_row = &lats_2d[off..off + nx];
-                let lon_row = &lons_2d[off..off + nx];
-                let mut any = false;
-                for i in 0..nx {
-                    let ok = area.contains_lat_tol(lat_row[i], lat_tol)
-                        && area.map_lon_tol(lon_row[i], lon_tol).is_some();
-                    dst_row[i] = ok;
-                    any |= ok;
-                }
-                *r_flag = any;
-            });
+            .collect();
+        par_for_each_vec(jobs, true, |(j, (dst_row, r_flag))| {
+            let off = j * nx;
+            let lat_row = &lats_2d[off..off + nx];
+            let lon_row = &lons_2d[off..off + nx];
+            let mut any = false;
+            for i in 0..nx {
+                let ok = area.contains_lat_tol(lat_row[i], lat_tol)
+                    && area.map_lon_tol(lon_row[i], lon_tol).is_some();
+                dst_row[i] = ok;
+                any |= ok;
+            }
+            *r_flag = any;
+        });
         for (j, &has_row) in row_any.iter().enumerate() {
             if has_row {
                 let off = j * nx;
@@ -1749,14 +1736,13 @@ pub fn crop_2d_bbox_batch<T: ZeroAllocFloat>(
     };
 
     if should_parallelize(total_out) {
-        out.par_chunks_mut(out_nx)
-            .enumerate()
-            .for_each(|(global_row, dst_row)| {
-                let frame = global_row / out_ny;
-                let r_out = global_row % out_ny;
-                let src_off = frame * in_frame_len + (row_start + r_out) * nx;
-                copy_masked_row(&values[src_off..src_off + nx], dst_row, r_out);
-            });
+        par_chunks_mut(&mut out, out_nx, true, |start, dst_row| {
+            let global_row = start / out_nx;
+            let frame = global_row / out_ny;
+            let r_out = global_row % out_ny;
+            let src_off = frame * in_frame_len + (row_start + r_out) * nx;
+            copy_masked_row(&values[src_off..src_off + nx], dst_row, r_out);
+        });
     } else {
         for frame in 0..n_outer {
             let in_base = frame * in_frame_len;

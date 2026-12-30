@@ -28,6 +28,17 @@ pub fn should_parallelize(work_items: usize) -> bool {
     crate::thread_pool::active_rayon_threads() > 1
 }
 
+/// Choose an adaptive chunk size (~4 tiles per active Rayon worker thread) clamped to `[min_chunk, max_chunk]`.
+#[inline]
+pub fn balanced_chunk_size(total: usize, min_chunk: usize, max_chunk: usize) -> usize {
+    let lo = min_chunk.min(max_chunk).max(1);
+    let hi = min_chunk.max(max_chunk).max(1);
+    let denom = crate::thread_pool::active_rayon_threads()
+        .saturating_mul(4)
+        .max(1);
+    total.checked_div(denom).unwrap_or(hi).clamp(lo, hi)
+}
+
 /// Call-scoped scratch pool for reusing per-worker scratch buffers across Rayon splits.
 ///
 /// Rayon's `for_each_init` / `try_for_each_init` invokes its initializer once per work-stealing
@@ -101,16 +112,1149 @@ impl<S> Drop for ScratchGuard<'_, S> {
     }
 }
 
-/// Execute `f(col_start, col_end)` across `0..ncol` in cache-resident tiles,
-/// dispatching via Rayon when [`should_parallelize`] is `true` for `work_items`
+/// Opaque type-erased boxed scratch allocation used by non-generic Rayon `for_each_init`
+/// dispatchers so scratch is checked out and returned once per Rayon split (`O(num_threads)`)
+/// instead of once per tile.
+struct ErasedScratch {
+    ptr: *mut (),
+    drop_fn: unsafe fn(*mut ()),
+}
+
+// SAFETY: `ErasedScratch` wraps a `Box<S>` produced from a closure requiring `S: Send`,
+// owns the heap allocation uniquely, and is only accessed mutably by one worker at a time.
+unsafe impl Send for ErasedScratch {}
+
+impl ErasedScratch {
+    #[inline]
+    fn from_boxed<S: Send>(val: S) -> Self {
+        unsafe fn drop_erased<T>(ptr: *mut ()) {
+            // SAFETY: `ptr` was created via `Box::into_raw(Box::new(val))` for `T` in `from_boxed::<T>`,
+            // and `drop_erased` runs at most once after ownership transfers into `ErasedScratch`.
+            unsafe {
+                drop(Box::from_raw(ptr.cast::<T>()));
+            }
+        }
+        let raw = Box::into_raw(Box::new(val)).cast::<()>();
+        Self {
+            ptr: raw,
+            drop_fn: drop_erased::<S>,
+        }
+    }
+
+    #[inline]
+    unsafe fn as_mut<S>(&mut self) -> &mut S {
+        // SAFETY: Caller guarantees `S` is the exact type passed to `from_boxed::<S>`.
+        unsafe { &mut *self.ptr.cast::<S>() }
+    }
+}
+
+impl Drop for ErasedScratch {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let ptr = self.ptr;
+            self.ptr = core::ptr::null_mut();
+            // SAFETY: `self.ptr` came from `Box::into_raw` with matching `drop_erased::<S>` and is non-null once.
+            unsafe {
+                (self.drop_fn)(ptr);
+            }
+        }
+    }
+}
+
+/// Raw-pointer handle to a mutable slice `&'a mut [T]` that allows parallel workers
+/// operating on strictly disjoint index ranges `[start, end)` to borrow `&mut [T]`.
+///
+/// When paired with [`par_for_each_range_dyn`] or [`try_par_for_each_range_dyn`],
+/// the dispatcher guarantees strictly disjoint `[start, end)` intervals.
+pub(crate) struct DisjointMutSlice<'a, T> {
+    ptr: *mut T,
+    len: usize,
+    _marker: core::marker::PhantomData<&'a mut [T]>,
+}
+
+// SAFETY: `DisjointMutSlice` is only used to hand out non-overlapping mutable sub-slices
+// across threads when `T: Send`; callers uphold disjointness via `unsafe fn range_mut`.
+unsafe impl<T: Send> Send for DisjointMutSlice<'_, T> {}
+// SAFETY: Concurrent shared access to `DisjointMutSlice` is safe because obtaining `&mut [T]`
+// requires `unsafe` and strictly disjoint `[start, end)` intervals across threads.
+unsafe impl<T: Send> Sync for DisjointMutSlice<'_, T> {}
+
+impl<'a, T> DisjointMutSlice<'a, T> {
+    /// Wrap a mutable slice for disjoint range-indexed access.
+    #[inline]
+    pub(crate) fn new(slice: &'a mut [T]) -> Self {
+        Self {
+            ptr: slice.as_mut_ptr(),
+            len: slice.len(),
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Borrow `&mut [T]` for `[start, end)`.
+    ///
+    /// # Safety
+    /// The caller must guarantee `start <= end <= self.len()` and that no two concurrent
+    /// calls borrow overlapping ranges of the same [`DisjointMutSlice`].
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn range_mut(&self, start: usize, end: usize) -> &mut [T] {
+        debug_assert!(start <= end && end <= self.len);
+        let count = end.saturating_sub(start);
+        // SAFETY: Caller guarantees `start <= end <= self.len` and exclusive access to `[start, end)`.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.add(start), count) }
+    }
+}
+
+/// Write-once uninitialized output buffer allowing disjoint `[start, end)` initialization
+/// without pre-allocating `Option<T>` tags or zeroed values.
+///
+/// Uses `UnsafeCell<MaybeUninit<T>>` per slot so concurrent writes to disjoint indices
+/// through `&self` satisfy Stacked/Tree Borrows aliasing rules. Tracks per-slot initialization
+/// via `init_mask: Vec<AtomicU8>` when `core::mem::needs_drop::<T>()` so early `Err` returns or
+/// worker panics drop initialized slots cleanly, while callers invoke `unsafe { out.into_vec() }`
+/// only after every index in `0..len` has been written.
+struct UninitVecGuard<T> {
+    buf: Vec<core::cell::UnsafeCell<core::mem::MaybeUninit<T>>>,
+    init_mask: Vec<core::sync::atomic::AtomicU8>,
+}
+
+// SAFETY: `UninitVecGuard<T>` grants exclusive per-slot write access only to strictly disjoint
+// worker indices `idx` when `T: Send`, backed by `UnsafeCell<MaybeUninit<T>>`, and synchronizes
+// slot visibility before `into_vec` across the Rayon fork-join barrier.
+unsafe impl<T: Send> Sync for UninitVecGuard<T> {}
+
+impl<T: Send> UninitVecGuard<T> {
+    #[inline]
+    fn with_len(len: usize) -> Self {
+        let mut buf: Vec<core::cell::UnsafeCell<core::mem::MaybeUninit<T>>> =
+            Vec::with_capacity(len);
+        // SAFETY: `UnsafeCell<MaybeUninit<T>>` requires no initialization; capacity is `len`.
+        unsafe {
+            buf.set_len(len);
+        }
+        let init_mask = if core::mem::needs_drop::<T>() {
+            let mut m = Vec::with_capacity(len);
+            m.resize_with(len, || core::sync::atomic::AtomicU8::new(0));
+            m
+        } else {
+            Vec::new()
+        };
+        Self { buf, init_mask }
+    }
+
+    #[inline]
+    unsafe fn write_slot(&self, idx: usize, val: T) {
+        debug_assert!(idx < self.buf.len());
+        // SAFETY: Caller guarantees exclusive access to `idx < self.buf.len()`; writing via
+        // `UnsafeCell::get()` preserves interior-mutability provenance under Stacked/Tree Borrows.
+        unsafe {
+            (*self.buf.get_unchecked(idx).get()).write(val);
+        }
+        if let Some(flag) = self.init_mask.get(idx) {
+            flag.store(1, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Reinterpret the fully initialized buffer as `Vec<T>`.
+    ///
+    /// # Safety
+    /// Every index in `0..self.buf.len()` must have been initialized exactly once via `write_slot`
+    /// and all concurrent worker borrows must have finished.
+    #[inline]
+    unsafe fn into_vec(mut self) -> Vec<T> {
+        let mut raw = core::mem::take(&mut self.buf);
+        self.init_mask.clear();
+        let len = raw.len();
+        let cap = raw.capacity();
+        let ptr = raw.as_mut_ptr().cast::<T>();
+        core::mem::forget(raw);
+        // SAFETY: Caller guarantees all `0..len` slots are initialized; `UnsafeCell<MaybeUninit<T>>`
+        // is `#[repr(transparent)]` with identical size and alignment to `T`.
+        unsafe { Vec::from_raw_parts(ptr, len, cap) }
+    }
+}
+
+impl<T> Drop for UninitVecGuard<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.init_mask.is_empty() {
+            for (slot, flag) in self.buf.iter_mut().zip(self.init_mask.iter_mut()) {
+                if *flag.get_mut() != 0 {
+                    // SAFETY: `flag` is only set to `1` after `slot` was written.
+                    unsafe {
+                        slot.get_mut().assume_init_drop();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Panic- and early-error-safe move-out buffer for consuming `Vec<T>` tiles in parallel without
+/// wrapping every element in `Option<T>`.
+///
+/// Wraps each element in `UnsafeCell<MaybeUninit<T>>` so moved-out slots retain no validity
+/// invariant or aliasing claim across concurrent `take` calls on disjoint indices.
+struct TakeVecGuard<T> {
+    buf: Vec<core::cell::UnsafeCell<core::mem::MaybeUninit<T>>>,
+    taken_mask: Vec<core::sync::atomic::AtomicU8>,
+}
+
+// SAFETY: `TakeVecGuard<T>` transfers unique ownership of disjoint indices `idx` across worker
+// threads via `UnsafeCell::get()` when `T: Send`, synchronized across workers by the Rayon
+// fork-join barrier.
+unsafe impl<T: Send> Sync for TakeVecGuard<T> {}
+
+impl<T: Send> TakeVecGuard<T> {
+    #[inline]
+    fn from_vec(tiles: Vec<T>) -> Self {
+        let mut raw = core::mem::ManuallyDrop::new(tiles);
+        let len = raw.len();
+        let cap = raw.capacity();
+        let ptr = raw
+            .as_mut_ptr()
+            .cast::<core::cell::UnsafeCell<core::mem::MaybeUninit<T>>>();
+        // SAFETY: `UnsafeCell<MaybeUninit<T>>` is `#[repr(transparent)]` with identical size,
+        // alignment, and ABI to `T`; original `tiles` ownership transfers into `buf` via `ManuallyDrop`.
+        let buf = unsafe { Vec::from_raw_parts(ptr, len, cap) };
+        let taken_mask = if core::mem::needs_drop::<T>() {
+            let mut m = Vec::with_capacity(len);
+            m.resize_with(len, || core::sync::atomic::AtomicU8::new(0));
+            m
+        } else {
+            Vec::new()
+        };
+        Self { buf, taken_mask }
+    }
+
+    #[inline]
+    unsafe fn take(&self, idx: usize) -> T {
+        debug_assert!(idx < self.buf.len());
+        if let Some(flag) = self.taken_mask.get(idx) {
+            // Mark taken before reading so any subsequent drop on unwind skips this slot.
+            flag.store(1, core::sync::atomic::Ordering::Release);
+        }
+        // SAFETY: Caller guarantees each `idx` is read at most once across threads; `UnsafeCell`
+        // permits shared access while `MaybeUninit<T>` leaves moved-out slots valid as uninit.
+        unsafe { (*self.buf.get_unchecked(idx).get()).assume_init_read() }
+    }
+}
+
+impl<T> Drop for TakeVecGuard<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.taken_mask.is_empty() {
+            for (slot, flag) in self.buf.iter_mut().zip(self.taken_mask.iter_mut()) {
+                if *flag.get_mut() == 0 {
+                    // SAFETY: `flag == 0` guarantees `slot` was never moved out by `take`.
+                    unsafe {
+                        slot.get_mut().assume_init_drop();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Execute `f(tile_start, tile_end)` across `0..total` in chunks of `tile_size`,
+/// dispatching via a single non-generic Rayon range bridge when `parallel` is `true`
 /// and sequentially otherwise.
-#[inline]
-pub fn for_each_col_tile_work<F: Fn(usize, usize) + Sync>(ncol: usize, work_items: usize, f: F) {
-    if ncol == 0 {
+///
+/// Using a `#[inline(never)]` dynamic dispatch boundary ensures only one Rayon
+/// `bridge_producer_consumer` instantiation exists for infallible range loops
+/// while keeping inner per-tile loops monomorphized and auto-vectorized.
+#[inline(never)]
+pub fn par_for_each_range_dyn(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    f: &(dyn Fn(usize, usize) + Sync),
+) {
+    if total == 0 {
         return;
     }
-    let par = should_parallelize(work_items);
-    if par {
+    let step = tile_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        (0..n_tiles).into_par_iter().for_each(|tile_idx| {
+            let start = tile_idx.saturating_mul(step);
+            let end = start.saturating_add(step).min(total);
+            f(start, end);
+        });
+    } else {
+        for tile_idx in 0..n_tiles {
+            let start = tile_idx.saturating_mul(step);
+            let end = start.saturating_add(step).min(total);
+            f(start, end);
+        }
+    }
+}
+
+/// Fallible variant of [`par_for_each_range_dyn`]: aborts on the first `Err` returned by `f`.
+#[inline(never)]
+pub fn try_par_for_each_range_dyn(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    f: &(dyn Fn(usize, usize) -> Result<()> + Sync),
+) -> Result<()> {
+    if total == 0 {
+        return Ok(());
+    }
+    let step = tile_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        (0..n_tiles).into_par_iter().try_for_each(|tile_idx| {
+            let start = tile_idx.saturating_mul(step);
+            let end = start.saturating_add(step).min(total);
+            f(start, end)
+        })
+    } else {
+        for tile_idx in 0..n_tiles {
+            let start = tile_idx.saturating_mul(step);
+            let end = start.saturating_add(step).min(total);
+            f(start, end)?;
+        }
+        Ok(())
+    }
+}
+
+/// Execute `f(start, end)` across `0..total` in tiles of `tile_size`, routing parallel
+/// execution through [`par_for_each_range_dyn`].
+#[inline]
+pub fn par_for_each_range<F: Fn(usize, usize) + Sync>(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    f: F,
+) {
+    par_for_each_range_dyn(total, tile_size, parallel, &f);
+}
+
+/// Fallible variant of [`par_for_each_range`], routing parallel execution through
+/// [`try_par_for_each_range_dyn`].
+#[inline]
+pub fn try_par_for_each_range<F: Fn(usize, usize) -> Result<()> + Sync>(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    f: F,
+) -> Result<()> {
+    try_par_for_each_range_dyn(total, tile_size, parallel, &f)
+}
+
+/// Non-generic Rayon range dispatcher allocating one scratch buffer per active worker (`O(num_threads)`)
+/// and dropping each buffer on the worker thread that created it.
+#[inline(never)]
+fn par_for_each_range_with_scratch_dyn(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    init_erased: &(dyn Fn() -> ErasedScratch + Sync),
+    f: &(dyn Fn(usize, usize, &mut ErasedScratch) + Sync),
+) {
+    if total == 0 {
+        return;
+    }
+    let step = tile_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    let n_workers = crate::thread_pool::active_rayon_threads()
+        .max(1)
+        .min(n_tiles);
+    if parallel && n_workers > 1 {
+        let next_tile = core::sync::atomic::AtomicUsize::new(0);
+        (0..n_workers).into_par_iter().for_each(|_| {
+            let mut scratch = init_erased();
+            loop {
+                let tile_idx = next_tile.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if tile_idx >= n_tiles {
+                    break;
+                }
+                let start = tile_idx.saturating_mul(step);
+                let end = start.saturating_add(step).min(total);
+                f(start, end, &mut scratch);
+            }
+        });
+    } else {
+        let mut scratch = init_erased();
+        for tile_idx in 0..n_tiles {
+            let start = tile_idx.saturating_mul(step);
+            let end = start.saturating_add(step).min(total);
+            f(start, end, &mut scratch);
+        }
+    }
+}
+
+/// Fallible variant of [`par_for_each_range_with_scratch_dyn`].
+#[inline(never)]
+fn try_par_for_each_range_with_scratch_dyn(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    init_erased: &(dyn Fn() -> ErasedScratch + Sync),
+    f: &(dyn Fn(usize, usize, &mut ErasedScratch) -> Result<()> + Sync),
+) -> Result<()> {
+    if total == 0 {
+        return Ok(());
+    }
+    let step = tile_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    let n_workers = crate::thread_pool::active_rayon_threads()
+        .max(1)
+        .min(n_tiles);
+    if parallel && n_workers > 1 {
+        let next_tile = core::sync::atomic::AtomicUsize::new(0);
+        let aborted = core::sync::atomic::AtomicBool::new(false);
+        let first_err: std::sync::Mutex<Option<FullposError>> = std::sync::Mutex::new(None);
+        (0..n_workers).into_par_iter().for_each(|_| {
+            let mut scratch = init_erased();
+            loop {
+                if aborted.load(core::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let tile_idx = next_tile.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if tile_idx >= n_tiles {
+                    break;
+                }
+                let start = tile_idx.saturating_mul(step);
+                let end = start.saturating_add(step).min(total);
+                if let Err(err) = f(start, end, &mut scratch) {
+                    aborted.store(true, core::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut guard) = first_err.lock() {
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                    }
+                    break;
+                }
+            }
+        });
+        match first_err.into_inner() {
+            Ok(Some(err)) => Err(err),
+            Ok(None) => Ok(()),
+            Err(poisoned) => match poisoned.into_inner() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            },
+        }
+    } else {
+        let mut scratch = init_erased();
+        for tile_idx in 0..n_tiles {
+            let start = tile_idx.saturating_mul(step);
+            let end = start.saturating_add(step).min(total);
+            f(start, end, &mut scratch)?;
+        }
+        Ok(())
+    }
+}
+
+/// Execute `f(start, end, &mut scratch)` across `0..total` in tiles of `tile_size`,
+/// checking out one scratch buffer per Rayon split (`O(num_threads)`) when parallel
+/// and a single local buffer when sequential.
+#[inline]
+pub fn par_for_each_range_with_scratch<S, I, F>(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    init: I,
+    f: F,
+) where
+    S: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(usize, usize, &mut S) + Sync,
+{
+    if total == 0 {
+        return;
+    }
+    let step = tile_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        par_for_each_range_with_scratch_dyn(
+            total,
+            step,
+            true,
+            &|| ErasedScratch::from_boxed(init()),
+            &|start, end, erased| {
+                // SAFETY: `erased` was constructed by `ErasedScratch::from_boxed::<S>` above.
+                let scratch = unsafe { erased.as_mut::<S>() };
+                f(start, end, scratch);
+            },
+        );
+    } else {
+        let mut scratch = init();
+        for tile_idx in 0..n_tiles {
+            let start = tile_idx.saturating_mul(step);
+            let end = start.saturating_add(step).min(total);
+            f(start, end, &mut scratch);
+        }
+    }
+}
+
+/// Fallible variant of [`par_for_each_range_with_scratch`].
+#[inline]
+pub fn try_par_for_each_range_with_scratch<S, I, F>(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    init: I,
+    f: F,
+) -> Result<()>
+where
+    S: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(usize, usize, &mut S) -> Result<()> + Sync,
+{
+    if total == 0 {
+        return Ok(());
+    }
+    let step = tile_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        try_par_for_each_range_with_scratch_dyn(
+            total,
+            step,
+            true,
+            &|| ErasedScratch::from_boxed(init()),
+            &|start, end, erased| {
+                // SAFETY: `erased` was constructed by `ErasedScratch::from_boxed::<S>` above.
+                let scratch = unsafe { erased.as_mut::<S>() };
+                f(start, end, scratch)
+            },
+        )
+    } else {
+        let mut scratch = init();
+        for tile_idx in 0..n_tiles {
+            let start = tile_idx.saturating_mul(step);
+            let end = start.saturating_add(step).min(total);
+            f(start, end, &mut scratch)?;
+        }
+        Ok(())
+    }
+}
+
+/// Apply `f(chunk_start, chunk)` across disjoint chunks of `slice` of size `chunk_size`,
+/// routing parallel execution through [`par_for_each_range_dyn`].
+#[inline]
+pub fn par_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
+    slice: &mut [T],
+    chunk_size: usize,
+    parallel: bool,
+    f: F,
+) {
+    let total = slice.len();
+    if total == 0 {
+        return;
+    }
+    let step = chunk_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        let buf = DisjointMutSlice::new(slice);
+        par_for_each_range_dyn(total, step, true, &|start, end| {
+            // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let chunk = unsafe { buf.range_mut(start, end) };
+            f(start, chunk);
+        });
+    } else {
+        for (tile_idx, chunk) in slice.chunks_mut(step).enumerate() {
+            f(tile_idx.saturating_mul(step), chunk);
+        }
+    }
+}
+
+/// Fallible variant of [`par_chunks_mut`].
+#[inline]
+pub fn try_par_chunks_mut<T: Send, F: Fn(usize, &mut [T]) -> Result<()> + Sync>(
+    slice: &mut [T],
+    chunk_size: usize,
+    parallel: bool,
+    f: F,
+) -> Result<()> {
+    let total = slice.len();
+    if total == 0 {
+        return Ok(());
+    }
+    let step = chunk_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        let buf = DisjointMutSlice::new(slice);
+        try_par_for_each_range_dyn(total, step, true, &|start, end| {
+            // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let chunk = unsafe { buf.range_mut(start, end) };
+            f(start, chunk)
+        })
+    } else {
+        for (tile_idx, chunk) in slice.chunks_mut(step).enumerate() {
+            f(tile_idx.saturating_mul(step), chunk)?;
+        }
+        Ok(())
+    }
+}
+
+/// Apply `f(chunk_start, c0, c1)` across paired disjoint chunks of `s0` and `s1`.
+#[inline]
+pub fn par_chunks_mut_2<T0: Send, T1: Send, F: Fn(usize, &mut [T0], &mut [T1]) + Sync>(
+    s0: &mut [T0],
+    s1: &mut [T1],
+    chunk_size: usize,
+    parallel: bool,
+    f: F,
+) {
+    let total = s0.len().min(s1.len());
+    if total == 0 {
+        return;
+    }
+    let step = chunk_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        let b0 = DisjointMutSlice::new(&mut s0[..total]);
+        let b1 = DisjointMutSlice::new(&mut s1[..total]);
+        par_for_each_range_dyn(total, step, true, &|start, end| {
+            // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let c0 = unsafe { b0.range_mut(start, end) };
+            // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let c1 = unsafe { b1.range_mut(start, end) };
+            f(start, c0, c1);
+        });
+    } else {
+        for (tile_idx, (c0, c1)) in s0[..total]
+            .chunks_mut(step)
+            .zip(s1[..total].chunks_mut(step))
+            .enumerate()
+        {
+            f(tile_idx.saturating_mul(step), c0, c1);
+        }
+    }
+}
+
+/// Fallible variant of [`par_chunks_mut_2`].
+#[inline]
+pub fn try_par_chunks_mut_2<
+    T0: Send,
+    T1: Send,
+    F: Fn(usize, &mut [T0], &mut [T1]) -> Result<()> + Sync,
+>(
+    s0: &mut [T0],
+    s1: &mut [T1],
+    chunk_size: usize,
+    parallel: bool,
+    f: F,
+) -> Result<()> {
+    let total = s0.len().min(s1.len());
+    if total == 0 {
+        return Ok(());
+    }
+    let step = chunk_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        let b0 = DisjointMutSlice::new(&mut s0[..total]);
+        let b1 = DisjointMutSlice::new(&mut s1[..total]);
+        try_par_for_each_range_dyn(total, step, true, &|start, end| {
+            // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let c0 = unsafe { b0.range_mut(start, end) };
+            // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let c1 = unsafe { b1.range_mut(start, end) };
+            f(start, c0, c1)
+        })
+    } else {
+        for (tile_idx, (c0, c1)) in s0[..total]
+            .chunks_mut(step)
+            .zip(s1[..total].chunks_mut(step))
+            .enumerate()
+        {
+            f(tile_idx.saturating_mul(step), c0, c1)?;
+        }
+        Ok(())
+    }
+}
+
+/// Apply `f(chunk_start, c0, c1, c2)` across three paired disjoint slices.
+#[inline]
+pub fn par_chunks_mut_3<
+    T0: Send,
+    T1: Send,
+    T2: Send,
+    F: Fn(usize, &mut [T0], &mut [T1], &mut [T2]) + Sync,
+>(
+    s0: &mut [T0],
+    s1: &mut [T1],
+    s2: &mut [T2],
+    chunk_size: usize,
+    parallel: bool,
+    f: F,
+) {
+    let total = s0.len().min(s1.len()).min(s2.len());
+    if total == 0 {
+        return;
+    }
+    let step = chunk_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        let b0 = DisjointMutSlice::new(&mut s0[..total]);
+        let b1 = DisjointMutSlice::new(&mut s1[..total]);
+        let b2 = DisjointMutSlice::new(&mut s2[..total]);
+        par_for_each_range_dyn(total, step, true, &|start, end| {
+            // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let c0 = unsafe { b0.range_mut(start, end) };
+            // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let c1 = unsafe { b1.range_mut(start, end) };
+            // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let c2 = unsafe { b2.range_mut(start, end) };
+            f(start, c0, c1, c2);
+        });
+    } else {
+        for (tile_idx, ((c0, c1), c2)) in s0[..total]
+            .chunks_mut(step)
+            .zip(s1[..total].chunks_mut(step))
+            .zip(s2[..total].chunks_mut(step))
+            .enumerate()
+        {
+            f(tile_idx.saturating_mul(step), c0, c1, c2);
+        }
+    }
+}
+
+/// Fallible variant of [`par_chunks_mut_3`].
+#[inline]
+pub fn try_par_chunks_mut_3<
+    T0: Send,
+    T1: Send,
+    T2: Send,
+    F: Fn(usize, &mut [T0], &mut [T1], &mut [T2]) -> Result<()> + Sync,
+>(
+    s0: &mut [T0],
+    s1: &mut [T1],
+    s2: &mut [T2],
+    chunk_size: usize,
+    parallel: bool,
+    f: F,
+) -> Result<()> {
+    let total = s0.len().min(s1.len()).min(s2.len());
+    if total == 0 {
+        return Ok(());
+    }
+    let step = chunk_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        let b0 = DisjointMutSlice::new(&mut s0[..total]);
+        let b1 = DisjointMutSlice::new(&mut s1[..total]);
+        let b2 = DisjointMutSlice::new(&mut s2[..total]);
+        try_par_for_each_range_dyn(total, step, true, &|start, end| {
+            // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let c0 = unsafe { b0.range_mut(start, end) };
+            // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let c1 = unsafe { b1.range_mut(start, end) };
+            // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let c2 = unsafe { b2.range_mut(start, end) };
+            f(start, c0, c1, c2)
+        })
+    } else {
+        for (tile_idx, ((c0, c1), c2)) in s0[..total]
+            .chunks_mut(step)
+            .zip(s1[..total].chunks_mut(step))
+            .zip(s2[..total].chunks_mut(step))
+            .enumerate()
+        {
+            f(tile_idx.saturating_mul(step), c0, c1, c2)?;
+        }
+        Ok(())
+    }
+}
+
+/// Apply `f(chunk_start, chunk, &mut scratch)` across disjoint chunks of `slice`,
+/// checking out one scratch buffer per Rayon split (`O(num_threads)`).
+#[inline]
+pub fn par_chunks_mut_with_scratch<T, S, I, F>(
+    slice: &mut [T],
+    chunk_size: usize,
+    parallel: bool,
+    init: I,
+    f: F,
+) where
+    T: Send,
+    S: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(usize, &mut [T], &mut S) + Sync,
+{
+    let total = slice.len();
+    if total == 0 {
+        return;
+    }
+    let step = chunk_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        let buf = DisjointMutSlice::new(slice);
+        par_for_each_range_with_scratch(total, step, true, init, |start, end, scratch| {
+            // SAFETY: `par_for_each_range_with_scratch_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let chunk = unsafe { buf.range_mut(start, end) };
+            f(start, chunk, scratch);
+        });
+    } else {
+        let mut scratch = init();
+        for (tile_idx, chunk) in slice.chunks_mut(step).enumerate() {
+            f(tile_idx.saturating_mul(step), chunk, &mut scratch);
+        }
+    }
+}
+
+/// Fallible variant of [`par_chunks_mut_with_scratch`].
+#[inline]
+pub fn try_par_chunks_mut_with_scratch<T, S, I, F>(
+    slice: &mut [T],
+    chunk_size: usize,
+    parallel: bool,
+    init: I,
+    f: F,
+) -> Result<()>
+where
+    T: Send,
+    S: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(usize, &mut [T], &mut S) -> Result<()> + Sync,
+{
+    let total = slice.len();
+    if total == 0 {
+        return Ok(());
+    }
+    let step = chunk_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        let buf = DisjointMutSlice::new(slice);
+        try_par_for_each_range_with_scratch(total, step, true, init, |start, end, scratch| {
+            // SAFETY: `try_par_for_each_range_with_scratch_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+            let chunk = unsafe { buf.range_mut(start, end) };
+            f(start, chunk, scratch)
+        })
+    } else {
+        let mut scratch = init();
+        for (tile_idx, chunk) in slice.chunks_mut(step).enumerate() {
+            f(tile_idx.saturating_mul(step), chunk, &mut scratch)?;
+        }
+        Ok(())
+    }
+}
+
+/// Return `true` iff `pred(start, end)` returns `true` for every tile covering `0..total`,
+/// short-circuiting across threads via an atomic flag when `parallel` is `true`.
+#[inline]
+pub fn par_all_range<F: Fn(usize, usize) -> bool + Sync>(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    pred: F,
+) -> bool {
+    if total == 0 {
+        return true;
+    }
+    let step = tile_size.max(1);
+    let n_tiles = total.div_ceil(step);
+    if parallel && n_tiles > 1 {
+        let ok = core::sync::atomic::AtomicBool::new(true);
+        par_for_each_range_dyn(total, step, true, &|start, end| {
+            if !ok.load(core::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            if !pred(start, end) {
+                ok.store(false, core::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        ok.load(core::sync::atomic::Ordering::Relaxed)
+    } else {
+        for tile_idx in 0..n_tiles {
+            let start = tile_idx.saturating_mul(step);
+            let end = start.saturating_add(step).min(total);
+            if !pred(start, end) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Return `true` iff `pred(start, end)` returns `true` for at least one tile covering `0..total`.
+#[inline]
+pub fn par_any_range<F: Fn(usize, usize) -> bool + Sync>(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    pred: F,
+) -> bool {
+    !par_all_range(total, tile_size, parallel, |s, e| !pred(s, e))
+}
+
+/// Map `0..total` via `f(idx)` into a `Vec<R>` in chunks of `tile_size`, routing parallel
+/// execution through [`par_for_each_range_dyn`].
+#[inline]
+pub fn par_map_collect<R: Send, F: Fn(usize) -> R + Sync>(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    f: F,
+) -> Vec<R> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let step = tile_size.max(1);
+    if parallel && total.div_ceil(step) > 1 {
+        let out = UninitVecGuard::with_len(total);
+        par_for_each_range(total, step, true, |start, end| {
+            for idx in start..end {
+                // SAFETY: `[start, end)` is exclusively assigned to this tile (`0..total`).
+                unsafe {
+                    out.write_slot(idx, f(idx));
+                }
+            }
+        });
+        // SAFETY: Every slot `0..total` was written exactly once above before returning.
+        unsafe { out.into_vec() }
+    } else {
+        (0..total).map(f).collect()
+    }
+}
+
+/// Fallible variant of [`par_map_collect`].
+#[inline]
+pub fn try_par_map_collect<R: Send, F: Fn(usize) -> Result<R> + Sync>(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    f: F,
+) -> Result<Vec<R>> {
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let step = tile_size.max(1);
+    if parallel && total.div_ceil(step) > 1 {
+        let out = UninitVecGuard::with_len(total);
+        try_par_for_each_range(total, step, true, |start, end| {
+            for idx in start..end {
+                let val = f(idx)?;
+                // SAFETY: `[start, end)` is exclusively assigned to this tile (`0..total`).
+                unsafe {
+                    out.write_slot(idx, val);
+                }
+            }
+            Ok(())
+        })?;
+        // SAFETY: `try_par_for_each_range` succeeded, so every slot `0..total` was written once.
+        Ok(unsafe { out.into_vec() })
+    } else {
+        (0..total).map(f).collect()
+    }
+}
+
+/// Map `0..total` via `f(idx, &mut scratch)` into a `Vec<R>` checking out one scratch
+/// buffer per Rayon split (`O(num_threads)`) when parallel and a single local buffer when sequential.
+#[inline]
+pub fn par_map_collect_with_scratch<R, S, I, F>(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    init: I,
+    f: F,
+) -> Vec<R>
+where
+    R: Send,
+    S: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(usize, &mut S) -> R + Sync,
+{
+    if total == 0 {
+        return Vec::new();
+    }
+    let step = tile_size.max(1);
+    if parallel && total.div_ceil(step) > 1 {
+        let out = UninitVecGuard::with_len(total);
+        par_for_each_range_with_scratch(total, step, true, init, |start, end, scratch| {
+            for idx in start..end {
+                // SAFETY: `[start, end)` is exclusively assigned to this tile (`0..total`).
+                unsafe {
+                    out.write_slot(idx, f(idx, scratch));
+                }
+            }
+        });
+        // SAFETY: Every slot `0..total` was written exactly once above before returning.
+        unsafe { out.into_vec() }
+    } else {
+        let mut scratch = init();
+        (0..total).map(|i| f(i, &mut scratch)).collect()
+    }
+}
+
+/// Fallible variant of [`par_map_collect_with_scratch`].
+#[inline]
+pub fn try_par_map_collect_with_scratch<R, S, I, F>(
+    total: usize,
+    tile_size: usize,
+    parallel: bool,
+    init: I,
+    f: F,
+) -> Result<Vec<R>>
+where
+    R: Send,
+    S: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(usize, &mut S) -> Result<R> + Sync,
+{
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let step = tile_size.max(1);
+    if parallel && total.div_ceil(step) > 1 {
+        let out = UninitVecGuard::with_len(total);
+        try_par_for_each_range_with_scratch(total, step, true, init, |start, end, scratch| {
+            for idx in start..end {
+                let val = f(idx, scratch)?;
+                // SAFETY: `[start, end)` is exclusively assigned to this tile (`0..total`).
+                unsafe {
+                    out.write_slot(idx, val);
+                }
+            }
+            Ok(())
+        })?;
+        // SAFETY: `try_par_for_each_range_with_scratch` succeeded, so every slot `0..total` was written once.
+        Ok(unsafe { out.into_vec() })
+    } else {
+        let mut scratch = init();
+        (0..total).map(|i| f(i, &mut scratch)).collect()
+    }
+}
+
+/// Consume `tiles` and apply `f(tile)` to each element, routing parallel dispatch through
+/// [`par_for_each_range_dyn`] so callers do not monomorphize Rayon iterators.
+#[inline]
+pub fn par_for_each_vec<T: Send, F: Fn(T) + Sync>(tiles: Vec<T>, parallel: bool, f: F) {
+    let n = tiles.len();
+    if n == 0 {
+        return;
+    }
+    if parallel && n > 1 {
+        let guard = TakeVecGuard::from_vec(tiles);
+        par_for_each_range(n, 1, true, |start, end| {
+            for idx in start..end {
+                // SAFETY: `[start, end)` is visited exclusively once across parallel workers.
+                f(unsafe { guard.take(idx) });
+            }
+        });
+    } else {
+        for tile in tiles {
+            f(tile);
+        }
+    }
+}
+
+/// Fallible variant of [`par_for_each_vec`].
+#[inline]
+pub fn try_par_for_each_vec<T: Send, F: Fn(T) -> Result<()> + Sync>(
+    tiles: Vec<T>,
+    parallel: bool,
+    f: F,
+) -> Result<()> {
+    let n = tiles.len();
+    if n == 0 {
+        return Ok(());
+    }
+    if parallel && n > 1 {
+        let guard = TakeVecGuard::from_vec(tiles);
+        try_par_for_each_range(n, 1, true, |start, end| {
+            for idx in start..end {
+                // SAFETY: `[start, end)` is visited exclusively once across parallel workers.
+                f(unsafe { guard.take(idx) })?;
+            }
+            Ok(())
+        })
+    } else {
+        for tile in tiles {
+            f(tile)?;
+        }
+        Ok(())
+    }
+}
+
+/// Consume `tiles` and apply `f(tile, &mut scratch)` checking out one scratch buffer per
+/// Rayon split (`O(num_threads)`) when parallel and a single local buffer when sequential.
+#[inline]
+pub fn par_for_each_vec_with_scratch<T, S, I, F>(tiles: Vec<T>, parallel: bool, init: I, f: F)
+where
+    T: Send,
+    S: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(T, &mut S) + Sync,
+{
+    let n = tiles.len();
+    if n == 0 {
+        return;
+    }
+    if parallel && n > 1 {
+        let guard = TakeVecGuard::from_vec(tiles);
+        par_for_each_range_with_scratch(n, 1, true, init, |start, end, scratch| {
+            for idx in start..end {
+                // SAFETY: `[start, end)` is visited exclusively once across parallel workers.
+                f(unsafe { guard.take(idx) }, scratch);
+            }
+        });
+    } else {
+        let mut scratch = init();
+        for tile in tiles {
+            f(tile, &mut scratch);
+        }
+    }
+}
+
+/// Fallible variant of [`par_for_each_vec_with_scratch`].
+#[inline]
+pub fn try_par_for_each_vec_with_scratch<T, S, I, F>(
+    tiles: Vec<T>,
+    parallel: bool,
+    init: I,
+    f: F,
+) -> Result<()>
+where
+    T: Send,
+    S: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(T, &mut S) -> Result<()> + Sync,
+{
+    let n = tiles.len();
+    if n == 0 {
+        return Ok(());
+    }
+    if parallel && n > 1 {
+        let guard = TakeVecGuard::from_vec(tiles);
+        try_par_for_each_range_with_scratch(n, 1, true, init, |start, end, scratch| {
+            for idx in start..end {
+                // SAFETY: `[start, end)` is visited exclusively once across parallel workers.
+                f(unsafe { guard.take(idx) }, scratch)?;
+            }
+            Ok(())
+        })
+    } else {
+        let mut scratch = init();
+        for tile in tiles {
+            f(tile, &mut scratch)?;
+        }
+        Ok(())
+    }
+}
+
+/// Apply `f(idx, &mut item)` across elements of `slice`, routing parallel dispatch through
+/// [`par_for_each_range_dyn`].
+#[inline]
+pub fn par_for_each_mut<T: Send, F: Fn(usize, &mut T) + Sync>(
+    slice: &mut [T],
+    parallel: bool,
+    f: F,
+) {
+    par_chunks_mut(slice, 1, parallel, |idx, chunk| {
+        if let Some(item) = chunk.first_mut() {
+            f(idx, item);
+        }
+    });
+}
+
+#[inline]
+fn col_tile_plan(ncol: usize, work_items: usize) -> (usize, bool) {
+    if should_parallelize(work_items) {
         let n_threads = crate::thread_pool::active_rayon_threads().max(1);
         let tile_cols = if ncol >= STREAM_TILE_COLS.saturating_mul(n_threads.saturating_mul(2)) {
             STREAM_TILE_COLS
@@ -119,22 +1263,57 @@ pub fn for_each_col_tile_work<F: Fn(usize, usize) + Sync>(ncol: usize, work_item
                 .unwrap_or(STREAM_TILE_COLS)
                 .clamp(32, STREAM_TILE_COLS)
         };
-        let n_tiles = ncol.div_ceil(tile_cols);
-        if n_tiles > 1 {
-            (0..n_tiles).into_par_iter().for_each(|tile_idx| {
-                let start = tile_idx.saturating_mul(tile_cols);
-                let end = start.saturating_add(tile_cols).min(ncol);
-                f(start, end);
-            });
-            return;
+        if ncol.div_ceil(tile_cols) > 1 {
+            return (tile_cols, true);
         }
     }
-    let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
-    for tile_idx in 0..n_tiles {
-        let start = tile_idx.saturating_mul(STREAM_TILE_COLS);
-        let end = start.saturating_add(STREAM_TILE_COLS).min(ncol);
-        f(start, end);
+    (STREAM_TILE_COLS, false)
+}
+
+/// Non-generic adaptive column-tile dispatcher backing [`for_each_col_tile_work`].
+#[inline(never)]
+pub fn for_each_col_tile_work_dyn(
+    ncol: usize,
+    work_items: usize,
+    f: &(dyn Fn(usize, usize) + Sync),
+) {
+    if ncol == 0 {
+        return;
     }
+    let (tile_cols, parallel) = col_tile_plan(ncol, work_items);
+    par_for_each_range_dyn(ncol, tile_cols, parallel, f);
+}
+
+/// Fallible non-generic adaptive column-tile dispatcher backing [`try_for_each_col_tile_work`].
+#[inline(never)]
+pub fn try_for_each_col_tile_work_dyn(
+    ncol: usize,
+    work_items: usize,
+    f: &(dyn Fn(usize, usize) -> Result<()> + Sync),
+) -> Result<()> {
+    if ncol == 0 {
+        return Ok(());
+    }
+    let (tile_cols, parallel) = col_tile_plan(ncol, work_items);
+    try_par_for_each_range_dyn(ncol, tile_cols, parallel, f)
+}
+
+/// Execute `f(col_start, col_end)` across `0..ncol` in cache-resident tiles,
+/// dispatching via Rayon when [`should_parallelize`] is `true` for `work_items`
+/// and sequentially otherwise.
+#[inline]
+pub fn for_each_col_tile_work<F: Fn(usize, usize) + Sync>(ncol: usize, work_items: usize, f: F) {
+    for_each_col_tile_work_dyn(ncol, work_items, &f);
+}
+
+/// Fallible variant of [`for_each_col_tile_work`].
+#[inline]
+pub fn try_for_each_col_tile_work<F: Fn(usize, usize) -> Result<()> + Sync>(
+    ncol: usize,
+    work_items: usize,
+    f: F,
+) -> Result<()> {
+    try_for_each_col_tile_work_dyn(ncol, work_items, &f)
 }
 
 /// Execute `f(col_start, col_end)` across `0..ncol` in [`STREAM_TILE_COLS`] tiles,
@@ -492,5 +1671,306 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn par_range_dispatch_handles_edge_cases_errors_and_scratch() {
+        par_for_each_range(0, 16, true, |_, _| panic!("empty range"));
+        try_par_for_each_range(0, 0, true, |_, _| -> Result<()> { panic!("empty range") }).unwrap();
+
+        let mut buf = vec![0_usize; 1003];
+        par_chunks_mut(&mut buf, 64, true, |start, chunk| {
+            for (k, dst) in chunk.iter_mut().enumerate() {
+                *dst = start + k + 1;
+            }
+        });
+        assert!(buf.iter().enumerate().all(|(i, &v)| v == i + 1));
+
+        let err = try_par_chunks_mut(&mut buf, 64, true, |start, chunk| {
+            if start <= 500 && 500 < start + chunk.len() {
+                return Err(FullposError::InvalidArgument("boom".to_string()));
+            }
+            Ok(())
+        });
+        assert!(err.is_err());
+
+        let mut a = vec![0_usize; 515];
+        let mut b = vec![0_usize; 515];
+        let mut c = vec![0_usize; 515];
+        par_chunks_mut_3(&mut a, &mut b, &mut c, 32, true, |start, ca, cb, cc| {
+            for k in 0..ca.len() {
+                ca[k] = start + k;
+                cb[k] = (start + k) * 2;
+                cc[k] = (start + k) * 3;
+            }
+        });
+        for i in 0..515 {
+            assert_eq!((a[i], b[i], c[i]), (i, i * 2, i * 3));
+        }
+
+        let inits = AtomicUsize::new(0);
+        let mut out = vec![0_usize; 1024];
+        par_chunks_mut_with_scratch(
+            &mut out,
+            32,
+            true,
+            || {
+                inits.fetch_add(1, Ordering::Relaxed);
+                vec![0_usize; 32]
+            },
+            |start, chunk, scratch| {
+                for (k, dst) in chunk.iter_mut().enumerate() {
+                    scratch[k] = start + k;
+                    *dst = scratch[k];
+                }
+            },
+        );
+        assert!(out.iter().enumerate().all(|(i, &v)| v == i));
+        assert!(inits.load(Ordering::Relaxed) >= 1);
+
+        assert!(par_all_range(500, 32, true, |s, e| s < e && e <= 500));
+        assert!(!par_all_range(500, 32, true, |s, e| !(s <= 250 && 250 < e)));
+        assert!(par_any_range(500, 32, true, |s, e| s <= 250 && 250 < e));
+
+        let mapped = par_map_collect(300, 32, true, |i| i * 3);
+        assert_eq!(mapped.len(), 300);
+        assert!(mapped.iter().enumerate().all(|(i, &v)| v == i * 3));
+    }
+
+    #[test]
+    fn scratch_split_dispatch_bounds_checkouts_and_unwinds_cleanly() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        struct DropTracker(usize, std::sync::Arc<AtomicUsize>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // Per-split scratch init stays O(num_threads), far below total tile count (1024),
+        // and every initialized scratch buffer drops once across normal, early-Err, and panic runs.
+        let inits = AtomicUsize::new(0);
+        let scratch_drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let out = par_map_collect_with_scratch(
+            1024,
+            1,
+            true,
+            || {
+                let idx = inits.fetch_add(1, Ordering::Relaxed);
+                DropTracker(idx, scratch_drops.clone())
+            },
+            |i, s| {
+                let _ = s.0;
+                i * 2
+            },
+        );
+        assert_eq!(out.len(), 1024);
+        assert!(out.iter().enumerate().all(|(i, &v)| v == i * 2));
+        let init_count = inits.load(Ordering::Relaxed);
+        assert!(init_count >= 1);
+        assert!(init_count < 1024);
+        assert_eq!(scratch_drops.load(Ordering::Relaxed), init_count);
+
+        // Fallible range-with-scratch handles clean completion & early error with exact scratch drops.
+        let err_s_inits = AtomicUsize::new(0);
+        let err_s_drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let err_range = try_par_for_each_range_with_scratch(
+            256,
+            4,
+            true,
+            || {
+                let idx = err_s_inits.fetch_add(1, Ordering::Relaxed);
+                DropTracker(idx, err_s_drops.clone())
+            },
+            |start, _end, _s| {
+                if start >= 128 {
+                    return Err(FullposError::InvalidArgument("range stop".to_string()));
+                }
+                Ok(())
+            },
+        );
+        assert!(err_range.is_err());
+        assert_eq!(
+            err_s_drops.load(Ordering::Relaxed),
+            err_s_inits.load(Ordering::Relaxed)
+        );
+
+        let panic_s_inits = std::sync::Arc::new(AtomicUsize::new(0));
+        let panic_s_drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let ps_inits = panic_s_inits.clone();
+        let ps_drops = panic_s_drops.clone();
+        let panic_range = catch_unwind(AssertUnwindSafe(|| {
+            par_for_each_range_with_scratch(
+                256,
+                4,
+                true,
+                || {
+                    let idx = ps_inits.fetch_add(1, Ordering::Relaxed);
+                    DropTracker(idx, ps_drops.clone())
+                },
+                |start, _end, _s| {
+                    if start >= 128 {
+                        panic!("intentional scratch panic");
+                    }
+                },
+            );
+        }));
+        assert!(panic_range.is_err());
+        assert_eq!(
+            panic_s_drops.load(Ordering::Relaxed),
+            panic_s_inits.load(Ordering::Relaxed)
+        );
+
+        let pool: ScratchPool<usize> = ScratchPool::for_active_threads();
+        {
+            let mut g = pool.checkout(|| 42usize);
+            assert_eq!(*g, 42);
+            *g = 99;
+        }
+        assert_eq!(*pool.checkout(|| 0usize), 99);
+
+        let hits = AtomicUsize::new(0);
+        try_par_for_each_range_with_scratch(
+            128,
+            4,
+            true,
+            || 7usize,
+            |start, end, s| {
+                assert_eq!(*s, 7);
+                hits.fetch_add(end - start, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 128);
+
+        let dropped_err = std::sync::Arc::new(AtomicUsize::new(0));
+        let err_items: Vec<DropTracker> = (0..64)
+            .map(|i| DropTracker(i, dropped_err.clone()))
+            .collect();
+        let res = try_par_for_each_vec_with_scratch(
+            err_items,
+            true,
+            || 1usize,
+            |item, _s| {
+                if item.0 == 25 {
+                    return Err(FullposError::InvalidArgument("early stop".to_string()));
+                }
+                Ok(())
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(dropped_err.load(Ordering::Relaxed), 64);
+
+        // Worker panic inside map-collect and vec-with-scratch drops every live/unconsumed DropTracker once.
+        let dropped_map_panic = std::sync::Arc::new(AtomicUsize::new(0));
+        let d_map_clone = dropped_map_panic.clone();
+        let panic_map = catch_unwind(AssertUnwindSafe(|| {
+            let _ = par_map_collect_with_scratch(
+                64,
+                1,
+                true,
+                || 0usize,
+                |i, _s| {
+                    if i == 19 {
+                        panic!("intentional map worker panic");
+                    }
+                    DropTracker(i, d_map_clone.clone())
+                },
+            );
+        }));
+        assert!(panic_map.is_err());
+        let dropped_after_panic = dropped_map_panic.load(Ordering::Relaxed);
+        assert!(dropped_after_panic > 0 && dropped_after_panic <= 64);
+
+        let dropped_vec_panic = std::sync::Arc::new(AtomicUsize::new(0));
+        let vec_items: Vec<DropTracker> = (0..64)
+            .map(|i| DropTracker(i, dropped_vec_panic.clone()))
+            .collect();
+        let panic_vec = catch_unwind(AssertUnwindSafe(|| {
+            par_for_each_vec_with_scratch(
+                vec_items,
+                true,
+                || 0usize,
+                |item, _s| {
+                    if item.0 == 31 {
+                        panic!("intentional vec worker panic");
+                    }
+                },
+            );
+        }));
+        assert!(panic_vec.is_err());
+        assert_eq!(dropped_vec_panic.load(Ordering::Relaxed), 64);
+
+        // Nested Option<usize> preserved across par_map_collect without flattening None.
+        let opt_res = par_map_collect(32, 4, true, |i| if i % 2 == 0 { Some(i) } else { None });
+        assert_eq!(opt_res.len(), 32);
+        assert_eq!(opt_res[0], Some(0));
+        assert_eq!(opt_res[1], None);
+        assert_eq!(opt_res[30], Some(30));
+        assert_eq!(opt_res[31], None);
+
+        // ZST (`()` without Drop and `PureZstDrop` with `needs_drop == true`) across map_collect and for_each_vec + Send+!Sync scratch + &mut [usize] tiles.
+        assert_eq!(core::mem::size_of::<()>(), 0);
+        let unit_hits = AtomicUsize::new(0);
+        let unit_mapped: Vec<()> = par_map_collect(32, 4, true, |_| {
+            unit_hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(unit_mapped.len(), 32);
+        assert_eq!(unit_hits.load(Ordering::Relaxed), 32);
+        par_for_each_vec(unit_mapped, true, |()| {
+            unit_hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(unit_hits.load(Ordering::Relaxed), 64);
+
+        static ZST_DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct PureZstDrop;
+        impl Drop for PureZstDrop {
+            fn drop(&mut self) {
+                ZST_DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        assert_eq!(core::mem::size_of::<PureZstDrop>(), 0);
+        ZST_DROPS.store(0, Ordering::Relaxed);
+        let zst_seen = AtomicUsize::new(0);
+        let zst_vec: Vec<PureZstDrop> = (0..64).map(|_| PureZstDrop).collect();
+        let err_zst = try_par_for_each_vec_with_scratch(
+            zst_vec,
+            true,
+            || core::cell::Cell::new(0usize),
+            |_item, cell| {
+                cell.set(cell.get() + 1);
+                if zst_seen.fetch_add(1, Ordering::Relaxed) == 25 {
+                    return Err(FullposError::InvalidArgument("zst stop".to_string()));
+                }
+                Ok(())
+            },
+        );
+        assert!(err_zst.is_err());
+        assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 64);
+
+        let mapped_zst: Vec<PureZstDrop> = par_map_collect(32, 4, true, |_| PureZstDrop);
+        assert_eq!(mapped_zst.len(), 32);
+        drop(mapped_zst);
+        assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 96);
+
+        // Concurrent `Vec<&mut [usize]>` writes mixed with early error.
+        let mut backing: Vec<usize> = vec![0; 128];
+        let slices: Vec<&mut [usize]> = backing.chunks_mut(2).collect();
+        par_for_each_vec_with_scratch(
+            slices,
+            true,
+            || vec![1usize; 2],
+            |dst, s| {
+                dst[0] = s[0];
+                dst[1] = 2;
+            },
+        );
+        assert!(backing.chunks_exact(2).all(|c| c == [1, 2]));
+        assert_eq!(balanced_chunk_size(0, 512, 4_096), 512);
+        assert!(balanced_chunk_size(18_432, 512, 4_096) <= 4_096);
+        assert_eq!(balanced_chunk_size(10, 0, 0), 1);
+        assert_eq!(balanced_chunk_size(10_000_000, 4_096, 512), 4_096);
     }
 }

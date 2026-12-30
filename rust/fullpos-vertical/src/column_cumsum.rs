@@ -12,8 +12,8 @@
 
 use std::any::TypeId;
 
+use fullpos_core::streaming::{par_for_each_vec, try_par_chunks_mut_with_scratch};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 pub(crate) use crate::column_integral::Pressure1D as Pressure1DGeom;
 use crate::column_integral::{
@@ -571,18 +571,32 @@ fn dispatch_cumsum_tiles_erased(
         let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
         let chunk_elems = vertical_tile * out_nlev;
         match out {
-            FloatOutBuf::F32(v) => v
-                .par_chunks_mut(chunk_elems)
-                .enumerate()
-                .try_for_each_init(make_scratch, |sc, (t, chunk)| {
-                    run_tile(sc, t * vertical_tile, FloatOutSlice::F32(chunk))
-                }),
-            FloatOutBuf::F64(v) => v
-                .par_chunks_mut(chunk_elems)
-                .enumerate()
-                .try_for_each_init(make_scratch, |sc, (t, chunk)| {
-                    run_tile(sc, t * vertical_tile, FloatOutSlice::F64(chunk))
-                }),
+            FloatOutBuf::F32(v) => try_par_chunks_mut_with_scratch(
+                v,
+                chunk_elems,
+                true,
+                make_scratch,
+                |start, chunk, sc| {
+                    run_tile(
+                        sc,
+                        (start / chunk_elems) * vertical_tile,
+                        FloatOutSlice::F32(chunk),
+                    )
+                },
+            ),
+            FloatOutBuf::F64(v) => try_par_chunks_mut_with_scratch(
+                v,
+                chunk_elems,
+                true,
+                make_scratch,
+                |start, chunk, sc| {
+                    run_tile(
+                        sc,
+                        (start / chunk_elems) * vertical_tile,
+                        FloatOutSlice::F64(chunk),
+                    )
+                },
+            ),
         }
     } else {
         let mut sc = make_scratch();
@@ -1894,12 +1908,17 @@ impl StreamingColumnCumsumState {
             };
             if should_parallelize(self.ncol * chunk_levels) {
                 let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-                self.running_sum
-                    .par_chunks_mut(vertical_tile)
-                    .zip(self.flags.par_chunks_mut(vertical_tile))
-                    .zip(out.par_chunks_mut(vertical_tile * out_chunk_nlev))
+                let jobs: Vec<_> = self
+                    .running_sum
+                    .chunks_mut(vertical_tile)
+                    .zip(self.flags.chunks_mut(vertical_tile))
+                    .zip(out.chunks_mut(vertical_tile * out_chunk_nlev))
                     .enumerate()
-                    .for_each(|(t, ((s, f), o))| run_tile(t * vertical_tile, s, f, o));
+                    .map(|(t, ((s, f), o))| (t * vertical_tile, s, f, o))
+                    .collect();
+                par_for_each_vec(jobs, true, |(col_start, s, f, o)| {
+                    run_tile(col_start, s, f, o);
+                });
             } else {
                 run_tile(0, &mut self.running_sum, &mut self.flags, &mut out);
             }
@@ -1958,14 +1977,18 @@ impl StreamingColumnCumsumState {
                 });
             };
             if par {
-                flat_out
-                    .par_chunks_exact_mut(out_chunk_nlev)
-                    .zip(sum_tiles.into_par_iter())
-                    .zip(flag_tiles.into_par_iter())
+                let jobs: Vec<_> = flat_out
+                    .chunks_exact_mut(out_chunk_nlev)
+                    .zip(sum_tiles)
+                    .zip(flag_tiles)
                     .enumerate()
-                    .for_each(|(tile_idx, ((out_rows, s_tile), f_tile))| {
-                        run_tile(tile_idx, out_rows, s_tile, f_tile);
-                    });
+                    .map(|(tile_idx, ((out_rows, s_tile), f_tile))| {
+                        (tile_idx, out_rows, s_tile, f_tile)
+                    })
+                    .collect();
+                par_for_each_vec(jobs, true, |(tile_idx, out_rows, s_tile, f_tile)| {
+                    run_tile(tile_idx, out_rows, s_tile, f_tile);
+                });
             } else {
                 flat_out
                     .chunks_exact_mut(out_chunk_nlev)

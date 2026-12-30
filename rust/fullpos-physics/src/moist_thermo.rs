@@ -17,12 +17,12 @@ pub use fullpos_core::ThermodynamicConstants;
 
 use fullpos_core::constants::{RCPD, RD, RLMLT, RLSTT, RLVTT, RTT, RV};
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
+use fullpos_core::streaming::par_chunks_mut_2;
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::execution::eval_pointwise_tiled;
 
@@ -776,21 +776,13 @@ fn eval_pair_tiled<T: FullposFloat, F: Fn(usize) -> (f64, f64) + Sync>(
     }
     let mut out_a = vec![T::ZERO; n];
     let mut out_b = vec![T::ZERO; n];
-    if should_parallelize(n) {
-        out_a
-            .par_chunks_mut(STREAM_TILE_COLS)
-            .zip(out_b.par_chunks_mut(STREAM_TILE_COLS))
-            .enumerate()
-            .for_each(|(tile_idx, (ta, tb))| eval_pair_tile(tile_idx, ta, tb, &f));
-    } else {
-        for (tile_idx, (ta, tb)) in out_a
-            .chunks_mut(STREAM_TILE_COLS)
-            .zip(out_b.chunks_mut(STREAM_TILE_COLS))
-            .enumerate()
-        {
-            eval_pair_tile(tile_idx, ta, tb, &f);
-        }
-    }
+    par_chunks_mut_2(
+        &mut out_a,
+        &mut out_b,
+        STREAM_TILE_COLS,
+        should_parallelize(n),
+        |start, ta, tb| eval_pair_tile(start / STREAM_TILE_COLS, ta, tb, &f),
+    );
     Ok((out_a, out_b))
 }
 
