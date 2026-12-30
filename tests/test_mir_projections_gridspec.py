@@ -1333,3 +1333,70 @@ def test_parse_figure_spec_cycle_and_depth_guards() -> None:
         deep = {"name": deep}
     with pytest.raises(ValueError, match="depth"):
         _parse_figure_spec(deep)
+
+
+def test_projection_pole_and_nonfinite_guards() -> None:
+    merc = mercator_grid(
+        nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat_ts=20.0, lat0=0.0, lon0=10.0
+    )
+    mx, my = merc.forward(
+        np.array([90.0, -90.0, 90.01, -90.01, 30.0]),
+        np.array([10.0, 10.0, 10.0, 10.0, 10.0]),
+    )
+    assert np.all(np.isnan(mx[:4]))
+    assert np.all(np.isnan(my[:4]))
+    assert np.isfinite(mx[4]) and np.isfinite(my[4])
+
+    polar_n = polar_stereographic_grid(
+        nx=4, ny=4, dx=10_000.0, dy=10_000.0, north_pole=True, lat_ts=60.0, lon0=10.0
+    )
+    pnx, pny = polar_n.forward(
+        np.array([90.0, -90.0, -90.01, np.nan, 70.0]),
+        np.array([25.0, 25.0, 25.0, 25.0, 25.0]),
+    )
+    assert (float(pnx[0]), float(pny[0])) == (0.0, 0.0)
+    assert np.all(np.isnan(pnx[1:4]))
+    assert np.all(np.isnan(pny[1:4]))
+    assert np.isfinite(pnx[4]) and np.isfinite(pny[4])
+
+    polar_s = polar_stereographic_grid(
+        nx=4, ny=4, dx=10_000.0, dy=10_000.0, north_pole=False, lat_ts=-60.0, lon0=10.0
+    )
+    psx, psy = polar_s.forward(
+        np.array([-90.0, 90.0, 90.01, -70.0]),
+        np.array([25.0, 25.0, 25.0, 25.0]),
+    )
+    assert (float(psx[0]), float(psy[0])) == (0.0, 0.0)
+    assert np.all(np.isnan(psx[1:3]))
+    assert np.all(np.isnan(psy[1:3]))
+    assert np.isfinite(psx[3]) and np.isfinite(psy[3])
+
+    lcc_n = lambert_conformal_grid(
+        nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat1=30.0, lat2=60.0, lat0=45.0, lon0=0.0
+    )
+    lcc_s = lambert_conformal_grid(
+        nx=4,
+        ny=4,
+        dx=10_000.0,
+        dy=10_000.0,
+        lat1=-30.0,
+        lat2=-60.0,
+        lat0=-45.0,
+        lon0=0.0,
+    )
+    rot = rotated_latlon_grid(
+        nx=4,
+        ny=4,
+        dlat=5.0,
+        dlon=5.0,
+        south_pole_lat=-90.0,
+        south_pole_lon=0.0,
+        angle_of_rotation=0.0,
+    )
+
+    bad_x = np.array([np.nan, np.inf, np.inf, -np.inf, 0.0, np.nan], dtype=np.float64)
+    bad_y = np.array([np.inf, np.nan, 0.0, -np.inf, np.nan, 0.0], dtype=np.float64)
+    for grid in (lcc_n, lcc_s, merc, polar_n, polar_s, rot):
+        lat, lon = grid.inverse(bad_x, bad_y)
+        assert np.all(np.isnan(lat))
+        assert np.all(np.isnan(lon))
