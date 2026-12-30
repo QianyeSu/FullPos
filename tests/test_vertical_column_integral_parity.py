@@ -809,3 +809,127 @@ def test_issue_281_monolithic_diagnose_ivt_parity(skipna: bool, axis: int) -> No
     np.testing.assert_allclose(ub_f, ub_g, rtol=1e-12, atol=1e-12, equal_nan=True)
     np.testing.assert_allclose(vb_f, vb_g, rtol=1e-12, atol=1e-12, equal_nan=True)
     np.testing.assert_allclose(mb_f, mb_g, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+@pytest.mark.parametrize("chunks", [{"level": 2}, {"time": 1, "level": 2}])
+def test_xarray_auto_stream_reversed_3d_half_pressures_parity(
+    chunks: dict[str, int],
+) -> None:
+    xr = pytest.importorskip("xarray")
+    # 5 half-levels -> 4 full levels, bottom-to-top (decreasing pressure)
+    p_half_asc = np.array(
+        [10_000.0, 35_000.0, 60_000.0, 82_000.0, 100_000.0], dtype=np.float64
+    )
+    p_half_desc = p_half_asc[::-1].copy()
+
+    # Shape: (time=2, level=4, y=2, x=2) with spatially varying 3D/4D half_pressures
+    offsets = np.array(
+        [
+            [[0.0, 200.0], [-150.0, 100.0]],
+            [[300.0, -100.0], [50.0, -200.0]],
+        ],
+        dtype=np.float64,
+    )
+    ph_desc_arr = p_half_desc[None, :, None, None] + offsets[:, None, :, :]
+    ph_asc_arr = ph_desc_arr[:, ::-1, :, :].copy()
+    # Add a boundary NaN in one column to also exercise nanmedian direction detection
+    ph_desc_arr[0, 0, 0, 0] = np.nan
+    ph_asc_arr[0, -1, 0, 0] = np.nan
+
+    rng = np.random.default_rng(42)
+    q_arr = rng.uniform(1e-3, 1.5e-2, size=(2, 4, 2, 2))
+    u_arr = rng.uniform(-15.0, 20.0, size=(2, 4, 2, 2))
+    v_arr = rng.uniform(-10.0, 15.0, size=(2, 4, 2, 2))
+    ps_arr = np.full((2, 2, 2), 95_000.0, dtype=np.float64)
+
+    q_da = xr.DataArray(q_arr, dims=("time", "level", "y", "x"))
+    u_da = xr.DataArray(u_arr, dims=("time", "level", "y", "x"))
+    v_da = xr.DataArray(v_arr, dims=("time", "level", "y", "x"))
+    ph_desc_da = xr.DataArray(ph_desc_arr, dims=("time", "half_level", "y", "x"))
+    ps_da = xr.DataArray(ps_arr, dims=("time", "y", "x"))
+
+    # column_integral
+    ref_ci = fp.column_integral(
+        q_da,
+        half_pressures=ph_desc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        auto_stream=False,
+    )
+    got_ci = fp.column_integral(
+        q_da,
+        half_pressures=ph_desc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        chunks=chunks,
+        auto_stream=True,
+    )
+    np.testing.assert_allclose(
+        got_ci.values, ref_ci.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # diagnose_tcwv
+    ref_tcwv = fp.diagnose_tcwv(
+        q_da,
+        half_pressures=ph_desc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        auto_stream=False,
+    )
+    got_tcwv = fp.diagnose_tcwv(
+        q_da,
+        half_pressures=ph_desc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        chunks=chunks,
+        auto_stream=True,
+    )
+    np.testing.assert_allclose(
+        got_tcwv.values, ref_tcwv.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # diagnose_ivt
+    ref_ivt = fp.diagnose_ivt(
+        q_da,
+        u_da,
+        v_da,
+        half_pressures=ph_desc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        auto_stream=False,
+    )
+    got_ivt = fp.diagnose_ivt(
+        q_da,
+        u_da,
+        v_da,
+        half_pressures=ph_desc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        chunks=chunks,
+        auto_stream=True,
+    )
+    assert set(got_ivt.data_vars) == set(ref_ivt.data_vars)
+    for var_name in ref_ivt.data_vars:
+        np.testing.assert_allclose(
+            got_ivt[var_name].values,
+            ref_ivt[var_name].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
+
+    # Sanity check against ascending orientation on non-NaN columns
+    q_asc_da = xr.DataArray(
+        q_arr[:, ::-1, :, :].copy(), dims=("time", "level", "y", "x")
+    )
+    ph_asc_da = xr.DataArray(ph_asc_arr, dims=("time", "half_level", "y", "x"))
+    ref_asc_ci = fp.column_integral(
+        q_asc_da,
+        half_pressures=ph_asc_da,
+        surface_pressure=ps_da,
+        skipna=True,
+        auto_stream=False,
+    )
+    np.testing.assert_allclose(
+        got_ci.values, ref_asc_ci.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )

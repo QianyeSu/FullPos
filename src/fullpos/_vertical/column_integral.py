@@ -1406,6 +1406,14 @@ def _run_column_integral_da_values(
             outer_shape, inner_shape, nlev, ncol = _da_block_dims(block, vertical_dim)
             ps_sel = _slice_aligned(ps, selection)
             ps_arg = _flatten_surface(ps_sel) if ps_sel is not None else None
+            p_blk_base = None if p_1d else _slice_aligned(p_obj, selection)
+            stream_dir, reversed_p = _resolve_column_stream_dir(
+                coord_mode=coord_mode,
+                p_1d=p_1d,
+                p_obj=p_obj if p_1d else p_blk_base,
+                p_vdim=p_vdim,
+                need_bottom_up=False,
+            )
             acc = _create_column_acc(
                 "generic",
                 coord_mode=coord_mode,
@@ -1422,12 +1430,13 @@ def _run_column_integral_da_values(
                 input_itemsize=out_dtype.itemsize,
                 divide_by_g=divide_by_g,
                 skipna=skipna,
+                reversed_p=reversed_p,
+                direction=stream_dir,
             )
-            p_blk_base = None if p_1d else _slice_aligned(p_obj, selection)
             for k_start, k_stop in _iter_adaptive_vertical_ranges(
                 acc,
                 nlev=nlev,
-                direction="top_down",
+                direction=stream_dir,
                 explicit_chunk_levels=v_chunk_explicit,
                 storage_chunk_levels=storage_chunk_levels,
             ):
@@ -2494,6 +2503,14 @@ def diagnose_ivt(
                     outer_shape, inner_shape, nlev, ncol = _da_block_dims(qb, vdim)
                     ps_sel = _slice_aligned(ps, selection)
                     ps_arg = _flatten_surface(ps_sel) if ps_sel is not None else None
+                    p_blk_base = None if p_1d else _slice_aligned(p_obj, selection)
+                    stream_dir, reversed_p = _resolve_column_stream_dir(
+                        coord_mode=coord_mode,
+                        p_1d=p_1d,
+                        p_obj=p_obj if p_1d else p_blk_base,
+                        p_vdim=p_vdim,
+                        need_bottom_up=False,
+                    )
                     acc = _create_column_acc(
                         "ivt",
                         coord_mode=coord_mode,
@@ -2509,12 +2526,13 @@ def diagnose_ivt(
                         constants=tc,
                         input_itemsize=out_dtype.itemsize,
                         skipna=skipna,
+                        reversed_p=reversed_p,
+                        direction=stream_dir,
                     )
-                    p_blk_base = None if p_1d else _slice_aligned(p_obj, selection)
                     for k_start, k_stop in _iter_adaptive_vertical_ranges(
                         acc,
                         nlev=nlev,
-                        direction="top_down",
+                        direction=stream_dir,
                         explicit_chunk_levels=v_chunk_explicit,
                         storage_chunk_levels=storage_chunk_levels,
                     ):
