@@ -21,6 +21,10 @@ from .._units import is_pint_quantity
 from .._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray
 from ..errors import FullposDimensionError
 from ..native import get_native_module, load_native_fn
+from ._hybrid import (
+    compute_target_full_level_pressures_tolerant,
+    validate_hybrid_ab_tolerant,
+)
 from ._shape_utils import (
     axis_has_unknown_chunks,
     chunk_axis_equal,
@@ -341,13 +345,9 @@ def _compute_block_target_pressures(
     if kind == "model_level_column":
         assert spec.target_ak is not None and spec.target_bk is not None
         tps_flat = _flatten_block_surface(aux_blocks[0])
-        half = spec.target_ak[None, :] + tps_flat[:, None] * spec.target_bk[None, :]
-        full = 0.5 * (half[:, :-1] + half[:, 1:])
-        if not np.isfinite(full).all() or np.any(full <= 0.0):
-            raise ValueError(
-                "target hybrid coefficients produce non-positive or non-finite full-level pressures"
-            )
-        return np.ascontiguousarray(full, dtype=np.float64)
+        return compute_target_full_level_pressures_tolerant(
+            spec.target_ak, spec.target_bk, tps_flat
+        )
 
     tc = (
         coerce_constants(spec.constants_dict)
@@ -670,17 +670,12 @@ def _lazy_identity_block(
     bk: np.ndarray,
 ) -> np.ndarray:
     """Pure, pickleable block callback for CDCONF='M' identity model-level copy."""
-    surface = _flatten_block_surface(ps_block)
-    if surface.size > 0:
-        if not np.isfinite(surface).all() or np.any(surface <= 0.0):
-            raise ValueError("surface pressure must be positive and finite")
-        half = ak[None, :] + surface[:, None] * bk[None, :]
-        full = 0.5 * (half[:, :-1] + half[:, 1:])
-        if not np.isfinite(full).all() or np.any(full <= 0.0):
-            raise ValueError(
-                "source hybrid coefficients produce non-positive or non-finite full-level pressures"
-            )
-    return np.asarray(val_block, dtype=np.float64).copy()
+    ps_vals = np.asarray(ps_block, dtype=np.float64)
+    invalid = validate_hybrid_ab_tolerant(ak, bk, ps_vals)
+    out = np.asarray(val_block, dtype=np.float64).copy()
+    if out.size > 0 and np.any(invalid):
+        out = np.where(invalid, np.nan, out)
+    return out
 
 
 def _view_block_strided_3d(

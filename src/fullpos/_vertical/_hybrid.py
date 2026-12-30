@@ -731,6 +731,99 @@ def _find_wind_pair_names(
     return None
 
 
+def validate_hybrid_ab_tolerant(
+    ak: np.ndarray,
+    bk: np.ndarray,
+    surface: np.ndarray,
+) -> np.ndarray:
+    """Validate hybrid ``(ak, bk)`` monotonicity tolerating masked ``surface`` columns.
+
+    Mirrors native ``prepare_hybrid_geom_tolerant_checked``: ignores non-finite or
+    non-positive ``surface`` entries (falling back to ``101325.0 Pa`` when all columns
+    are masked) while strictly rejecting non-finite, negative, or non-monotonic
+    half-level pressures. Returns a boolean mask marking invalid ``surface`` entries.
+    """
+    ak_arr = np.asarray(ak, dtype=np.float64)
+    bk_arr = np.asarray(bk, dtype=np.float64)
+    if (
+        ak_arr.ndim != 1
+        or bk_arr.ndim != 1
+        or ak_arr.size != bk_arr.size
+        or ak_arr.size < 2
+    ):
+        raise ValueError(
+            "hybrid coefficients ak/bk must be 1D arrays of matching length >= 2"
+        )
+    if not (np.isfinite(ak_arr).all() and np.isfinite(bk_arr).all()):
+        raise ValueError("hybrid coefficients ak/bk must be finite")
+
+    surf_arr = np.asarray(surface, dtype=np.float64)
+    invalid = (~np.isfinite(surf_arr)) | (surf_arr <= 0.0)
+    valid_ps = surf_arr[~invalid]
+    ps_bounds = (
+        (float(valid_ps.min()), float(valid_ps.max()))
+        if valid_ps.size > 0
+        else (101325.0, 101325.0)
+    )
+    prev_rev: bool | None = None
+    for p_s in ps_bounds:
+        half = ak_arr + bk_arr * p_s
+        if not np.isfinite(half).all() or np.any(half < 0.0):
+            raise ValueError(
+                "hybrid half-level pressures must be finite and non-negative"
+            )
+        diffs = np.diff(half)
+        if np.all(diffs > 0.0):
+            rev = False
+        elif np.all(diffs < 0.0):
+            rev = True
+        else:
+            raise ValueError("hybrid half-level pressures must be strictly monotonic")
+        if prev_rev is not None and rev != prev_rev:
+            raise ValueError(
+                "hybrid half-level ordering reverses across surface pressure range"
+            )
+        prev_rev = rev
+    return invalid
+
+
+def compute_target_full_level_pressures_tolerant(
+    target_ak: np.ndarray,
+    target_bk: np.ndarray,
+    surface: np.ndarray,
+) -> np.ndarray:
+    """Compute target full-level pressures, masking invalid ``surface`` columns to ``NaN``."""
+    surf_arr = np.asarray(surface, dtype=np.float64).reshape(-1)
+    valid_ps = np.isfinite(surf_arr) & (surf_arr > 0.0)
+    if np.all(valid_ps):
+        half = target_ak[None, :] + surf_arr[:, None] * target_bk[None, :]
+        full = 0.5 * (half[:, :-1] + half[:, 1:])
+        if not np.isfinite(full).all() or np.any(full <= 0.0):
+            raise ValueError(
+                "target hybrid coefficients produce non-positive or non-finite full-level pressures"
+            )
+        return np.ascontiguousarray(full, dtype=np.float64)
+
+    full = np.full((surf_arr.size, target_ak.size - 1), np.nan, dtype=np.float64)
+    if np.any(valid_ps):
+        s_valid = surf_arr[valid_ps]
+        half_v = target_ak[None, :] + s_valid[:, None] * target_bk[None, :]
+        full_v = 0.5 * (half_v[:, :-1] + half_v[:, 1:])
+        if not np.isfinite(full_v).all() or np.any(full_v <= 0.0):
+            raise ValueError(
+                "target hybrid coefficients produce non-positive or non-finite full-level pressures"
+            )
+        full[valid_ps] = full_v
+    else:
+        half_ref = target_ak + 101325.0 * target_bk
+        full_ref = 0.5 * (half_ref[:-1] + half_ref[1:])
+        if not np.isfinite(full_ref).all() or np.any(full_ref <= 0.0):
+            raise ValueError(
+                "target hybrid coefficients produce non-positive or non-finite full-level pressures"
+            )
+    return np.ascontiguousarray(full, dtype=np.float64)
+
+
 __all__ = [
     "_CF_HYBRID_STANDARD_NAME",
     "_HYBRID_DIM_CANDIDATES",
@@ -755,4 +848,6 @@ __all__ = [
     "_resolve_hybrid_coeffs_from_context",
     "_select_hybrid_coefficients_for_levels",
     "_select_hybrid_subset",
+    "compute_target_full_level_pressures_tolerant",
+    "validate_hybrid_ab_tolerant",
 ]

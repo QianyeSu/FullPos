@@ -13,6 +13,8 @@ from ._hybrid import (
     _coefficients_from_source,
     _find_hybrid_dim,
     _resolve_core_tuvq_names,
+    compute_target_full_level_pressures_tolerant,
+    validate_hybrid_ab_tolerant,
 )
 from ._lazy_blocks import (
     TargetPressureSpec,
@@ -220,10 +222,7 @@ def interpolate_to_model_levels(
             )
         )
         is_identity = _is_identity_model_level_request(effective_request) and orog_same
-        if is_identity and not has_lazy_input(
-            effective_request.surface_pressure,
-            *(values[name] for name in source_selected if name in values.data_vars),
-        ):
+        if is_identity and not has_lazy_input(effective_request.surface_pressure):
             _validate_identity_model_level_pressures(effective_request)
 
         apache_outputs: dict[str, xr.DataArray] = {}
@@ -905,16 +904,31 @@ def _is_identity_model_level_request(request: ModelLevelRequest) -> bool:
 
 
 def _validate_identity_model_level_pressures(request: ModelLevelRequest) -> None:
-    """Validate surface and full-level pressures before taking the CDCONF='M' identity copy."""
+    """Validate source ``(ak, bk)`` monotonicity before taking the CDCONF='M' identity copy."""
     surface = flatten_surface_columns(request.surface_pressure)
-    if not np.isfinite(surface).all() or np.any(surface <= 0.0):
-        raise ValueError("surface pressure must be positive and finite")
-    half = request.source_ak[None, :] + surface[:, None] * request.source_bk[None, :]
-    full = 0.5 * (half[:, :-1] + half[:, 1:])
-    if not np.isfinite(full).all() or np.any(full <= 0.0):
-        raise ValueError(
-            "source hybrid coefficients produce non-positive or non-finite full-level pressures"
+    validate_hybrid_ab_tolerant(request.source_ak, request.source_bk, surface)
+
+
+def _identity_copy_masked(
+    obj: xr.DataArray,
+    *,
+    request: ModelLevelRequest,
+    validate: bool,
+) -> np.ndarray:
+    """Copy ``obj`` for CDCONF='M' identity remapping, masking invalid-``ps`` columns to ``NaN``."""
+    v_axis = obj.dims.index(request.hybrid_dim)
+    ps_aligned = align_surface_pressure(obj, request.surface_pressure)
+    ps_vals = np.asarray(ps_aligned.values, dtype=np.float64)
+    if validate:
+        invalid = validate_hybrid_ab_tolerant(
+            request.source_ak, request.source_bk, ps_vals
         )
+    else:
+        invalid = (~np.isfinite(ps_vals)) | (ps_vals <= 0.0)
+    copied = np.asarray(obj.values, dtype=np.float64).copy()
+    if np.any(invalid):
+        copied = np.where(np.expand_dims(invalid, axis=v_axis), np.nan, copied)
+    return copied
 
 
 def _interpolate_data_array(
@@ -950,9 +964,9 @@ def _interpolate_data_array(
                 bk=request.source_bk,
             )
         else:
-            if pre_identity is None:
-                _validate_identity_model_level_pressures(request)
-            copied = np.asarray(obj.values, dtype=np.float64).copy()
+            copied = _identity_copy_masked(
+                obj, request=request, validate=(pre_identity is None)
+            )
         return _wrap_model_level_output(
             obj,
             copied,
@@ -1021,10 +1035,10 @@ def _interpolate_wind_pair(
                 bk=request.source_bk,
             )
         else:
-            if pre_identity is None:
-                _validate_identity_model_level_pressures(request)
-            u_copied = np.asarray(u.values, dtype=np.float64).copy()
-            v_copied = np.asarray(v.values, dtype=np.float64).copy()
+            u_copied = _identity_copy_masked(
+                u, request=request, validate=(pre_identity is None)
+            )
+            v_copied = _identity_copy_masked(v, request=request, validate=False)
         return (
             _wrap_model_level_output(
                 u,
@@ -1211,14 +1225,9 @@ def _target_full_level_pressures(
     ps: xr.DataArray,
 ) -> np.ndarray:
     """Compute the native full-level pressures for the target hybrid grid."""
-    surface = flatten_surface_columns(ps)
-    half = request.target_ak[None, :] + surface[:, None] * request.target_bk[None, :]
-    full = 0.5 * (half[:, :-1] + half[:, 1:])
-    if not np.isfinite(full).all() or np.any(full <= 0.0):
-        raise ValueError(
-            "target hybrid coefficients produce non-positive or non-finite full-level pressures"
-        )
-    return np.ascontiguousarray(full, dtype=np.float64)
+    return compute_target_full_level_pressures_tolerant(
+        request.target_ak, request.target_bk, flatten_surface_columns(ps)
+    )
 
 
 def _wrap_model_level_output(

@@ -705,14 +705,15 @@ def test_masked_ps_still_rejects_nonmonotonic_hybrid_and_keeps_strict_apis_stric
         ps_bad_da = xr.DataArray(ps_bad, dims=("col",))
         with pytest.raises(ValueError):
             fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps_bad)
-        with pytest.raises(ValueError):
-            fp.diagnose_geopotential(
-                t_da,
-                levels=[50000.0, 85000.0],
-                hybrid_coefficients=(ak, bk),
-                surface_pressure=ps_bad_da,
-                orography_geopotential=orog_da,
-            )
+        geop_out = fp.diagnose_geopotential(
+            t_da,
+            levels=[50000.0, 85000.0],
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=ps_bad_da,
+            orography_geopotential=orog_da,
+        )
+        assert np.all(np.isnan(geop_out.values[:, 1]))
+        assert np.all(np.isfinite(geop_out.values[:, [0, 2, 3]]))
         zeros_3d = xr.DataArray(
             np.zeros((nlev, ncol), dtype=np.float64), dims=("level", "col")
         )

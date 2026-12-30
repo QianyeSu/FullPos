@@ -1160,7 +1160,7 @@ def test_horizontal_regrid_strips_cf_grid_mapping_and_preserves_scalars() -> Non
     assert bp_da.attrs["grid_mapping"] == "crs"
 
     # Same-grid vertical_interpolate preserves valid horizontal CRS coord & grid_mapping attr
-    pv = np.array([0.0, 20000.0, 50000.0, 0.0, 0.0, 0.2, 0.6, 1.0], dtype=np.float64)
+    pv = np.array([0.0, 20000.0, 20000.0, 0.0, 0.0, 0.2, 0.6, 1.0], dtype=np.float64)
     da_ml = xr.DataArray(
         np.broadcast_to(np.array([250.0, 270.0, 290.0])[:, None], (3, o8.size)).copy(),
         dims=("hybrid", "values"),
