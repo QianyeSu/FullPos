@@ -11,7 +11,8 @@
 
 use fullpos_core::constants::{RATM, RDTDZ1, RZTROP};
 use fullpos_core::streaming::{
-    par_chunks_mut, try_par_chunks_mut_with_scratch, try_par_for_each_vec_with_scratch,
+    par_chunks_mut, try_par_chunks_mut, try_par_chunks_mut_with_scratch,
+    try_par_for_each_vec_with_scratch,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
 
@@ -26,7 +27,26 @@ use crate::pp_chain::{
     ctstar_point_with_tc, fortran_sign, isrchfge, isrchflt, isrchfltpv, pppmer_point_with_config,
     ppsta_icao_point_with_tc, ppsta_icao_zp_with_tc, PpExtrapConfig,
 };
-use crate::stream_state::{canonicalize_hybrid_ab, copy_ordered_f64};
+use crate::stream_state::{
+    copy_ordered_f64, orient_hybrid_ab, tolerant_surface_pressure_bounds, validate_hybrid_coeffs,
+    validate_hybrid_monotonicity_range,
+};
+
+/// Validate `(ak, bk)` finiteness, non-negativity, and strict monotonicity tolerating masked
+/// surface pressures (`!ps_j.is_finite() || ps_j <= 0.0`) with zero heap allocations.
+#[inline]
+fn validate_target_hybrid_geom(
+    ak: &[f64],
+    bk: &[f64],
+    nlev: usize,
+    ps: &[f64],
+    ncol: usize,
+) -> Result<(bool, f64, f64, bool)> {
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    let ((ps_min, ps_max), has_invalid_ps) = tolerant_surface_pressure_bounds(ps, ncol)?;
+    let reversed = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
+    Ok((reversed, ps_min, ps_max, has_invalid_ps))
+}
 
 /// Check whether source and target hybrid `(ak, bk)` coefficient vectors coincide identically
 /// (OpenIFS `CDCONF='M'` identity pass-through condition).
@@ -86,66 +106,45 @@ pub fn ppleta(ak: &[f64], bk: &[f64], ps: &[f64], eta_levels: &[f64]) -> Result<
         indices.push((ilev as usize) - 1);
     }
 
-    for (j, &p_s) in ps.iter().enumerate() {
-        if !p_s.is_finite() || p_s <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "ppleta: surface pressure must be positive and finite at col {j}, got {p_s}"
-            )));
-        }
-    }
-
-    struct PpletaScratch {
-        presh: Vec<f64>,
-    }
-
-    impl PpletaScratch {
-        fn new(nlev: usize) -> Self {
-            Self {
-                presh: vec![0.0_f64; nlev + 1],
-            }
-        }
-    }
+    let (_reversed, _ps_min, _ps_max, has_invalid_ps) =
+        validate_target_hybrid_geom(ak, bk, nlev, ps, ncol)?;
 
     // In PPLETA with NDLNPR=0, LAPRXPK=true:
-    // presh[0..nlev] = ak[k] + bk[k] * ps, presh[nlev] = ps, presf[k] = 0.5*(presh[k] + presh[k+1]).
+    // presh[k] = ak[k] + bk[k] * ps, presf[k] = 0.5*(presh[k] + presh[k+1]).
     let mut out = vec![0.0_f64; ncol * nout];
-    let run_tile =
-        |col_start: usize, out_chunk: &mut [f64], sc: &mut PpletaScratch| -> Result<()> {
-            let tile_cols = out_chunk.len() / nout;
-            for local_j in 0..tile_cols {
-                let j = col_start + local_j;
-                let p_s = ps[j];
-                for k in 0..=nlev {
-                    sc.presh[k] = ak[k] + bk[k] * p_s;
-                }
-
-                let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-                for (lev, &idx) in indices.iter().enumerate() {
-                    let pf = 0.5 * (sc.presh[idx] + sc.presh[idx + 1]);
-                    if pf <= 0.0 || !pf.is_finite() {
-                        return Err(FullposError::NumericalError(format!(
-                            "ppleta: non-positive full-level pressure {pf} at col {j}, eta {}",
-                            idx + 1
-                        )));
-                    }
-                    dst[lev] = pf;
-                }
+    let run_tile = |col_start: usize, out_chunk: &mut [f64]| -> Result<()> {
+        let tile_cols = out_chunk.len() / nout;
+        for local_j in 0..tile_cols {
+            let j = col_start + local_j;
+            let p_s = ps[j];
+            let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
+            if has_invalid_ps && (!p_s.is_finite() || p_s <= 0.0) {
+                dst.fill(f64::NAN);
+                continue;
             }
-            Ok(())
-        };
+            for (lev, &idx) in indices.iter().enumerate() {
+                let p_top = ak[idx] + bk[idx] * p_s;
+                let p_bot = ak[idx + 1] + bk[idx + 1] * p_s;
+                let pf = 0.5 * (p_top + p_bot);
+                if pf <= 0.0 || !pf.is_finite() {
+                    return Err(FullposError::NumericalError(format!(
+                        "ppleta: non-positive full-level pressure {pf} at col {j}, eta {}",
+                        idx + 1
+                    )));
+                }
+                dst[lev] = pf;
+            }
+        }
+        Ok(())
+    };
 
     if should_parallelize(ncol * nlev.max(nout)) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        try_par_chunks_mut_with_scratch(
-            &mut out,
-            tile_cols * nout,
-            true,
-            || PpletaScratch::new(nlev),
-            |start, chunk, sc| run_tile(start / nout, chunk, sc),
-        )?;
+        try_par_chunks_mut(&mut out, tile_cols * nout, true, |start, chunk| {
+            run_tile(start / nout, chunk)
+        })?;
     } else {
-        let mut sc = PpletaScratch::new(nlev);
-        run_tile(0, &mut out, &mut sc)?;
+        run_tile(0, &mut out)?;
     }
 
     Ok(out)
@@ -274,7 +273,9 @@ fn pplteta_impl<C: ThermoConstSource>(
         }
     }
 
-    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
+    let (reversed, _ps_min, _ps_max, has_invalid_ps) =
+        validate_target_hybrid_geom(ak, bk, nlev, ps, ncol)?;
+    let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
     let ak_eff = ak_c.as_ref();
     let bk_eff = bk_c.as_ref();
 
@@ -319,10 +320,15 @@ fn pplteta_impl<C: ThermoConstSource>(
 
             for local_j in 0..tile_cols {
                 let j = col_start + local_j;
+                let ps_j = ps[j];
+                if has_invalid_ps && (!ps_j.is_finite() || ps_j <= 0.0) {
+                    out_chunk[local_j * nout..(local_j + 1) * nout].fill(f64::NAN);
+                    continue;
+                }
                 compute_pp_pressures_col_with_prefix(
                     ak_eff,
                     bk_eff,
-                    ps[j],
+                    ps_j,
                     &prefix,
                     &mut sc.presh,
                     &mut sc.presf,
@@ -459,7 +465,9 @@ pub fn ppltp_full(
         }
     }
 
-    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
+    let (reversed, _ps_min, _ps_max, has_invalid_ps) =
+        validate_target_hybrid_geom(ak, bk, nlev, ps, ncol)?;
+    let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
     let ak_eff = ak_c.as_ref();
     let bk_eff = bk_c.as_ref();
 
@@ -499,10 +507,16 @@ pub fn ppltp_full(
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
+            let ps_j = ps[j];
+            if has_invalid_ps && (!ps_j.is_finite() || ps_j <= 0.0) {
+                p_chunk[local_j * nout..(local_j + 1) * nout].fill(f64::NAN);
+                cp_chunk[local_j * nout..(local_j + 1) * nout].fill(f64::NAN);
+                continue;
+            }
             compute_pp_pressures_col_with_prefix(
                 ak_eff,
                 bk_eff,
-                ps[j],
+                ps_j,
                 &prefix,
                 &mut sc.presh,
                 &mut sc.presf,
@@ -1276,15 +1290,16 @@ fn fpps_impl<C: ThermoConstSource>(
         }
     }
 
-    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
+    let (reversed, ps_min, ps_max, has_invalid_ps) =
+        validate_target_hybrid_geom(ak, bk, nlev, ps, ncol)?;
+    let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
     let ak_eff = ak_c.as_ref();
     let bk_eff = bk_c.as_ref();
 
     let (vdelb, vc) = build_vdelb_vc(ak_eff, bk_eff);
     let top_pressure = tc.top_pressure();
-    let has_zero_top = ps
-        .iter()
-        .any(|&p_s| ak_eff[0] + bk_eff[0] * p_s <= top_pressure);
+    let has_zero_top = ak_eff[0] + bk_eff[0] * ps_min <= top_pressure
+        || ak_eff[0] + bk_eff[0] * ps_max <= top_pressure;
     let prefix = HybridTopPrefix::build_gphpre(
         ak_eff,
         bk_eff,
@@ -1348,12 +1363,17 @@ fn fpps_impl<C: ThermoConstSource>(
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
+            let ps_j = ps[j];
+            if has_invalid_ps && (!ps_j.is_finite() || ps_j <= 0.0) {
+                out_chunk[local_j * nout..(local_j + 1) * nout].fill(f64::NAN);
+                continue;
+            }
             gphpre_col_with_prefix(
                 ak_eff,
                 bk_eff,
                 &vdelb,
                 &vc,
-                ps[j],
+                ps_j,
                 has_zero_top,
                 top_pressure,
                 true,
@@ -1396,7 +1416,7 @@ fn fpps_impl<C: ThermoConstSource>(
 
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
             let (tstar, _) =
-                ctstar_point_with_tc(t_col[nlev - 1], ps[j], sc.presf[nlev - 1], orog, tc);
+                ctstar_point_with_tc(t_col[nlev - 1], ps_j, sc.presf[nlev - 1], orog, tc);
             fpps_col_with_tc(
                 &sc.geoph,
                 &sc.target_geop,
@@ -1582,6 +1602,7 @@ pub fn model_level<T: FullposFloat>(
             values.len().to_string(),
         ));
     }
+    let _ = validate_target_hybrid_geom(src_ak, src_bk, nlev, &[], 0)?;
     if is_identity_hybrid_grid(src_ak, src_bk, dst_ak, dst_bk) {
         return Ok(values.to_vec());
     }
@@ -1768,7 +1789,9 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
         }
     }
 
-    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
+    let (reversed, ps_min, ps_max, has_invalid_ps) =
+        validate_target_hybrid_geom(ak, bk, nlev, ps, ncol)?;
+    let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
     let ak_eff = ak_c.as_ref();
     let bk_eff = bk_c.as_ref();
 
@@ -1776,7 +1799,8 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
     let rg = tc.g();
     let top_p = tc.top_pressure();
     let (vdelb, vc) = build_vdelb_vc(ak_eff, bk_eff);
-    let has_zero_top = ps.iter().any(|&p_s| ak_eff[0] + bk_eff[0] * p_s <= top_p);
+    let has_zero_top =
+        ak_eff[0] + bk_eff[0] * ps_min <= top_p || ak_eff[0] + bk_eff[0] * ps_max <= top_p;
     let prefix =
         HybridTopPrefix::build_gphpre(ak_eff, bk_eff, &vdelb, &vc, has_zero_top, top_p, false)?;
 
@@ -1840,12 +1864,17 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
 
             for local_j in 0..tile_cols {
                 let j = col_start + local_j;
+                let ps_j = ps[j];
+                if has_invalid_ps && (!ps_j.is_finite() || ps_j <= 0.0) {
+                    out_chunk[local_j * nout..(local_j + 1) * nout].fill(f64::NAN);
+                    continue;
+                }
                 gphpre_col_with_prefix(
                     ak_eff,
                     bk_eff,
                     &vdelb,
                     &vc,
-                    ps[j],
+                    ps_j,
                     has_zero_top,
                     top_p,
                     false,
@@ -1877,7 +1906,7 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
                         ppltw_col_with_tc(&sc.geopf, t_col, ilevtop, nlextrap, target_t, tc);
                 }
                 let (tstar, _) =
-                    ctstar_point_with_tc(t_col[nlev - 1], ps[j], sc.presf[nlev - 1], 0.0, tc);
+                    ctstar_point_with_tc(t_col[nlev - 1], ps_j, sc.presf[nlev - 1], 0.0, tc);
                 let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
                 fpps_col_with_tc(
                     &sc.geoph,
@@ -2200,7 +2229,7 @@ mod tests {
         assert!(tp_nan[0].is_nan());
 
         // 2. PPLTP NaN propagation (both ldcp=true and ldcp=false)
-        let ak4 = [0.0, 10000.0, 30000.0, 60000.0, 0.0];
+        let ak4 = [0.0, 10000.0, 30000.0, 20000.0, 0.0];
         let bk4 = [0.0, 0.0, 0.2, 0.6, 1.0];
         let cor = [1.0e-4];
         let pv_bracket_nan = [3.0, f64::NAN, 1.0, 0.5];
@@ -2321,5 +2350,321 @@ mod tests {
         )
         .unwrap();
         assert!((tp_def[0] - tp_cus[0]).abs() > 1.0);
+    }
+
+    #[test]
+    fn test_targets_solvers_mask_invalid_ps_and_preserve_clean_columns() {
+        let ak_asc = [0.0, 15_000.0, 25_000.0, 10_000.0, 0.0];
+        let bk_asc = [0.0, 0.05, 0.25, 0.65, 1.0];
+        let nlev = 4usize;
+        let ps_mixed = [
+            101_325.0,
+            -500.0,
+            0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let ps_all = [f64::NAN, 0.0, -250.0, f64::INFINITY, f64::NEG_INFINITY];
+        let ncol = ps_mixed.len();
+
+        let t_asc_col = [215.0_f64, 240.0, 268.0, 290.0];
+        let q_asc_col = [1.0e-5_f64, 1.5e-3, 6.0e-3, 1.4e-2];
+        let pv_asc_col = [4.0e-6_f64, 2.5e-6, 1.2e-6, 4.0e-7];
+        let orog = vec![500.0 * RG; ncol];
+        let cor = vec![1.0e-4_f64; ncol];
+        let eta_lvls = [1.0_f64, 2.0, 4.0];
+        let th_lvls = [300.0_f64, 330.0];
+        let pv_lvls = [1.5e-6_f64, 2.0e-6];
+        let h_lvls = [500.0_f64, 2000.0];
+        let t_lvls = [273.15_f64, 250.0];
+
+        for reversed in [false, true] {
+            let (ak, bk): (Vec<f64>, Vec<f64>) = if reversed {
+                (
+                    ak_asc.iter().copied().rev().collect(),
+                    bk_asc.iter().copied().rev().collect(),
+                )
+            } else {
+                (ak_asc.to_vec(), bk_asc.to_vec())
+            };
+            let t_col: Vec<f64> = if reversed {
+                t_asc_col.iter().copied().rev().collect()
+            } else {
+                t_asc_col.to_vec()
+            };
+            let q_col: Vec<f64> = if reversed {
+                q_asc_col.iter().copied().rev().collect()
+            } else {
+                q_asc_col.to_vec()
+            };
+            let pv_col: Vec<f64> = if reversed {
+                pv_asc_col.iter().copied().rev().collect()
+            } else {
+                pv_asc_col.to_vec()
+            };
+            let t: Vec<f64> = (0..ncol).flat_map(|_| t_col.iter().copied()).collect();
+            let q: Vec<f64> = (0..ncol).flat_map(|_| q_col.iter().copied()).collect();
+            let pv: Vec<f64> = (0..ncol).flat_map(|_| pv_col.iter().copied()).collect();
+
+            // 1. ppleta
+            let eta_ref = ppleta(&ak, &bk, &[ps_mixed[0]], &eta_lvls).unwrap();
+            let eta_out = ppleta(&ak, &bk, &ps_mixed, &eta_lvls).unwrap();
+            for m in 0..eta_lvls.len() {
+                assert!((eta_out[m] - eta_ref[m]).abs() <= 1e-12);
+            }
+            assert!(eta_out[eta_lvls.len()..].iter().all(|v| v.is_nan()));
+
+            // 2. pplteta (dry & moist)
+            for q_opt in [None, Some(q.as_slice())] {
+                let q0_opt = q_opt.map(|s| &s[..nlev]);
+                let ref0 = pplteta(
+                    &t[..nlev],
+                    q0_opt,
+                    1,
+                    nlev,
+                    &ak,
+                    &bk,
+                    &[ps_mixed[0]],
+                    &th_lvls,
+                )
+                .unwrap();
+                let out = pplteta(&t, q_opt, ncol, nlev, &ak, &bk, &ps_mixed, &th_lvls).unwrap();
+                for m in 0..th_lvls.len() {
+                    assert!((out[m] - ref0[m]).abs() <= 1e-12);
+                }
+                assert!(out[th_lvls.len()..].iter().all(|v| v.is_nan()));
+            }
+
+            // 3. ppltp_full (ldcp = false & true)
+            for ldcp in [false, true] {
+                let (p_ref, cp_ref) = ppltp_full(
+                    &pv[..nlev],
+                    1,
+                    nlev,
+                    &ak,
+                    &bk,
+                    &[ps_mixed[0]],
+                    &cor[..1],
+                    &pv_lvls,
+                    1.0e-10,
+                    1,
+                    false,
+                    ldcp,
+                )
+                .unwrap();
+                let (p_out, cp_out) = ppltp_full(
+                    &pv, ncol, nlev, &ak, &bk, &ps_mixed, &cor, &pv_lvls, 1.0e-10, 1, false, ldcp,
+                )
+                .unwrap();
+                for m in 0..pv_lvls.len() {
+                    assert!((p_out[m] - p_ref[m]).abs() <= 1e-12);
+                    assert_eq!(cp_out[m], cp_ref[m]);
+                }
+                assert!(p_out[pv_lvls.len()..].iter().all(|v| v.is_nan()));
+                assert!(cp_out[pv_lvls.len()..].iter().all(|v| v.is_nan()));
+            }
+
+            // 4. fpps (AGL & AMSL, dry & moist)
+            for above_sea in [false, true] {
+                for q_opt in [None, Some(q.as_slice())] {
+                    let q0_opt = q_opt.map(|s| &s[..nlev]);
+                    let ref0 = fpps(
+                        &t[..nlev],
+                        q0_opt,
+                        1,
+                        nlev,
+                        &ak,
+                        &bk,
+                        &[ps_mixed[0]],
+                        &orog[..1],
+                        &h_lvls,
+                        above_sea,
+                    )
+                    .unwrap();
+                    let out = fpps(
+                        &t, q_opt, ncol, nlev, &ak, &bk, &ps_mixed, &orog, &h_lvls, above_sea,
+                    )
+                    .unwrap();
+                    for m in 0..h_lvls.len() {
+                        assert!((out[m] - ref0[m]).abs() <= 1e-12);
+                    }
+                    assert!(out[h_lvls.len()..].iter().all(|v| v.is_nan()));
+                }
+            }
+
+            // 5. temperature_pressures
+            let tp_ref =
+                temperature_pressures(&t[..nlev], 1, nlev, &ak, &bk, &[ps_mixed[0]], &t_lvls)
+                    .unwrap();
+            let tp_out =
+                temperature_pressures(&t, ncol, nlev, &ak, &bk, &ps_mixed, &t_lvls).unwrap();
+            for m in 0..t_lvls.len() {
+                assert!((tp_out[m] - tp_ref[m]).abs() <= 1e-12);
+            }
+            assert!(tp_out[t_lvls.len()..].iter().all(|v| v.is_nan()));
+
+            // All-masked surface pressures must succeed and emit all-NaN across all 5 solvers.
+            let n_all = ps_all.len();
+            assert!(ppleta(&ak, &bk, &ps_all, &eta_lvls)
+                .unwrap()
+                .iter()
+                .all(|v| v.is_nan()));
+            assert!(pplteta(
+                &t[..n_all * nlev],
+                None,
+                n_all,
+                nlev,
+                &ak,
+                &bk,
+                &ps_all,
+                &th_lvls
+            )
+            .unwrap()
+            .iter()
+            .all(|v| v.is_nan()));
+            let (pa, cpa) = ppltp_full(
+                &pv[..n_all * nlev],
+                n_all,
+                nlev,
+                &ak,
+                &bk,
+                &ps_all,
+                &cor[..n_all],
+                &pv_lvls,
+                1.0e-10,
+                1,
+                false,
+                true,
+            )
+            .unwrap();
+            assert!(pa.iter().all(|v| v.is_nan()) && cpa.iter().all(|v| v.is_nan()));
+            assert!(fpps(
+                &t[..n_all * nlev],
+                None,
+                n_all,
+                nlev,
+                &ak,
+                &bk,
+                &ps_all,
+                &orog[..n_all],
+                &h_lvls,
+                true,
+            )
+            .unwrap()
+            .iter()
+            .all(|v| v.is_nan()));
+            assert!(temperature_pressures(
+                &t[..n_all * nlev],
+                n_all,
+                nlev,
+                &ak,
+                &bk,
+                &ps_all,
+                &t_lvls,
+            )
+            .unwrap()
+            .iter()
+            .all(|v| v.is_nan()));
+        }
+
+        // Regression: negative masked ps in col 1 must NOT flip has_zero_top for valid col 0
+        // when ak[0] > 0 and bk[0] > 0 (ak[0] + bk[0] * (-50_000) < 0 while valid top > 0).
+        let ak_pos = [100.0_f64, 15_000.0, 25_000.0, 10_000.0, 0.0];
+        let bk_pos = [0.01_f64, 0.05, 0.25, 0.65, 1.0];
+        let t2: Vec<f64> = (0..2).flat_map(|_| t_asc_col.iter().copied()).collect();
+        let ps2 = [101_325.0_f64, -50_000.0];
+        let fpps_ref = fpps(
+            &t2[..nlev],
+            None,
+            1,
+            nlev,
+            &ak_pos,
+            &bk_pos,
+            &[ps2[0]],
+            &orog[..1],
+            &h_lvls,
+            true,
+        )
+        .unwrap();
+        let fpps_mix = fpps(
+            &t2,
+            None,
+            2,
+            nlev,
+            &ak_pos,
+            &bk_pos,
+            &ps2,
+            &orog[..2],
+            &h_lvls,
+            true,
+        )
+        .unwrap();
+        for m in 0..h_lvls.len() {
+            assert_eq!(fpps_mix[m], fpps_ref[m]);
+            assert!(fpps_mix[h_lvls.len() + m].is_nan());
+        }
+        let tp_ref =
+            temperature_pressures(&t2[..nlev], 1, nlev, &ak_pos, &bk_pos, &[ps2[0]], &t_lvls)
+                .unwrap();
+        let tp_mix = temperature_pressures(&t2, 2, nlev, &ak_pos, &bk_pos, &ps2, &t_lvls).unwrap();
+        for m in 0..t_lvls.len() {
+            assert_eq!(tp_mix[m], tp_ref[m]);
+            assert!(tp_mix[t_lvls.len() + m].is_nan());
+        }
+    }
+
+    #[test]
+    fn test_targets_solvers_reject_invalid_hybrid_coeffs_even_when_all_ps_masked() {
+        let nlev = 3usize;
+        let ncol = 3usize;
+        let ps_all_bad = [f64::NAN, 0.0, -500.0];
+        let t = vec![250.0_f64; ncol * nlev];
+        let pv = vec![1.5e-6_f64; ncol * nlev];
+        let cor = [1.0e-4_f64; 3];
+        let orog = [0.0_f64; 3];
+
+        let bad_grids: &[([f64; 4], [f64; 4])] = &[
+            ([-100.0, 20_000.0, 10_000.0, 0.0], [0.0, 0.1, 0.5, 1.0]),
+            ([0.0, 60_000.0, 10_000.0, 0.0], [0.0, 0.0, 0.2, 1.0]),
+            ([0.0, 20_000.0, 20_000.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+            ([f64::NAN, 20_000.0, 10_000.0, 0.0], [0.0, 0.1, 0.5, 1.0]),
+            ([0.0, f64::INFINITY, 10_000.0, 0.0], [0.0, 0.1, 0.5, 1.0]),
+        ];
+
+        for (ak, bk) in bad_grids {
+            assert!(ppleta(ak, bk, &ps_all_bad, &[1.0, 2.0]).is_err());
+            assert!(pplteta(&t, None, ncol, nlev, ak, bk, &ps_all_bad, &[310.0]).is_err());
+            assert!(ppltp_full(
+                &pv,
+                ncol,
+                nlev,
+                ak,
+                bk,
+                &ps_all_bad,
+                &cor,
+                &[2.0e-6],
+                1.0e-10,
+                1,
+                false,
+                false,
+            )
+            .is_err());
+            assert!(fpps(
+                &t,
+                None,
+                ncol,
+                nlev,
+                ak,
+                bk,
+                &ps_all_bad,
+                &orog,
+                &[500.0],
+                true
+            )
+            .is_err());
+            assert!(temperature_pressures(&t, ncol, nlev, ak, bk, &ps_all_bad, &[273.15]).is_err());
+            assert!(model_level(&t, ncol, nlev, ak, bk, ak, bk).is_err());
+        }
     }
 }

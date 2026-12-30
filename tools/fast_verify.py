@@ -84,21 +84,21 @@ FAST_RUST_OS_MATRIX: tuple[str, ...] = (
 PRIVATE_RUST_OS_MATRIX: tuple[str, ...] = ("ubuntu-24.04",)
 
 FULL_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
-    {"os": "ubuntu-24.04", "python-version": "3.10"},
-    {"os": "ubuntu-24.04", "python-version": "3.12"},
-    {"os": "ubuntu-24.04", "python-version": "3.14"},
-    {"os": "ubuntu-24.04-arm", "python-version": "3.12"},
-    {"os": "macos-15", "python-version": "3.12"},
-    {"os": "windows-latest", "python-version": "3.12"},
+    {"os": "ubuntu-24.04", "python-version": "3.10", "numpy-spec": "numpy>=1.26,<2"},
+    {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+    {"os": "ubuntu-24.04", "python-version": "3.14", "numpy-spec": "numpy>=2"},
+    {"os": "ubuntu-24.04-arm", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+    {"os": "macos-15", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+    {"os": "windows-latest", "python-version": "3.12", "numpy-spec": "numpy>=2"},
 )
 FAST_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
-    {"os": "ubuntu-24.04", "python-version": "3.10"},
-    {"os": "ubuntu-24.04", "python-version": "3.12"},
-    {"os": "windows-latest", "python-version": "3.12"},
+    {"os": "ubuntu-24.04", "python-version": "3.10", "numpy-spec": "numpy>=1.26,<2"},
+    {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+    {"os": "windows-latest", "python-version": "3.12", "numpy-spec": "numpy>=2"},
 )
 PRIVATE_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
-    {"os": "ubuntu-24.04", "python-version": "3.10"},
-    {"os": "ubuntu-24.04", "python-version": "3.12"},
+    {"os": "ubuntu-24.04", "python-version": "3.10", "numpy-spec": "numpy>=1.26,<2"},
+    {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
 )
 
 
@@ -484,7 +484,7 @@ def build_local_commands(
                 py_exe,
                 "-B",
                 "tools/check_ci_guardrails.py",
-                "--cpd",
+                "--cpd-only",
                 "--cpd-threshold",
                 "0.3",
             ]

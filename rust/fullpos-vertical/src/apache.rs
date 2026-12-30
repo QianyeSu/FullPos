@@ -31,7 +31,10 @@ use crate::pp_chain::{
     ppt_col_blend_masked_with_tc, ppt_col_with_tc, ppuv_col, ppuv_col_blend_masked,
     resolve_icao_zp, PpBracketPoint, PpColTables,
 };
-use crate::stream_state::canonicalize_hybrid_ab;
+use crate::stream_state::{
+    orient_hybrid_ab, prepare_hybrid_geom_tolerant_checked, tolerant_surface_pressure_bounds,
+    validate_hybrid_monotonicity_range,
+};
 use crate::targets::{fpps_col_with_tc, fpview_col, fpview_weights, is_identity_hybrid_grid};
 
 /// Target vertical coordinate specification for OpenIFS CY49R1 `APACHE`.
@@ -232,6 +235,11 @@ fn scatter_strided_tile<T: FullposFloat>(
     }
 }
 
+#[inline(always)]
+fn is_invalid_ps(p: f64) -> bool {
+    !p.is_finite() || p <= 0.0
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn run_apache_strided_solve_tile<C: ThermoConstSource>(
@@ -253,6 +261,23 @@ fn run_apache_strided_solve_tile<C: ThermoConstSource>(
     let nout = ctx.nout;
     for lj in 0..tile_cols {
         let j = o * n_inner + col_start + lj;
+        if ctx.has_invalid_ps && (is_invalid_ps(ctx.ps[j]) || is_invalid_ps(ctx.eff_target_ps[j])) {
+            s.tile_out_t[lj * nout..(lj + 1) * nout].fill(f64::NAN);
+            if has_uv {
+                s.tile_out_u[lj * nout..(lj + 1) * nout].fill(f64::NAN);
+                s.tile_out_v[lj * nout..(lj + 1) * nout].fill(f64::NAN);
+            }
+            if has_q {
+                s.tile_out_q[lj * nout..(lj + 1) * nout].fill(f64::NAN);
+            }
+            if has_tracers {
+                for tr_idx in 0..num_tracers {
+                    let out_off = (tr_idx * strided_tile + lj) * nout;
+                    s.tile_out_tr[out_off..out_off + nout].fill(f64::NAN);
+                }
+            }
+            continue;
+        }
         s.t1_col
             .copy_from_slice(&s.tile_t[lj * nlev..(lj + 1) * nlev]);
         if has_uv {
@@ -345,28 +370,24 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             ),
         ));
     }
-    for (j, ((&p_s, &o1), &o2)) in ps
+    for (j, (&o1, &o2)) in source_orography
         .iter()
-        .zip(source_orography.iter())
         .zip(target_orography.iter())
         .enumerate()
     {
-        if !p_s.is_finite() || p_s <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "fpps_terrain_ps: surface pressure must be positive and finite at col {j}, got {p_s}"
-            )));
-        }
         if !o1.is_finite() || !o2.is_finite() {
             return Err(FullposError::InvalidArgument(format!(
                 "fpps_terrain_ps: orography must be finite at col {j}, got ({o1}, {o2})"
             )));
         }
     }
+    let (core, has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
     if ncol == 0 {
         return Ok(Vec::new());
     }
 
-    let (src_reversed, ak_cow, bk_cow) = canonicalize_hybrid_ab(ak, bk, ps);
+    let src_reversed = core.reversed;
+    let (ak_cow, bk_cow) = orient_hybrid_ab(ak, bk, src_reversed);
     let ak = ak_cow.as_ref();
     let bk = bk_cow.as_ref();
 
@@ -377,7 +398,8 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
     let top_pressure = thermo.top_pressure();
-    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
+    let has_zero_top = (ak[0] + bk[0] * core.ps_min <= top_pressure)
+        || (ak[0] + bk[0] * core.ps_max <= top_pressure);
     let prefix =
         HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, true)?;
     let strided_tile = fullpos_core::runtime_config::apache_strided_tile_cols();
@@ -426,9 +448,12 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
     };
 
     let solve_col = |s: &mut FppsScratch, j: usize, has_tile: bool, lj: usize| -> Result<f64> {
+        let ps_j = ps[j];
+        if has_invalid_ps && is_invalid_ps(ps_j) {
+            return Ok(f64::NAN);
+        }
         let o1 = source_orography[j];
         let o2 = target_orography[j];
-        let ps_j = ps[j];
         if o1 == o2 {
             return Ok(ps_j);
         }
@@ -553,7 +578,13 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             });
             if !any_diff {
                 let j0 = o * n_inner + col_start;
-                out_seg.copy_from_slice(&ps[j0..j0 + tile_cols]);
+                if has_invalid_ps {
+                    for (dst, &p_s) in out_seg.iter_mut().zip(&ps[j0..j0 + tile_cols]) {
+                        *dst = if is_invalid_ps(p_s) { f64::NAN } else { p_s };
+                    }
+                } else {
+                    out_seg.copy_from_slice(&ps[j0..j0 + tile_cols]);
+                }
                 return Ok(());
             }
             gather_strided_tile(
@@ -815,6 +846,7 @@ struct ApacheCtx<'a> {
     has_ctstar_inputs: bool,
     is_identity_hybrid: bool,
     src_reversed: bool,
+    has_invalid_ps: bool,
     has_zero_top_1: bool,
     has_zero_top_e: bool,
     prefix_1: &'a HybridTopPrefix,
@@ -1407,6 +1439,32 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         }
     }
 
+    let (core, has_invalid_ps1) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
+    let ((ps2_min, ps2_max), has_invalid_ps2) = if target_ps.is_some() {
+        tolerant_surface_pressure_bounds(eff_target_ps, ncol)?
+    } else {
+        ((core.ps_min, core.ps_max), has_invalid_ps1)
+    };
+    let has_invalid_ps = has_invalid_ps1 || has_invalid_ps2;
+    if target_ps.is_some()
+        && config.enable_lescale
+        && (ps2_min < core.ps_min || ps2_max > core.ps_max)
+    {
+        let rev_e = validate_hybrid_monotonicity_range(
+            ak,
+            bk,
+            nlev,
+            core.ps_min.min(ps2_min),
+            core.ps_max.max(ps2_max),
+        )?;
+        if rev_e != core.reversed {
+            return Err(FullposError::InvalidArgument(
+                "apache: hybrid half-level ordering reverses between source and target surface pressures"
+                    .to_string(),
+            ));
+        }
+    }
+
     let total_out = ncol * nout;
     let is_identity_hybrid = match target {
         ApacheTarget::Constant(levels) => {
@@ -1450,22 +1508,11 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
                     tak.len().to_string(),
                 ));
             }
+            prepare_hybrid_geom_tolerant_checked(tak, tbk, nout, eff_target_ps, ncol)?;
             is_identity_hybrid_grid(ak, bk, tak, tbk)
         }
     };
 
-    for (j, (&p1, &p2)) in ps.iter().zip(eff_target_ps.iter()).enumerate() {
-        if !p1.is_finite() || p1 <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "apache: source surface pressure must be positive and finite at col {j}, got {p1}"
-            )));
-        }
-        if !p2.is_finite() || p2 <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "apache: target surface pressure must be positive and finite at col {j}, got {p2}"
-            )));
-        }
-    }
     if let Some(o1) = source_orography {
         for (j, &val) in o1.iter().enumerate() {
             if !val.is_finite() {
@@ -1518,7 +1565,8 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         _ => Vec::new(),
     };
 
-    let (src_reversed, ak_cow, bk_cow) = canonicalize_hybrid_ab(ak, bk, ps);
+    let src_reversed = core.reversed;
+    let (ak_cow, bk_cow) = orient_hybrid_ab(ak, bk, src_reversed);
     let ak = ak_cow.as_ref();
     let bk = bk_cow.as_ref();
 
@@ -1529,13 +1577,12 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         vc[k] = ak[k + 1] * bk[k] - ak[k] * bk[k + 1];
     }
     let top_pressure = thermo.top_pressure();
-    let has_zero_top_1 = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
+    let has_zero_top_1 = (ak[0] + bk[0] * core.ps_min <= top_pressure)
+        || (ak[0] + bk[0] * core.ps_max <= top_pressure);
     let prefix_1 =
         HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top_1, top_pressure, true)?;
     let has_zero_top_e = if config.enable_lescale {
-        eff_target_ps
-            .iter()
-            .any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure)
+        (ak[0] + bk[0] * ps2_min <= top_pressure) || (ak[0] + bk[0] * ps2_max <= top_pressure)
     } else {
         false
     };
@@ -1588,6 +1635,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         has_ctstar_inputs,
         is_identity_hybrid,
         src_reversed,
+        has_invalid_ps,
         has_zero_top_1,
         has_zero_top_e,
         prefix_1: &prefix_1,
@@ -1709,6 +1757,26 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
             let tile_cols = tc.len() / nout;
             for lj in 0..tile_cols {
                 let j = col_start + lj;
+                if ctx.has_invalid_ps
+                    && (is_invalid_ps(ctx.ps[j]) || is_invalid_ps(ctx.eff_target_ps[j]))
+                {
+                    let out_r = lj * nout..(lj + 1) * nout;
+                    let nan = T::from_f64(f64::NAN);
+                    tc[out_r.clone()].fill(nan);
+                    if let (Some(u_dst), Some(v_dst)) = (uc.as_deref_mut(), vc.as_deref_mut()) {
+                        u_dst[out_r.clone()].fill(nan);
+                        v_dst[out_r.clone()].fill(nan);
+                    }
+                    if let Some(q_dst) = qc.as_deref_mut() {
+                        q_dst[out_r.clone()].fill(nan);
+                    }
+                    if has_tracers {
+                        for tr_dst in &mut trc {
+                            tr_dst[out_r.clone()].fill(nan);
+                        }
+                    }
+                    continue;
+                }
                 let in_r = j * nlev..(j + 1) * nlev;
                 for k in 0..nlev {
                     s.t1_col[k] = t[in_r.start + k].to_f64();
@@ -2258,4 +2326,497 @@ pub fn apache_pressure_interpolate_with_constants<T: ZeroAllocFloat>(
         enable_lescale,
         constants,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_hybrid_ab(nlev: usize, reversed: bool) -> (Vec<f64>, Vec<f64>) {
+        let mut ak = Vec::with_capacity(nlev + 1);
+        let mut bk = Vec::with_capacity(nlev + 1);
+        for k in 0..=nlev {
+            let s = (k as f64) / (nlev as f64);
+            ak.push(20_000.0 * s * (1.0 - s));
+            bk.push(s * s);
+        }
+        if reversed {
+            ak.reverse();
+            bk.reverse();
+        }
+        (ak, bk)
+    }
+
+    fn invalid_hybrid_cases(nlev: usize, reversed: bool) -> Vec<(Vec<f64>, Vec<f64>)> {
+        let (ak_base, bk_base) = sample_hybrid_ab(nlev, reversed);
+        let top_idx = if reversed { nlev } else { 0 };
+
+        let mut ak_neg = ak_base.clone();
+        ak_neg[top_idx] = -100.0;
+
+        let mut ak_nonmono = ak_base.clone();
+        ak_nonmono[2] = 60_000.0;
+        ak_nonmono[3] = 5_000.0;
+
+        let mut ak_nan = ak_base.clone();
+        ak_nan[1] = f64::NAN;
+
+        let mut bk_inf = bk_base.clone();
+        bk_inf[1] = f64::INFINITY;
+
+        vec![
+            (ak_neg, bk_base.clone()),
+            (ak_nonmono, bk_base.clone()),
+            (ak_nan, bk_base.clone()),
+            (ak_base, bk_inf),
+        ]
+    }
+
+    #[test]
+    fn fpps_terrain_ps_validates_hybrid_ab_and_masks_invalid_ps() {
+        let nlev = 6usize;
+        let ps_mixed = [
+            101_325.0,
+            f64::NAN,
+            0.0,
+            -500.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let ncol = ps_mixed.len();
+        let oro1 = [0.0, 1000.0, 2000.0, 0.0, 500.0, 1500.0];
+        let oro2_diff = [5000.0, 2000.0, 1000.0, 3000.0, 1500.0, 500.0];
+
+        for reversed in [false, true] {
+            let (ak, bk) = sample_hybrid_ab(nlev, reversed);
+
+            let mut t_2d = vec![0.0_f64; ncol * nlev];
+            let mut q_2d = vec![0.0_f64; ncol * nlev];
+            for j in 0..ncol {
+                for k in 0..nlev {
+                    let frac = if reversed {
+                        ((nlev - 1 - k) as f64 + 0.5) / (nlev as f64)
+                    } else {
+                        (k as f64 + 0.5) / (nlev as f64)
+                    };
+                    t_2d[j * nlev + k] = 215.0 + 75.0 * frac + (j as f64) * 0.25;
+                    q_2d[j * nlev + k] = 0.01 * frac * frac;
+                }
+            }
+
+            // Strided `(n_outer=2, nlev, n_inner=3)` layout matching the same 6 columns
+            let (n_outer, n_inner) = (2usize, 3usize);
+            let mut t_strided = vec![0.0_f64; ncol * nlev];
+            let mut q_strided = vec![0.0_f64; ncol * nlev];
+            for o in 0..n_outer {
+                for k in 0..nlev {
+                    for i in 0..n_inner {
+                        let j = o * n_inner + i;
+                        t_strided[(o * nlev + k) * n_inner + i] = t_2d[j * nlev + k];
+                        q_strided[(o * nlev + k) * n_inner + i] = q_2d[j * nlev + k];
+                    }
+                }
+            }
+
+            // Invalid (ak, bk) must fail even on ncol == 0
+            for (bad_ak, bad_bk) in invalid_hybrid_cases(nlev, reversed) {
+                assert!(fpps_terrain_ps_strided(
+                    &t_2d,
+                    Some(&q_2d),
+                    ncol,
+                    nlev,
+                    1,
+                    &bad_ak,
+                    &bad_bk,
+                    &ps_mixed,
+                    &oro1,
+                    &oro2_diff,
+                )
+                .is_err());
+                assert!(fpps_terrain_ps_strided(
+                    &[] as &[f64],
+                    None,
+                    0,
+                    nlev,
+                    1,
+                    &bad_ak,
+                    &bad_bk,
+                    &[],
+                    &[],
+                    &[],
+                )
+                .is_err());
+            }
+
+            // Reference clean col 0
+            let ref_diff = fpps_terrain_ps_strided(
+                &t_2d[..nlev],
+                Some(&q_2d[..nlev]),
+                1,
+                nlev,
+                1,
+                &ak,
+                &bk,
+                &ps_mixed[..1],
+                &oro1[..1],
+                &oro2_diff[..1],
+            )
+            .expect("clean fpps");
+
+            for oro2 in [&oro2_diff[..], &oro1[..]] {
+                let out_2d = fpps_terrain_ps_strided(
+                    &t_2d,
+                    Some(&q_2d),
+                    ncol,
+                    nlev,
+                    1,
+                    &ak,
+                    &bk,
+                    &ps_mixed,
+                    &oro1,
+                    oro2,
+                )
+                .expect("masked 2d fpps");
+                let out_strided = fpps_terrain_ps_strided(
+                    &t_strided,
+                    Some(&q_strided),
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    &ak,
+                    &bk,
+                    &ps_mixed,
+                    &oro1,
+                    oro2,
+                )
+                .expect("masked strided fpps");
+
+                let expected0 = if oro2[0] == oro1[0] {
+                    ps_mixed[0]
+                } else {
+                    ref_diff[0]
+                };
+                assert!((out_2d[0] - expected0).abs() <= 1e-12);
+                assert!((out_strided[0] - expected0).abs() <= 1e-12);
+                for j in 1..ncol {
+                    assert!(out_2d[j].is_nan(), "expected NaN at 2d col {j}");
+                    assert!(out_strided[j].is_nan(), "expected NaN at strided col {j}");
+                }
+            }
+
+            // All-masked ps returns all-NaN without error
+            let ps_all_bad = [f64::NAN, 0.0, -10.0, f64::INFINITY, f64::NEG_INFINITY, -1.0];
+            let out_all_bad = fpps_terrain_ps_strided(
+                &t_2d,
+                Some(&q_2d),
+                ncol,
+                nlev,
+                1,
+                &ak,
+                &bk,
+                &ps_all_bad,
+                &oro1,
+                &oro2_diff,
+            )
+            .expect("all-masked fpps");
+            assert!(out_all_bad.iter().all(|v| v.is_nan()));
+        }
+    }
+
+    #[test]
+    fn apache_remap_927_validates_hybrid_ab_and_masks_invalid_ps() {
+        let nlev = 6usize;
+        let ps_mixed = [
+            101_325.0,
+            f64::NAN,
+            0.0,
+            -500.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let ps2_mixed = [96_500.0, f64::NAN, 96_000.0, 96_000.0, 96_000.0, 96_000.0];
+        let ncol = ps_mixed.len();
+        let levels = [30_000.0, 60_000.0, 90_000.0];
+
+        for reversed in [false, true] {
+            let (ak, bk) = sample_hybrid_ab(nlev, reversed);
+            let mut t = vec![0.0_f64; ncol * nlev];
+            let mut u = vec![0.0_f64; ncol * nlev];
+            let mut v = vec![0.0_f64; ncol * nlev];
+            let mut q = vec![0.0_f64; ncol * nlev];
+            let mut tr = vec![0.0_f64; ncol * nlev];
+            for j in 0..ncol {
+                for k in 0..nlev {
+                    let frac = if reversed {
+                        ((nlev - 1 - k) as f64 + 0.5) / (nlev as f64)
+                    } else {
+                        (k as f64 + 0.5) / (nlev as f64)
+                    };
+                    let idx = j * nlev + k;
+                    t[idx] = 215.0 + 75.0 * frac + (j as f64) * 0.2;
+                    u[idx] = 15.0 - 5.0 * frac;
+                    v[idx] = -2.0 + 4.0 * frac;
+                    q[idx] = 0.01 * frac * frac;
+                    tr[idx] = 100.0 * frac;
+                }
+            }
+
+            // Invalid source (ak, bk) rejected for Constant and Hybrid targets (including ncol == 0)
+            for (bad_ak, bad_bk) in invalid_hybrid_cases(nlev, reversed) {
+                assert!(apache_remap_927(
+                    ncol,
+                    nlev,
+                    levels.len(),
+                    &t,
+                    Some(&u),
+                    Some(&v),
+                    Some(&q),
+                    &[&tr],
+                    &bad_ak,
+                    &bad_bk,
+                    &ps_mixed,
+                    ApacheTarget::Constant(&levels),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    ApacheConfig::default(),
+                )
+                .is_err());
+
+                assert!(apache_remap_927(
+                    ncol,
+                    nlev,
+                    nlev,
+                    &t,
+                    Some(&u),
+                    Some(&v),
+                    Some(&q),
+                    &[&tr],
+                    &ak,
+                    &bk,
+                    &ps_mixed,
+                    ApacheTarget::Hybrid {
+                        ak: &bad_ak,
+                        bk: &bad_bk,
+                    },
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    ApacheConfig::default(),
+                )
+                .is_err());
+
+                assert!(apache_remap_927(
+                    0,
+                    nlev,
+                    levels.len(),
+                    &[] as &[f64],
+                    None,
+                    None,
+                    None,
+                    &[],
+                    &bad_ak,
+                    &bad_bk,
+                    &[],
+                    ApacheTarget::Constant(&levels),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    ApacheConfig::default(),
+                )
+                .is_err());
+            }
+
+            // Constant pressure target with mixed invalid ps + LESCALE + tracers
+            let cfg_ls = ApacheConfig {
+                enable_lescale: true,
+                pdpblc: 10_000.0,
+                use_ctstar: false,
+            };
+            let ref_col0 = apache_remap_927(
+                1,
+                nlev,
+                levels.len(),
+                &t[..nlev],
+                Some(&u[..nlev]),
+                Some(&v[..nlev]),
+                Some(&q[..nlev]),
+                &[&tr[..nlev]],
+                &ak,
+                &bk,
+                &ps_mixed[..1],
+                ApacheTarget::Constant(&levels),
+                Some(&ps2_mixed[..1]),
+                None,
+                None,
+                None,
+                None,
+                cfg_ls,
+            )
+            .expect("clean col0 apache");
+            let out_const = apache_remap_927(
+                ncol,
+                nlev,
+                levels.len(),
+                &t,
+                Some(&u),
+                Some(&v),
+                Some(&q),
+                &[&tr],
+                &ak,
+                &bk,
+                &ps_mixed,
+                ApacheTarget::Constant(&levels),
+                Some(&ps2_mixed),
+                None,
+                None,
+                None,
+                None,
+                cfg_ls,
+            )
+            .expect("masked apache const");
+
+            for lev in 0..levels.len() {
+                assert!((out_const.temperature[lev] - ref_col0.temperature[lev]).abs() <= 1e-12);
+                assert!(
+                    (out_const.u.as_ref().expect("u")[lev] - ref_col0.u.as_ref().expect("u")[lev])
+                        .abs()
+                        <= 1e-12
+                );
+                assert!(
+                    (out_const.v.as_ref().expect("v")[lev] - ref_col0.v.as_ref().expect("v")[lev])
+                        .abs()
+                        <= 1e-12
+                );
+                assert!(
+                    (out_const.q.as_ref().expect("q")[lev] - ref_col0.q.as_ref().expect("q")[lev])
+                        .abs()
+                        <= 1e-12
+                );
+                assert!((out_const.tracers[0][lev] - ref_col0.tracers[0][lev]).abs() <= 1e-12);
+            }
+            for j in 1..ncol {
+                for lev in 0..levels.len() {
+                    let idx = j * levels.len() + lev;
+                    assert!(out_const.temperature[idx].is_nan());
+                    assert!(out_const.u.as_ref().expect("u")[idx].is_nan());
+                    assert!(out_const.v.as_ref().expect("v")[idx].is_nan());
+                    assert!(out_const.q.as_ref().expect("q")[idx].is_nan());
+                    assert!(out_const.tracers[0][idx].is_nan());
+                }
+            }
+
+            // Identity hybrid target masks invalid ps across core and tracers
+            let out_id = apache_remap_927(
+                ncol,
+                nlev,
+                nlev,
+                &t,
+                Some(&u),
+                Some(&v),
+                Some(&q),
+                &[&tr],
+                &ak,
+                &bk,
+                &ps_mixed,
+                ApacheTarget::Hybrid { ak: &ak, bk: &bk },
+                None,
+                None,
+                None,
+                None,
+                None,
+                ApacheConfig::default(),
+            )
+            .expect("masked identity hybrid apache");
+            for k in 0..nlev {
+                assert_eq!(out_id.temperature[k], t[k]);
+                assert_eq!(out_id.u.as_ref().expect("u")[k], u[k]);
+                assert_eq!(out_id.v.as_ref().expect("v")[k], v[k]);
+                assert_eq!(out_id.q.as_ref().expect("q")[k], q[k]);
+                assert_eq!(out_id.tracers[0][k], tr[k]);
+            }
+            for j in 1..ncol {
+                for k in 0..nlev {
+                    let idx = j * nlev + k;
+                    assert!(out_id.temperature[idx].is_nan());
+                    assert!(out_id.u.as_ref().expect("u")[idx].is_nan());
+                    assert!(out_id.v.as_ref().expect("v")[idx].is_nan());
+                    assert!(out_id.q.as_ref().expect("q")[idx].is_nan());
+                    assert!(out_id.tracers[0][idx].is_nan());
+                }
+            }
+
+            // Strided 3D `(n_outer=2, nlev, n_inner=3)` matches 2D masked output bit-for-bit
+            let (n_outer, n_inner) = (2usize, 3usize);
+            let to_strided = |src: &[f64]| -> Vec<f64> {
+                let mut dst = vec![0.0_f64; ncol * nlev];
+                for o in 0..n_outer {
+                    for k in 0..nlev {
+                        for i in 0..n_inner {
+                            dst[(o * nlev + k) * n_inner + i] = src[(o * n_inner + i) * nlev + k];
+                        }
+                    }
+                }
+                dst
+            };
+            let t_s = to_strided(&t);
+            let u_s = to_strided(&u);
+            let v_s = to_strided(&v);
+            let q_s = to_strided(&q);
+            let tr_s = to_strided(&tr);
+            let out_s = apache_remap_927_strided(
+                n_outer,
+                nlev,
+                n_inner,
+                levels.len(),
+                &t_s,
+                Some(&u_s),
+                Some(&v_s),
+                Some(&q_s),
+                &[&tr_s],
+                &ak,
+                &bk,
+                &ps_mixed,
+                ApacheTarget::Constant(&levels),
+                Some(&ps2_mixed),
+                None,
+                None,
+                None,
+                None,
+                cfg_ls,
+            )
+            .expect("strided masked apache");
+            for o in 0..n_outer {
+                for lev in 0..levels.len() {
+                    for i in 0..n_inner {
+                        let j = o * n_inner + i;
+                        let s_idx = (o * levels.len() + lev) * n_inner + i;
+                        let c_idx = j * levels.len() + lev;
+                        if j == 0 {
+                            assert!(
+                                (out_s.temperature[s_idx] - out_const.temperature[c_idx]).abs()
+                                    <= 1e-12
+                            );
+                            assert!(
+                                (out_s.tracers[0][s_idx] - out_const.tracers[0][c_idx]).abs()
+                                    <= 1e-12
+                            );
+                        } else {
+                            assert!(out_s.temperature[s_idx].is_nan());
+                            assert!(out_s.u.as_ref().expect("u")[s_idx].is_nan());
+                            assert!(out_s.v.as_ref().expect("v")[s_idx].is_nan());
+                            assert!(out_s.q.as_ref().expect("q")[s_idx].is_nan());
+                            assert!(out_s.tracers[0][s_idx].is_nan());
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

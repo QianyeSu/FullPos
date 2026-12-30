@@ -1834,6 +1834,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Run multiprocess rolling-hash copy-paste duplication check on src/ and rust/.",
     )
     parser.add_argument(
+        "--cpd-only",
+        action="store_true",
+        help="Run only the copy-paste duplication check without re-running static guardrails.",
+    )
+    parser.add_argument(
         "--cpd-threshold", type=float, default=0.3, help="Max allowed duplication %%."
     )
     parser.add_argument(
@@ -1850,11 +1855,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     root = pathlib.Path(__file__).resolve().parent.parent
-    errors = run_all(root, base_ref=args.base_ref)
-    if args.base_ref:
-        for advisory in collect_oversized_file_advisories(root, args.base_ref):
-            print(f"ADVISORY: {advisory}")
-    if args.cpd:
+    errors: list[str] = []
+    if not args.cpd_only:
+        errors.extend(run_all(root, base_ref=args.base_ref))
+        if args.base_ref:
+            for advisory in collect_oversized_file_advisories(root, args.base_ref):
+                print(f"ADVISORY: {advisory}")
+    if args.cpd or args.cpd_only:
         _, cpd_errors = run_cpd(
             root,
             min_lines=args.cpd_min_lines,
@@ -1868,7 +1875,12 @@ def main(argv: list[str] | None = None) -> int:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    suffix = f" (diff base={args.base_ref})" if args.base_ref else ""
+    if args.cpd_only:
+        suffix = " (cpd-only)"
+    elif args.base_ref:
+        suffix = f" (diff base={args.base_ref})"
+    else:
+        suffix = ""
     print(f"CI_GUARDRAILS_OK{suffix}")
     return 0
 
