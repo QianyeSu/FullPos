@@ -230,41 +230,44 @@ def test_pep562_hubs_declare_explicit_type_checking_reexports() -> None:
         )
 
 
+def _env_flag_enabled(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def test_require_mypy_env_fails_when_mypy_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.setenv("FULLPOS_REQUIRE_MYPY", "1")
+    with pytest.raises(pytest.fail.Exception, match="FULLPOS_REQUIRE_MYPY"):
+        test_mypy_passes_when_installed(tmp_path)
+
+
 def test_mypy_passes_when_installed(tmp_path: Path) -> None:
     mypy_exe = shutil.which("mypy")
     if mypy_exe is None:
+        if _env_flag_enabled("FULLPOS_REQUIRE_MYPY"):
+            pytest.fail(
+                "mypy executable not found while FULLPOS_REQUIRE_MYPY is enabled"
+            )
         pytest.skip("mypy executable not installed in runtime test environment")
     repo_root = Path(__file__).resolve().parents[1]
     pyproject = repo_root / "pyproject.toml"
     src_pkg = repo_root / "src" / "fullpos"
     if not pyproject.is_file() or not src_pkg.is_dir():
         pytest.skip("Repository source tree not available next to tests")
-    for py_ver in ("3.10", "3.12"):
-        proc = subprocess.run(
-            [
-                mypy_exe,
-                "--config-file",
-                str(pyproject),
-                "--python-version",
-                py_ver,
-                "--no-incremental",
-                "--cache-dir",
-                os.devnull,
-                str(src_pkg),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, (
-            f"mypy --python-version {py_ver} failed:\n{proc.stdout}{proc.stderr}"
-        )
 
     consumer = tmp_path / "consumer_typing_check.py"
     consumer.write_text(
         "from __future__ import annotations\n"
+        "import sys\n"
         "from pathlib import Path\n"
-        "from typing import Any, assert_type\n"
+        "from typing import Any\n"
+        "if sys.version_info >= (3, 11):\n"
+        "    from typing import assert_type\n"
+        "else:\n"
+        "    from typing_extensions import assert_type\n"
         "import numpy as np\n"
         "import xarray as xr\n"
         "from numpy.typing import NDArray\n"
@@ -323,21 +326,36 @@ def test_mypy_passes_when_installed(tmp_path: Path) -> None:
         "    assert_type(stream_regrid(ds, target_grid='O4'), xr.Dataset)\n",
         encoding="utf-8",
     )
-    proc_consumer = subprocess.run(
-        [
-            mypy_exe,
-            "--config-file",
-            str(pyproject),
-            "--python-version",
-            "3.12",
-            "--no-incremental",
-            "--cache-dir",
-            os.devnull,
-            str(consumer),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env={**os.environ, "MYPYPATH": str(repo_root / "src")},
-    )
-    assert proc_consumer.returncode == 0, proc_consumer.stdout + proc_consumer.stderr
+    target_ver = os.environ.get("FULLPOS_MYPY_PYTHON_VERSION", "").strip()
+    py_versions = (target_ver,) if target_ver else ("3.10", "3.12")
+    cache_root = os.environ.get("FULLPOS_MYPY_CACHE_DIR", "").strip()
+    mypy_env = {**os.environ, "MYPYPATH": str(repo_root / "src")}
+    for py_ver in py_versions:
+        if cache_root:
+            if target_ver:
+                cache_dir = Path(cache_root)
+            else:
+                ver_cache = Path(cache_root) / f"py{py_ver.replace('.', '')}"
+                cache_dir = ver_cache if ver_cache.is_dir() else Path(cache_root)
+            cache_args = ["--cache-dir", str(cache_dir)]
+        else:
+            cache_args = ["--no-incremental", "--cache-dir", os.devnull]
+        proc = subprocess.run(
+            [
+                mypy_exe,
+                "--config-file",
+                str(pyproject),
+                "--python-version",
+                py_ver,
+                *cache_args,
+                str(src_pkg),
+                str(consumer),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=mypy_env,
+        )
+        assert proc.returncode == 0, (
+            f"mypy --python-version {py_ver} failed:\n{proc.stdout}{proc.stderr}"
+        )

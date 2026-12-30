@@ -476,6 +476,42 @@ def build_local_commands(
                     "tools",
                 ]
             )
+        if run_pytest and (REPO_ROOT / "tests" / "test_typing_stubs.py").is_file():
+            commands.append(
+                [
+                    py_exe,
+                    "-B",
+                    "-m",
+                    "pytest",
+                    "--noconftest",
+                    "-p",
+                    "no:cacheprovider",
+                    "-q",
+                    "tests/test_typing_stubs.py",
+                    "-k",
+                    "test_mypy_passes_when_installed",
+                ]
+            )
+        if (
+            run_pytest
+            and not skip_rust
+            and plan.python_test
+            and (REPO_ROOT / "tools" / "stubtest_allowlist.txt").is_file()
+        ):
+            commands.append(
+                [
+                    py_exe,
+                    "-B",
+                    "-m",
+                    "mypy.stubtest",
+                    "--mypy-config-file",
+                    "pyproject.toml",
+                    "--ignore-disjoint-bases",
+                    "--allowlist",
+                    "tools/stubtest_allowlist.txt",
+                    "fullpos._fullpos_rs",
+                ]
+            )
         commands.append(
             [py_exe, "-B", "tools/check_ci_guardrails.py", "--base-ref", base_ref]
         )
@@ -747,6 +783,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["FULLPOS_REQUIRE_MYPY"] = "1"
     env["CARGO_PROFILE_TEST_DEBUG"] = "0"
     env["CARGO_PROFILE_TEST_STRIP"] = "symbols"
     env["RUSTDOCFLAGS"] = "-D warnings"
