@@ -851,3 +851,78 @@ repos:
         bad_pre_commit, ".pre-commit-config.yaml"
     )
     assert len(fallback_errs) == 3
+
+
+def test_wheel_workflow_verification_guardrail(tmp_path: pathlib.Path) -> None:
+    valid_workflow = """
+name: Build and publish wheels
+jobs:
+  verify-wheels:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${FULL_MATRIX}" = "true" ]; then
+            python3 -B tools/verify_wheels.py --release dist-wheels
+          else
+            python3 -B tools/verify_wheels.py --release --abis cp312 dist-wheels
+          fi
+      - name: Upload verified wheels artifact
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+  attest-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo attest
+  publish-github-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo gh-release
+  publish-pypi:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo pypi
+"""
+    workflows_dir = tmp_path / ".github" / "workflows"
+    workflows_dir.mkdir(parents=True)
+    wf_file = workflows_dir / "build-wheels.yml"
+    wf_file.write_text(valid_workflow, encoding="utf-8")
+    assert guardrails.scan_wheel_workflow_verification(tmp_path) == []
+
+    # 1. Restricting verify-wheels back to refs/tags/v must fail.
+    tag_gated_verify = valid_workflow.replace(
+        "if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')",
+        "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+    )
+    errs = guardrails.check_wheel_workflow_verification_source(
+        tag_gated_verify, ".github/workflows/build-wheels.yml"
+    )
+    assert any("must not restrict execution to refs/tags/v" in e for e in errs)
+
+    # 2. Dropping --release from tools/verify_wheels.py must fail.
+    no_release_flag = valid_workflow.replace(
+        "tools/verify_wheels.py --release", "tools/verify_wheels.py"
+    )
+    errs = guardrails.check_wheel_workflow_verification_source(
+        no_release_flag, ".github/workflows/build-wheels.yml"
+    )
+    assert any("must invoke tools/verify_wheels.py --release" in e for e in errs)
+
+    # 3. Removing refs/tags/v guard from any publish/attest job must fail.
+    for job_name in ("attest-release", "publish-github-release", "publish-pypi"):
+        unguarded = valid_workflow.replace(
+            f"  {job_name}:\n    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+            f"  {job_name}:\n    if: github.event_name != 'pull_request'",
+        )
+        errs = guardrails.check_wheel_workflow_verification_source(
+            unguarded, ".github/workflows/build-wheels.yml"
+        )
+        assert any(
+            job_name in e and "must guard execution on refs/tags/v" in e for e in errs
+        )
