@@ -66,8 +66,8 @@ def _make_atmos_fixtures(
     cc_vals = np.clip(0.6 * (p_full / ps_vals[:, None, :, :]) ** 1.5, 0.0, 1.0)
     pv_vals = np.linspace(8e-6, 2e-7, nlev, dtype=np.float64)[None, :, None, None]
     pv_vals = np.broadcast_to(pv_vals, p_full.shape).copy()
-    div_vals = 1e-5 * np.sin(np.deg2rad(lats))[None, None, :, None] * np.ones_like(
-        p_full
+    div_vals = (
+        1e-5 * np.sin(np.deg2rad(lats))[None, None, :, None] * np.ones_like(p_full)
     )
 
     attrs: dict[str, Any] = {"GRIB_pv": np.concatenate([ak, bk])}
@@ -206,7 +206,9 @@ def test_thermo_diagnostics_honor_auto_stream_false_under_tight_budget(
 ) -> None:
     fx = _make_atmos_fixtures()
     surf_rec = _spy_surface_chunks(monkeypatch, thermo_mod)
-    sel_rec = _spy_leading_selections(monkeypatch, thermo_mod, "leading_chunk_selections")
+    sel_rec = _spy_leading_selections(
+        monkeypatch, thermo_mod, "leading_chunk_selections"
+    )
 
     with resource_budget(max_mem=2048):
         fp.diagnose_tropopause(
@@ -308,9 +310,7 @@ def test_auto_stream_false_preserves_explicit_and_lazy_dask_chunks(
     assert rec == [({"time": 1}, 2)]
 
     # Lazy Dask leading chunks should still be honored when auto_stream=False.
-    q_lazy = fx["q"].copy(
-        data=da_mod.from_array(fx["q"].values, chunks=(1, 8, 4, 8))
-    )
+    q_lazy = fx["q"].copy(data=da_mod.from_array(fx["q"].values, chunks=(1, 8, 4, 8)))
     lc = ci_mod._auto_lead_chunks_for_budget(
         q_lazy,
         vdim="hybrid",
@@ -345,7 +345,9 @@ def test_column_cumsum_3d_pressure_auto_stream_true_forces_multi_slab(
     assert len(rec) == 2
     assert rec[0][0] is not None and rec[0][1] > 1
     assert rec[1] == (None, 1)
-    np.testing.assert_allclose(res_stream.values, res_mono.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        res_stream.values, res_mono.values, rtol=1e-12, atol=1e-12
+    )
 
 
 def test_vertical_velocity_fallback_auto_stream_true_forces_multi_slab(
