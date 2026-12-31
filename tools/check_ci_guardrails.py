@@ -139,6 +139,56 @@ WHEEL_RELEASE_PUBLISH_JOBS: tuple[str, ...] = (
 WHEEL_VERIFY_RELEASE_CMD_RE = re.compile(
     r"\btools/verify_wheels\.py\b[^\n]*--release\b"
 )
+WORKFLOW_PIP_INSTALL_VALUE_FLAGS = frozenset(
+    {
+        "-r",
+        "--requirement",
+        "-c",
+        "--constraint",
+        "-e",
+        "--editable",
+        "-t",
+        "--target",
+        "-i",
+        "--index-url",
+        "--extra-index-url",
+        "-f",
+        "--find-links",
+        "--cache-dir",
+        "--prefix",
+        "--root",
+        "--platform",
+        "--python-version",
+        "--implementation",
+        "--abi",
+        "--only-binary",
+        "--no-binary",
+        "-C",
+        "--config-settings",
+        "--global-option",
+        "--install-option",
+        "--trusted-host",
+        "--cert",
+        "--client-cert",
+        "--proxy",
+        "--retries",
+        "--timeout",
+        "--report",
+        "--log",
+        "--progress-bar",
+        "--upgrade-strategy",
+        "--keyring-provider",
+        "--use-feature",
+        "--use-deprecated",
+        "--exclude",
+    }
+)
+WORKFLOW_PIP_BIN_RE = re.compile(
+    r"^(?:.*[/\\])?pip(?:3(?:\.\d+)?)?(?:\.exe)?$", re.IGNORECASE
+)
+WORKFLOW_PIP_EXACT_PIN_RE = re.compile(
+    r"^[A-Za-z0-9._-]+(?:\[[A-Za-z0-9._,-]+\])?==[^=*\s]+$"
+)
 DOCKER_FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s#]+)(?:\s+[Aa][Ss]\s+([^\s#]+))?",
     re.IGNORECASE,
@@ -1465,6 +1515,116 @@ def _extract_gh_release_download_tag(command: str) -> str | None:
     return None
 
 
+def _check_workflow_pip_install(
+    command: str, label: str, lineno: int, errors: list[str]
+) -> None:
+    """Flag floating `pip install --upgrade pip` and unpinned `pip install` packages."""
+    lowered = command.lower()
+    if "pip" not in lowered or "install" not in lowered:
+        return
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+
+    subcommands: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in WORKFLOW_SHELL_SEPARATORS:
+            if current:
+                subcommands.append(current)
+                current = []
+            continue
+        if tok.endswith(";") and len(tok) > 1:
+            current.append(tok[:-1])
+            subcommands.append(current)
+            current = []
+            continue
+        current.append(tok)
+    if current:
+        subcommands.append(current)
+
+    for sub in subcommands:
+        install_idx: int | None = None
+        for idx in range(len(sub) - 1):
+            if sub[idx + 1] != "install":
+                continue
+            if WORKFLOW_PIP_BIN_RE.match(sub[idx]) or (
+                idx >= 1 and sub[idx - 1] == "-m" and sub[idx].lower() == "pip"
+            ):
+                install_idx = idx + 1
+                break
+        if install_idx is None:
+            continue
+
+        has_constraint = False
+        has_upgrade = False
+        packages: list[str] = []
+        pos = install_idx + 1
+        while pos < len(sub):
+            tok = sub[pos]
+            if tok == "--":
+                packages.extend(sub[pos + 1 :])
+                break
+            if tok in {"-U", "--upgrade"}:
+                has_upgrade = True
+                pos += 1
+                continue
+            if tok in {"-c", "--constraint"}:
+                has_constraint = True
+                pos += 2
+                continue
+            if tok.startswith("--constraint=") or (
+                tok.startswith("-c") and len(tok) > 2
+            ):
+                has_constraint = True
+                pos += 1
+                continue
+            if tok in WORKFLOW_PIP_INSTALL_VALUE_FLAGS:
+                pos += 2
+                continue
+            if tok.startswith("-"):
+                pos += 1
+                continue
+            packages.append(tok)
+            pos += 1
+
+        flagged_pip_upgrade = False
+        unpinned: list[str] = []
+        for pkg in packages:
+            pkg_name = re.split(r"[<>=!~;\[]", pkg, maxsplit=1)[0].strip().lower()
+            if (
+                has_upgrade
+                and pkg_name == "pip"
+                and not WORKFLOW_PIP_EXACT_PIN_RE.match(pkg)
+            ):
+                if not flagged_pip_upgrade:
+                    errors.append(
+                        f"floating pip upgrade in workflow: {label}:{lineno}: "
+                        f"{command.strip()} (remove --upgrade pip and pin dependencies in .github/requirements/)"
+                    )
+                    flagged_pip_upgrade = True
+                continue
+            if (
+                pkg.startswith("$")
+                or pkg.startswith((".", "/", "~"))
+                or "/" in pkg
+                or "\\" in pkg
+                or pkg.lower().endswith((".whl", ".tar.gz", ".zip"))
+            ):
+                continue
+            if has_constraint:
+                continue
+            if not WORKFLOW_PIP_EXACT_PIN_RE.match(pkg):
+                unpinned.append(pkg)
+        if unpinned:
+            errors.append(
+                f"unpinned pip install in workflow: {label}:{lineno}: "
+                f"{', '.join(unpinned)} in {command.strip()} "
+                "(pin with == or use -r/-c .github/requirements/...)"
+            )
+
+
 def _check_workflow_uses_ref(
     ref: str, label: str, lineno: int, errors: list[str]
 ) -> None:
@@ -1507,6 +1667,7 @@ def _check_workflow_run_script(
                 run_has_sha256sum = True
             if WORKFLOW_GH_RELEASE_DOWNLOAD_RE.search(combined):
                 run_gh_downloads.append((logical_start, combined))
+            _check_workflow_pip_install(combined, label, logical_start, errors)
         logical_start = None
         logical_parts = []
 
@@ -1657,6 +1818,7 @@ def _check_workflow_supply_chain_fallback(source: str, label: str) -> list[str]:
                     run_has_sha256sum = True
                 if WORKFLOW_GH_RELEASE_DOWNLOAD_RE.search(combined):
                     run_gh_downloads.append((logical_start, combined))
+                _check_workflow_pip_install(combined, label, logical_start, errors)
         logical_start = None
         logical_parts = []
 

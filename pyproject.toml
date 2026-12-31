@@ -64,7 +64,7 @@ dev = [
     "build",
     "maturin>=1.0,<2.0",
     "ruff==0.17.6",
-    "mypy",
+    "mypy==2.5.0",
     "pre-commit",
 ]
 docs = [

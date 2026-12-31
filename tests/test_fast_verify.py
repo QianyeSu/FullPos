@@ -872,3 +872,15 @@ def test_main_run_mypy_sets_bytecode_env_and_forwards_exit_code(
     env = captured["env"]
     assert isinstance(env, dict)
     assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+
+def test_ci_requirements_change_triggers_type_check_and_python_test() -> None:
+    plan = fast_verify.build_verification_plan(
+        [".github/requirements/type-check.txt"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.type_check
+    assert plan.python_test
