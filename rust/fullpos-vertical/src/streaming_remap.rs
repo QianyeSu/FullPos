@@ -1798,104 +1798,10 @@ impl InterpOutBuf {
         self.len() == 0
     }
 
-    #[inline]
-    fn byte_len(&self) -> u64 {
-        match self {
-            Self::F64(v) => (v.len() * std::mem::size_of::<f64>()) as u64,
-            Self::F32(v) => (v.len() * std::mem::size_of::<f32>()) as u64,
-        }
-    }
-
-    fn to_f64_vec(&self) -> Vec<f64> {
-        match self {
-            Self::F64(v) => v.clone(),
-            Self::F32(v) => v.iter().map(|&x| x as f64).collect(),
-        }
-    }
-
     fn into_f64_vec(self) -> Vec<f64> {
         match self {
             Self::F64(v) => v,
             Self::F32(v) => v.into_iter().map(|x| x as f64).collect(),
-        }
-    }
-
-    fn reset_nan(&mut self, len: usize) {
-        match self {
-            Self::F64(v) => reset_vec_with(v, len, f64::NAN),
-            Self::F32(v) => reset_vec_with(v, len, f32::NAN),
-        }
-    }
-
-    fn empty_like(&self) -> Self {
-        match self {
-            Self::F64(_) => Self::F64(Vec::new()),
-            Self::F32(_) => Self::F32(Vec::new()),
-        }
-    }
-
-    fn promote_to_f64(&mut self) {
-        if let Self::F32(v) = self {
-            let promoted: Vec<f64> = v.iter().map(|&x| x as f64).collect();
-            *self = Self::F64(promoted);
-        }
-    }
-
-    fn chunks_exact_mut(&mut self, chunk_size: usize) -> InterpOutChunksExactMut<'_> {
-        match self {
-            Self::F64(v) => InterpOutChunksExactMut::F64(v.chunks_exact_mut(chunk_size)),
-            Self::F32(v) => InterpOutChunksExactMut::F32(v.chunks_exact_mut(chunk_size)),
-        }
-    }
-}
-
-enum InterpOutTile<'a> {
-    F64(&'a mut [f64]),
-    F32(&'a mut [f32]),
-}
-
-impl InterpOutTile<'_> {
-    #[inline(always)]
-    fn set(&mut self, idx: usize, val: f64) {
-        match self {
-            Self::F64(s) => s[idx] = val,
-            Self::F32(s) => s[idx] = val as f32,
-        }
-    }
-}
-
-enum InterpOutChunksMut<'a> {
-    F64(std::slice::ChunksMut<'a, f64>),
-    F32(std::slice::ChunksMut<'a, f32>),
-}
-
-impl<'a> Iterator for InterpOutChunksMut<'a> {
-    type Item = InterpOutTile<'a>;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::F64(it) => it.next().map(InterpOutTile::F64),
-            Self::F32(it) => it.next().map(InterpOutTile::F32),
-        }
-    }
-}
-
-enum InterpOutChunksExactMut<'a> {
-    F64(std::slice::ChunksExactMut<'a, f64>),
-    F32(std::slice::ChunksExactMut<'a, f32>),
-}
-
-impl<'a> InterpOutChunksExactMut<'a> {
-    #[inline]
-    fn next_chunks_mut(&mut self, tile_chunk_size: usize) -> Option<InterpOutChunksMut<'a>> {
-        match self {
-            Self::F64(it) => it
-                .next()
-                .map(|row| InterpOutChunksMut::F64(row.chunks_mut(tile_chunk_size))),
-            Self::F32(it) => it
-                .next()
-                .map(|row| InterpOutChunksMut::F32(row.chunks_mut(tile_chunk_size))),
         }
     }
 }
@@ -1921,8 +1827,8 @@ pub struct StreamingVerticalInterpAccumulator {
     seam: ChunkSeamState,
     constants: ThermodynamicConstants,
     extrap: PpExtrapConfig,
-    out0: InterpOutBuf,
-    out1: InterpOutBuf,
+    out0: Vec<f64>,
+    out1: Vec<f64>,
     cursor: Vec<u32>,
     assigned: Vec<u8>,
     input_itemsize: usize,
@@ -2065,24 +1971,11 @@ impl StreamingVerticalInterpAccumulator {
                 vec![0_u8; out_len],
             )
         };
-        let (out0, out1) = if input_itemsize == 4 {
-            (
-                InterpOutBuf::F32(vec![f32::NAN; out_len]),
-                InterpOutBuf::F32(if need_out1 {
-                    vec![f32::NAN; out_len]
-                } else {
-                    Vec::new()
-                }),
-            )
+        let out0 = vec![f64::NAN; out_len];
+        let out1 = if need_out1 {
+            vec![f64::NAN; out_len]
         } else {
-            (
-                InterpOutBuf::F64(vec![f64::NAN; out_len]),
-                InterpOutBuf::F64(if need_out1 {
-                    vec![f64::NAN; out_len]
-                } else {
-                    Vec::new()
-                }),
-            )
+            Vec::new()
         };
         Ok(Self {
             ncol,
@@ -2188,8 +2081,6 @@ impl StreamingVerticalInterpAccumulator {
         }
         let thermo = self.constants.into_effective_custom()?;
         if f0_s.is_f64() || f1_s.is_some_and(FloatSlice::is_f64) {
-            self.out0.promote_to_f64();
-            self.out1.promote_to_f64();
             self.input_itemsize = self.input_itemsize.max(std::mem::size_of::<f64>());
         }
         self.update_chunk_impl(k_start, k_stop, f0_s, f1_s, n_outer, n_inner, thermo)
@@ -2371,26 +2262,53 @@ impl StreamingVerticalInterpAccumulator {
             ));
         }
         let is_ppuv = matches!(self.mode, VerticalStreamInterpMode::Ppuv);
+        let downcast_f32 = self.input_itemsize == 4;
         if !consume {
+            if downcast_f32 {
+                let out0 = InterpOutBuf::F32(self.out0.iter().map(|&x| x as f32).collect());
+                let opt1 = if is_ppuv {
+                    Some(InterpOutBuf::F32(
+                        self.out1.iter().map(|&x| x as f32).collect(),
+                    ))
+                } else {
+                    None
+                };
+                return Ok((out0, opt1));
+            }
             let opt1 = if is_ppuv {
-                Some(self.out1.clone())
+                Some(InterpOutBuf::F64(self.out1.clone()))
             } else {
                 None
             };
-            return Ok((self.out0.clone(), opt1));
+            return Ok((InterpOutBuf::F64(self.out0.clone()), opt1));
         }
-        let empty0 = self.out0.empty_like();
-        let empty1 = self.out1.empty_like();
-        let out0 = std::mem::replace(&mut self.out0, empty0);
-        let out1 = std::mem::replace(&mut self.out1, empty1);
-        let opt1 = if is_ppuv { Some(out1) } else { None };
+        let out0_raw = std::mem::take(&mut self.out0);
+        let out1_raw = std::mem::take(&mut self.out1);
         drop(std::mem::take(&mut self.cursor));
         drop(std::mem::take(&mut self.assigned));
         if let Some(ref mut h) = self.hydro {
             h.release_working_buffers();
         }
         self.consumed = true;
-        Ok((out0, opt1))
+        if downcast_f32 {
+            let out0 = InterpOutBuf::F32(out0_raw.into_iter().map(|x| x as f32).collect());
+            let opt1 = if is_ppuv {
+                Some(InterpOutBuf::F32(
+                    out1_raw.into_iter().map(|x| x as f32).collect(),
+                ))
+            } else {
+                drop(out1_raw);
+                None
+            };
+            Ok((out0, opt1))
+        } else {
+            let opt1 = if is_ppuv {
+                Some(InterpOutBuf::F64(out1_raw))
+            } else {
+                None
+            };
+            Ok((InterpOutBuf::F64(out0_raw), opt1))
+        }
     }
 }
 
@@ -2398,15 +2316,15 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
     type Output = (Vec<f64>, Option<Vec<f64>>);
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> Result<StreamingMemoryEstimate> {
-        let mut state_bytes = self.out0.byte_len()
-            + self.out1.byte_len()
-            + ((self.target_p.len()
-                + self.target_lnp.len()
-                + self.target_p_sorted.len()
-                + self.target_lnp_sorted.len()
-                + self.ps.len()
-                + self.orog.len()) as u64)
-                * 8
+        let mut state_bytes = ((self.out0.len()
+            + self.out1.len()
+            + self.target_p.len()
+            + self.target_lnp.len()
+            + self.target_p_sorted.len()
+            + self.target_lnp_sorted.len()
+            + self.ps.len()
+            + self.orog.len()) as u64)
+            * 8
             + (self.target_order.len() * std::mem::size_of::<usize>()) as u64
             + (self.cursor.len() * std::mem::size_of::<u32>()) as u64
             + self.assigned.len() as u64
@@ -2441,8 +2359,12 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
         if let Some(ref mut h) = self.hydro {
             h.reset();
         }
-        self.out0.reset_nan(out_len);
-        self.out1.reset_nan(if need_out1 { out_len } else { 0 });
+        reset_vec_with(&mut self.out0, out_len, f64::NAN);
+        reset_vec_with(
+            &mut self.out1,
+            if need_out1 { out_len } else { 0 },
+            f64::NAN,
+        );
         if self.target_is_1d {
             reset_vec_with(&mut self.cursor, self.ncol, 0);
         } else {
@@ -2459,11 +2381,11 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
             ));
         }
         let opt1 = if matches!(self.mode, VerticalStreamInterpMode::Ppuv) {
-            Some(self.out1.to_f64_vec())
+            Some(self.out1.clone())
         } else {
             None
         };
-        Ok((self.out0.to_f64_vec(), opt1))
+        Ok((self.out0.clone(), opt1))
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
@@ -2500,8 +2422,8 @@ struct InterpCtx<'a> {
 }
 
 struct InterpTile<'a> {
-    out0: InterpOutTile<'a>,
-    out1: Option<InterpOutTile<'a>>,
+    out0: &'a mut [f64],
+    out1: Option<&'a mut [f64]>,
     cursor: &'a mut [u32],
     assigned: &'a mut [u8],
     phi_half: &'a mut [f64],
@@ -2520,8 +2442,8 @@ struct InterpTile<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn collect_interp_tiles<'a>(
-    out0: &'a mut InterpOutBuf,
-    out1: &'a mut InterpOutBuf,
+    out0: &'a mut [f64],
+    out1: &'a mut [f64],
     cursor: &'a mut [u32],
     assigned: &'a mut [u8],
     phi_half: &'a mut [f64],
@@ -2565,7 +2487,7 @@ fn collect_interp_tiles<'a>(
 
     let mut o = 0usize;
     while let (
-        Some(mut it_o0),
+        Some(row_o0),
         Some(row_ppf),
         Some(row_tp1),
         Some(row_tp2),
@@ -2573,7 +2495,7 @@ fn collect_interp_tiles<'a>(
         Some(row_tv01),
         Some(row_tv02),
     ) = (
-        r_o0.next_chunks_mut(tile_w * nout),
+        r_o0.next(),
         r_ppf.next(),
         r_tp1.next(),
         r_tp2.next(),
@@ -2584,7 +2506,8 @@ fn collect_interp_tiles<'a>(
         if o >= n_outer {
             break;
         }
-        let mut it_o1 = r_o1.as_mut().and_then(|r| r.next_chunks_mut(tile_w * nout));
+        let mut it_o0 = row_o0.chunks_mut(tile_w * nout);
+        let mut it_o1 = next_row_chunks(&mut r_o1, tile_w * nout);
         let mut it_cur = next_row_chunks(&mut r_cur, tile_w);
         let mut it_ass = next_row_chunks(&mut r_ass, tile_w * nout);
         let mut it_phi = next_row_chunks(&mut r_phi, tile_w);
@@ -2725,15 +2648,15 @@ fn process_interp_tile_strided(
 
 #[inline]
 fn write_interp_out(
-    out0: &mut InterpOutTile<'_>,
-    out1: &mut Option<InterpOutTile<'_>>,
+    out0: &mut [f64],
+    out1: &mut Option<&mut [f64]>,
     idx: usize,
     val0: f64,
     val1: f64,
 ) {
-    out0.set(idx, val0);
-    if let Some(o1) = out1.as_mut() {
-        o1.set(idx, val1);
+    out0[idx] = val0;
+    if let Some(o1) = out1.as_deref_mut() {
+        o1[idx] = val1;
     }
 }
 
@@ -3158,7 +3081,7 @@ fn step_interp_level(
                         &ctx.extrap,
                     );
                     let lev = order[cur];
-                    write_interp_out(&mut tile.out0, &mut tile.out1, out_base + lev, val0, val1);
+                    write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     cur += 1;
                 }
             }
@@ -3202,13 +3125,7 @@ fn step_interp_level(
                             ctx.thermo,
                         );
                         let lev = order[cur];
-                        write_interp_out(
-                            &mut tile.out0,
-                            &mut tile.out1,
-                            out_base + lev,
-                            val0,
-                            val1,
-                        );
+                        write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     }
                     cur += 1;
                 }
@@ -3249,13 +3166,7 @@ fn step_interp_level(
                             ctx.thermo,
                         );
                         let lev = order[cur];
-                        write_interp_out(
-                            &mut tile.out0,
-                            &mut tile.out1,
-                            out_base + lev,
-                            val0,
-                            val1,
-                        );
+                        write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     }
                     cur += 1;
                 }
@@ -3266,13 +3177,7 @@ fn step_interp_level(
                         if tp[idx] < p.top_pf1 {
                             let (val0, val1) = p.eval(tlnp[idx], v0_k, v1_k);
                             let lev = order[idx];
-                            write_interp_out(
-                                &mut tile.out0,
-                                &mut tile.out1,
-                                out_base + lev,
-                                val0,
-                                val1,
-                            );
+                            write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                         }
                     }
                 }
@@ -3317,7 +3222,7 @@ fn step_interp_level(
                         ctx.thermo,
                         &ctx.extrap,
                     );
-                    write_interp_out(&mut tile.out0, &mut tile.out1, out_base + lev, val0, val1);
+                    write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     tile.assigned[out_base + lev] = 1;
                 }
             }
@@ -3359,7 +3264,7 @@ fn step_interp_level(
                         ctx.icao_zp,
                         ctx.thermo,
                     );
-                    write_interp_out(&mut tile.out0, &mut tile.out1, out_base + lev, val0, val1);
+                    write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     tile.assigned[out_base + lev] = 1;
                 }
             }
@@ -3385,7 +3290,7 @@ fn step_interp_level(
                 if !pt.is_finite() {
                     if tile.assigned[out_base + lev] == 0 {
                         write_interp_out(
-                            &mut tile.out0,
+                            tile.out0,
                             &mut tile.out1,
                             out_base + lev,
                             f64::NAN,
@@ -3416,19 +3321,13 @@ fn step_interp_level(
                         ctx.icao_zp,
                         ctx.thermo,
                     );
-                    write_interp_out(&mut tile.out0, &mut tile.out1, out_base + lev, val0, val1);
+                    write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     tile.assigned[out_base + lev] = 1;
                 }
                 if let Some(ref p) = ppuv_itpq {
                     if pt < p.top_pf1 {
                         let (val0, val1) = p.eval(lnp, v0_k, v1_k);
-                        write_interp_out(
-                            &mut tile.out0,
-                            &mut tile.out1,
-                            out_base + lev,
-                            val0,
-                            val1,
-                        );
+                        write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     }
                 }
             }
