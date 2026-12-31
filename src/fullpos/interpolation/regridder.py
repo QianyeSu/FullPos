@@ -20,6 +20,9 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 import numpy as np
 
 from .._grid_utils import (
+    RegularGridOrient,
+    _apply_regular_grid_orient,
+    _apply_regular_grid_orient_to_mask,
     _grid_name,
     _horizontal_shape,
     _leading_coords,
@@ -28,6 +31,8 @@ from .._grid_utils import (
     _referenced_grid_mapping_names,
     _resolve_horizontal_axes,
     _resolve_input_horiz_shape,
+    _resolve_mask_orient,
+    _resolve_regular_grid_orient,
     _restore_horizontal_order,
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
@@ -1911,7 +1916,11 @@ class Regridder:
             transposed = (
                 obj if obj.dims == target_order else obj.transpose(*target_order)
             )
+            orient = _resolve_regular_grid_orient(transposed, hdims, self.source_grid)
+            hshape = tuple(int(transposed.sizes[d]) for d in hdims)
             data_in = transposed.data if is_dask else np.asarray(transposed.values)
+            if not orient.is_identity:
+                data_in = _apply_regular_grid_orient(data_in, orient)
             eff_rg = self
             raw_mask = self.method_kwargs.get(
                 "src_mask", self.method_kwargs.get("source_mask")
@@ -1920,6 +1929,13 @@ class Regridder:
                 norm_mask, _ = self._normalize_da_mask_for_chunking(
                     raw_mask, obj, hdims, leading_dims, keep_lazy=is_dask
                 )
+                mask_orient = _resolve_mask_orient(
+                    raw_mask, hdims, self.source_grid, fallback_orient=orient
+                )
+                if not mask_orient.is_identity:
+                    norm_mask = _apply_regular_grid_orient_to_mask(
+                        norm_mask, mask_orient, horiz_shape=hshape
+                    )
                 if norm_mask is not raw_mask:
                     eff_rg = self._clone_with_src_mask(norm_mask)
             if is_dask or not (
@@ -2824,7 +2840,15 @@ class Regridder:
         u: xr.DataArray,
         v: xr.DataArray,
         src_mask: Any,
-    ) -> tuple[xr.DataArray, xr.DataArray, tuple[str, ...], list[str], Any, bool]:
+    ) -> tuple[
+        xr.DataArray,
+        xr.DataArray,
+        tuple[str, ...],
+        list[str],
+        Any,
+        bool,
+        RegularGridOrient,
+    ]:
         hdims, leading_dims = _extract_da_horiz_dims(u, self.source_grid)
         target_order = (*leading_dims, *hdims)
         if set(v.dims) != set(target_order):
@@ -2834,14 +2858,30 @@ class Regridder:
         if u_t.shape != v_t.shape:
             raise ValueError(f"u shape {u_t.shape} does not match v shape {v_t.shape}")
 
+        orient_u = _resolve_regular_grid_orient(u_t, hdims, self.source_grid)
+        orient_v = _resolve_regular_grid_orient(v_t, hdims, self.source_grid)
+        if orient_u != orient_v:
+            raise ValueError(
+                "u and v DataArrays have conflicting regular-grid coordinate orientations "
+                f"(u={orient_u}, v={orient_v}); align latitude and longitude coordinates "
+                "before apply_vector()"
+            )
+
         hshape = tuple(int(u_t.sizes[d]) for d in hdims)
         leading_shape = tuple(int(u_t.sizes[d]) for d in leading_dims)
         n_src = int(math.prod(hshape))
         mask_is_leading = False
-        mask_arr = src_mask
-        if is_dataarray(src_mask):
+        raw_mask = (
+            src_mask
+            if src_mask is not None
+            else self.method_kwargs.get(
+                "src_mask", self.method_kwargs.get("source_mask")
+            )
+        )
+        mask_arr = raw_mask
+        if is_dataarray(raw_mask):
             mask_arr, mask_is_leading = _align_labeled_mask(
-                src_mask,
+                raw_mask,
                 expected_shape=hshape,
                 leading_shape=leading_shape,
                 hdims=hdims,
@@ -2849,9 +2889,9 @@ class Regridder:
                 grid=self.source_grid,
                 keep_lazy=True,
             )
-        elif src_mask is not None:
+        elif raw_mask is not None:
             mask_np: Any = (
-                src_mask if _is_dask_array(src_mask) else np.asarray(src_mask)
+                raw_mask if _is_dask_array(raw_mask) else np.asarray(raw_mask)
             )
             m_shape = tuple(int(s) for s in mask_np.shape)
             if m_shape == hshape or m_shape == (n_src,):
@@ -2870,7 +2910,15 @@ class Regridder:
                 mask_is_leading = True
             else:
                 mask_arr = mask_np
-        return u_t, v_t, hdims, leading_dims, mask_arr, mask_is_leading
+        if mask_arr is not None:
+            mask_orient = _resolve_mask_orient(
+                raw_mask, hdims, self.source_grid, fallback_orient=orient_u
+            )
+            if not mask_orient.is_identity:
+                mask_arr = _apply_regular_grid_orient_to_mask(
+                    mask_arr, mask_orient, horiz_shape=hshape
+                )
+        return u_t, v_t, hdims, leading_dims, mask_arr, mask_is_leading, orient_u
 
     def _wrap_vector_da_pair(
         self,
@@ -2987,19 +3035,19 @@ class Regridder:
             if is_dataarray(u) or is_dataarray(v):
                 if not (is_dataarray(u) and is_dataarray(v)):
                     raise TypeError("u and v must both be xarray.DataArray")
-                u_t, v_t, _, leading_dims, mask_in, _ = self._prepare_vector_da_pair(
-                    u, v, src_mask
+                u_t, v_t, _, leading_dims, mask_in, _, orient = (
+                    self._prepare_vector_da_pair(u, v, src_mask)
                 )
 
                 is_dask = _is_dask_xarray(u_t) or _is_dask_xarray(v_t)
                 if not is_dask and chunks is not None:
                     return self._apply_vector_da_chunked_eager(
-                        u_t,
-                        v_t,
+                        u,
+                        v,
                         chunks=chunks,
                         rotate_from_grid=rotate_from_grid,
                         rotate_to_grid=rotate_to_grid,
-                        src_mask=mask_in,
+                        src_mask=src_mask,
                         keep_attrs=keep_attrs,
                         chunk_size=resolved_chunk_size,
                     )
@@ -3012,6 +3060,9 @@ class Regridder:
                     )
                 u_data = u_t.data if is_dask else np.asarray(u_t.data)
                 v_data = v_t.data if is_dask else np.asarray(v_t.data)
+                if not orient.is_identity:
+                    u_data = _apply_regular_grid_orient(u_data, orient)
+                    v_data = _apply_regular_grid_orient(v_data, orient)
                 u_out_arr, v_out_arr = self._apply_vector_array(
                     u_data,
                     v_data,
@@ -3186,6 +3237,16 @@ class Regridder:
         mask_arr, mask_is_leading = self._normalize_da_mask_for_chunking(
             eff_mask, obj, hdims, leading_dims
         )
+        orient = _resolve_regular_grid_orient(obj, hdims, self.source_grid)
+        hshape = tuple(int(obj.sizes[d]) for d in hdims)
+        if mask_arr is not None:
+            mask_orient = _resolve_mask_orient(
+                eff_mask, hdims, self.source_grid, fallback_orient=orient
+            )
+            if not mask_orient.is_identity:
+                mask_arr = _apply_regular_grid_orient_to_mask(
+                    mask_arr, mask_orient, horiz_shape=hshape
+                )
 
         leading_shape = tuple(int(obj.sizes[d]) for d in leading_dims)
         concrete_cs = self._resolve_concrete_chunk_size(
@@ -3221,8 +3282,11 @@ class Regridder:
                 eff_rg = self._clone_with_src_mask(sub_mask)
             else:
                 eff_rg = static_rg
+            sub_vals = np.asarray(sub.values)
+            if not orient.is_identity:
+                sub_vals = _apply_regular_grid_orient(sub_vals, orient)
             chunk_out = eff_rg.regrid_values(
-                np.asarray(sub.values),
+                sub_vals,
                 axis=-1,
                 chunk_size=concrete_cs,
             )
@@ -3252,7 +3316,7 @@ class Regridder:
     ) -> tuple[xr.DataArray, xr.DataArray]:
         from .zarr_io import _iter_dim_slices, _resolve_outer_chunk_sizes
 
-        u_t, v_t, _, leading_dims, mask_arr, mask_is_leading = (
+        u_t, v_t, _, leading_dims, mask_arr, mask_is_leading, orient = (
             self._prepare_vector_da_pair(u, v, src_mask)
         )
         if not leading_dims or any(int(u.sizes[d]) == 0 for d in leading_dims):
@@ -3297,6 +3361,9 @@ class Regridder:
             idx = dict(zip(leading_dims, slice_tuple, strict=False))
             u_sub = np.asarray(u_t.isel(idx).values)
             v_sub = np.asarray(v_t.isel(idx).values)
+            if not orient.is_identity:
+                u_sub = _apply_regular_grid_orient(u_sub, orient)
+                v_sub = _apply_regular_grid_orient(v_sub, orient)
             sub_mask = mask_arr[slice_tuple] if mask_is_leading else mask_arr
             uc, vc = self._apply_vector_eager(
                 u_sub,

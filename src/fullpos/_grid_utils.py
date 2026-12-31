@@ -602,9 +602,107 @@ def _resolve_regular_grid_orient(
     return RegularGridOrient(
         flip_lat=da_orient.flip_lat ^ g_orient.flip_lat,
         flip_lon=da_orient.flip_lon ^ g_orient.flip_lon,
-        drop_seam=da_orient.drop_seam and not g_orient.drop_seam,
+        drop_seam=bool(
+            da_orient.drop_seam
+            and not g_orient.drop_seam
+            and (not nlon or nlon == int(grid.nlon))
+        ),
         lon_shift=rel_shift,
     )
+
+
+def _resolve_mask_orient(
+    raw_mask: Any,
+    horizontal_dims: tuple[str, ...],
+    source_grid: Any,
+    *,
+    fallback_orient: RegularGridOrient,
+) -> RegularGridOrient:
+    """Resolve regular-grid orientation for a source mask (labeled or positional)."""
+    if raw_mask is None:
+        return _IDENTITY_ORIENT
+    from ._xarray_compat import is_dataarray
+
+    if is_dataarray(raw_mask) and len(horizontal_dims) == 2:
+        mask_hdims: tuple[str, ...] | None = None
+        if all(d in raw_mask.dims for d in horizontal_dims):
+            mask_hdims = horizontal_dims
+        elif "latitude" in raw_mask.dims and "longitude" in raw_mask.dims:
+            mask_hdims = ("latitude", "longitude")
+        elif "lat" in raw_mask.dims and "lon" in raw_mask.dims:
+            mask_hdims = ("lat", "lon")
+        if mask_hdims is not None:
+            lat_d, lon_d = mask_hdims
+            if (
+                _extract_numeric_1d_coord(raw_mask, lat_d) is not None
+                and _extract_numeric_1d_coord(raw_mask, lon_d) is not None
+            ):
+                return _resolve_regular_grid_orient(raw_mask, mask_hdims, source_grid)
+    return fallback_orient
+
+
+def _apply_regular_orient_block(
+    block: np.ndarray,
+    *,
+    orient: RegularGridOrient,
+) -> np.ndarray:
+    """Apply a :class:`RegularGridOrient` transform to one eager ndarray block."""
+    return orient.to_canonical(np.asarray(block))
+
+
+def _apply_regular_grid_orient(arr: Any, orient: RegularGridOrient) -> Any:
+    """Normalize trailing ``(..., lat, lon)`` orientation eagerly (NumPy) or lazily (Dask)."""
+    if orient.is_identity:
+        return arr
+
+    from ._xarray_compat import is_dask_array
+
+    if is_dask_array(arr):
+        from ._resource_budget import map_blocks_with_context
+
+        horiz_start = arr.ndim - 2
+        rechunk_spec = {
+            ax: -1 for ax in range(horiz_start, arr.ndim) if len(arr.chunks[ax]) > 1
+        }
+        d_in = arr.rechunk(rechunk_spec) if rechunk_spec else arr
+        nlat_out = int(d_in.shape[-2])
+        nlon_out = int(d_in.shape[-1]) - (1 if orient.drop_seam else 0)
+        out_chunks = d_in.chunks[:horiz_start] + ((nlat_out,), (nlon_out,))
+        return map_blocks_with_context(
+            _apply_regular_orient_block,
+            d_in,
+            orient=orient,
+            dtype=d_in.dtype,
+            chunks=out_chunks,
+            meta=np.empty((), dtype=d_in.dtype),
+        )
+
+    return _apply_regular_orient_block(np.asarray(arr), orient=orient)
+
+
+def _apply_regular_grid_orient_to_mask(
+    mask: Any,
+    orient: RegularGridOrient,
+    *,
+    horiz_shape: tuple[int, ...],
+) -> Any:
+    """Apply a :class:`RegularGridOrient` transform to a 2D/ND or flattened horizontal mask."""
+    if mask is None or orient.is_identity or len(horiz_shape) != 2:
+        return mask
+
+    m_shape = tuple(int(s) for s in mask.shape)
+    if len(m_shape) >= 2 and m_shape[-2:] == horiz_shape:
+        return _apply_regular_grid_orient(mask, orient)
+
+    n_src = int(horiz_shape[0]) * int(horiz_shape[1])
+    if len(m_shape) >= 1 and m_shape[-1] == n_src:
+        lead = m_shape[:-1]
+        reshaped = mask.reshape((*lead, *horiz_shape))
+        oriented = _apply_regular_grid_orient(reshaped, orient)
+        new_n_src = int(oriented.shape[-2]) * int(oriented.shape[-1])
+        return oriented.reshape((*lead, new_n_src))
+
+    return mask
 
 
 def _validate_regular_coord_alignment(

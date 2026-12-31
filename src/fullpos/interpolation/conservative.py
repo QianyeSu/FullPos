@@ -11,6 +11,9 @@ import numpy as np
 
 from .._dataset_dispatch import dispatch_dataset_variables
 from .._grid_utils import (
+    _IDENTITY_ORIENT,
+    _apply_regular_grid_orient,
+    _apply_regular_grid_orient_to_mask,
     _effective_dataset_var_source_grid,
     _infer_dataset_source_grid_fallback,
     _is_invalid_grid_metadata,
@@ -20,6 +23,8 @@ from .._grid_utils import (
     _referenced_grid_mapping_names,
     _resolve_horizontal_axes,
     _resolve_input_horiz_shape,
+    _resolve_mask_orient,
+    _resolve_regular_grid_orient,
     _restore_horizontal_order,
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
@@ -869,6 +874,18 @@ def _run_masked_da_arrays(
     target_dims = (*leading_dims, *hdims)
     transposed = da if da.dims == target_dims else da.transpose(*target_dims)
     leading_shape = transposed.shape[: len(leading_dims)]
+    orient = (
+        _resolve_regular_grid_orient(transposed, hdims, src_parsed)
+        if src_parsed is not None
+        else _IDENTITY_ORIENT
+    )
+    has_orient = not orient.is_identity
+    mask_orient = (
+        _resolve_mask_orient(raw_mask, hdims, src_parsed, fallback_orient=orient)
+        if src_parsed is not None
+        else _IDENTITY_ORIENT
+    )
+    has_mask_orient = not mask_orient.is_identity
 
     if is_dask_xarray(transposed):
         if raw_mask is not None and (
@@ -887,6 +904,10 @@ def _run_masked_da_arrays(
             hdims=hdims,
             grid=src_parsed,
         )
+        if mask_arg is not None and has_mask_orient:
+            mask_arg = _apply_regular_grid_orient_to_mask(
+                mask_arg, mask_orient, horiz_shape=src_shape
+            )
         aligned = _apply_lazy_da_named_chunks(transposed, leading_dims, hdims, chunks)
         aux_lead: tuple[Any, ...] = (
             (mask_arg.reshape((*leading_shape, *src_shape)),)
@@ -896,12 +917,13 @@ def _run_masked_da_arrays(
 
         def _lazy_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
             blk_lead = blk.shape[: blk.ndim - len(hdims)]
+            blk_in = _apply_regular_grid_orient(blk, orient) if has_orient else blk
             blk_mask = (
                 aux_blks[0].reshape((-1, n_src)).astype(bool, copy=False)
                 if aux_blks
                 else mask_arg
             )
-            return run_moved(blk, blk_lead, blk_mask)
+            return run_moved(blk_in, blk_lead, blk_mask)
 
         return _run_horiz_lazy_array(
             aligned.data,
@@ -924,6 +946,10 @@ def _run_masked_da_arrays(
         hdims=hdims,
         grid=src_parsed,
     )
+    if mask_arg is not None and has_mask_orient:
+        mask_arg = _apply_regular_grid_orient_to_mask(
+            mask_arg, mask_orient, horiz_shape=src_shape
+        )
     return _execute_da_chunks_or_slabs(
         transposed,
         leading_dims=leading_dims,
@@ -934,7 +960,7 @@ def _run_masked_da_arrays(
         num_threads=num_threads,
         operator_name=operator_name,
         run_eager_slab=lambda sub_data, sub_lead, lead_slice: run_moved(
-            sub_data,
+            _apply_regular_grid_orient(sub_data, orient) if has_orient else sub_data,
             sub_lead,
             _slice_box_mask(mask_arg, leading_shape, lead_slice, n_src),
         ),

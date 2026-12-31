@@ -825,6 +825,16 @@ def _surface_array_for_columns(
                 np.exp(np.asarray(da_t.values)) if is_lnsp else np.asarray(da_t.values)
             )
             if apply_regrid:
+                from .._grid_utils import (
+                    _apply_regular_grid_orient,
+                    _resolve_regular_grid_orient,
+                )
+
+                orient = _resolve_regular_grid_orient(
+                    da_t, h_dims_sel, regridder.source_grid
+                )
+                if not orient.is_identity:
+                    arr_val = _apply_regular_grid_orient(arr_val, orient)
                 h_ax = tuple(
                     range(arr_val.ndim - len(regridder.source_shape), arr_val.ndim)
                 )
@@ -1724,7 +1734,19 @@ def remap_model_levels_3d(
                 raise ValueError(
                     f"variable {da.name!r} shape {da_t.shape} must match {t_name!r}"
                 )
-            return np.asarray(da_t.values)
+            arr_3d = np.asarray(da_t.values)
+            if active_regridder is not None:
+                from .._grid_utils import (
+                    _apply_regular_grid_orient,
+                    _resolve_regular_grid_orient,
+                )
+
+                orient_3d = _resolve_regular_grid_orient(
+                    da_t, h_dims_in, active_regridder.source_grid
+                )
+                if not orient_3d.is_identity:
+                    arr_3d = _apply_regular_grid_orient(arr_3d, orient_3d)
+            return arr_3d
 
         for selection in selections:
             t_da_blk = t_da.isel(selection) if selection else t_da
@@ -1822,6 +1844,29 @@ def remap_model_levels_3d(
                 oro2_h = oro1_h
 
             t_in = np.asarray(t_blk_ref.values)
+            if active_regridder is not None:
+                from .._grid_utils import (
+                    _apply_regular_grid_orient,
+                    _resolve_regular_grid_orient,
+                )
+
+                t_orient = _resolve_regular_grid_orient(
+                    t_blk_ref, h_dims_in, active_regridder.source_grid
+                )
+                if not t_orient.is_identity:
+                    t_in = _apply_regular_grid_orient(t_in, t_orient)
+                if include_uv and u_name is not None and v_name is not None:
+                    u_orient = _resolve_regular_grid_orient(
+                        values[u_name], h_dims_in, active_regridder.source_grid
+                    )
+                    v_orient = _resolve_regular_grid_orient(
+                        values[v_name], h_dims_in, active_regridder.source_grid
+                    )
+                    if u_orient != v_orient:
+                        raise ValueError(
+                            "u and v DataArrays have conflicting regular-grid coordinate "
+                            f"orientations (u={u_orient}, v={v_orient})"
+                        )
             u_in = (
                 _prep_3d_arr(
                     values[u_name].isel(selection) if selection else values[u_name],
