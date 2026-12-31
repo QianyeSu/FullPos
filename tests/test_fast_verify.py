@@ -788,12 +788,12 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
     ]
     assert local_clippy_normalized == ci_clippy_normalized
 
-    # 6. Hybrid PR wheel profile preserves dist size cap on Windows, Linux Py3.12, and full_ci
+    # 6. Hybrid PR wheel profile preserves dist size cap on Linux Py3.12 and full_ci
     profile_match = re.search(r"WHEEL_PROFILE:\s*(.+)", ci_text)
     assert profile_match is not None
     profile_expr = profile_match.group(1)
     assert "needs.changes.outputs.full_ci == 'true'" in profile_expr
-    assert "matrix.os == 'windows-latest'" in profile_expr
+    assert "matrix.os == 'windows-latest'" not in profile_expr
     assert (
         "matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12'" in profile_expr
     )
