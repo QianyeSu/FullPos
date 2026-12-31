@@ -798,3 +798,56 @@ def test_recursive_scans_catch_nested_vertical_and_detach_submodules(
     assert len(detach_errs) == 2
     assert any("rust/fullpos-py/src/submod/helper.rs:1" in e for e in detach_errs)
     assert any("rust/fullpos-py/src/submod/lib.rs:1" in e for e in detach_errs)
+
+
+def test_live_repo_passes_local_tooling_portability() -> None:
+    assert guardrails.scan_local_tooling_portability(REPO_ROOT) == []
+
+
+def test_local_tooling_portability_rejects_posix_only_patterns(
+    tmp_path: pathlib.Path,
+) -> None:
+    bad_pre_commit = """
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-yaml
+        entry: env python3 /dev/null
+  - repo: local
+    hooks:
+      - id: bad-env
+        entry: env PYTHONDONTWRITEBYTECODE=1 python -B tools/check_ci_guardrails.py
+        language: system
+      - id: bad-py3
+        entry: python3 -B tools/fast_verify.py --run-mypy 3.10
+        language: system
+      - id: bad-devnull
+        entry: python -B -m mypy --cache-dir=/dev/null src/fullpos
+        language: system
+      - id: good-hook
+        entry: python -B tools/fast_verify.py --run-mypy 3.12
+        language: system
+"""
+    (tmp_path / ".pre-commit-config.yaml").write_text(bad_pre_commit, encoding="utf-8")
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir(parents=True)
+    (tools_dir / "fast_verify.py").write_text(
+        'CACHE_DIR = "/dev/null"\n', encoding="utf-8"
+    )
+
+    errs = guardrails.scan_local_tooling_portability(tmp_path)
+    assert any("non-portable Unix 'env'" in e for e in errs)
+    assert any("non-portable 'python3'" in e for e in errs)
+    assert any("non-portable '/dev/null' in local pre-commit hook" in e for e in errs)
+    assert any(
+        "non-portable '/dev/null' literal in tools/fast_verify.py:1" in e for e in errs
+    )
+    # Non-local repo hook entries and portable local hooks must not be flagged.
+    assert len(errs) == 4
+
+    # Also exercise fallback line-based parser directly.
+    fallback_errs = guardrails._check_pre_commit_portability_fallback(
+        bad_pre_commit, ".pre-commit-config.yaml"
+    )
+    assert len(fallback_errs) == 3
