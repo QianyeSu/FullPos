@@ -25,8 +25,9 @@ use crate::constants::{
 };
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
-    ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, HydrostaticStreamState,
-    MergeableAccumulator, StreamingAccumulator, StreamingMemoryEstimate,
+    ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, FloatSlice,
+    HalfPressureSeamTracker, HydrostaticStreamState, MergeableAccumulator, StreamingAccumulator,
+    StreamingMemoryEstimate,
 };
 use crate::streaming_column::validate_half_pressures_typed;
 
@@ -435,6 +436,7 @@ pub struct StreamingBudgetAccumulator {
     has_explicit_phi: bool,
     levels_accumulated: usize,
     level_mask: LevelMask,
+    p_half_seam: HalfPressureSeamTracker,
     last_t: Vec<HydroGapState>,
     m_dry: Vec<f64>,
     m_q: Vec<f64>,
@@ -536,6 +538,7 @@ impl StreamingBudgetAccumulator {
         }
         let ncol = hydrostatic.ncol();
         let nlev = hydrostatic.nlev();
+        let reversed = hydrostatic.is_reversed();
         Ok(Self {
             ncol,
             nlev,
@@ -544,6 +547,7 @@ impl StreamingBudgetAccumulator {
             has_explicit_phi: false,
             levels_accumulated: 0,
             level_mask: LevelMask::new(nlev),
+            p_half_seam: HalfPressureSeamTracker::new(ncol, reversed),
             last_t: if config.skipna {
                 vec![HydroGapState::EMPTY; ncol]
             } else {
@@ -788,9 +792,21 @@ impl StreamingBudgetAccumulator {
             n_inner,
             self.hydrostatic.is_reversed(),
         )?;
+        let seam_span = HalfPressureSeamTracker::build_span(
+            k_start,
+            k_stop,
+            FloatSlice::from_slice(p_half_chunk),
+            p_is_1d,
+            chunk_half_levels,
+            n_outer,
+            n_inner,
+        );
+        self.p_half_seam.validate_incoming(&seam_span)?;
         let thermo = resolve_custom_thermo(Some(self.hydrostatic.constants()))?;
         if self.ncol == 0 {
-            return self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some());
+            self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some())?;
+            self.p_half_seam.commit_span(seam_span);
+            return Ok(());
         }
 
         self.update_pressure_chunk_impl(
@@ -807,7 +823,9 @@ impl StreamingBudgetAccumulator {
             n_inner,
             &thermo,
         );
-        self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some())
+        self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some())?;
+        self.p_half_seam.commit_span(seam_span);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1346,6 +1364,7 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
             );
         let state_bytes = moments_bytes
             .saturating_add(self.hydrostatic.memory_bytes())
+            .saturating_add(self.p_half_seam.memory_bytes())
             .saturating_add(flags_bytes);
 
         // Per-chunk inputs: (u, v, q, t) = 4; +1 for explicit phi; +1 in pressure mode for p_half.
@@ -1399,6 +1418,7 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
             self.last_t.clear();
         }
         self.level_mask.reset();
+        self.p_half_seam.reset();
         self.levels_accumulated = 0;
         self.has_explicit_phi = false;
         self.consumed = false;
@@ -1485,6 +1505,7 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
             self.levels_accumulated,
         );
         self.hydrostatic.release_working_buffers();
+        self.p_half_seam.reset();
         self.consumed = true;
         Ok(res)
     }
@@ -1660,6 +1681,11 @@ impl MergeableAccumulator for StreamingBudgetAccumulator {
                 self.nlev
             )));
         }
+        let merged_seam = if !self.hydrostatic.is_hybrid() {
+            Some(self.p_half_seam.plan_merge(&other.p_half_seam)?)
+        } else {
+            None
+        };
         if adopting_empty {
             if other.has_explicit_phi {
                 self.has_explicit_phi = true;
@@ -1668,6 +1694,9 @@ impl MergeableAccumulator for StreamingBudgetAccumulator {
                 self.last_t = other.last_t.clone();
                 self.has_explicit_phi = false;
             }
+        }
+        if let Some(spans) = merged_seam {
+            self.p_half_seam.set_spans(spans);
         }
         let add_slice = |dst: &mut [f64], src: &[f64]| {
             for (d, &s) in dst.iter_mut().zip(src.iter()) {

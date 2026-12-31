@@ -2565,3 +2565,549 @@ impl ChunkSeamMut<'_> {
         }
     }
 }
+
+#[derive(Debug, Clone)]
+enum HalfBoundary {
+    Scalar(f64),
+    PerColumn(Vec<f64>),
+}
+
+impl HalfBoundary {
+    #[inline]
+    fn get(&self, j: usize) -> f64 {
+        match self {
+            Self::Scalar(v) => *v,
+            Self::PerColumn(v) => v.get(j).copied().unwrap_or(f64::NAN),
+        }
+    }
+
+    #[inline]
+    fn memory_bytes(&self) -> u64 {
+        match self {
+            Self::Scalar(_) => 0,
+            Self::PerColumn(v) => {
+                (v.len() as u64).saturating_mul(std::mem::size_of::<f64>() as u64)
+            }
+        }
+    }
+
+    fn prefer_primary(primary: &Self, fallback: &Self, ncol: usize) -> Self {
+        match (primary, fallback) {
+            (Self::Scalar(p), _) if p.is_finite() => Self::Scalar(*p),
+            (Self::Scalar(_), fb) => fb.clone(),
+            (Self::PerColumn(pv), Self::Scalar(fb)) => {
+                if !fb.is_finite() || pv.iter().all(|v| v.is_finite()) {
+                    Self::PerColumn(pv.clone())
+                } else {
+                    let mut out = pv.clone();
+                    for v in &mut out {
+                        if !v.is_finite() {
+                            *v = *fb;
+                        }
+                    }
+                    Self::PerColumn(out)
+                }
+            }
+            (Self::PerColumn(pv), Self::PerColumn(fv)) => {
+                if pv.iter().all(|v| v.is_finite()) {
+                    Self::PerColumn(pv.clone())
+                } else {
+                    let mut out = vec![f64::NAN; ncol];
+                    for (j, dst) in out.iter_mut().enumerate() {
+                        let p = pv.get(j).copied().unwrap_or(f64::NAN);
+                        *dst = if p.is_finite() {
+                            p
+                        } else {
+                            fv.get(j).copied().unwrap_or(f64::NAN)
+                        };
+                    }
+                    Self::PerColumn(out)
+                }
+            }
+        }
+    }
+}
+
+/// Boundary half-level pressures for a contiguous ingested level span `[k_start, k_stop)`.
+#[derive(Debug, Clone)]
+pub(crate) struct HalfPressureSpan {
+    k_start: usize,
+    k_stop: usize,
+    lo: HalfBoundary,
+    hi: HalfBoundary,
+}
+
+impl HalfPressureSpan {
+    fn coalesce(left: &Self, right: &Self, ncol: usize) -> Self {
+        Self {
+            k_start: left.k_start,
+            k_stop: right.k_stop,
+            lo: HalfBoundary::prefer_primary(&left.lo, &right.lo, ncol),
+            hi: HalfBoundary::prefer_primary(&right.hi, &left.hi, ncol),
+        }
+    }
+}
+
+#[inline(always)]
+fn seam_pair_valid(lhs: f64, rhs: f64, adjacent: bool, reversed: bool) -> bool {
+    if !lhs.is_finite() || !rhs.is_finite() {
+        return true;
+    }
+    match (adjacent, reversed) {
+        (true, false) => lhs <= rhs,
+        (true, true) => lhs >= rhs,
+        (false, false) => lhs < rhs,
+        (false, true) => lhs > rhs,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn half_seam_inversion_err(
+    left_stop: usize,
+    right_start: usize,
+    lhs: f64,
+    rhs: f64,
+    reversed: bool,
+) -> FullposError {
+    let dir = if reversed { "descending" } else { "ascending" };
+    FullposError::InvalidArgument(format!(
+        "p_half: cross-chunk seam inversion across levels {left_stop}..{right_start} \
+         (expected {dir} pressure, got {lhs} -> {rhs})"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn half_seam_overlap_err(
+    left_start: usize,
+    left_stop: usize,
+    right_start: usize,
+    right_stop: usize,
+) -> FullposError {
+    FullposError::InvalidArgument(format!(
+        "p_half: overlapping vertical pressure spans [{left_start}, {left_stop}) and [{right_start}, {right_stop})"
+    ))
+}
+
+fn check_against_left_spans(
+    left_spans: &[HalfPressureSpan],
+    cur: &HalfPressureSpan,
+    ncol: usize,
+    reversed: bool,
+) -> Result<()> {
+    let Some(prev) = left_spans.last() else {
+        return Ok(());
+    };
+    if prev.k_stop > cur.k_start {
+        return Err(half_seam_overlap_err(
+            prev.k_start,
+            prev.k_stop,
+            cur.k_start,
+            cur.k_stop,
+        ));
+    }
+    let adjacent = prev.k_stop == cur.k_start;
+    if let (HalfBoundary::Scalar(lhs), HalfBoundary::Scalar(rhs)) = (&prev.hi, &cur.lo) {
+        if lhs.is_finite() {
+            if !seam_pair_valid(*lhs, *rhs, adjacent, reversed) {
+                return Err(half_seam_inversion_err(
+                    prev.k_stop,
+                    cur.k_start,
+                    *lhs,
+                    *rhs,
+                    reversed,
+                ));
+            }
+            return Ok(());
+        }
+        if !rhs.is_finite() {
+            return Ok(());
+        }
+        if left_spans.len() > 1
+            && left_spans[..left_spans.len() - 1]
+                .iter()
+                .all(|s| matches!(s.hi, HalfBoundary::Scalar(_)))
+        {
+            for earlier in left_spans[..left_spans.len() - 1].iter().rev() {
+                let elhs = earlier.hi.get(0);
+                if elhs.is_finite() {
+                    if !seam_pair_valid(elhs, *rhs, false, reversed) {
+                        return Err(half_seam_inversion_err(
+                            earlier.k_stop,
+                            cur.k_start,
+                            elhs,
+                            *rhs,
+                            reversed,
+                        ));
+                    }
+                    break;
+                }
+            }
+            return Ok(());
+        }
+    }
+    for j in 0..ncol {
+        let rhs = cur.lo.get(j);
+        if !rhs.is_finite() {
+            continue;
+        }
+        let lhs = prev.hi.get(j);
+        if lhs.is_finite() {
+            if !seam_pair_valid(lhs, rhs, adjacent, reversed) {
+                return Err(half_seam_inversion_err(
+                    prev.k_stop,
+                    cur.k_start,
+                    lhs,
+                    rhs,
+                    reversed,
+                ));
+            }
+        } else {
+            for earlier in left_spans[..left_spans.len() - 1].iter().rev() {
+                let elhs = earlier.hi.get(j);
+                if elhs.is_finite() {
+                    if !seam_pair_valid(elhs, rhs, false, reversed) {
+                        return Err(half_seam_inversion_err(
+                            earlier.k_stop,
+                            cur.k_start,
+                            elhs,
+                            rhs,
+                            reversed,
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_against_right_spans(
+    cur: &HalfPressureSpan,
+    right_spans: &[HalfPressureSpan],
+    ncol: usize,
+    reversed: bool,
+) -> Result<()> {
+    let Some(next) = right_spans.first() else {
+        return Ok(());
+    };
+    if cur.k_stop > next.k_start {
+        return Err(half_seam_overlap_err(
+            cur.k_start,
+            cur.k_stop,
+            next.k_start,
+            next.k_stop,
+        ));
+    }
+    let adjacent = cur.k_stop == next.k_start;
+    if let (HalfBoundary::Scalar(lhs), HalfBoundary::Scalar(rhs)) = (&cur.hi, &next.lo) {
+        if rhs.is_finite() {
+            if !seam_pair_valid(*lhs, *rhs, adjacent, reversed) {
+                return Err(half_seam_inversion_err(
+                    cur.k_stop,
+                    next.k_start,
+                    *lhs,
+                    *rhs,
+                    reversed,
+                ));
+            }
+            return Ok(());
+        }
+        if !lhs.is_finite() {
+            return Ok(());
+        }
+        if right_spans.len() > 1
+            && right_spans[1..]
+                .iter()
+                .all(|s| matches!(s.lo, HalfBoundary::Scalar(_)))
+        {
+            for later in &right_spans[1..] {
+                let lrhs = later.lo.get(0);
+                if lrhs.is_finite() {
+                    if !seam_pair_valid(*lhs, lrhs, false, reversed) {
+                        return Err(half_seam_inversion_err(
+                            cur.k_stop,
+                            later.k_start,
+                            *lhs,
+                            lrhs,
+                            reversed,
+                        ));
+                    }
+                    break;
+                }
+            }
+            return Ok(());
+        }
+    }
+    for j in 0..ncol {
+        let lhs = cur.hi.get(j);
+        if !lhs.is_finite() {
+            continue;
+        }
+        let rhs = next.lo.get(j);
+        if rhs.is_finite() {
+            if !seam_pair_valid(lhs, rhs, adjacent, reversed) {
+                return Err(half_seam_inversion_err(
+                    cur.k_stop,
+                    next.k_start,
+                    lhs,
+                    rhs,
+                    reversed,
+                ));
+            }
+        } else {
+            for later in &right_spans[1..] {
+                let lrhs = later.lo.get(j);
+                if lrhs.is_finite() {
+                    if !seam_pair_valid(lhs, lrhs, false, reversed) {
+                        return Err(half_seam_inversion_err(
+                            cur.k_stop,
+                            later.k_start,
+                            lhs,
+                            lrhs,
+                            reversed,
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tracks boundary half-level pressures for ingested contiguous level spans `[k_start, k_stop)`.
+///
+/// Supports arbitrary out-of-order chunk ingestion and vertical `merge` while keeping
+/// 1D `p_half` storage `O(1)` per span and N-D storage `O(ncol)` per active uncoalesced span.
+#[derive(Debug, Clone)]
+pub(crate) struct HalfPressureSeamTracker {
+    ncol: usize,
+    reversed: bool,
+    spans: Vec<HalfPressureSpan>,
+}
+
+impl HalfPressureSeamTracker {
+    pub(crate) fn new(ncol: usize, reversed: bool) -> Self {
+        Self {
+            ncol,
+            reversed,
+            spans: Vec::new(),
+        }
+    }
+
+    pub(crate) fn build_span(
+        k_start: usize,
+        k_stop: usize,
+        p_s: FloatSlice<'_>,
+        p_is_1d: bool,
+        n_half: usize,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> HalfPressureSpan {
+        if p_is_1d {
+            let len = n_half.min(p_s.len());
+            let mut lo = f64::NAN;
+            for k in 0..len {
+                let v = p_s.get_f64(k);
+                if v.is_finite() {
+                    lo = v;
+                    break;
+                }
+            }
+            let mut hi = f64::NAN;
+            for k in (0..len).rev() {
+                let v = p_s.get_f64(k);
+                if v.is_finite() {
+                    hi = v;
+                    break;
+                }
+            }
+            return HalfPressureSpan {
+                k_start,
+                k_stop,
+                lo: HalfBoundary::Scalar(lo),
+                hi: HalfBoundary::Scalar(hi),
+            };
+        }
+
+        let ncol = n_outer.saturating_mul(n_inner);
+        let mut lo_vec = vec![f64::NAN; ncol];
+        let mut hi_vec = vec![f64::NAN; ncol];
+        if ncol == 0 || n_half == 0 {
+            return HalfPressureSpan {
+                k_start,
+                k_stop,
+                lo: HalfBoundary::PerColumn(lo_vec),
+                hi: HalfBoundary::PerColumn(hi_vec),
+            };
+        }
+
+        if n_inner == 1 {
+            for j in 0..ncol {
+                let base = j * n_half;
+                let v0 = p_s.get_f64(base);
+                lo_vec[j] = if v0.is_finite() {
+                    v0
+                } else {
+                    let mut found = f64::NAN;
+                    for k in 1..n_half {
+                        let v = p_s.get_f64(base + k);
+                        if v.is_finite() {
+                            found = v;
+                            break;
+                        }
+                    }
+                    found
+                };
+                let vn = p_s.get_f64(base + n_half - 1);
+                hi_vec[j] = if vn.is_finite() {
+                    vn
+                } else {
+                    let mut found = f64::NAN;
+                    for k in (0..n_half - 1).rev() {
+                        let v = p_s.get_f64(base + k);
+                        if v.is_finite() {
+                            found = v;
+                            break;
+                        }
+                    }
+                    found
+                };
+            }
+        } else {
+            let last_k_off = (n_half - 1) * n_inner;
+            for o in 0..n_outer {
+                let o_base = o * n_half * n_inner;
+                let dst_base = o * n_inner;
+                for i in 0..n_inner {
+                    let v0 = p_s.get_f64(o_base + i);
+                    lo_vec[dst_base + i] = if v0.is_finite() {
+                        v0
+                    } else {
+                        let mut found = f64::NAN;
+                        for k in 1..n_half {
+                            let v = p_s.get_f64(o_base + k * n_inner + i);
+                            if v.is_finite() {
+                                found = v;
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    let vn = p_s.get_f64(o_base + last_k_off + i);
+                    hi_vec[dst_base + i] = if vn.is_finite() {
+                        vn
+                    } else {
+                        let mut found = f64::NAN;
+                        for k in (0..n_half - 1).rev() {
+                            let v = p_s.get_f64(o_base + k * n_inner + i);
+                            if v.is_finite() {
+                                found = v;
+                                break;
+                            }
+                        }
+                        found
+                    };
+                }
+            }
+        }
+
+        HalfPressureSpan {
+            k_start,
+            k_stop,
+            lo: HalfBoundary::PerColumn(lo_vec),
+            hi: HalfBoundary::PerColumn(hi_vec),
+        }
+    }
+
+    pub(crate) fn validate_incoming(&self, span: &HalfPressureSpan) -> Result<()> {
+        let idx = self.spans.partition_point(|s| s.k_start < span.k_start);
+        check_against_left_spans(&self.spans[..idx], span, self.ncol, self.reversed)?;
+        check_against_right_spans(span, &self.spans[idx..], self.ncol, self.reversed)?;
+        Ok(())
+    }
+
+    pub(crate) fn commit_span(&mut self, mut span: HalfPressureSpan) {
+        let mut idx = self.spans.partition_point(|s| s.k_start < span.k_start);
+        if idx > 0 && self.spans[idx - 1].k_stop == span.k_start {
+            span = HalfPressureSpan::coalesce(&self.spans[idx - 1], &span, self.ncol);
+            self.spans[idx - 1] = span;
+            idx -= 1;
+            if idx + 1 < self.spans.len() && self.spans[idx].k_stop == self.spans[idx + 1].k_start {
+                let right = self.spans.remove(idx + 1);
+                let merged = HalfPressureSpan::coalesce(&self.spans[idx], &right, self.ncol);
+                self.spans[idx] = merged;
+            }
+        } else if idx < self.spans.len() && span.k_stop == self.spans[idx].k_start {
+            let merged = HalfPressureSpan::coalesce(&span, &self.spans[idx], self.ncol);
+            self.spans[idx] = merged;
+        } else {
+            self.spans.insert(idx, span);
+        }
+    }
+
+    pub(crate) fn plan_merge(&self, other: &Self) -> Result<Vec<HalfPressureSpan>> {
+        if self.ncol != other.ncol || self.reversed != other.reversed {
+            return Err(invalid_arg(
+                "cannot merge half-pressure seam trackers with mismatched ncol or ordering",
+            ));
+        }
+        let mut merged: Vec<HalfPressureSpan> =
+            Vec::with_capacity(self.spans.len() + other.spans.len());
+        let mut i = 0;
+        let mut j = 0;
+        while i < self.spans.len() || j < other.spans.len() {
+            let cur = match (self.spans.get(i), other.spans.get(j)) {
+                (Some(a), Some(b)) => {
+                    if a.k_start <= b.k_start {
+                        i += 1;
+                        a
+                    } else {
+                        j += 1;
+                        b
+                    }
+                }
+                (Some(a), None) => {
+                    i += 1;
+                    a
+                }
+                (None, Some(b)) => {
+                    j += 1;
+                    b
+                }
+                (None, None) => break,
+            };
+            check_against_left_spans(&merged, cur, self.ncol, self.reversed)?;
+            if let Some(last) = merged.last_mut() {
+                if last.k_stop == cur.k_start {
+                    *last = HalfPressureSpan::coalesce(last, cur, self.ncol);
+                    continue;
+                }
+            }
+            merged.push(cur.clone());
+        }
+        Ok(merged)
+    }
+
+    pub(crate) fn set_spans(&mut self, spans: Vec<HalfPressureSpan>) {
+        self.spans = spans;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.spans.clear();
+    }
+
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        let mut bytes = (self.spans.len() as u64)
+            .saturating_mul(std::mem::size_of::<HalfPressureSpan>() as u64);
+        for span in &self.spans {
+            bytes = bytes
+                .saturating_add(span.lo.memory_bytes())
+                .saturating_add(span.hi.memory_bytes());
+        }
+        bytes
+    }
+}
