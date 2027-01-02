@@ -2167,6 +2167,21 @@ def test_target_mask_and_target_orography_orientation_normalized() -> None:
         * np.cos(np.deg2rad(lats_src))[:, None]
         * np.ones_like(lons_src)[None, :]
     )
+    oro_src_2d = (
+        4000.0
+        + 2500.0
+        * np.cos(np.deg2rad(lats_src))[:, None]
+        * np.sin(np.deg2rad(lons_src))[None, :]
+    )
+    oro_src_canon = _make_oriented_da(oro_src_2d, lats_src, lons_src, name="orog_src")
+    oro_src_nc = _make_oriented_da(
+        oro_src_2d,
+        lats_src,
+        lons_src,
+        ascending_lat=True,
+        lon_neg180=True,
+        name="orog_src",
+    )
     oro_tgt_2d = (
         5000.0
         + 3000.0
@@ -2195,6 +2210,7 @@ def test_target_mask_and_target_orography_orientation_normalized() -> None:
         ds_src,
         hybrid_coefficients=(ak, bk),
         target_pressure_levels=tgt_p,
+        source_orography=oro_src_canon,
         target_orography=oro_canon,
         source_grid="F16",
         target_grid="F8",
@@ -2204,6 +2220,7 @@ def test_target_mask_and_target_orography_orientation_normalized() -> None:
         ds_src,
         hybrid_coefficients=(ak, bk),
         target_pressure_levels=tgt_p,
+        source_orography=oro_src_nc,
         target_orography=oro_nc,
         source_grid="F16",
         target_grid="F8",
