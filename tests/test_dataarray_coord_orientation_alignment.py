@@ -1610,6 +1610,34 @@ def test_streaming_vertical_velocity_accumulator_regular_orientation(
     with pytest.raises(ValueError, match="surface_pressure.*orientation"):
         acc_hm.update(u_chunk=u3d_v, v_chunk=v3d_v)
 
+    # Scalar surface_pressure with non-canonical u/v must return zero gradient
+    # instead of calling _find_horiz_axes on a 0-D array.
+    acc_hs_ref = fp.StreamingVerticalVelocityAccumulator(
+        u3d_c.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=101325.0,
+        grid="F16",
+        output="omega",
+    )
+    ref_hs = acc_hs_ref.update(u_chunk=u3d_c, v_chunk=v3d_c)
+    acc_hs = fp.StreamingVerticalVelocityAccumulator(
+        u3d_v.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=101325.0,
+        grid="F16",
+        output="omega",
+    )
+    got_hs = acc_hs.update(u_chunk=u3d_v, v_chunk=v3d_v)
+    got_hs_da = xr.DataArray(got_hs, dims=u3d_v.dims, coords=u3d_v.coords)
+    np.testing.assert_allclose(
+        _align_to_canonical(got_hs_da, variant).values,
+        ref_hs,
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
 
 def _asymmetric_scalar_field(lats_deg: np.ndarray, lons_deg: np.ndarray) -> np.ndarray:
     """Asymmetric field sensitive to both hemisphere flips and longitude shifts."""

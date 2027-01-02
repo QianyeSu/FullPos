@@ -308,6 +308,7 @@ def _resolve_lnps_gradient(
     other_shape: tuple[int, ...],
     work_dtype: np.dtype[Any],
     grad_lnps_cached: tuple[np.ndarray, np.ndarray] | None = None,
+    orient: RegularGridOrient | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Horizontal gradient ``(d ln ps / dx, d ln ps / dy)`` in ``work_dtype``."""
     if grad_lnps_cached is not None:
@@ -327,8 +328,20 @@ def _resolve_lnps_gradient(
         ps_h_axes = tuple(ax if ax < v_axis else ax - 1 for ax in h_axes)
     else:
         ps_h_axes = _find_horiz_axes(ps_arr.shape, ps_arr.ndim, horiz_shape)
-    axis_arg: int | tuple[int, ...] = ps_h_axes[0] if len(ps_h_axes) == 1 else ps_h_axes
-    gx_64, gy_64 = nabla_gradient(np.log(ps_arr), grid=grid_obj, axis=axis_arg)
+    if orient is not None and not orient.is_identity:
+        lead_axes = tuple(i for i in range(ps_arr.ndim) if i not in ps_h_axes)
+        perm = lead_axes + ps_h_axes
+        inv_perm = tuple(int(v) for v in np.argsort(perm))
+        ps_c = orient.to_canonical(np.transpose(ps_arr, perm))
+        tail_axes = tuple(range(len(lead_axes), ps_c.ndim))
+        gx_c, gy_c = nabla_gradient(np.log(ps_c), grid=grid_obj, axis=tail_axes)
+        gx_64 = np.transpose(orient.from_canonical(gx_c), inv_perm)
+        gy_64 = np.transpose(orient.from_canonical(gy_c), inv_perm)
+    else:
+        axis_arg: int | tuple[int, ...] = (
+            ps_h_axes[0] if len(ps_h_axes) == 1 else ps_h_axes
+        )
+        gx_64, gy_64 = nabla_gradient(np.log(ps_arr), grid=grid_obj, axis=axis_arg)
     return np.asarray(gx_64, dtype=work_dtype), np.asarray(gy_64, dtype=work_dtype)
 
 
@@ -394,6 +407,7 @@ def _grad_lnps_columns(
     h_axes: tuple[int, ...],
     shape: tuple[int, ...],
     work_dtype: np.dtype[Any],
+    orient: RegularGridOrient | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """``(d ln ps / dx, d ln ps / dy)`` as flat ``float64`` per-column vectors.
 
@@ -409,6 +423,7 @@ def _grad_lnps_columns(
         h_axes=h_axes,
         other_shape=other_shape,
         work_dtype=work_dtype,
+        orient=orient,
     )
     out: list[np.ndarray] = []
     for g in (gx, gy):
@@ -2001,43 +2016,6 @@ class StreamingVerticalVelocityAccumulator:
                 and self._lnps_grad_orient == grad_orient
             ):
                 grad_pair = self._lnps_grad_cached
-            elif grad_orient is not None and not grad_orient.is_identity:
-                other_shape = self._outer_shape + self._inner_shape
-                ps_h_axes = (
-                    tuple(ax if ax < self._axis else ax - 1 for ax in self._h_axes)
-                    if self._ps_raw.shape == other_shape
-                    else _find_horiz_axes(
-                        self._ps_raw.shape,
-                        self._ps_raw.ndim,
-                        _grid_horiz_shape(self._grid),
-                    )
-                )
-                lead_axes = tuple(
-                    i for i in range(self._ps_raw.ndim) if i not in ps_h_axes
-                )
-                perm = lead_axes + ps_h_axes
-                inv_perm = tuple(int(v) for v in np.argsort(perm))
-                ps_c = grad_orient.to_canonical(np.transpose(self._ps_raw, perm))
-                tail_axes = tuple(range(len(lead_axes), ps_c.ndim))
-                gx_c, gy_c = nabla_gradient(
-                    np.log(ps_c), grid=self._grid, axis=tail_axes
-                )
-                gx_arr = np.transpose(
-                    grad_orient.from_canonical(np.asarray(gx_c, dtype=target_dtype)),
-                    inv_perm,
-                )
-                gy_arr = np.transpose(
-                    grad_orient.from_canonical(np.asarray(gy_c, dtype=target_dtype)),
-                    inv_perm,
-                )
-                grad_pair = (
-                    np.ascontiguousarray(
-                        np.broadcast_to(gx_arr, other_shape), dtype=np.float64
-                    ).reshape(-1),
-                    np.ascontiguousarray(
-                        np.broadcast_to(gy_arr, other_shape), dtype=np.float64
-                    ).reshape(-1),
-                )
             else:
                 grad_pair = _grad_lnps_columns(
                     self._ps_raw,
@@ -2046,6 +2024,7 @@ class StreamingVerticalVelocityAccumulator:
                     h_axes=self._h_axes,
                     shape=self._shape,
                     work_dtype=target_dtype,
+                    orient=grad_orient,
                 )
             gx_cols, gy_cols = grad_pair
             u_3d, _ = self._to_chunk_3d(
