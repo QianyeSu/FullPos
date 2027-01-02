@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._column_layout import pack_vertical_2d
 from .._resource_budget import (
     _DEFAULT_PLANNER_POLICY,
     _resolve_per_worker_budget_bytes,
@@ -495,10 +496,7 @@ def _stream_conservative_block(
         if p_tgt_1d:
             tgt_p_half = np.ascontiguousarray(p_t_in, dtype=np.float64)
         else:
-            tgt_p_half = np.ascontiguousarray(
-                np.moveaxis(np.asarray(p_t_in, dtype=np.float64), 1, -1),
-                dtype=np.float64,
-            ).reshape((ncol, nout + 1))
+            tgt_p_half = pack_vertical_2d(p_t_in, 1, np.float64, layout="col_lev")
 
         if src_mode == "hybrid":
             assert ak_src is not None and bk_src is not None and ps_s_flat is not None

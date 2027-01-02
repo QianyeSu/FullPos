@@ -45,6 +45,7 @@ import numpy as np
 if TYPE_CHECKING:
     import xarray as xr
 
+from ._column_layout import pack_vertical_2d, unpack_vertical_2d
 from ._resource_budget import (
     OperatorCostProfile,
     map_blocks_with_context,
@@ -2134,8 +2135,6 @@ def _prepare_acc_dst_coords(
     inner_shape: tuple[int, ...],
     eff_pos_down: bool,
 ) -> tuple[np.ndarray, int]:
-    ncol = max(1, math.prod(outer_shape) * math.prod(inner_shape))
-
     def _to_2d(arr: np.ndarray, dims: tuple[str, ...], n_vert: int) -> np.ndarray:
         if arr.ndim == 1:
             return np.ascontiguousarray(arr, dtype=np.float64)
@@ -2153,7 +2152,7 @@ def _prepare_acc_dst_coords(
             slice(None)
         ]
         exp = np.broadcast_to(arr_m[tuple(idx_t)], (*outer_shape, *inner_shape, n_vert))
-        return np.ascontiguousarray(exp, dtype=np.float64).reshape((ncol, n_vert))
+        return pack_vertical_2d(exp, -1, np.float64, layout="col_lev")
 
     if method_kind == "conservative":
         if dst_e is not None:
@@ -2351,9 +2350,12 @@ def _finalize_ocean_acc_output(
             out_2d = np.where(below, np.nan, out_2d)
     if not outer_shape and not inner_shape:
         res = out_2d.reshape((nout,))
-    else:
-        res = np.moveaxis(out_2d.reshape((*outer_shape, *inner_shape, nout)), -1, axis)
-    return np.ascontiguousarray(res, dtype=out_dtype)
+        return np.ascontiguousarray(res, dtype=out_dtype)
+    if out_2d.dtype != out_dtype:
+        out_2d = pack_vertical_2d(out_2d, 1, out_dtype, layout="col_lev")
+    return unpack_vertical_2d(
+        out_2d, (*outer_shape, *inner_shape), axis, layout="col_lev"
+    )
 
 
 def _infer_eff_pos_down(
@@ -2657,7 +2659,7 @@ def _ocean_stream_tile_init(
         bathy_flat = None
     dst_mode = cfg.get("dst_mode", "direct")
     if dst_blk is not None:
-        d_arr = np.asarray(dst_blk, dtype=np.float64)
+        d_arr = np.asarray(dst_blk)
         if d_arr.ndim == 1:
             if dst_mode == "thickness":
                 dst_coords = np.ascontiguousarray(
@@ -2679,10 +2681,8 @@ def _ocean_stream_tile_init(
                 d_arr = _edges_from_centers(d_arr, axis=d_ax, positive_down=eff_pos)
             d_moved = np.moveaxis(d_arr, d_ax, -1)
             n_v = d_moved.shape[-1]
-            dst_coords = np.ascontiguousarray(
-                np.broadcast_to(d_moved, (*outer_shape, *inner_shape, n_v)),
-                dtype=np.float64,
-            ).reshape((ncol, n_v))
+            bcast = np.broadcast_to(d_moved, (*outer_shape, *inner_shape, n_v))
+            dst_coords = pack_vertical_2d(bcast, -1, np.float64, layout="col_lev")
     else:
         dst_coords = cfg["dst_coords_fixed"]
 
