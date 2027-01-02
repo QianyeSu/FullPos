@@ -19,7 +19,8 @@ use fullpos_spectral::{
     lam_spectral_norms as rs_lam_spectral_norms, spectral_norms as rs_spectral_norms,
     stretched_map_factor_grid, stretched_map_factor_per_lat, sugaw, FilterKind,
     HealpixSpectralPlan, HelmholtzOutputs, LamFilterKind, LamSpectralGeometry, LamSpectralPlan,
-    MapFactor, SpectralPlan, StretchedFilterMatrix, DEFAULT_HEALPIX_FIT_ITERATIONS,
+    MapFactor, SpectralPlan, SpectralWorkspace, StretchedFilterMatrix,
+    DEFAULT_HEALPIX_FIT_ITERATIONS,
 };
 use numpy::{
     Element, IntoPyArray, PyArray1, PyArrayDyn, PyArrayMethods, PyUntypedArray,
@@ -32,9 +33,10 @@ use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 use crate::ffi::{
     borrow_1d, borrow_1d_or_2d, borrow_2d_or_3d, borrow_mut_c_array, check_disjoint_ranges,
     check_out_shape_1d_or_2d, dispatch_f32_f64, extract_grid_spec, into_pyarray_1d_or_2d,
-    is_f32_ndarray, parse_nonneg_usize as parse_nonneg, parse_opt_nonneg_usize as parse_opt_nonneg,
-    resolve_pair_f32_strict, run_into_c_1d_or_2d, run_into_c_pair_1d_or_2d, untyped_array_data_ptr,
-    value_err, Buf1D, Buf1Or2D, Buf2Or3D, FfiFloat,
+    is_f32_ndarray, ndarray_is_f32_strict, parse_nonneg_usize as parse_nonneg,
+    parse_opt_nonneg_usize as parse_opt_nonneg, resolve_pair_f32_strict, run_into_c_1d_or_2d,
+    run_into_c_pair_1d_or_2d, untyped_array_data_ptr, value_err, Buf1D, Buf1Or2D, Buf2Or3D,
+    FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -438,7 +440,7 @@ fn vordiv_synthesis_into_typed<'py, T: FfiFloat>(
             "at least one vorticity/divergence field is required".to_string(),
         ));
     }
-    let expected_nspec2 = check_trunc_nspec2(vor_coeffs, trunc, "vorticity/divergence")?;
+    check_trunc_nspec2(vor_coeffs, trunc, "vorticity/divergence")?;
     let npoints = grid.npoints;
     let expected_out_len = checked_out_len(nvordiv, npoints)?;
     let elem_bytes = std::mem::size_of::<T>();
@@ -513,66 +515,222 @@ fn vordiv_synthesis_into_typed<'py, T: FfiFloat>(
     let plan = get_spectral_plan(py, grid, trunc)?;
 
     detach_scoped(py, || {
-        if nvordiv == 0 {
-            return Ok(());
-        }
-        // Bound temporary interleaved (u, v) scratch to <= 72 MiB while keeping batched DGEMM.
-        let pair_bytes = 2_usize
-            .checked_mul(npoints)
-            .and_then(|v| v.checked_mul(elem_bytes))
-            .ok_or_else(|| {
-                FullposError::InvalidArgument("scratch byte size overflows usize".to_string())
-            })?
-            .max(1);
-        let max_pairs = (72 * 1024 * 1024 / pair_bytes).clamp(1, nvordiv);
-        let scratch_len = 2_usize
-            .checked_mul(max_pairs)
-            .and_then(|v| v.checked_mul(npoints))
-            .ok_or_else(|| {
-                FullposError::InvalidArgument("scratch buffer length overflows usize".to_string())
-            })?;
-        let mut scratch_uv = vec![T::ZERO; scratch_len];
-        let mut p0 = 0_usize;
-        while p0 < nvordiv {
-            let cnt = (nvordiv - p0).min(max_pairs);
-            let p1 = p0 + cnt;
-            let spec_start = p0.checked_mul(expected_nspec2).ok_or_else(|| {
-                FullposError::InvalidArgument("spectral offset overflows usize".to_string())
-            })?;
-            let spec_end = p1.checked_mul(expected_nspec2).ok_or_else(|| {
-                FullposError::InvalidArgument("spectral end offset overflows usize".to_string())
-            })?;
-            let gp_start = p0.checked_mul(npoints).ok_or_else(|| {
-                FullposError::InvalidArgument("grid offset overflows usize".to_string())
-            })?;
-            let gp_end = p1.checked_mul(npoints).ok_or_else(|| {
-                FullposError::InvalidArgument("grid end offset overflows usize".to_string())
-            })?;
-            let cnt_npoints = cnt.checked_mul(npoints).ok_or_else(|| {
-                FullposError::InvalidArgument("chunk grid length overflows usize".to_string())
-            })?;
-            let uv_len = 2_usize.checked_mul(cnt_npoints).ok_or_else(|| {
-                FullposError::InvalidArgument(
-                    "chunk interleaved length overflows usize".to_string(),
-                )
-            })?;
-            let uv_buf = &mut scratch_uv[..uv_len];
-            plan.vordiv_synthesis_into(
-                &vor_slice[spec_start..spec_end],
-                &div_slice[spec_start..spec_end],
-                cnt,
-                uv_buf,
-            )?;
-            let (u_part, v_part) = uv_buf.split_at(cnt_npoints);
-            u_slice[gp_start..gp_end].copy_from_slice(u_part);
-            v_slice[gp_start..gp_end].copy_from_slice(v_part);
-            p0 = p1;
-        }
-        Ok(())
+        let mut ws = SpectralWorkspace::new();
+        plan.vordiv_synthesis_into_with_workspace(
+            T::as_float_slice(vor_slice),
+            T::as_float_slice(div_slice),
+            nvordiv,
+            T::as_float_slice_mut(u_slice),
+            T::as_float_slice_mut(v_slice),
+            &mut ws,
+        )
     })
     .map_err(error_to_py)?;
 
     Ok((u_out.clone(), v_out.clone()))
+}
+
+fn inv_trans_scalar_wind_into_typed<'py, T: FfiFloat>(
+    py: Python<'py>,
+    scalars: &Bound<'py, PyAny>,
+    vorticity: &Bound<'py, PyAny>,
+    divergence: &Bound<'py, PyAny>,
+    grid: GaussianGridSpec,
+    trunc: usize,
+    scalars_out: &Bound<'py, PyAny>,
+    u_out: &Bound<'py, PyAny>,
+    v_out: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let (s_arr, s_ndim, n_scalars, s_coeffs) = extract_1d_or_2d::<T>(
+        py,
+        scalars,
+        "scalars must be 1D or 2D with shape (n_scalars, nspec2)",
+    )?;
+    check_trunc_nspec2(s_coeffs, trunc, "scalars")?;
+
+    let err_msg = "vorticity/divergence must be 1D or 2D arrays; pl must be a 1D array";
+    let (vor_arr, div_arr, w_ndim, n_winds, w_coeffs) = extract_pair_1d_or_2d::<T>(
+        py,
+        vorticity,
+        divergence,
+        err_msg,
+        err_msg,
+        "divergence must have the same shape as vorticity",
+    )?;
+    check_trunc_nspec2(w_coeffs, trunc, "vorticity/divergence")?;
+
+    let npoints = grid.npoints;
+    let s_out_len = checked_out_len(n_scalars, npoints)?;
+    let w_out_len = checked_out_len(n_winds, npoints)?;
+    let elem_bytes = std::mem::size_of::<T>();
+
+    let s_out_arr = scalars_out.cast::<PyArrayDyn<T>>().map_err(|_| {
+        crate::argument_err(format!(
+            "scalars_out must be a {} NumPy ndarray",
+            T::DTYPE_NAME
+        ))
+    })?;
+    let u_out_arr = u_out.cast::<PyArrayDyn<T>>().map_err(|_| {
+        crate::argument_err(format!("u_out must be a {} NumPy ndarray", T::DTYPE_NAME))
+    })?;
+    let v_out_arr = v_out.cast::<PyArrayDyn<T>>().map_err(|_| {
+        crate::argument_err(format!("v_out must be a {} NumPy ndarray", T::DTYPE_NAME))
+    })?;
+    check_out_shape_1d_or_2d(s_out_arr.shape(), s_ndim, n_scalars, npoints, "scalars_out")?;
+    check_out_shape_1d_or_2d(u_out_arr.shape(), w_ndim, n_winds, npoints, "u_out")?;
+    check_out_shape_1d_or_2d(v_out_arr.shape(), w_ndim, n_winds, npoints, "v_out")?;
+    for (arr, name) in [
+        (s_out_arr, "scalars_out"),
+        (u_out_arr, "u_out"),
+        (v_out_arr, "v_out"),
+    ] {
+        if !arr.is_c_contiguous() {
+            return Err(crate::argument_err(format!(
+                "{name} buffer must be C-contiguous"
+            )));
+        }
+    }
+
+    // Verify all output-vs-output and output-vs-input ranges are disjoint BEFORE
+    // creating any `&mut` borrow or slice reference.
+    let s_in = s_arr.as_slice();
+    let vor_in = vor_arr.as_slice();
+    let div_in = div_arr.as_slice();
+    let s_out_ptr = untyped_array_data_ptr(s_out_arr.as_untyped())?;
+    let u_out_ptr = untyped_array_data_ptr(u_out_arr.as_untyped())?;
+    let v_out_ptr = untyped_array_data_ptr(v_out_arr.as_untyped())?;
+    let outs = [
+        ("scalars_out", s_out_ptr, s_out_len),
+        ("u_out", u_out_ptr, w_out_len),
+        ("v_out", v_out_ptr, w_out_len),
+    ];
+    let ins = [
+        ("scalars", s_in.as_ptr().cast::<u8>(), s_in.len()),
+        ("vorticity", vor_in.as_ptr().cast::<u8>(), vor_in.len()),
+        ("divergence", div_in.as_ptr().cast::<u8>(), div_in.len()),
+    ];
+    check_disjoint_ranges(
+        outs[0].1,
+        outs[0].2,
+        outs[1].1,
+        outs[1].2,
+        elem_bytes,
+        "scalars_out and u_out buffers must not overlap",
+    )?;
+    check_disjoint_ranges(
+        outs[0].1,
+        outs[0].2,
+        outs[2].1,
+        outs[2].2,
+        elem_bytes,
+        "scalars_out and v_out buffers must not overlap",
+    )?;
+    check_disjoint_ranges(
+        outs[1].1,
+        outs[1].2,
+        outs[2].1,
+        outs[2].2,
+        elem_bytes,
+        "u_out and v_out buffers must not overlap",
+    )?;
+    for &(o_name, o_ptr, o_len) in &outs {
+        for &(i_name, i_ptr, i_len) in &ins {
+            check_disjoint_ranges(
+                o_ptr,
+                o_len,
+                i_ptr,
+                i_len,
+                elem_bytes,
+                &format!("{o_name} buffer must not overlap {i_name}"),
+            )?;
+        }
+    }
+
+    let mut s_rw = borrow_mut_c_array::<T>(scalars_out, T::DTYPE_NAME, "scalars_out", s_out_len)?;
+    let mut u_rw = borrow_mut_c_array::<T>(u_out, T::DTYPE_NAME, "u_out", w_out_len)?;
+    let mut v_rw = borrow_mut_c_array::<T>(v_out, T::DTYPE_NAME, "v_out", w_out_len)?;
+    let s_slice = s_rw
+        .as_slice_mut()
+        .map_err(|e| value_err(format!("scalars_out buffer error: {e}")))?;
+    let u_slice = u_rw
+        .as_slice_mut()
+        .map_err(|e| value_err(format!("u_out buffer error: {e}")))?;
+    let v_slice = v_rw
+        .as_slice_mut()
+        .map_err(|e| value_err(format!("v_out buffer error: {e}")))?;
+
+    let plan = get_spectral_plan(py, grid, trunc)?;
+    detach_scoped(py, || {
+        plan.inv_trans_scalar_wind_into(
+            T::as_float_slice(s_in),
+            n_scalars,
+            T::as_float_slice(vor_in),
+            T::as_float_slice(div_in),
+            n_winds,
+            T::as_float_slice_mut(s_slice),
+            T::as_float_slice_mut(u_slice),
+            T::as_float_slice_mut(v_slice),
+        )
+    })
+    .map_err(error_to_py)?;
+
+    Ok((scalars_out.clone(), u_out.clone(), v_out.clone()))
+}
+
+/// Fused zero-allocation spectral scalar + `(vorticity, divergence)` -> `(scalars_out, u_out, v_out)`
+/// inverse transform writing directly into caller-provided disjoint C-contiguous buffers.
+#[pyfunction]
+#[pyo3(signature = (scalars, vorticity, divergence, pl, trunc, scalars_out, u_out, v_out))]
+#[allow(clippy::too_many_arguments)]
+fn inv_trans_scalar_wind_into<'py>(
+    py: Python<'py>,
+    scalars: &Bound<'py, PyAny>,
+    vorticity: &Bound<'py, PyAny>,
+    divergence: &Bound<'py, PyAny>,
+    pl: &Bound<'py, PyAny>,
+    trunc: crate::ffi::StrictI64,
+    scalars_out: &Bound<'py, PyAny>,
+    u_out: &Bound<'py, PyAny>,
+    v_out: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let trunc = parse_trunc(trunc.0)?;
+    let grid = extract_grid_spec(py, pl, "pl")?;
+    let Some(use_f32) = ndarray_is_f32_strict(py, scalars) else {
+        return Err(crate::argument_err(
+            "scalars must be a float32 or float64 NumPy ndarray".to_string(),
+        ));
+    };
+    for (arr, name) in [
+        (vorticity, "vorticity"),
+        (divergence, "divergence"),
+        (scalars_out, "scalars_out"),
+        (u_out, "u_out"),
+        (v_out, "v_out"),
+    ] {
+        match ndarray_is_f32_strict(py, arr) {
+            Some(dt) if dt == use_f32 => {}
+            _ => {
+                return Err(crate::argument_err(format!(
+                    "{name} must share matching dtype with scalars (all float32 or all float64)"
+                )));
+            }
+        }
+    }
+    dispatch_f32_f64!(
+        use_f32,
+        inv_trans_scalar_wind_into_typed,
+        (
+            py,
+            scalars,
+            vorticity,
+            divergence,
+            grid,
+            trunc,
+            scalars_out,
+            u_out,
+            v_out
+        )
+    )
 }
 
 /// Zero-allocation spectral `(vorticity, divergence)` -> `(u_out, v_out)` wind synthesis
@@ -2883,6 +3041,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(regrid, m)?)?;
     m.add_function(wrap_pyfunction!(vordiv_synthesis, m)?)?;
     m.add_function(wrap_pyfunction!(vordiv_synthesis_into, m)?)?;
+    m.add_function(wrap_pyfunction!(inv_trans_scalar_wind_into, m)?)?;
     m.add_function(wrap_pyfunction!(spectral_plan_footprint_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(vector_scalar_diagnostics, m)?)?;
     m.add_function(wrap_pyfunction!(gaussian_latitudes_ecmwf, m)?)?;
