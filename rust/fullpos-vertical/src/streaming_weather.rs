@@ -5452,7 +5452,7 @@ impl TropopauseTileRefs<'_> {
             self.record_output(lj, (nlev - 2) as i32, pf, tk, phi_f);
         }
         let h_cur = self.hist[lj];
-        if k_canon <= nlev - 4 && h_cur.p1 > ctx.config.troplev_p_max_pa {
+        if k_canon < nlev - 3 && h_cur.p1 > ctx.config.troplev_p_max_pa {
             self.record_output(lj, (k_canon + 1) as i32, pf, tk, phi_f);
         }
         if (ctx.config.troplev_p_min_pa..=ctx.config.troplev_p_max_pa).contains(&pf) {
@@ -6400,6 +6400,163 @@ mod tests {
                                 "f32 p diff col {j} mode={mode}: got={} ref={ref_p}",
                                 got32.pressure[j],
                             );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_tropopause_three_level_matches_monolithic_all_modes() {
+        use crate::diagnostics::{diagnose_tropopause_hybrid_with_config, TropopauseConfig};
+
+        let nlev = 3usize;
+        let ncol = 4usize;
+        let tc = ThermodynamicConstants::default();
+        let cfg = TropopauseConfig::default();
+
+        // Standard grid (pressures inside [p_min, p_max]) and high-pressure grid (all full-level
+        // pressures > troplev_p_max_pa = 450 hPa) to exercise both main and k_canon == 0 fallback.
+        let grids: [(&str, [f64; 4], [f64; 4]); 2] = [
+            (
+                "standard",
+                [0.0, 20_000.0, 35_000.0, 0.0],
+                [0.0, 0.0, 0.25, 1.0],
+            ),
+            (
+                "high_pressure",
+                [46_000.0, 52_000.0, 30_000.0, 0.0],
+                [0.0, 0.10, 0.45, 1.0],
+            ),
+        ];
+
+        let ps = [101_325.0_f64, 98_000.0, 100_000.0, 103_000.0];
+        let orog = [0.0_f64, 1_500.0, 3_200.0, 400.0];
+        let t_asc: [f64; 12] = [
+            // Col 0: strong inversion near top
+            210.0, 225.0, 285.0, // Col 1: steep lapse everywhere
+            205.0, 248.0, 290.0, // Col 2: isothermal upper layer
+            218.0, 218.0, 275.0, // Col 3: warm lower troposphere
+            215.0, 255.0, 296.0,
+        ];
+        let q_asc: [f64; 12] = [
+            1.0e-6, 4.0e-4, 8.0e-3, 8.0e-6, 6.0e-4, 6.0e-3, 2.0e-6, 1.0e-4, 4.0e-3, 1.5e-5, 1.2e-3,
+            9.0e-3,
+        ];
+        let mut t_rev = [0.0_f64; 12];
+        let mut q_rev = [0.0_f64; 12];
+        for j in 0..ncol {
+            for k in 0..nlev {
+                t_rev[j * nlev + (nlev - 1 - k)] = t_asc[j * nlev + k];
+                q_rev[j * nlev + (nlev - 1 - k)] = q_asc[j * nlev + k];
+            }
+        }
+
+        for (grid_label, ak_asc, bk_asc) in grids {
+            let ak_rev = [ak_asc[3], ak_asc[2], ak_asc[1], ak_asc[0]];
+            let bk_rev = [bk_asc[3], bk_asc[2], bk_asc[1], bk_asc[0]];
+            for reversed in [false, true] {
+                let (ak, bk, t_data, q_data) = if reversed {
+                    (&ak_rev[..], &bk_rev[..], &t_rev[..], &q_rev[..])
+                } else {
+                    (&ak_asc[..], &bk_asc[..], &t_asc[..], &q_asc[..])
+                };
+                for mode in 0..=4_u8 {
+                    for with_orog in [false, true] {
+                        let orog_opt = with_orog.then_some(orog.as_slice());
+                        let mono = diagnose_tropopause_hybrid_with_config(
+                            t_data,
+                            Some(q_data),
+                            ncol,
+                            nlev,
+                            ak,
+                            bk,
+                            &ps,
+                            orog_opt,
+                            mode,
+                            Some(&tc),
+                            &cfg,
+                        )
+                        .unwrap();
+
+                        for cl in [1usize, 3] {
+                            let mut acc = StreamingTropopauseAccumulator::new_hybrid_with_options(
+                                ak,
+                                bk,
+                                &ps,
+                                TropopauseOptions {
+                                    mode,
+                                    config: Some(cfg),
+                                    orography_geopotential: orog_opt,
+                                    constants: Some(&tc),
+                                },
+                                8,
+                            )
+                            .unwrap();
+
+                            if reversed {
+                                let mut ks = 0usize;
+                                while ks < nlev {
+                                    let ke = (ks + cl).min(nlev);
+                                    let tc_c = u_slice_cols(t_data, ncol, nlev, ks, ke);
+                                    let qc_c = u_slice_cols(q_data, ncol, nlev, ks, ke);
+                                    if acc
+                                        .update_chunk_with_humidity(
+                                            ks,
+                                            ke,
+                                            &tc_c,
+                                            Some(&qc_c),
+                                            ncol,
+                                            1,
+                                        )
+                                        .unwrap()
+                                    {
+                                        break;
+                                    }
+                                    ks = ke;
+                                }
+                            } else {
+                                let mut ke = nlev;
+                                while ke > 0 {
+                                    let ks = ke.saturating_sub(cl);
+                                    let tc_c = u_slice_cols(t_data, ncol, nlev, ks, ke);
+                                    let qc_c = u_slice_cols(q_data, ncol, nlev, ks, ke);
+                                    if acc
+                                        .update_chunk_with_humidity(
+                                            ks,
+                                            ke,
+                                            &tc_c,
+                                            Some(&qc_c),
+                                            ncol,
+                                            1,
+                                        )
+                                        .unwrap()
+                                    {
+                                        break;
+                                    }
+                                    ke = ks;
+                                }
+                            }
+
+                            let got = acc.finalize_with_consume(true).unwrap();
+                            let tag = format!(
+                                "grid={grid_label} rev={reversed} mode={mode} orog={with_orog} cl={cl}"
+                            );
+                            assert_eq!(got.level_index, mono.level_index, "level mismatch: {tag}");
+                            assert_close_nan(&got.pressure, &mono.pressure, &format!("p {tag}"));
+                            assert_close_nan(
+                                &got.temperature,
+                                &mono.temperature,
+                                &format!("t {tag}"),
+                            );
+                            match (&got.geopotential, &mono.geopotential) {
+                                (Some(gz), Some(mz)) => {
+                                    assert_close_nan(gz, mz, &format!("z {tag}"));
+                                }
+                                (None, None) => {}
+                                _ => panic!("geopotential presence mismatch: {tag}"),
+                            }
                         }
                     }
                 }
