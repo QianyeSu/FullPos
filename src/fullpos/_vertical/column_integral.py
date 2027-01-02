@@ -1070,22 +1070,24 @@ def _auto_lead_chunks_for_budget(
     if auto_stream is False:
         return merged or None
 
-    excl_dims = (
-        tuple(exclude_dims) if vdim is None or vdim in excl else (vdim, *exclude_dims)
+    all_exclude = (
+        (*exclude_dims, vdim)
+        if vdim is not None and vdim not in excl
+        else tuple(exclude_dims)
     )
     itemsize = max(1, int(getattr(getattr(da, "dtype", None), "itemsize", 8)))
     n_fields = max(1, int(n_3d_fields)) + int(include_output_3d)
-    slab_chunks = resolve_leading_slab_chunks(
+    budget_lc = resolve_leading_slab_chunks(
         da,
-        exclude_dims=excl_dims,
+        exclude_dims=all_exclude,
         vdim=vdim,
         n_fields=n_fields,
         itemsize=itemsize,
         vertical_streaming_supported=False,
-        force_stream=(auto_stream is True),
+        force_stream=(auto_stream is True and not merged),
     )
-    if slab_chunks:
-        for k, v in slab_chunks.items():
+    if budget_lc:
+        for k, v in budget_lc.items():
             merged[k] = min(merged[k], v) if k in merged else v
     return merged or None
 

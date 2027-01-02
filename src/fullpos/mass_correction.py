@@ -11,10 +11,13 @@ from typing import TYPE_CHECKING, Any, Literal, Union
 import numpy as np
 
 from ._grid_utils import (
+    _IDENTITY_ORIENT,
     _chunk_slices,
     _horizontal_shape,
     _move_horizontal_to_end_inv_perm,
     _native_pl,
+    _resolve_regular_grid_orient,
+    _validate_regular_coord_alignment,
 )
 from ._physics._dispatch import (
     _extract_eager_array,
@@ -258,10 +261,14 @@ def _align_horiz_input(
     spatial_perm: tuple[int, ...] | None,
     name: str,
     allow_spatial_only: bool = False,
+    grid: Any = None,
 ) -> Any:
     if item is None:
         return None
     if is_da and is_dataarray(item):
+        _validate_regular_coord_alignment(
+            primary, item, hdims, ref_label="primary", other_label=name, grid=grid
+        )
         if item.dims == target_dims:
             return item
         if set(item.dims) == set(target_dims):
@@ -348,11 +355,13 @@ def _run_horiz_batch_op(
                         spatial_perm=spatial_perm,
                         name=name,
                         allow_spatial_only=(name in allow_spatial_only_names),
+                        grid=resolved_grid,
                     ),
                 )
                 for name, val in extra_items
             ],
         ]
+        orient = _resolve_regular_grid_orient(primary_view, hdims, resolved_grid)
         inv_perm: tuple[int, ...] | None = None
         leading_shape: tuple[Any, ...] = tuple(
             int(primary_view.sizes[d]) for d in leading_dims
@@ -420,6 +429,7 @@ def _run_horiz_batch_op(
                     aligned_items.append((name, v_moved))
         leading_dims = []
         hdims = ()
+        orient = _IDENTITY_ORIENT
 
     work_dtype: Any = _resolve_work_dtype(
         [val for _, val in aligned_items if val is not None]
@@ -443,10 +453,11 @@ def _run_horiz_batch_op(
         flat_in: dict[str, np.ndarray] = {}
         for k, arr in chunk_map.items():
             dt = work_dtype
+            arr_o = orient.to_canonical(arr)
             c_arr = (
-                arr
-                if (arr.dtype == dt and arr.flags.c_contiguous)
-                else np.ascontiguousarray(arr, dtype=dt)
+                arr_o
+                if (arr_o.dtype == dt and arr_o.flags.c_contiguous)
+                else np.ascontiguousarray(arr_o, dtype=dt)
             )
             if k in allow_spatial_only_names and c_arr.shape == horiz_shape:
                 flat_in[k] = c_arr.reshape(npoints)
@@ -462,7 +473,9 @@ def _run_horiz_batch_op(
         out: dict[str, np.ndarray] = {}
         for k in horiz_outputs:
             if k in raw:
-                out[k] = np.asarray(raw[k]).reshape(*lead, *horiz_shape)
+                out[k] = orient.from_canonical(
+                    np.asarray(raw[k]).reshape(*lead, *horiz_shape)
+                )
         for k in scalar_outputs:
             if k in raw:
                 s_arr = np.asarray(raw[k], dtype=np.float64)

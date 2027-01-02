@@ -296,3 +296,139 @@ def test_clear_caches_resets_conservative_and_healpix_caches_cleanly():
     clear_caches()
     a2 = conservative_interpolate(vals, source_grid="H8", target_grid="LL30.0")
     np.testing.assert_array_equal(a1, a2)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_gaussian_to_healpix_masks_nonlinear_and_quadratic12_parity(dtype):
+    o8 = fullpos.grids.parse_grid("O8")
+    h4 = healpix_grid(4, order="ring")
+    vals = np.linspace(250.0, 310.0, o8.size, dtype=dtype)
+    src_mask = np.ones(o8.size, dtype=bool)
+    src_mask[o8.size // 2 :] = False
+    tgt_mask = np.ones(h4.npoints, dtype=bool)
+    tgt_mask[:48] = False
+    da = xr.DataArray(vals, dims=("values",), attrs=o8.to_grib_attrs())
+
+    cases = [
+        {"method": "bilinear", "source_mask": src_mask},
+        {"method": "bilinear", "target_mask": tgt_mask},
+        {"method": "bilinear", "source_mask": src_mask, "nonlinear": "missing_if_any"},
+        {"method": "quadratic12"},
+    ]
+    for kw in cases:
+        ref = horizontal_interpolate(vals, source_grid="O8", target_grid="H4", **kw)
+        out_rv = regrid_values(vals, source_grid="O8", target_grid="H4", **kw)
+        out_rg = fullpos.Regridder("O8", "H4", **kw).regrid_values(vals)
+        out_da = regrid(da, source_grid="O8", target_grid="H4", **kw)
+
+        assert out_rv.dtype == dtype
+        assert out_rg.dtype == dtype
+        assert out_da.dtype == dtype
+        np.testing.assert_allclose(out_rv, ref, equal_nan=True)
+        np.testing.assert_allclose(out_rg, ref, equal_nan=True)
+        np.testing.assert_allclose(out_da.values, ref, equal_nan=True)
+
+    # Unmasked bilinear/nearest stays numerically identical to healpix_interpolate
+    for fast_method in ("bilinear", "nearest"):
+        hp_ref = healpix_interpolate(
+            vals, source_grid="O8", target_grid="H4", method=fast_method
+        )
+        rv_fast = regrid_values(
+            vals, source_grid="O8", target_grid="H4", method=fast_method
+        )
+        np.testing.assert_array_equal(rv_fast, hp_ref)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_healpix_source_masked_fallback_radius_and_unsupported_options(dtype):
+    h4 = healpix_grid(4, order="ring")
+    o8 = fullpos.grids.parse_grid("O8")
+    vals = np.linspace(260.0, 300.0, h4.npoints, dtype=dtype)
+    src_mask = np.ones(h4.npoints, dtype=bool)
+    src_mask[h4.npoints // 2 :] = False
+    tgt_mask = np.ones(o8.size, dtype=bool)
+    tgt_mask[-40:] = False
+
+    out_fb0 = regrid_values(
+        vals,
+        source_grid="H4",
+        target_grid="O8",
+        method="masked",
+        source_mask=src_mask,
+        fallback_radius=0,
+    )
+    out_fb2 = regrid_values(
+        vals,
+        source_grid="H4",
+        target_grid="O8",
+        method="masked",
+        source_mask=src_mask,
+        fallback_radius=2,
+    )
+    assert out_fb2.dtype == dtype
+    assert int(np.isnan(out_fb2).sum()) < int(np.isnan(out_fb0).sum())
+    valid_primary = np.isfinite(out_fb0)
+    np.testing.assert_allclose(out_fb2[valid_primary], out_fb0[valid_primary])
+
+    # Parity across Regridder, DataArray, and Dataset, with target_mask enforced after fallback
+    out_fb2_tm = regrid_values(
+        vals,
+        source_grid="H4",
+        target_grid="O8",
+        method="masked",
+        source_mask=src_mask,
+        target_mask=tgt_mask,
+        fallback_radius=2,
+    )
+    assert np.all(np.isnan(out_fb2_tm[~tgt_mask]))
+    da = xr.DataArray(vals, dims=("values",), attrs=h4.to_grib_attrs())
+    ds = xr.Dataset({"t2m": da})
+    out_da = regrid(
+        da,
+        source_grid="H4",
+        target_grid="O8",
+        method="masked",
+        source_mask=src_mask,
+        target_mask=tgt_mask,
+        fallback_radius=2,
+    )
+    out_ds = regrid(
+        ds,
+        source_grid="H4",
+        target_grid="O8",
+        method="masked",
+        source_mask=src_mask,
+        target_mask=tgt_mask,
+        fallback_radius=2,
+    )
+    out_rg = fullpos.Regridder(
+        "H4",
+        "O8",
+        method="masked",
+        source_mask=src_mask,
+        target_mask=tgt_mask,
+        fallback_radius=2,
+    ).regrid_values(vals)
+    np.testing.assert_allclose(out_da.values, out_fb2_tm, equal_nan=True)
+    np.testing.assert_allclose(out_ds["t2m"].values, out_fb2_tm, equal_nan=True)
+    np.testing.assert_allclose(out_rg, out_fb2_tm, equal_nan=True)
+
+    # Unsupported options on HEALPix-source masked must raise explicitly instead of discarding
+    with pytest.raises(NotImplementedError, match="average_radius"):
+        regrid_values(
+            vals,
+            source_grid="H4",
+            target_grid="O8",
+            method="masked",
+            source_mask=src_mask,
+            average_radius=2,
+        )
+    with pytest.raises(NotImplementedError, match="shape_preserving"):
+        regrid_values(
+            vals,
+            source_grid="H4",
+            target_grid="O8",
+            method="masked",
+            source_mask=src_mask,
+            shape_preserving=True,
+        )

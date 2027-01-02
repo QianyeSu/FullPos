@@ -968,10 +968,10 @@ def _diagnose_pv_tropopause(
         vdim=hybrid_dim,
         label="temperature",
     )
-    if auto_stream is False:
-        pv_lead_chunks = pv_explicit_chunks
-    else:
-        pv_lead_chunks = resolve_leading_slab_chunks(
+    pv_lead_chunks = (
+        pv_explicit_chunks
+        if auto_stream is False
+        else resolve_leading_slab_chunks(
             temperature,
             exclude_dims=(hybrid_dim,),
             vdim=hybrid_dim,
@@ -982,6 +982,7 @@ def _diagnose_pv_tropopause(
             explicit_chunks=pv_explicit_chunks,
             force_stream=(auto_stream is True),
         )
+    )
     surf_dims, surf_coords, out_arrays = _run_surface_diagnostic_chunks(
         temperature,
         vert_dim=hybrid_dim,
