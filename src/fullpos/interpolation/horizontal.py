@@ -2482,8 +2482,10 @@ def _rotate_field_tuple(
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
 ) -> tuple[Any, ...]:
     from .._resource_budget import scoped_threads
+    from ..metadata import finalize_attrs
     from .conservative import _resolve_horiz_slab_size
 
     _validate_chunk_size_arg(chunk_size, 1)
@@ -2533,7 +2535,11 @@ def _rotate_field_tuple(
         xr = import_xarray()
         return tuple(
             xr.DataArray(
-                r, dims=f.dims, coords=f.coords, name=f.name, attrs=dict(f.attrs)
+                r,
+                dims=f.dims,
+                coords=f.coords,
+                name=f.name,
+                attrs=finalize_attrs(f.attrs, keep_attrs=keep_attrs),
             )
             for r, f in zip(raw_outs, aligned_fields, strict=False)
         )
@@ -2750,6 +2756,7 @@ def rotate_vector_field(
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
 ):
     """Rotate horizontal vector components ``(u, v)`` via OpenIFS ``FPGEO``/``FPTENSOR``.
 
@@ -2764,6 +2771,7 @@ def rotate_vector_field(
         chunk_size=chunk_size,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
     )
 
 
@@ -2778,6 +2786,7 @@ def rotate_tensor_field(
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
 ):
     """Rotate symmetric 2nd-order horizontal tensor ``(t11, t12, t22)`` via OpenIFS ``FPTENSOR``.
 
@@ -2792,6 +2801,7 @@ def rotate_tensor_field(
         chunk_size=chunk_size,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
     )
 
 
@@ -2804,6 +2814,7 @@ def rotate_winds_to_grid(
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
 ):
     """Rotate geographic winds ``(u, v)`` into (or back from) a regional :class:`ProjectedGrid` basis."""
     if not is_projected_grid(target_grid):
@@ -2818,4 +2829,5 @@ def rotate_winds_to_grid(
         chunk_size=chunk_size,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
     )
