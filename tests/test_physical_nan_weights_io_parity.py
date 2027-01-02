@@ -323,3 +323,83 @@ def test_cubed_sphere_weights_esmf_and_scrip_roundtrip(
         np.testing.assert_allclose(
             rg_sc(field), ref_out, rtol=1e-12, atol=1e-13, equal_nan=True
         )
+
+
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+def test_signed_csr_and_quadratic12_fpw_renormalization_cancellation_guard(
+    tmp_path: Path,
+) -> None:
+    from fullpos import Regridder
+    from fullpos._fullpos_rs import csr_apply_batch
+
+    # 1. Direct csr_apply_batch: negative wsum, severely cancelled positive wsum,
+    #    all-zero remaining weights, well-conditioned signed stencil, and non-negative stencil.
+    row_ptr = np.array([0, 3, 6, 8, 11, 13], dtype=np.uint64)
+    col_idx = np.array([0, 1, 2, 0, 1, 2, 0, 1, 0, 1, 2, 0, 1], dtype=np.uint32)
+    weights = np.array(
+        [
+            1.2,
+            0.1,
+            -0.3,  # row 0: rem wsum = -0.2 < 0 -> NaN
+            0.5,
+            1.0,
+            -1.0 + 1.0e-11,  # row 1: rem wsum = 1e-11 <= 1e-11 * ~2.0 -> NaN
+            1.0,
+            0.0,  # row 2: rem wsum = 0.0 -> NaN
+            0.4,
+            0.8,
+            -0.2,  # row 3: well-conditioned signed stencil -> (0.8*10 - 0.2*20)/0.6
+            0.4,
+            0.6,  # row 4: non-negative stencil -> 10.0
+        ],
+        dtype=np.float64,
+    )
+    vals_nan = np.array([np.nan, 10.0, 20.0], dtype=np.float64)
+    vals_fin = np.array([12.0, 10.0, 20.0], dtype=np.float64)
+    mask = np.array([False, True, True], dtype=bool)
+
+    out_nan = csr_apply_batch(
+        vals_nan, row_ptr, col_idx, weights, 3, missing_mode="renormalize"
+    )
+    out_mask = csr_apply_batch(
+        vals_fin,
+        row_ptr,
+        col_idx,
+        weights,
+        3,
+        src_mask=mask,
+        missing_mode="renormalize",
+    )
+    for out in (out_nan, out_mask):
+        assert np.isnan(out[0])
+        assert np.isnan(out[1])
+        assert np.isnan(out[2])
+        assert out[3] == pytest.approx((0.8 * 10.0 - 0.2 * 20.0) / 0.6, rel=1e-12)
+        assert out[4] == pytest.approx(10.0, rel=1e-12)
+
+    # 2. Saved O8 -> O16 Quadratic12 .fpw Regridder: masking positive entries of a signed row
+    #    leaves negative remaining wsum and must yield NaN instead of extreme blowup.
+    rg = Regridder("O8", "O16", method="quadratic12", shape_preserving=False)
+    fpw_path = tmp_path / "o8_to_o16_q12.fpw"
+    rg.save_weights(fpw_path)
+    loaded = Regridder.from_weights(fpw_path, missing_policy="renormalize")
+
+    rp, ci, ws, _ = loaded.weights_csr()
+    n_src = int(rg.source_grid.size)
+    n_tgt = len(rp) - 1
+    signed_row = next(
+        r
+        for r in range(n_tgt)
+        if np.any(ws[rp[r] : rp[r + 1]] < 0.0) and np.any(ws[rp[r] : rp[r + 1]] > 0.0)
+    )
+    s, e = int(rp[signed_row]), int(rp[signed_row + 1])
+    field = 10.0 + (np.arange(n_src, dtype=np.float64) % 11)
+    for p in range(s, e):
+        if ws[p] > 0.0:
+            field[int(ci[p])] = np.nan
+
+    res = loaded(field)
+    assert np.isnan(res[signed_row])

@@ -58,7 +58,7 @@ from ._xarray_compat import (
     is_dataarray,
     is_dataset,
 )
-from .metadata import append_history
+from .metadata import append_history, finalize_attrs
 from .native import get_native_module
 
 _OceanFieldT = TypeVar(
@@ -1219,46 +1219,48 @@ def ocean_potential_density(
 
     assert template is not None and attrs_source is not None
     xr = import_xarray()
-    attrs = dict(attrs_source.attrs) if keep_attrs else {}
-    # Remove stale temperature/salinity-specific attrs before setting density metadata.
-    for stale in ("standard_name", "long_name", "units"):
-        attrs.pop(stale, None)
-
+    updates: dict[str, Any] = {}
     if anomaly:
         if p_arg is None and p_ref_val == 0.0:
             name = "sigma0"
-            attrs["standard_name"] = "sea_water_sigma_theta"
-            attrs["long_name"] = "Potential density anomaly referenced to 0 dbar"
+            updates["standard_name"] = "sea_water_sigma_theta"
+            updates["long_name"] = "Potential density anomaly referenced to 0 dbar"
         elif p_arg is None and p_ref_val == 2000.0:
             name = "sigma2"
-            attrs["standard_name"] = "sea_water_sigma_theta"
-            attrs["long_name"] = "Potential density anomaly referenced to 2000 dbar"
+            updates["standard_name"] = "sea_water_sigma_theta"
+            updates["long_name"] = "Potential density anomaly referenced to 2000 dbar"
         elif p_arg is None and p_ref_val == 4000.0:
             name = "sigma4"
-            attrs["standard_name"] = "sea_water_sigma_theta"
-            attrs["long_name"] = "Potential density anomaly referenced to 4000 dbar"
+            updates["standard_name"] = "sea_water_sigma_theta"
+            updates["long_name"] = "Potential density anomaly referenced to 4000 dbar"
         else:
             name = "sigma"
-            attrs["standard_name"] = (
+            updates["standard_name"] = (
                 "sea_water_sigma_theta" if p_arg is None else "sea_water_sigma_t"
             )
-            attrs["long_name"] = "Seawater density anomaly"
+            updates["long_name"] = "Seawater density anomaly"
     else:
         name = "rho"
-        attrs["standard_name"] = (
+        updates["standard_name"] = (
             "sea_water_potential_density" if p_arg is None else "sea_water_density"
         )
-        attrs["long_name"] = (
+        updates["long_name"] = (
             "Seawater potential density" if p_arg is None else "Seawater density"
         )
 
-    attrs["units"] = "kg m-3"
-    attrs["equation_of_state"] = str(eos).lower()
+    updates["units"] = "kg m-3"
+    updates["equation_of_state"] = str(eos).lower()
     if p_arg is None:
-        attrs["reference_pressure_dbar"] = p_ref_val
-    attrs = append_history(
-        attrs,
-        f"fullpos ocean_potential_density eos={str(eos).lower()} p_ref={p_ref_val:g} anomaly={bool(anomaly)}",
+        updates["reference_pressure_dbar"] = p_ref_val
+    attrs = finalize_attrs(
+        attrs_source.attrs,
+        keep_attrs=keep_attrs,
+        drop_attrs=("standard_name", "long_name", "units"),
+        updates=updates,
+        history_entry=(
+            f"fullpos ocean_potential_density eos={str(eos).lower()} "
+            f"p_ref={p_ref_val:g} anomaly={bool(anomaly)}"
+        ),
     )
 
     coords: dict[Any, Any] = {}
@@ -1433,17 +1435,16 @@ def ocean_sigma_to_depth(
         k: (tuple(c.dims), c.values, dict(c.attrs)) for k, c in template.coords.items()
     }
     coords[vdim] = (vdim, s_np, {"standard_name": "ocean_s_coordinate", "axis": "Z"})
-    if keep_attrs:
-        attrs = {
+    attrs = finalize_attrs(
+        None,
+        keep_attrs=keep_attrs,
+        updates={
             "standard_name": "depth",
             "long_name": "Physical depth of terrain-following sigma/s levels",
             "units": "m",
             "positive": "down" if pos_down else "up",
-        }
-    else:
-        attrs = {}
-    attrs = append_history(
-        attrs, f"fullpos ocean_sigma_to_depth vtransform={int(vtransform)}"
+        },
+        history_entry=f"fullpos ocean_sigma_to_depth vtransform={int(vtransform)}",
     )
     return xr.DataArray(out, dims=out_dims, coords=coords, attrs=attrs, name="depth")
 
