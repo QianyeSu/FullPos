@@ -644,7 +644,7 @@ impl LsmWeightConfig {
 #[derive(Debug, Clone)]
 pub(crate) enum KnnKernel {
     /// Zero-weight direct gather map (`4 B/tgt`, `u32::MAX` sentinel = unhit -> `NaN`).
-    NearestMap(Vec<u32>),
+    NearestMap { map: Vec<u32>, has_unmapped: bool },
     /// Zero-weight uniform-average CSR (`4 B/tgt + 4 B/nnz`, 3x smaller than weighted CSR)
     /// used automatically for unmasked `NoWeighting` / `Shepard { power: 0.0 }`.
     UniformCsr {
@@ -674,7 +674,7 @@ impl KnnPlan {
     pub fn estimated_bytes(&self) -> usize {
         use crate::plan::vec_bytes;
         let kernel_bytes = match &self.kernel {
-            KnnKernel::NearestMap(v) => vec_bytes(v),
+            KnnKernel::NearestMap { map, .. } => vec_bytes(map),
             KnnKernel::UniformCsr { row_ptr, col_idx } => vec_bytes(row_ptr) + vec_bytes(col_idx),
             KnnKernel::SparseCsr {
                 row_ptr,
@@ -1512,7 +1512,10 @@ impl KnnPlan {
             return Ok(Self {
                 n_src,
                 n_tgt,
-                kernel: KnnKernel::NearestMap(vec![u32::MAX; n_tgt]),
+                kernel: KnnKernel::NearestMap {
+                    map: vec![u32::MAX; n_tgt],
+                    has_unmapped: n_tgt > 0,
+                },
             });
         }
 
@@ -1586,7 +1589,10 @@ impl KnnPlan {
             return Ok(Self {
                 n_src,
                 n_tgt,
-                kernel: KnnKernel::NearestMap(map),
+                kernel: KnnKernel::NearestMap {
+                    has_unmapped: map.contains(&u32::MAX),
+                    map,
+                },
             });
         }
 
@@ -1618,7 +1624,10 @@ impl KnnPlan {
                     return Ok(Self {
                         n_src,
                         n_tgt,
-                        kernel: KnnKernel::NearestMap(vec![u32::MAX; n_tgt]),
+                        kernel: KnnKernel::NearestMap {
+                            map: vec![u32::MAX; n_tgt],
+                            has_unmapped: n_tgt > 0,
+                        },
                     });
                 }
                 let total_nnz = n_tgt.checked_mul(k_eff).ok_or_else(|| {
@@ -1748,7 +1757,10 @@ impl KnnPlan {
                 return Ok(Self {
                     n_src,
                     n_tgt,
-                    kernel: KnnKernel::NearestMap(map),
+                    kernel: KnnKernel::NearestMap {
+                        has_unmapped: map.contains(&u32::MAX),
+                        map,
+                    },
                 });
             }
             let total_nnz: usize = slabs.iter().map(|s| s.col_idx.len()).sum();
@@ -1878,7 +1890,10 @@ impl KnnPlan {
             return Ok(Self {
                 n_src,
                 n_tgt,
-                kernel: KnnKernel::NearestMap(map),
+                kernel: KnnKernel::NearestMap {
+                    has_unmapped: map.contains(&u32::MAX),
+                    map,
+                },
             });
         }
 
@@ -1940,7 +1955,7 @@ impl KnnPlan {
     /// Return internal kernel representation name (`"nearest_map"`, `"uniform_csr"`, or `"sparse_csr"`).
     pub fn engine_name(&self) -> &'static str {
         match self.kernel {
-            KnnKernel::NearestMap(_) => "nearest_map",
+            KnnKernel::NearestMap { .. } => "nearest_map",
             KnnKernel::UniformCsr { .. } => "uniform_csr",
             KnnKernel::SparseCsr { .. } => "sparse_csr",
         }
@@ -1949,7 +1964,7 @@ impl KnnPlan {
     /// Return total stored non-zero entries (`nnz`).
     pub fn nnz(&self) -> usize {
         match &self.kernel {
-            KnnKernel::NearestMap(m) => m.iter().filter(|&&c| c != u32::MAX).count(),
+            KnnKernel::NearestMap { map, .. } => map.iter().filter(|&&c| c != u32::MAX).count(),
             KnnKernel::UniformCsr { col_idx, .. } | KnnKernel::SparseCsr { col_idx, .. } => {
                 col_idx.len()
             }
@@ -1972,28 +1987,85 @@ impl KnnPlan {
         let nan = T::from_f64(f64::NAN);
 
         match &self.kernel {
-            KnnKernel::NearestMap(map) => {
-                // Branchless IEEE-754 `v - (v - v)` preserves every finite bit pattern
-                // (including `-0.0`, subnormals, `MAX`/`MIN`) and maps `±Inf`/`NaN` to `NaN`
-                // without a per-gather branch or a second DRAM read pass.
+            KnnKernel::NearestMap { map, has_unmapped } => {
+                // Hoist IEEE-754 `v - (v - v)` outside the sentinel branch so LLVM keeps
+                // pointer-select hoisting (`NaN - (NaN - NaN)` stays `NaN`), and specialize
+                // `!has_unmapped` with 4-wide chunks to overlap gather and `fsub` latency.
                 let eval_range = |base: usize, out_slice: &mut [T]| {
                     let m_slice = &map[base..base + out_slice.len()];
-                    if let Some(mask) = src_mask {
-                        for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
-                            if s_u32 == u32::MAX {
-                                *dst = nan;
-                            } else {
-                                let s = s_u32 as usize;
-                                *dst = if mask[s] { src[s].finite_or_nan() } else { nan };
+                    match (*has_unmapped, src_mask) {
+                        (false, None) => {
+                            let mut dst_chunks = out_slice.chunks_exact_mut(4);
+                            let mut m_chunks = m_slice.chunks_exact(4);
+                            for (dc, mc) in (&mut dst_chunks).zip(&mut m_chunks) {
+                                let v0 = src[mc[0] as usize];
+                                let v1 = src[mc[1] as usize];
+                                let v2 = src[mc[2] as usize];
+                                let v3 = src[mc[3] as usize];
+                                dc[0] = v0.finite_or_nan();
+                                dc[1] = v1.finite_or_nan();
+                                dc[2] = v2.finite_or_nan();
+                                dc[3] = v3.finite_or_nan();
+                            }
+                            for (dst, &s_u32) in dst_chunks
+                                .into_remainder()
+                                .iter_mut()
+                                .zip(m_chunks.remainder().iter())
+                            {
+                                *dst = src[s_u32 as usize].finite_or_nan();
                             }
                         }
-                    } else {
-                        for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
-                            *dst = if s_u32 == u32::MAX {
-                                nan
-                            } else {
-                                src[s_u32 as usize].finite_or_nan()
-                            };
+                        (false, Some(mask)) => {
+                            let mut dst_chunks = out_slice.chunks_exact_mut(4);
+                            let mut m_chunks = m_slice.chunks_exact(4);
+                            for (dc, mc) in (&mut dst_chunks).zip(&mut m_chunks) {
+                                let s0 = mc[0] as usize;
+                                let s1 = mc[1] as usize;
+                                let s2 = mc[2] as usize;
+                                let s3 = mc[3] as usize;
+                                let v0 = if mask[s0] { src[s0] } else { nan };
+                                let v1 = if mask[s1] { src[s1] } else { nan };
+                                let v2 = if mask[s2] { src[s2] } else { nan };
+                                let v3 = if mask[s3] { src[s3] } else { nan };
+                                dc[0] = v0.finite_or_nan();
+                                dc[1] = v1.finite_or_nan();
+                                dc[2] = v2.finite_or_nan();
+                                dc[3] = v3.finite_or_nan();
+                            }
+                            for (dst, &s_u32) in dst_chunks
+                                .into_remainder()
+                                .iter_mut()
+                                .zip(m_chunks.remainder().iter())
+                            {
+                                let s = s_u32 as usize;
+                                let v = if mask[s] { src[s] } else { nan };
+                                *dst = v.finite_or_nan();
+                            }
+                        }
+                        (true, None) => {
+                            for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
+                                let v = if s_u32 == u32::MAX {
+                                    nan
+                                } else {
+                                    src[s_u32 as usize]
+                                };
+                                *dst = v.finite_or_nan();
+                            }
+                        }
+                        (true, Some(mask)) => {
+                            for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
+                                let v = if s_u32 == u32::MAX {
+                                    nan
+                                } else {
+                                    let s = s_u32 as usize;
+                                    if mask[s] {
+                                        src[s]
+                                    } else {
+                                        nan
+                                    }
+                                };
+                                *dst = v.finite_or_nan();
+                            }
                         }
                     }
                 };
