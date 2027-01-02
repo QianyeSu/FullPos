@@ -3014,13 +3014,11 @@ fn build_quad_overlap_csr(src: CellQuadGeom, tgt: &CellQuadGeom) -> Result<CsrWe
         let slab_end = (slab_start + max_slab_rows).min(n_tgt);
         let slab_len = slab_end - slab_start;
         if should_parallelize(slab_len) {
-            let sub_rows =
-                (slab_len / (fullpos_core::active_rayon_threads() * 4).max(1)).clamp(64, tile_rows);
+            let sub_rows = 64.min(tile_rows);
             let n_sub = slab_len.div_ceil(sub_rows);
-            let scratch_chunk = n_sub.div_ceil((fullpos_core::active_rayon_threads() * 2).max(1));
             let tiles: Vec<TileCsr> = par_map_collect_with_scratch(
                 n_sub,
-                scratch_chunk,
+                1,
                 true,
                 || {
                     (
