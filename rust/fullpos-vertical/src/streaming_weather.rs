@@ -5452,7 +5452,7 @@ impl TropopauseTileRefs<'_> {
             self.record_output(lj, (nlev - 2) as i32, pf, tk, phi_f);
         }
         let h_cur = self.hist[lj];
-        if k_canon <= nlev - 4 && h_cur.p1 > ctx.config.troplev_p_max_pa {
+        if k_canon < nlev - 3 && h_cur.p1 > ctx.config.troplev_p_max_pa {
             self.record_output(lj, (k_canon + 1) as i32, pf, tk, phi_f);
         }
         if (ctx.config.troplev_p_min_pa..=ctx.config.troplev_p_max_pa).contains(&pf) {
@@ -6400,6 +6400,192 @@ mod tests {
                                 "f32 p diff col {j} mode={mode}: got={} ref={ref_p}",
                                 got32.pressure[j],
                             );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_tropopause_three_levels_matches_monolithic_all_modes() {
+        use crate::diagnostics::{diagnose_tropopause_hybrid_with_config, TropopauseConfig};
+
+        let nlev = 3usize;
+        let ncol = 3usize;
+        let ps = [101_325.0_f64, 98_500.0, 95_000.0];
+        let orog = [0.0_f64, 1500.0, 3200.0];
+        let tc = ThermodynamicConstants::default();
+        let cfg = TropopauseConfig::default();
+
+        // Case 1: zero-top 3-level hybrid grid with top full-level inside [p_min, p_max]
+        // Case 2: high-pressure 3-level hybrid grid with all full-level pressures > troplev_p_max_pa
+        let grids: [([f64; 4], [f64; 4], &str); 2] = [
+            (
+                [0.0, 30_000.0, 20_000.0, 0.0],
+                [0.0, 0.10, 0.50, 1.0],
+                "standard_nlev3",
+            ),
+            (
+                [50_000.0, 62_000.0, 74_000.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                "high_pressure_nlev3",
+            ),
+        ];
+
+        let t_flat = vec![
+            210.0, 245.0, 285.0, // col 0: standard tropospheric lapse
+            225.0, 222.0, 275.0, // col 1: upper inversion
+            200.0, 255.0, 290.0, // col 2: steep lapse
+        ];
+        let q_flat = vec![
+            5e-5, 1.5e-3, 6e-3, // col 0: moist lower layer
+            1e-6, 2e-5, 5e-4, // col 1: dry upper layer
+            8e-5, 2.0e-3, 9e-3, // col 2: moist column
+        ];
+        let mut t_rev = vec![0.0_f64; ncol * nlev];
+        let mut q_rev = vec![0.0_f64; ncol * nlev];
+        for j in 0..ncol {
+            for k in 0..nlev {
+                t_rev[j * nlev + (nlev - 1 - k)] = t_flat[j * nlev + k];
+                q_rev[j * nlev + (nlev - 1 - k)] = q_flat[j * nlev + k];
+            }
+        }
+
+        for (ak, bk, label) in grids {
+            let ak_rev: Vec<f64> = ak.iter().copied().rev().collect();
+            let bk_rev: Vec<f64> = bk.iter().copied().rev().collect();
+
+            for mode in 0_u8..=4_u8 {
+                for with_orog in [false, true] {
+                    let orog_opt = with_orog.then_some(orog.as_slice());
+                    let mono = diagnose_tropopause_hybrid_with_config(
+                        &t_flat,
+                        Some(&q_flat),
+                        ncol,
+                        nlev,
+                        &ak,
+                        &bk,
+                        &ps,
+                        orog_opt,
+                        mode,
+                        Some(&tc),
+                        &cfg,
+                    )
+                    .unwrap();
+
+                    for cl in [1usize, 2, 3] {
+                        // Ascending hybrid order (bottom-up chunks)
+                        let mut acc = StreamingTropopauseAccumulator::new_hybrid_with_options(
+                            &ak,
+                            &bk,
+                            &ps,
+                            TropopauseOptions {
+                                mode,
+                                config: Some(cfg),
+                                orography_geopotential: orog_opt,
+                                constants: Some(&tc),
+                            },
+                            8,
+                        )
+                        .unwrap();
+
+                        let mut ke = nlev;
+                        while ke > 0 {
+                            let ks = ke.saturating_sub(cl);
+                            let tc_c = u_slice_cols(&t_flat, ncol, nlev, ks, ke);
+                            let qc_c = u_slice_cols(&q_flat, ncol, nlev, ks, ke);
+                            if acc
+                                .update_chunk_with_humidity(ks, ke, &tc_c, Some(&qc_c), ncol, 1)
+                                .unwrap()
+                            {
+                                break;
+                            }
+                            ke = ks;
+                        }
+
+                        let got = acc.finalize_with_consume(true).unwrap();
+                        assert_eq!(
+                            got.level_index, mono.level_index,
+                            "{label} asc mode={mode} cl={cl} orog={with_orog}"
+                        );
+                        assert_close_nan(
+                            &got.pressure,
+                            &mono.pressure,
+                            &format!("{label} asc p mode={mode} cl={cl} orog={with_orog}"),
+                        );
+                        assert_close_nan(
+                            &got.temperature,
+                            &mono.temperature,
+                            &format!("{label} asc t mode={mode} cl={cl} orog={with_orog}"),
+                        );
+                        if let (Some(gz), Some(mz)) = (&got.geopotential, &mono.geopotential) {
+                            assert_close_nan(
+                                gz,
+                                mz,
+                                &format!("{label} asc z mode={mode} cl={cl} orog={with_orog}"),
+                            );
+                        } else {
+                            assert!(got.geopotential.is_none() && mono.geopotential.is_none());
+                        }
+
+                        // Reversed hybrid order (top-down raw chunks correspond to canonical bottom-up)
+                        let mut acc_rev = StreamingTropopauseAccumulator::new_hybrid_with_options(
+                            &ak_rev,
+                            &bk_rev,
+                            &ps,
+                            TropopauseOptions {
+                                mode,
+                                config: Some(cfg),
+                                orography_geopotential: orog_opt,
+                                constants: Some(&tc),
+                            },
+                            8,
+                        )
+                        .unwrap();
+
+                        let mut ks = 0usize;
+                        while ks < nlev {
+                            let ke = (ks + cl).min(nlev);
+                            let tc_c = u_slice_cols(&t_rev, ncol, nlev, ks, ke);
+                            let qc_c = u_slice_cols(&q_rev, ncol, nlev, ks, ke);
+                            if acc_rev
+                                .update_chunk_with_humidity(ks, ke, &tc_c, Some(&qc_c), ncol, 1)
+                                .unwrap()
+                            {
+                                break;
+                            }
+                            ks = ke;
+                        }
+
+                        let got_rev = acc_rev.finalize_with_consume(true).unwrap();
+                        let expected_rev_lvl: Vec<i32> = mono
+                            .level_index
+                            .iter()
+                            .map(|&l| if l >= 1 { nlev as i32 + 1 - l } else { l })
+                            .collect();
+                        assert_eq!(
+                            got_rev.level_index, expected_rev_lvl,
+                            "{label} rev mode={mode} cl={cl} orog={with_orog}"
+                        );
+                        assert_close_nan(
+                            &got_rev.pressure,
+                            &mono.pressure,
+                            &format!("{label} rev p mode={mode} cl={cl} orog={with_orog}"),
+                        );
+                        assert_close_nan(
+                            &got_rev.temperature,
+                            &mono.temperature,
+                            &format!("{label} rev t mode={mode} cl={cl} orog={with_orog}"),
+                        );
+                        if let (Some(gz), Some(mz)) = (&got_rev.geopotential, &mono.geopotential) {
+                            assert_close_nan(
+                                gz,
+                                mz,
+                                &format!("{label} rev z mode={mode} cl={cl} orog={with_orog}"),
+                            );
+                        } else {
+                            assert!(got_rev.geopotential.is_none() && mono.geopotential.is_none());
                         }
                     }
                 }
