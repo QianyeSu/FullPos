@@ -16,9 +16,10 @@ use pyo3::types::{PyDict, PyTuple};
 
 use crate::ffi::{
     borrow_1d, borrow_2d_c, borrow_2d_c_checked, borrow_float_nd_c, borrow_nonneg_usize_1d,
-    borrow_opt_2d_c_checked, borrow_opt_nd_c, dispatch_float_2pair, dispatch_float_2vec,
-    extract_opt_1d_f64, extract_opt_f64, extract_req_nonneg_usize, into_c_pyarray2,
-    into_pyarray_float_dyn, is_f32_array, Buf2D, BufND, FloatBufND, OwnedFloatVec,
+    borrow_opt_2d_c_checked, borrow_opt_float_nd_c, borrow_opt_nd_c, dispatch_float_2pair,
+    dispatch_float_2vec, extract_opt_1d_f64, extract_opt_f64, extract_req_nonneg_usize,
+    into_c_pyarray2, into_pyarray_float_dyn, is_f32_array, Buf2D, BufND, FloatBufND, FloatSlice,
+    OwnedFloatVec,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -30,8 +31,8 @@ fn borrow_opt_e3<'py>(
     ny: usize,
     nx: usize,
     name: &str,
-) -> PyResult<Option<BufND<'py, f64>>> {
-    let Some(b) = borrow_opt_nd_c::<f64>(py, obj, name, "float64")? else {
+) -> PyResult<Option<FloatBufND<'py>>> {
+    let Some(b) = borrow_opt_float_nd_c(py, obj, name)? else {
         return Ok(None);
     };
     let s = b.shape();
@@ -43,14 +44,26 @@ fn borrow_opt_e3<'py>(
     Ok(Some(b))
 }
 
-fn as_e3_slice<'a>(b: &'a Option<BufND<'_, f64>>, ny: usize, nx: usize) -> E3Slice<'a> {
+fn as_e3_slice<'a>(b: &'a Option<FloatBufND<'_>>, ny: usize, nx: usize) -> E3Slice<'a> {
     match b {
         None => E3Slice::None,
         Some(arr) => {
-            if arr.shape() == [ny, nx] {
-                E3Slice::Surface(arr.as_slice())
-            } else {
-                E3Slice::Volume(arr.as_slice())
+            let is_surface = arr.shape() == [ny, nx];
+            match arr.as_slice() {
+                FloatSlice::F32(s) => {
+                    if is_surface {
+                        E3Slice::SurfaceF32(s)
+                    } else {
+                        E3Slice::VolumeF32(s)
+                    }
+                }
+                FloatSlice::F64(s) => {
+                    if is_surface {
+                        E3Slice::Surface(s)
+                    } else {
+                        E3Slice::Volume(s)
+                    }
+                }
             }
         }
     }

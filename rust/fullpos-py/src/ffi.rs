@@ -3161,6 +3161,19 @@ pub(crate) fn borrow_float_nd_c<'py>(
     }
 }
 
+#[inline(never)]
+pub(crate) fn borrow_opt_float_nd_c<'py>(
+    py: Python<'py>,
+    obj: Option<&Bound<'py, PyAny>>,
+    name: &str,
+) -> PyResult<Option<FloatBufND<'py>>> {
+    let Some(val) = obj.filter(|v| !v.is_none()) else {
+        return Ok(None);
+    };
+    let use_f32 = is_f32_array(py, val);
+    Ok(Some(borrow_float_nd_c(py, val, name, use_f32)?))
+}
+
 // ============================================================================
 // Specialized Mask & Integer Index Borrows
 // ============================================================================
