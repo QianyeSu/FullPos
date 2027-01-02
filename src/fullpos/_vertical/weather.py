@@ -502,6 +502,7 @@ def _resolve_weather_lead_chunks(
     name: str,
     lead_chunks: dict[str, int] | None,
     use_streaming_acc: bool,
+    auto_stream: bool | None = None,
 ) -> dict[str, int] | None:
     if not use_streaming_acc:
         return _auto_lead_chunks_for_budget(
@@ -510,6 +511,7 @@ def _resolve_weather_lead_chunks(
             n_3d_fields=n_3d,
             name=name,
             explicit_chunks=lead_chunks,
+            auto_stream=auto_stream,
         )
     dask_lead = _lazy_lead_chunks(da, vdim=vdim)
     if dask_lead is None:
@@ -906,6 +908,7 @@ def _freezing_level(
         name="diagnose_freezing_level",
         lead_chunks=lead_chunks,
         use_streaming_acc=use_streaming_acc,
+        auto_stream=auto_stream,
     )
 
     def _run_block(
@@ -1396,6 +1399,7 @@ def diagnose_wind_gust(
                     name="diagnose_wind_gust",
                     lead_chunks=lead_chunks,
                     use_streaming_acc=True,
+                    auto_stream=auto_stream,
                 )
                 v_blk_da = _align_labeled_obj(v_in, u_dims, vdim)
                 u10_obj = _align_labeled_obj(u10_in, u_dims, vdim)
@@ -1632,6 +1636,7 @@ def diagnose_wind_gust(
                 include_output_3d=True,
                 name="diagnose_wind_gust",
                 explicit_chunks=explicit_chunks,
+                auto_stream=auto_stream,
             )
             selections = list(
                 leading_chunk_selections(
@@ -2072,6 +2077,7 @@ def _ptype(
         name="diagnose_precipitation_type",
         lead_chunks=lead_chunks,
         use_streaming_acc=use_streaming_acc,
+        auto_stream=auto_stream,
     )
 
     def _run_block(
@@ -2651,6 +2657,7 @@ def _cloud_base(
         name="diagnose_cloud_base",
         lead_chunks=lead_chunks,
         use_streaming_acc=use_streaming_acc,
+        auto_stream=auto_stream,
     )
 
     def _run_block(

@@ -8,15 +8,14 @@ use std::sync::{Mutex, OnceLock};
 use fullpos_core::constants::RA;
 use fullpos_core::{HealpixGridSpec, HealpixOrder};
 use fullpos_horizontal::{global_nabla_cache, FeMesh, NablaGrid, NablaOptions};
-use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::ffi::{
-    borrow_1d, borrow_nd_c, borrow_nonneg_usize_1d, borrow_optional_bool_mask_batch,
-    coerce_contiguous, dispatch_f32_f64, into_pyarray_1d_or_2d, is_f32_ndarray, BufBoolMask,
-    FfiFloat,
+    borrow_1d, borrow_2d_c, borrow_nd_c, borrow_nonneg_usize_1d, borrow_optional_bool_mask_batch,
+    dispatch_f32_f64, extract_opt_f64, extract_req_nonneg_usize, into_pyarray_1d_or_2d,
+    is_f32_ndarray, Buf2D, BufBoolMask, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -63,15 +62,18 @@ fn extract_u32_2d(
     expected_cols: usize,
     name: &str,
 ) -> PyResult<Vec<u32>> {
-    let coerced = coerce_contiguous(py, obj, "uint32", false)?;
-    let arr = coerced.extract::<PyReadonlyArray2<'_, u32>>()?;
-    let shape = arr.shape();
-    if shape[1] != expected_cols {
-        return Err(PyValueError::new_err(format!(
-            "{name} must have shape (n_cells, {expected_cols}), got {shape:?}"
+    let buf = borrow_2d_c::<u32>(py, obj, name, "uint32")?;
+    let shape = buf.shape();
+    if shape.1 != expected_cols {
+        return Err(crate::dimension_err(format!(
+            "{name} must have shape (n_cells, {expected_cols}), got [{}, {}]",
+            shape.0, shape.1
         )));
     }
-    Ok(arr.as_slice()?.to_vec())
+    Ok(match buf {
+        Buf2D::Owned { data, .. } => data,
+        other => other.as_slice().to_vec(),
+    })
 }
 
 fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaGrid> {
@@ -91,11 +93,9 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
             let lats_rad = borrow_1d::<f64>(py, &lats_obj, "lats_rad", "float64")?
                 .as_slice()
                 .to_vec();
-            let nlon: usize = nlon_obj.extract()?;
-            let lon0_rad: f64 = match spec.get_item("lon0_rad")?.filter(|v| !v.is_none()) {
-                Some(v) => v.extract()?,
-                None => 0.0,
-            };
+            let nlon = extract_req_nonneg_usize(&nlon_obj, "nlon")?;
+            let lon0_rad =
+                extract_opt_f64(spec.get_item("lon0_rad")?.as_ref(), "lon0_rad")?.unwrap_or(0.0);
             let lat_bounds_rad = match spec.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
                 Some(v) => Some(
                     borrow_1d::<f64>(py, &v, "lat_bounds_rad", "float64")?
@@ -139,10 +139,8 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
                 .as_slice()
                 .to_vec();
             let nloen = borrow_nonneg_usize_1d(py, &nloen_obj, "nloen", false)?;
-            let lon0_rad: f64 = match spec.get_item("lon0_rad")?.filter(|v| !v.is_none()) {
-                Some(v) => v.extract()?,
-                None => 0.0,
-            };
+            let lon0_rad =
+                extract_opt_f64(spec.get_item("lon0_rad")?.as_ref(), "lon0_rad")?.unwrap_or(0.0);
             let lat_bounds_rad = match spec.get_item("lat_bounds_rad")?.filter(|v| !v.is_none()) {
                 Some(v) => Some(
                     borrow_1d::<f64>(py, &v, "lat_bounds_rad", "float64")?
@@ -214,7 +212,7 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
             let nside_obj = spec
                 .get_item("nside")?
                 .ok_or_else(|| PyValueError::new_err("healpix requires 'nside'"))?;
-            let nside: usize = nside_obj.extract()?;
+            let nside = extract_req_nonneg_usize(&nside_obj, "nside")?;
             let order_str: String = match spec.get_item("order")?.filter(|v| !v.is_none()) {
                 Some(v) => v.extract()?,
                 None => "ring".to_string(),
@@ -230,14 +228,14 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
             let lons_obj = spec
                 .get_item("lons_rad")?
                 .ok_or_else(|| PyValueError::new_err("curvilinear requires 'lons_rad'"))?;
-            let ny: usize = spec
+            let ny_obj = spec
                 .get_item("ny")?
-                .ok_or_else(|| PyValueError::new_err("curvilinear requires 'ny'"))?
-                .extract()?;
-            let nx: usize = spec
+                .ok_or_else(|| PyValueError::new_err("curvilinear requires 'ny'"))?;
+            let ny = extract_req_nonneg_usize(&ny_obj, "ny")?;
+            let nx_obj = spec
                 .get_item("nx")?
-                .ok_or_else(|| PyValueError::new_err("curvilinear requires 'nx'"))?
-                .extract()?;
+                .ok_or_else(|| PyValueError::new_err("curvilinear requires 'nx'"))?;
+            let nx = extract_req_nonneg_usize(&nx_obj, "nx")?;
             let periodic_x = match spec.get_item("periodic_x")?.filter(|v| !v.is_none()) {
                 Some(v) => v.is_truthy()?,
                 None => false,
@@ -467,7 +465,7 @@ fn nabla_gradient_batch<'py>(
     grid_spec: &Bound<'py, PyDict>,
     src_mask: Option<&Bound<'py, PyAny>>,
     poles_missing_values: bool,
-    radius: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] radius: f64,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let (grid, options) = parse_nabla_args(py, grid_spec, poles_missing_values, radius)?;
     dispatch_f32_f64!(
@@ -495,7 +493,7 @@ fn nabla_divergence_batch<'py>(
     grid_spec: &Bound<'py, PyDict>,
     src_mask: Option<&Bound<'py, PyAny>>,
     poles_missing_values: bool,
-    radius: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] radius: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (grid, options) = parse_nabla_args(py, grid_spec, poles_missing_values, radius)?;
     dispatch_f32_f64!(
@@ -523,7 +521,7 @@ fn nabla_curl_batch<'py>(
     grid_spec: &Bound<'py, PyDict>,
     src_mask: Option<&Bound<'py, PyAny>>,
     poles_missing_values: bool,
-    radius: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] radius: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (grid, options) = parse_nabla_args(py, grid_spec, poles_missing_values, radius)?;
     dispatch_f32_f64!(
@@ -549,7 +547,7 @@ fn nabla_laplacian_batch<'py>(
     grid_spec: &Bound<'py, PyDict>,
     src_mask: Option<&Bound<'py, PyAny>>,
     poles_missing_values: bool,
-    radius: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] radius: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (grid, options) = parse_nabla_args(py, grid_spec, poles_missing_values, radius)?;
     dispatch_f32_f64!(

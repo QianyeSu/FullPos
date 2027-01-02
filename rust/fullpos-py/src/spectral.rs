@@ -196,8 +196,9 @@ fn fit<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -235,8 +236,9 @@ fn synthesis<'py>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -277,9 +279,10 @@ fn synthesis_into<'py>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
     out: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -325,8 +328,9 @@ fn regrid<'py>(
     values: &Bound<'py, PyAny>,
     source_pl: &Bound<'py, PyAny>,
     target_pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     let src_grid = extract_grid_spec(py, source_pl, "source_pl")?;
     let dst_grid = extract_grid_spec(py, target_pl, "target_pl")?;
@@ -379,8 +383,9 @@ fn vordiv_synthesis<'py>(
     vorticity: &Bound<'py, PyAny>,
     divergence: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -478,10 +483,11 @@ fn vordiv_synthesis_into<'py>(
     vorticity: &Bound<'py, PyAny>,
     divergence: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
     u_out: &Bound<'py, PyAny>,
     v_out: &Bound<'py, PyAny>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -499,8 +505,9 @@ fn vordiv_synthesis_into<'py>(
 fn spectral_plan_footprint_bytes(
     py: Python<'_>,
     pl: &Bound<'_, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
 ) -> PyResult<usize> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     grid.validate_spectral_truncation(trunc)
@@ -672,8 +679,9 @@ fn vector_scalar_diagnostics<'py>(
     v: &Bound<'py, PyAny>,
     scalars: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
 ) -> PyResult<PyQuad<'py>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -688,8 +696,9 @@ fn vector_scalar_diagnostics<'py>(
 #[pyo3(signature = (nlat))]
 fn gaussian_latitudes_ecmwf<'py>(
     py: Python<'py>,
-    nlat: usize,
+    nlat: crate::ffi::StrictUsize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let nlat = nlat.0;
     let lats = detach_scoped(py, || fullpos_spectral::gaussian_latitudes_ecmwf(nlat))
         .map_err(error_to_py)?;
     Ok(lats.into_pyarray(py))
@@ -711,7 +720,7 @@ fn parse_filter_kind<'py>(
     nsmax: usize,
     profile: Option<&Bound<'py, PyAny>>,
     filter_kind: &str,
-    cutoff: Option<i64>,
+    cutoff: Option<crate::ffi::StrictI64>,
     selectivity: f64,
     low_pass_exponent: f64,
     gaussian_exponent: f64,
@@ -803,9 +812,10 @@ fn spectral_filter_fused<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
     weights: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -835,17 +845,20 @@ fn spectral_filter_fused<'py>(
 #[allow(clippy::too_many_arguments)]
 fn build_stretched_filter_matrix<'py>(
     py: Python<'py>,
-    nsmax: i64,
-    rstret: f64,
+    nsmax: crate::ffi::StrictI64,
+    rstret: crate::ffi::StrictF64,
     profile: Option<&Bound<'py, PyAny>>,
     filter_kind: &str,
-    cutoff: Option<i64>,
-    selectivity: f64,
-    low_pass_exponent: f64,
-    gaussian_exponent: f64,
-    kfpcmax: Option<i64>,
-    max_deviation: Option<f64>,
+    cutoff: Option<crate::ffi::StrictI64>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] selectivity: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] low_pass_exponent: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] gaussian_exponent: f64,
+    kfpcmax: Option<crate::ffi::StrictI64>,
+    max_deviation: Option<crate::ffi::StrictF64>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let nsmax = nsmax.0;
+    let rstret = rstret.0;
+    let max_deviation = max_deviation.map(|v| v.0);
     let nsmax = parse_trunc(nsmax)?;
     let kfpcmax_u = parse_opt_nonneg(kfpcmax, "kfpcmax")?;
     let kind = parse_filter_kind(
@@ -918,9 +931,10 @@ fn apply_stretched_filter_spectral_typed<'py, T: FfiFloat>(
 fn apply_stretched_filter_spectral<'py>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
-    nsmax: i64,
+    nsmax: crate::ffi::StrictI64,
     packed_matrix: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let nsmax = nsmax.0;
     let nsmax = parse_trunc(nsmax)?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, coefficients),
@@ -957,9 +971,10 @@ fn apply_stretched_filter_grid<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    nsmax: i64,
+    nsmax: crate::ffi::StrictI64,
     packed_matrix: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let nsmax = nsmax.0;
     let nsmax = parse_trunc(nsmax)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -1026,17 +1041,20 @@ fn stretched_filter_fused<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    nsmax: i64,
-    rstret: f64,
+    nsmax: crate::ffi::StrictI64,
+    rstret: crate::ffi::StrictF64,
     profile: Option<&Bound<'py, PyAny>>,
     filter_kind: &str,
-    cutoff: Option<i64>,
-    selectivity: f64,
-    low_pass_exponent: f64,
-    gaussian_exponent: f64,
-    kfpcmax: Option<i64>,
-    max_deviation: Option<f64>,
+    cutoff: Option<crate::ffi::StrictI64>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] selectivity: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] low_pass_exponent: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] gaussian_exponent: f64,
+    kfpcmax: Option<crate::ffi::StrictI64>,
+    max_deviation: Option<crate::ffi::StrictF64>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let nsmax = nsmax.0;
+    let rstret = rstret.0;
+    let max_deviation = max_deviation.map(|v| v.0);
     let nsmax = parse_trunc(nsmax)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     let kfpcmax_u = parse_opt_nonneg(kfpcmax, "kfpcmax")?;
@@ -1220,10 +1238,12 @@ fn uv_to_vordiv<'py>(
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
     gm: Option<&Bound<'py, PyAny>>,
-    rstret: Option<f64>,
+    rstret: Option<crate::ffi::StrictF64>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let trunc = trunc.0;
+    let rstret = rstret.map(|v| v.0);
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -1266,8 +1286,9 @@ fn fpuv2kp_spectral<'py>(
     py: Python<'py>,
     vorticity: &Bound<'py, PyAny>,
     divergence: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, vorticity) && is_f32_ndarray(py, divergence),
@@ -1388,10 +1409,12 @@ fn streamfunction_velocity_potential<'py>(
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
     gm: Option<&Bound<'py, PyAny>>,
-    rstret: Option<f64>,
+    rstret: Option<crate::ffi::StrictF64>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let trunc = trunc.0;
+    let rstret = rstret.map(|v| v.0);
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     let dict = dispatch_f32_f64!(
@@ -1429,13 +1452,15 @@ fn helmholtz_decomposition<'py>(
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
     include_potentials: bool,
     include_vordiv: bool,
     include_ke: bool,
     gm: Option<&Bound<'py, PyAny>>,
-    rstret: Option<f64>,
+    rstret: Option<crate::ffi::StrictF64>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let trunc = trunc.0;
+    let rstret = rstret.map(|v| v.0);
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -1477,12 +1502,14 @@ fn fpuv2kp_grid<'py>(
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
     include_vordiv: bool,
     include_ke: bool,
     gm: Option<&Bound<'py, PyAny>>,
-    rstret: Option<f64>,
+    rstret: Option<crate::ffi::StrictF64>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let trunc = trunc.0;
+    let rstret = rstret.map(|v| v.0);
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -1559,10 +1586,11 @@ fn spectral_norms_typed<'py, T: FfiFloat>(
 fn spectral_norms<'py>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
     metric: Option<&Bound<'py, PyAny>>,
     zero_below_eps: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, coefficients),
@@ -1577,8 +1605,9 @@ fn spectral_norms<'py>(
 fn stretched_map_factor<'py>(
     py: Python<'py>,
     pl: &Bound<'py, PyAny>,
-    rstret: f64,
+    rstret: crate::ffi::StrictF64,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let rstret = rstret.0;
     let grid = extract_grid_spec(py, pl, "pl")?;
     let gm = detach_scoped(py, || {
         let quad = sugaw(grid.nlat)?;
@@ -1597,12 +1626,13 @@ fn stretched_map_factor<'py>(
 #[pyo3(signature = (trunc, k=2.0, tmin=1))]
 fn cesaro_filter_profile<'py>(
     py: Python<'py>,
-    trunc: i64,
-    k: f64,
-    tmin: i64,
+    trunc: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] k: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i64)] tmin: i64,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
-    let tmin = parse_nonneg(tmin, "tmin")?;
+    let tmin = parse_nonneg(crate::ffi::StrictI64(tmin), "tmin")?;
     let profile =
         detach_scoped(py, || rs_cesaro_filter_profile(trunc, k, tmin)).map_err(error_to_py)?;
     Ok(profile.into_pyarray(py))
@@ -1635,12 +1665,13 @@ fn apply_cesaro_spectral_typed<'py, T: FfiFloat>(
 fn apply_cesaro_spectral<'py>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
-    trunc: i64,
-    k: f64,
-    tmin: i64,
+    trunc: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] k: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i64)] tmin: i64,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
-    let tmin = parse_nonneg(tmin, "tmin")?;
+    let tmin = parse_nonneg(crate::ffi::StrictI64(tmin), "tmin")?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, coefficients),
         apply_cesaro_spectral_typed,
@@ -1678,16 +1709,17 @@ fn apply_bandpass_spectral_typed<'py, T: FfiFloat>(
 fn apply_bandpass_spectral<'py>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
-    trunc: i64,
-    min_m: i64,
-    max_m: Option<i64>,
-    min_n: i64,
-    max_n: Option<i64>,
+    trunc: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i64)] min_m: i64,
+    max_m: Option<crate::ffi::StrictI64>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i64)] min_n: i64,
+    max_n: Option<crate::ffi::StrictI64>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
-    let min_m = parse_nonneg(min_m, "min_m")?;
+    let min_m = parse_nonneg(crate::ffi::StrictI64(min_m), "min_m")?;
     let max_m = parse_opt_nonneg(max_m, "max_m")?.unwrap_or(trunc);
-    let min_n = parse_nonneg(min_n, "min_n")?;
+    let min_n = parse_nonneg(crate::ffi::StrictI64(min_n), "min_n")?;
     let max_n = parse_opt_nonneg(max_n, "max_n")?.unwrap_or(trunc);
     dispatch_f32_f64!(
         is_f32_ndarray(py, coefficients),
@@ -1729,16 +1761,17 @@ fn bandpass_filter_fused<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
-    min_m: i64,
-    max_m: Option<i64>,
-    min_n: i64,
-    max_n: Option<i64>,
+    trunc: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i64)] min_m: i64,
+    max_m: Option<crate::ffi::StrictI64>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i64)] min_n: i64,
+    max_n: Option<crate::ffi::StrictI64>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
-    let min_m = parse_nonneg(min_m, "min_m")?;
+    let min_m = parse_nonneg(crate::ffi::StrictI64(min_m), "min_m")?;
     let max_m = parse_opt_nonneg(max_m, "max_m")?.unwrap_or(trunc);
-    let min_n = parse_nonneg(min_n, "min_n")?;
+    let min_n = parse_nonneg(crate::ffi::StrictI64(min_n), "min_n")?;
     let max_n = parse_opt_nonneg(max_n, "max_n")?.unwrap_or(trunc);
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -1809,8 +1842,9 @@ fn kinetic_energy_spectrum_spectral<'py>(
     py: Python<'py>,
     vorticity: &Bound<'py, PyAny>,
     divergence: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, vorticity) && is_f32_ndarray(py, divergence),
@@ -1858,10 +1892,12 @@ fn kinetic_energy_spectrum_grid<'py>(
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    trunc: i64,
+    trunc: crate::ffi::StrictI64,
     gm: Option<&Bound<'py, PyAny>>,
-    rstret: Option<f64>,
+    rstret: Option<crate::ffi::StrictF64>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let trunc = trunc.0;
+    let rstret = rstret.map(|v| v.0);
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
     dispatch_f32_f64!(
@@ -2049,13 +2085,19 @@ fn extract_optional_mean_vec(
 #[pyo3(signature = (nx, ny, dx, dy, nmsmax, nsmax))]
 fn lam_geometry_info<'py>(
     py: Python<'py>,
-    nx: usize,
-    ny: usize,
-    dx: f64,
-    dy: f64,
-    nmsmax: usize,
-    nsmax: usize,
+    nx: crate::ffi::StrictUsize,
+    ny: crate::ffi::StrictUsize,
+    dx: crate::ffi::StrictF64,
+    dy: crate::ffi::StrictF64,
+    nmsmax: crate::ffi::StrictUsize,
+    nsmax: crate::ffi::StrictUsize,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let nx = nx.0;
+    let ny = ny.0;
+    let dx = dx.0;
+    let dy = dy.0;
+    let nmsmax = nmsmax.0;
+    let nsmax = nsmax.0;
     let geom = LamSpectralGeometry::new(nx, ny, dx, dy, nmsmax, nsmax).map_err(error_to_py)?;
     let dict = PyDict::new(py);
     dict.set_item("nx", geom.nx)?;
@@ -2106,11 +2148,15 @@ fn lam_fit_typed<'py, T: FfiFloat>(
 fn lam_fit<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    dx: f64,
-    dy: f64,
-    nmsmax: usize,
-    nsmax: usize,
+    dx: crate::ffi::StrictF64,
+    dy: crate::ffi::StrictF64,
+    nmsmax: crate::ffi::StrictUsize,
+    nsmax: crate::ffi::StrictUsize,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let dx = dx.0;
+    let dy = dy.0;
+    let nmsmax = nmsmax.0;
+    let nsmax = nsmax.0;
     dispatch_f32_f64!(
         is_f32_ndarray(py, values),
         lam_fit_typed,
@@ -2150,13 +2196,19 @@ fn lam_synthesis_typed<'py, T: FfiFloat>(
 fn lam_synthesis<'py>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
-    nx: usize,
-    ny: usize,
-    dx: f64,
-    dy: f64,
-    nmsmax: usize,
-    nsmax: usize,
+    nx: crate::ffi::StrictUsize,
+    ny: crate::ffi::StrictUsize,
+    dx: crate::ffi::StrictF64,
+    dy: crate::ffi::StrictF64,
+    nmsmax: crate::ffi::StrictUsize,
+    nsmax: crate::ffi::StrictUsize,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let nx = nx.0;
+    let ny = ny.0;
+    let dx = dx.0;
+    let dy = dy.0;
+    let nmsmax = nmsmax.0;
+    let nsmax = nsmax.0;
     dispatch_f32_f64!(
         is_f32_ndarray(py, coefficients),
         lam_synthesis_typed,
@@ -2190,11 +2242,15 @@ fn lam_derivatives_typed<'py, T: FfiFloat>(
 fn lam_derivatives<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    dx: f64,
-    dy: f64,
-    nmsmax: usize,
-    nsmax: usize,
+    dx: crate::ffi::StrictF64,
+    dy: crate::ffi::StrictF64,
+    nmsmax: crate::ffi::StrictUsize,
+    nsmax: crate::ffi::StrictUsize,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let dx = dx.0;
+    let dy = dy.0;
+    let nmsmax = nmsmax.0;
+    let nsmax = nsmax.0;
     dispatch_f32_f64!(
         is_f32_ndarray(py, values),
         lam_derivatives_typed,
@@ -2234,13 +2290,19 @@ fn lam_derivatives_spectral_typed<'py, T: FfiFloat>(
 fn lam_derivatives_spectral<'py>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
-    nx: usize,
-    ny: usize,
-    dx: f64,
-    dy: f64,
-    nmsmax: usize,
-    nsmax: usize,
+    nx: crate::ffi::StrictUsize,
+    ny: crate::ffi::StrictUsize,
+    dx: crate::ffi::StrictF64,
+    dy: crate::ffi::StrictF64,
+    nmsmax: crate::ffi::StrictUsize,
+    nsmax: crate::ffi::StrictUsize,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let nx = nx.0;
+    let ny = ny.0;
+    let dx = dx.0;
+    let dy = dy.0;
+    let nmsmax = nmsmax.0;
+    let nsmax = nsmax.0;
     dispatch_f32_f64!(
         is_f32_ndarray(py, coefficients),
         lam_derivatives_spectral_typed,
@@ -2304,13 +2366,19 @@ fn lam_uv_to_vordiv<'py>(
     py: Python<'py>,
     u_spec: &Bound<'py, PyAny>,
     v_spec: &Bound<'py, PyAny>,
-    nx: usize,
-    ny: usize,
-    dx: f64,
-    dy: f64,
-    nmsmax: usize,
-    nsmax: usize,
+    nx: crate::ffi::StrictUsize,
+    ny: crate::ffi::StrictUsize,
+    dx: crate::ffi::StrictF64,
+    dy: crate::ffi::StrictF64,
+    nmsmax: crate::ffi::StrictUsize,
+    nsmax: crate::ffi::StrictUsize,
 ) -> PyResult<PyQuad<'py>> {
+    let nx = nx.0;
+    let ny = ny.0;
+    let dx = dx.0;
+    let dy = dy.0;
+    let nmsmax = nmsmax.0;
+    let nsmax = nsmax.0;
     dispatch_f32_f64!(
         is_f32_ndarray(py, u_spec) && is_f32_ndarray(py, v_spec),
         lam_uv_to_vordiv_typed,
@@ -2363,15 +2431,21 @@ fn lam_vordiv_to_uv<'py>(
     py: Python<'py>,
     vor_spec: &Bound<'py, PyAny>,
     div_spec: &Bound<'py, PyAny>,
-    nx: usize,
-    ny: usize,
-    dx: f64,
-    dy: f64,
-    nmsmax: usize,
-    nsmax: usize,
+    nx: crate::ffi::StrictUsize,
+    ny: crate::ffi::StrictUsize,
+    dx: crate::ffi::StrictF64,
+    dy: crate::ffi::StrictF64,
+    nmsmax: crate::ffi::StrictUsize,
+    nsmax: crate::ffi::StrictUsize,
     mean_u: Option<&Bound<'py, PyAny>>,
     mean_v: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let nx = nx.0;
+    let ny = ny.0;
+    let dx = dx.0;
+    let dy = dy.0;
+    let nmsmax = nmsmax.0;
+    let nsmax = nsmax.0;
     dispatch_f32_f64!(
         is_f32_ndarray(py, vor_spec) && is_f32_ndarray(py, div_spec),
         lam_vordiv_to_uv_typed,
@@ -2407,17 +2481,21 @@ fn lam_spectral_filter_typed<'py, T: FfiFloat>(
 fn lam_spectral_filter<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    dx: f64,
-    dy: f64,
-    nmsmax: usize,
-    nsmax: usize,
+    dx: crate::ffi::StrictF64,
+    dy: crate::ffi::StrictF64,
+    nmsmax: crate::ffi::StrictUsize,
+    nsmax: crate::ffi::StrictUsize,
     kind: &str,
-    cutoff: f64,
-    exponent: f64,
-    order: f64,
-    strength: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] cutoff: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] exponent: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] order: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] strength: f64,
     weights: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let dx = dx.0;
+    let dy = dy.0;
+    let nmsmax = nmsmax.0;
+    let nsmax = nsmax.0;
     let filter_kind = parse_lam_filter_kind(py, kind, cutoff, exponent, order, strength, weights)?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, values),
@@ -2459,19 +2537,25 @@ fn lam_spectral_filter_coeffs_typed<'py, T: FfiFloat>(
 fn lam_spectral_filter_coeffs<'py>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
-    nx: usize,
-    ny: usize,
-    dx: f64,
-    dy: f64,
-    nmsmax: usize,
-    nsmax: usize,
+    nx: crate::ffi::StrictUsize,
+    ny: crate::ffi::StrictUsize,
+    dx: crate::ffi::StrictF64,
+    dy: crate::ffi::StrictF64,
+    nmsmax: crate::ffi::StrictUsize,
+    nsmax: crate::ffi::StrictUsize,
     kind: &str,
-    cutoff: f64,
-    exponent: f64,
-    order: f64,
-    strength: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] cutoff: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] exponent: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] order: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] strength: f64,
     weights: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let nx = nx.0;
+    let ny = ny.0;
+    let dx = dx.0;
+    let dy = dy.0;
+    let nmsmax = nmsmax.0;
+    let nsmax = nsmax.0;
     let filter_kind = parse_lam_filter_kind(py, kind, cutoff, exponent, order, strength, weights)?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, coefficients),
@@ -2533,13 +2617,19 @@ fn lam_spectral_norms_typed<'py, T: FfiFloat>(
 fn lam_spectral_norms<'py>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
-    nx: usize,
-    ny: usize,
-    dx: f64,
-    dy: f64,
-    nmsmax: usize,
-    nsmax: usize,
+    nx: crate::ffi::StrictUsize,
+    ny: crate::ffi::StrictUsize,
+    dx: crate::ffi::StrictF64,
+    dy: crate::ffi::StrictF64,
+    nmsmax: crate::ffi::StrictUsize,
+    nsmax: crate::ffi::StrictUsize,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let nx = nx.0;
+    let ny = ny.0;
+    let dx = dx.0;
+    let dy = dy.0;
+    let nmsmax = nmsmax.0;
+    let nsmax = nsmax.0;
     dispatch_f32_f64!(
         is_f32_ndarray(py, coefficients),
         lam_spectral_norms_typed,
@@ -2572,10 +2662,12 @@ fn healpix_synthesis_typed<'py, T: FfiFloat>(
 fn healpix_synthesis<'py>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
-    nside: usize,
-    trunc: i64,
+    nside: crate::ffi::StrictUsize,
+    trunc: crate::ffi::StrictI64,
     order: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let nside = nside.0;
+    let trunc = trunc.0;
     let (spec, trunc) = parse_healpix_args(nside, trunc, order)?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, coefficients),
@@ -2622,10 +2714,12 @@ fn healpix_vordiv_synthesis<'py>(
     py: Python<'py>,
     vorticity: &Bound<'py, PyAny>,
     divergence: &Bound<'py, PyAny>,
-    nside: usize,
-    trunc: i64,
+    nside: crate::ffi::StrictUsize,
+    trunc: crate::ffi::StrictI64,
     order: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let nside = nside.0;
+    let trunc = trunc.0;
     let (spec, trunc) = parse_healpix_args(nside, trunc, order)?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, vorticity) && is_f32_ndarray(py, divergence),
@@ -2661,11 +2755,14 @@ fn healpix_fit_typed<'py, T: FfiFloat>(
 fn healpix_fit<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    nside: usize,
-    trunc: i64,
+    nside: crate::ffi::StrictUsize,
+    trunc: crate::ffi::StrictI64,
     order: &str,
-    niter: Option<usize>,
+    niter: Option<crate::ffi::StrictUsize>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let nside = nside.0;
+    let trunc = trunc.0;
+    let niter = niter.map(|v| v.0);
     let (spec, trunc) = parse_healpix_args(nside, trunc, order)?;
     let nit = niter.unwrap_or(DEFAULT_HEALPIX_FIT_ITERATIONS);
     dispatch_f32_f64!(

@@ -121,12 +121,13 @@ fn gridbox_statistics_batch<'py>(
     source_grid: &Bound<'py, PyAny>,
     target_grid: &Bound<'py, PyAny>,
     stat: &str,
-    quantile: Option<f64>,
+    quantile: Option<crate::ffi::StrictF64>,
     weighted_quantile: bool,
     disambiguate_max: bool,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let quantile = quantile.map(|v| v.0);
     let parsed_stat = GridBoxStat::parse(stat).map_err(error_to_py)?;
     let options = GridBoxStatsOptions {
         quantile,

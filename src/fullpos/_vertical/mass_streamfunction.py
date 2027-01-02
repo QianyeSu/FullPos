@@ -409,10 +409,12 @@ def _resolve_msf_grid_spec_with_grid(
         elif parsed.projection == "rotated_latlon":
             dlat_r = math.radians(abs(float(parsed.dlat)))
             dlon_r = math.radians(abs(float(parsed.dlon)))
-            rlats_2d = np.broadcast_to(parsed.y_values()[:, None], parsed.shape)
-            areas_sr = (
-                np.maximum(np.cos(np.deg2rad(rlats_2d)), 0.0) * (dlat_r * dlon_r)
-            ).reshape(-1)
+            h, k = parsed.scale_factors()
+            hk = h * k
+            ok = np.isfinite(hk) & (hk > 0.0)
+            areas_2d = np.zeros(parsed.shape, dtype=np.float64)
+            areas_2d[ok] = (dlat_r * dlon_r) / hk[ok]
+            areas_sr = areas_2d.reshape(-1)
         elif parsed.projection == "space_view":
             valid = parsed.earth_disk_mask()
             h, k = parsed.scale_factors()

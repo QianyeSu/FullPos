@@ -272,7 +272,7 @@ def gridbox_statistics(
         hdims: tuple[str, ...],
         leading_dims: list[str],
     ) -> Any:
-        src_shape = _grid_horiz_shape(src_parsed)
+        src_shape = tuple(int(da.sizes[d]) for d in hdims)
         return _run_masked_da_arrays(
             da,
             src_shape=src_shape,
@@ -288,6 +288,7 @@ def gridbox_statistics(
             run_moved=lambda blk, blk_lead, blk_mask: _run_gb_moved(
                 blk, blk_lead, src_shape, src_spec, blk_mask
             ),
+            src_parsed=src_parsed,
         )
 
     if is_dataset(values):

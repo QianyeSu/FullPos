@@ -841,3 +841,319 @@ def test_407_target_mask_da_alignment_regrid_staggered_vector(grid_kind: str) ->
             target_grid=tgt_cgrid,
             target_mask=xr.DataArray(mask_yx.values, dims=("latitude", "longitude")),
         )
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_gaussian_masked_regridder_forwards_mask_and_fallback_options(
+    dtype: type,
+) -> None:
+    from fullpos.surface import masked_regrid_values
+
+    o8 = parse_grid("O8")
+    o16 = parse_grid("O16")
+    vals = np.linspace(260.0, 300.0, o8.size, dtype=dtype)
+    src_mask = np.ones(o8.size, dtype=bool)
+    src_mask[o8.size // 2 :] = False
+    tgt_mask = np.ones(o16.size, dtype=bool)
+    tgt_mask[o16.size // 2 :] = False
+
+    ref = masked_regrid_values(
+        vals,
+        source_grid="O8",
+        target_grid="O16",
+        source_mask=src_mask,
+        target_mask=tgt_mask,
+    )
+    assert int(np.isnan(ref).sum()) == 800
+
+    rg = fp.Regridder(
+        "O8",
+        "O16",
+        method="masked",
+        source_mask=src_mask,
+        target_mask=tgt_mask,
+    )
+    out_vals = rg.regrid_values(vals)
+    da = xr.DataArray(vals, dims=("values",), attrs=o8.to_grib_attrs())
+    out_da = rg.regrid_data_array(da)
+    ds = xr.Dataset(
+        {"t2m": da, "meta": xr.DataArray(np.array([1.0, 2.0]), dims=("k",))}
+    )
+    out_ds = fp.regrid(
+        ds,
+        source_grid="O8",
+        target_grid="O16",
+        method="masked",
+        source_mask=src_mask,
+        target_mask=tgt_mask,
+    )
+    out_rg_ds = rg.regrid_dataset(ds)
+
+    assert int(np.isnan(out_vals).sum()) == 800
+    assert int(np.isnan(out_da.values).sum()) == 800
+    assert int(np.isnan(out_ds["t2m"].values).sum()) == 800
+    assert int(np.isnan(out_rg_ds["t2m"].values).sum()) == 800
+    np.testing.assert_allclose(out_vals, ref, equal_nan=True)
+    np.testing.assert_allclose(out_da.values, ref, equal_nan=True)
+    np.testing.assert_allclose(out_ds["t2m"].values, ref, equal_nan=True)
+    np.testing.assert_allclose(out_rg_ds["t2m"].values, ref, equal_nan=True)
+
+    # Verify fallback_radius and average_radius are forwarded with exact parity
+    ref_fb = masked_regrid_values(
+        vals,
+        source_grid="O8",
+        target_grid="O16",
+        source_mask=src_mask,
+        fallback_radius=2,
+        average_radius=2,
+    )
+    rg_fb = fp.Regridder(
+        "O8",
+        "O16",
+        method="masked",
+        source_mask=src_mask,
+        fallback_radius=2,
+        average_radius=2,
+    )
+    out_fb_vals = rg_fb.regrid_values(vals)
+    out_fb_da = rg_fb.regrid_data_array(da)
+    np.testing.assert_allclose(out_fb_vals, ref_fb, equal_nan=True)
+    np.testing.assert_allclose(out_fb_da.values, ref_fb, equal_nan=True)
+    assert int(np.isnan(out_fb_vals).sum()) < int(np.isnan(ref).sum())
+
+    # Verify shape_preserving=True is forwarded (raises matching validation error on bilinear)
+    rg_sp = fp.Regridder(
+        "O8",
+        "O16",
+        method="masked",
+        source_mask=src_mask,
+        shape_preserving=True,
+    )
+    with pytest.raises(ValueError, match="monotonic=True"):
+        rg_sp.regrid_values(vals)
+    with pytest.raises(ValueError, match="monotonic=True"):
+        rg_sp.regrid_data_array(da)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_conservative_horizontal_interpolate_applies_target_mask_parity(
+    dtype: type,
+) -> None:
+    o8 = parse_grid("O8")
+    ll_tgt = parse_grid("LL20.0")
+    vals = np.linspace(1.0, 10.0, o8.size, dtype=dtype)
+    tgt_mask = np.ones((ll_tgt.nlat, ll_tgt.nlon), dtype=bool)
+    tgt_mask[:5, :] = False  # 5 * 18 = 90 excluded target cells
+
+    unmasked = fp.horizontal_interpolate(
+        vals,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+    )
+    out_np = fp.horizontal_interpolate(
+        vals,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        target_mask=tgt_mask,
+    )
+    assert out_np.dtype == dtype
+    assert int(np.isnan(out_np).sum()) == 90
+    np.testing.assert_allclose(out_np[tgt_mask], unmasked[tgt_mask])
+    assert np.all(np.isnan(out_np[~tgt_mask]))
+
+    da = xr.DataArray(vals, dims=("values",), attrs=o8.to_grib_attrs())
+    ds = xr.Dataset(
+        {"precip": da, "aux": xr.DataArray(np.array([1.0, 2.0]), dims=("level",))}
+    )
+    out_da = fp.horizontal_interpolate(
+        da,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        target_mask=tgt_mask,
+    )
+    out_ds = fp.horizontal_interpolate(
+        ds,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        target_mask=tgt_mask,
+    )
+    out_rv = fp.regrid_values(
+        vals,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        target_mask=tgt_mask,
+    )
+    out_rg = fp.Regridder(
+        "O8",
+        "LL20.0",
+        method="conservative",
+        target_mask=tgt_mask,
+    ).regrid_values(vals)
+    out_regrid_ds = fp.regrid(
+        ds,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        target_mask=tgt_mask,
+    )
+
+    for arr in (
+        out_da.values,
+        out_ds["precip"].values,
+        out_rv,
+        out_rg,
+        out_regrid_ds["precip"].values,
+    ):
+        assert int(np.isnan(arr).sum()) == 90
+        np.testing.assert_allclose(arr, out_np, equal_nan=True)
+    np.testing.assert_array_equal(out_ds["aux"].values, np.array([1.0, 2.0]))
+
+    with pytest.raises(NotImplementedError, match="fallback_radius"):
+        fp.horizontal_interpolate(
+            vals,
+            source_grid="O8",
+            target_grid="LL20.0",
+            method="conservative",
+            fallback_radius=1,
+        )
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_conservative_missing_value_parity_and_non_horizontal_preserved(
+    dtype: type,
+) -> None:
+    o8 = parse_grid("O8")
+    mv = -9999.0
+    vals_nan = np.linspace(260.0, 300.0, o8.size, dtype=dtype)
+    vals_nan[:24] = np.nan
+    vals_mv = vals_nan.copy()
+    vals_mv[:24] = dtype(mv)
+
+    ref = fp.horizontal_interpolate(
+        vals_nan,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+    )
+    out_hi_np = fp.horizontal_interpolate(
+        vals_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_regrid_np = fp.regrid(
+        vals_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_rv = fp.regrid_values(
+        vals_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    rg = fp.Regridder(
+        "O8",
+        "LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_rg_np = rg.regrid_values(vals_mv)
+
+    da_mv = xr.DataArray(vals_mv, dims=("values",), attrs=o8.to_grib_attrs())
+    aux_int = xr.DataArray(np.array([1, -9999], dtype=np.int64), dims=("level",))
+    ds_mv = xr.Dataset({"precip": da_mv, "aux": aux_int})
+
+    out_hi_da = fp.horizontal_interpolate(
+        da_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_regrid_da = fp.regrid(
+        da_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_hi_ds = fp.horizontal_interpolate(
+        ds_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_regrid_ds = fp.regrid(
+        ds_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_rg_ds = rg.regrid_dataset(ds_mv)
+
+    for arr in (
+        out_hi_np,
+        out_regrid_np,
+        out_rv,
+        out_rg_np,
+        out_hi_da.values,
+        out_regrid_da.values,
+        out_hi_ds["precip"].values,
+        out_regrid_ds["precip"].values,
+        out_rg_ds["precip"].values,
+    ):
+        assert arr.dtype == dtype
+        np.testing.assert_allclose(arr, ref, equal_nan=True)
+
+    for ds_out in (out_hi_ds, out_regrid_ds, out_rg_ds):
+        assert ds_out["aux"].dtype == np.int64
+        np.testing.assert_array_equal(
+            ds_out["aux"].values, np.array([1, -9999], dtype=np.int64)
+        )
+
+    # Explicit variables filter leaves unselected variables untouched (including sentinel values)
+    ds_sel = xr.Dataset(
+        {
+            "precip": da_mv,
+            "other": xr.DataArray(
+                np.full(o8.size, mv, dtype=dtype),
+                dims=("values",),
+                attrs=o8.to_grib_attrs(),
+            ),
+        }
+    )
+    out_sel_ds = fp.regrid(
+        ds_sel,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+        variables=["precip"],
+    )
+    np.testing.assert_allclose(out_sel_ds["precip"].values, ref, equal_nan=True)
+    if "other" in out_sel_ds:
+        np.testing.assert_array_equal(
+            out_sel_ds["other"].values, np.full(o8.size, mv, dtype=dtype)
+        )

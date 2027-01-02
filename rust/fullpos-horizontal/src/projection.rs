@@ -1348,12 +1348,36 @@ impl ProjectionSpec {
     ///
     /// For equal-area `Laea`, `h * k == 1.0` everywhere on the valid domain.
     /// For conformal projections, `h == k == map_factor`.
+    /// For `RotatedLatLon`, meridional scale `h == 1.0` and zonal scale `k == 1 / cos(rlat)`.
     pub fn grid_scale_factors(&self) -> Result<(Vec<f64>, Vec<f64>)> {
         let prep = self.prepare()?;
         let (ny, nx) = prep.dims();
         let total = ny * nx;
-        if let PreparedProjection::Rotated { .. } = prep {
-            return Ok((vec![1.0_f64; total], vec![1.0_f64; total]));
+        if let PreparedProjection::Rotated {
+            rlat_start_deg,
+            dlat_deg,
+            ..
+        } = prep
+        {
+            let h_vec = vec![1.0_f64; total];
+            let mut k_vec = vec![0.0_f64; total];
+            let k_1d: Vec<f64> = (0..ny)
+                .map(|iy| {
+                    let rlat = (rlat_start_deg + (iy as f64) * dlat_deg) * DEG2RAD;
+                    1.0 / rlat.cos().max(1.0e-12)
+                })
+                .collect();
+            if should_parallelize(total) {
+                par_chunks_mut(&mut k_vec, nx, true, |start, k_row| {
+                    k_row.fill(k_1d[start / nx]);
+                });
+            } else {
+                for (iy, &k_val) in k_1d.iter().enumerate() {
+                    let off = iy * nx;
+                    k_vec[off..off + nx].fill(k_val);
+                }
+            }
+            return Ok((h_vec, k_vec));
         }
         let mut h_vec = vec![0.0_f64; total];
         let mut k_vec = vec![0.0_f64; total];
@@ -1525,6 +1549,7 @@ impl ProjectionSpec {
                                     sa_r: &mut [f64],
                                     mf_r: &mut [f64]| {
                     let (srp, crp) = y_table[iy];
+                    let mf_row = 1.0 / crp.max(1.0e-12);
                     let q02 = srp * q[0][2];
                     let q12 = srp * q[1][2];
                     let q22 = srp * q[2][2];
@@ -1551,7 +1576,7 @@ impl ProjectionSpec {
                         lo_r[ix] = wrap_lon_deg_0_360(lam * RAD2DEG);
                         ca_r[ix] = ca;
                         sa_r[ix] = sa;
-                        mf_r[ix] = 1.0;
+                        mf_r[ix] = mf_row;
                     }
                 };
                 if should_parallelize(total) {
@@ -1829,6 +1854,7 @@ impl PreparedProjection {
                 }
             }
             Self::SpaceView { .. } => self.space_view_scale_factors(x, y),
+            Self::Rotated { .. } => (1.0, 1.0 / (y * DEG2RAD).cos().max(1.0e-12)),
             Self::Albers {
                 a,
                 e,
@@ -2217,7 +2243,7 @@ impl PreparedProjection {
                     wrap_lon_deg_0_360(lam * RAD2DEG),
                     ca,
                     sa,
-                    1.0,
+                    1.0 / crp.max(1.0e-12),
                 )
             }
             Self::Laea {
@@ -3725,6 +3751,48 @@ mod tests {
             for idx in 0..xs.len() {
                 assert!((inv_la[idx] - geom.lats_deg[idx]).abs() <= 1.0e-13);
                 assert!((inv_lo[idx] - geom.lons_deg[idx]).abs() <= 1.0e-13);
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_latlon_scale_factors_and_pole_clamping() {
+        let spec = ProjectionSpec::RotatedLatLon {
+            south_pole_lat_deg: -35.0,
+            south_pole_lon_deg: 18.0,
+            angle_of_rotation_deg: 12.5,
+            rlat_start_deg: -90.0,
+            rlon_start_deg: -30.0,
+            dlat_deg: 30.0,
+            dlon_deg: 20.0,
+            nx: 4,
+            ny: 7,
+        };
+        let prep = spec.prepare().unwrap();
+        let (h_grid, k_grid) = spec.grid_scale_factors().unwrap();
+        let geom = spec.grid_latlon_and_rotation().unwrap();
+
+        let rlats = [-90.0_f64, -60.0, -30.0, 0.0, 30.0, 60.0, 90.0];
+        for (iy, &rlat_deg) in rlats.iter().enumerate() {
+            let expected_k = 1.0 / (rlat_deg * DEG2RAD).cos().max(1.0e-12);
+            for ix in 0..4 {
+                let idx = iy * 4 + ix;
+                assert_eq!(h_grid[idx], 1.0);
+                assert!(k_grid[idx].is_finite());
+                assert!(geom.map_factor[idx].is_finite());
+                if rlat_deg == 0.0 {
+                    assert_eq!(k_grid[idx], 1.0);
+                    assert_eq!(geom.map_factor[idx], 1.0);
+                } else {
+                    assert!((k_grid[idx] - expected_k).abs() <= 1.0e-12 * expected_k);
+                    assert!((geom.map_factor[idx] - expected_k).abs() <= 1.0e-12 * expected_k);
+                }
+                let (x, y) = prep.grid_xy(ix, iy);
+                let (h_pt, k_pt) = prep.scale_factors_at_xy(x, y);
+                let (_, _, _, _, mf_pt) = prep.inverse_with_rotation(x, y);
+                assert_eq!(h_pt, 1.0);
+                assert!((k_pt - k_grid[idx]).abs() <= 1.0e-12 * expected_k);
+                assert!((mf_pt - geom.map_factor[idx]).abs() <= 1.0e-12 * expected_k);
             }
         }
     }

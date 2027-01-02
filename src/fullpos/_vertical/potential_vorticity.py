@@ -98,6 +98,7 @@ def interpolate_to_potential_vorticity(
         orography_geopotential=orography_geopotential,
         constants=tc,
         keep_attrs=keep_attrs,
+        auto_stream=auto_stream,
     )
     if is_dataset(values):
         from .diagnostics import (
@@ -238,6 +239,7 @@ def prepare_potential_vorticity_request(
     orography_geopotential=None,
     constants: ThermodynamicConstantsLike = None,
     keep_attrs: bool = True,
+    auto_stream: bool | None = None,
 ) -> PotentialVorticityRequest:
     """Normalize an iso-PV request before native FULLPOS interpolation."""
     tc = coerce_constants(constants)
@@ -272,6 +274,7 @@ def prepare_potential_vorticity_request(
         specific_humidity=specific_humidity,
         constants=tc,
         keep_attrs=keep_attrs,
+        auto_stream=auto_stream,
     )
     return PotentialVorticityRequest(
         levels=normalized_levels,
@@ -321,6 +324,7 @@ def _resolve_pv_field(
     specific_humidity,
     constants: Any = None,
     keep_attrs: bool,
+    auto_stream: bool | None = None,
 ) -> xr.DataArray:
     """Resolve the PV field used by native FULLPOS iso-PV interpolation."""
     if potential_vorticity is None:
@@ -347,6 +351,7 @@ def _resolve_pv_field(
             specific_humidity=specific_humidity,
             constants=constants,
             keep_attrs=keep_attrs,
+            auto_stream=auto_stream,
         )
     if potential_vorticity is None:
         raise ValueError(
@@ -387,6 +392,7 @@ def _diagnose_pv_from_dataset(
     specific_humidity,
     constants: Any = None,
     keep_attrs: bool,
+    auto_stream: bool | None = None,
 ) -> xr.DataArray | None:
     """Diagnose PV from Dataset inputs when an explicit PV field is absent."""
     if not is_dataset(values):
@@ -465,6 +471,7 @@ def _diagnose_pv_from_dataset(
         hybrid_coefficients=eff_hyb,
         constants=constants,
         keep_attrs=keep_attrs,
+        auto_stream=auto_stream,
     )
     pv_da = diagnostic.potential_vorticity
     if is_rev and vdim is not None:

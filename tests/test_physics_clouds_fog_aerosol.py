@@ -1701,3 +1701,53 @@ def test_streaming_sea_fog_set_surface_context_lifecycle_guards() -> None:
     acc.set_surface_context(
         sst=col["sst"], aer_ext_sfc=col["aer_ext_sfc"], eis=col["eis"]
     )
+
+
+@pytest.mark.skipif(
+    not _has_clouds_fog_aerosol_native(),
+    reason="compiled clouds/fog and aerosol fullpos._fullpos_rs bindings not available",
+)
+def test_streaming_cloud_base_set_convective_base_lifecycle_guards() -> None:
+    """set_convective_base rejects midstream and post-consume calls, and succeeds after reset."""
+    col = _synthetic_clouds_aerosol_column(np.float64)
+    nlev, ncol = col["t"].shape
+    acc_cls = native_mod.load_native_fn("StreamingCloudBaseLevelsAccumulator")
+    acc = acc_cls(nlev, ncol, dtype="float64")
+    conv_init = np.full(ncol, 250.0, dtype=np.float64)
+    conv_other = np.full(ncol, 100.0, dtype=np.float64)
+    acc.set_convective_base(conv_init)
+
+    acc.feed_chunk(
+        col["p"][3:6],
+        col["t"][3:6],
+        col["q"][3:6],
+        col["ql"][3:6],
+        col["qi"][3:6],
+        col["cc"][3:6],
+        col["geom"][3:6],
+        3,
+        6,
+    )
+    with pytest.raises(ValueError, match="before feeding chunks or after reset"):
+        acc.set_convective_base(conv_other)
+
+    acc.feed_chunk(
+        col["p"][0:3],
+        col["t"][0:3],
+        col["q"][0:3],
+        col["ql"][0:3],
+        col["qi"][0:3],
+        col["cc"][0:3],
+        col["geom"][0:3],
+        0,
+        3,
+    )
+    res = acc.finalize(consume=True)
+    assert np.all(np.isfinite(res["cbase_m"]))
+    assert not np.any(np.isclose(res["cbase_m"], 100.0))
+
+    with pytest.raises(RuntimeError, match="consumed"):
+        acc.set_convective_base(conv_other)
+
+    acc.reset()
+    acc.set_convective_base(conv_other)

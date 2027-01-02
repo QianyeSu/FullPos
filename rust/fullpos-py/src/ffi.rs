@@ -565,6 +565,114 @@ pub(crate) fn extract_opt_f64(
     extract_req_f64(val, field).map(Some)
 }
 
+/// Return `true` if `val` exposes a NumPy-like `dtype.kind == "b"`.
+#[inline(never)]
+pub(crate) fn has_bool_dtype(val: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if let Some(dt) = val.getattr_opt("dtype")? {
+        return Ok(dt
+            .getattr_opt("kind")?
+            .and_then(|k| k.extract::<String>().ok())
+            .is_some_and(|k| k == "b"));
+    }
+    Ok(false)
+}
+
+/// Reject Python `bool` and objects with `dtype.kind == "b"` (e.g. `numpy.bool_`)
+/// for strict PyO3 numeric parameters.
+#[inline(never)]
+fn reject_strict_bool(obj: &Bound<'_, PyAny>, expected: &str) -> PyResult<()> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(crate::type_err(format!("expected {expected}, got bool")));
+    }
+    if obj.is_instance_of::<PyFloat>() || obj.is_instance_of::<PyInt>() {
+        return Ok(());
+    }
+    if has_bool_dtype(obj)? {
+        return Err(crate::type_err(format!(
+            "expected {expected}, got {}",
+            type_name_str(obj)
+        )));
+    }
+    Ok(())
+}
+
+macro_rules! define_strict_extract_fn {
+    ($inner:ty, $helper:ident, $expected:literal) => {
+        #[inline(never)]
+        pub(crate) fn $helper(obj: &Bound<'_, PyAny>) -> PyResult<$inner> {
+            reject_strict_bool(obj, $expected)?;
+            obj.extract::<$inner>()
+        }
+    };
+}
+
+macro_rules! define_strict_numeric {
+    ($(#[$meta:meta])* $name:ident, $inner:ty, $helper:ident, $expected:literal) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+        pub(crate) struct $name(pub(crate) $inner);
+
+        define_strict_extract_fn!($inner, $helper, $expected);
+
+        impl<'a, 'py> FromPyObject<'a, 'py> for $name {
+            type Error = PyErr;
+
+            fn extract(obj: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
+                $helper(&obj).map(Self)
+            }
+        }
+    };
+}
+
+define_strict_numeric!(StrictF64, f64, extract_strict_f64, "a float");
+define_strict_numeric!(StrictI64, i64, extract_strict_i64, "an integer");
+define_strict_numeric!(StrictI32, i32, extract_strict_i32, "an integer");
+define_strict_numeric!(StrictIsize, isize, extract_strict_isize, "an integer");
+define_strict_numeric!(
+    StrictUsize,
+    usize,
+    extract_strict_usize,
+    "a non-negative integer"
+);
+define_strict_numeric!(StrictU64, u64, extract_strict_u64, "a non-negative integer");
+define_strict_numeric!(
+    StrictU128,
+    u128,
+    extract_strict_u128,
+    "a non-negative integer"
+);
+define_strict_extract_fn!(i8, extract_strict_i8, "an integer");
+define_strict_extract_fn!(u8, extract_strict_u8, "a non-negative integer");
+
+/// Extract an optional strict boolean accepting `None`, Python `bool`, and 0-D
+/// NumPy boolean scalars (`ndim == 0` and `dtype.kind == "b"`).
+#[inline(never)]
+pub(crate) fn extract_opt_bool(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+) -> PyResult<Option<bool>> {
+    let Some(val) = obj.filter(|v| !v.is_none()) else {
+        return Ok(None);
+    };
+    if val.is_instance_of::<PyBool>() {
+        return val.extract::<bool>().map(Some);
+    }
+    if let (Some(dt), Some(ndim_obj)) = (val.getattr_opt("dtype")?, val.getattr_opt("ndim")?) {
+        let ndim = ndim_obj.extract::<usize>().ok();
+        let kind = dt
+            .getattr_opt("kind")?
+            .and_then(|k| k.extract::<String>().ok());
+        if ndim == Some(0) && kind.as_deref() == Some("b") {
+            return val.call_method0("item")?.extract::<bool>().map(Some);
+        }
+    }
+    Err(crate::type_err(format!(
+        "{field} must be a bool or None, got {}",
+        type_name_str(val)
+    )))
+}
+
 /// Return `true` for Python `bool`, `np.bool_`, boolean `ndarray`/`DataArray` (`dtype.kind == "b"`),
 /// or `list`/`tuple` containing any bool-like element.
 #[inline(never)]
@@ -575,11 +683,8 @@ pub(crate) fn is_bool_like(val: &Bound<'_, PyAny>) -> PyResult<bool> {
     if val.is_instance_of::<PyFloat>() || val.is_instance_of::<PyInt>() {
         return Ok(false);
     }
-    if let Some(dt) = val.getattr_opt("dtype")? {
-        return Ok(dt
-            .getattr_opt("kind")?
-            .and_then(|k| k.extract::<String>().ok())
-            .is_some_and(|k| k == "b"));
+    if has_bool_dtype(val)? {
+        return Ok(true);
     }
     if val.is_instance_of::<PyList>() || val.is_instance_of::<PyTuple>() {
         for item in val.try_iter()? {
@@ -609,6 +714,9 @@ pub(crate) fn try_extract_scalar_f64(val: &Bound<'_, PyAny>) -> Option<f64> {
         return None;
     }
     if !(val.is_instance_of::<PyFloat>() || val.is_instance_of::<PyInt>()) {
+        if has_bool_dtype(val).unwrap_or(false) {
+            return None;
+        }
         // ndarray, DataArray and other array-likes with ndim > 0 are never scalars,
         // even when they hold a single element.
         let ndim = val
@@ -702,7 +810,7 @@ pub(crate) fn extract_opt_f64_array<const N: usize>(
     Ok(Some(arr))
 }
 
-#[cfg(feature = "physics")]
+#[inline(never)]
 pub(crate) fn extract_req_nonneg_usize(val: &Bound<'_, PyAny>, field: &str) -> PyResult<usize> {
     if val.is_none() || is_auto_str(val) {
         return Err(crate::type_err(format!(
@@ -720,7 +828,7 @@ pub(crate) fn extract_req_nonneg_usize(val: &Bound<'_, PyAny>, field: &str) -> P
         .map_err(|_| crate::argument_err(format!("{field} value {u} exceeds usize::MAX")))
 }
 
-#[cfg(feature = "physics")]
+#[inline(never)]
 pub(crate) fn extract_opt_nonneg_usize(
     obj: Option<&Bound<'_, PyAny>>,
     field: &str,
@@ -729,6 +837,60 @@ pub(crate) fn extract_opt_nonneg_usize(
         return Ok(None);
     };
     extract_req_nonneg_usize(val, field).map(Some)
+}
+
+#[inline]
+fn is_integer_dtype_kind(kind: &str) -> bool {
+    kind == "i" || kind == "u"
+}
+
+/// Extract an exact integer scalar as `i128` from Python `int`, `__index__`
+/// scalars (such as NumPy integer scalars and 0-d integer `ndarray`s), or 0-d
+/// integer array-likes (such as 0-d `xarray.DataArray` objects).
+///
+/// Rejects booleans, floats, non-integer dtypes, and arrays with `ndim > 0` by
+/// returning `Ok(None)`.
+#[inline(never)]
+pub(crate) fn try_extract_scalar_i128(val: &Bound<'_, PyAny>) -> PyResult<Option<i128>> {
+    if is_bool_like(val)? {
+        return Ok(None);
+    }
+    if val.is_instance_of::<PyInt>() {
+        return Ok(val.extract::<i128>().ok());
+    }
+    if val.is_instance_of::<PyFloat>() {
+        return Ok(None);
+    }
+    // Array-likes with ndim > 0 are never scalar integers, even when size == 1.
+    let ndim = val
+        .getattr_opt("ndim")?
+        .and_then(|n| n.extract::<usize>().ok());
+    if ndim.is_some_and(|n| n > 0) {
+        return Ok(None);
+    }
+    // Fast path for objects implementing `__index__` (e.g., NumPy integer scalars,
+    // 0-d integer `ndarray`, or custom `__index__` objects).
+    if let Ok(v) = val.extract::<i128>() {
+        return Ok(Some(v));
+    }
+    // Fallback for 0-d integer array-likes without `__index__` (e.g., 0-d `xarray.DataArray`).
+    if ndim == Some(0) {
+        let is_int_dtype = val
+            .getattr_opt("dtype")?
+            .and_then(|dt| dt.getattr_opt("kind").ok().flatten())
+            .and_then(|k| k.extract::<String>().ok())
+            .is_some_and(|k| is_integer_dtype_kind(&k));
+        if is_int_dtype {
+            if let Ok(item) = val.call_method0("item") {
+                if !is_bool_like(&item)? {
+                    if let Ok(v) = item.extract::<i128>() {
+                        return Ok(Some(v));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[inline(never)]
@@ -747,12 +909,12 @@ pub(crate) fn extract_opt_usize(
             "{field} must be a positive integer, got bool"
         )));
     }
-    let v: i128 = val.extract().map_err(|_| {
-        crate::type_err(format!(
+    let Some(v) = try_extract_scalar_i128(val)? else {
+        return Err(crate::type_err(format!(
             "{field} must be a positive integer, got {}",
             type_name_str(val)
-        ))
-    })?;
+        )));
+    };
     if v <= 0 {
         return Err(crate::argument_err(format!(
             "{field} must be >= 1, got {v}"
@@ -779,12 +941,12 @@ pub(crate) fn extract_opt_u64(
             "{field} must be a non-negative integer, got bool"
         )));
     }
-    let v: i128 = val.extract().map_err(|_| {
-        crate::type_err(format!(
+    let Some(v) = try_extract_scalar_i128(val)? else {
+        return Err(crate::type_err(format!(
             "{field} must be a non-negative integer, got {}",
             type_name_str(val)
-        ))
-    })?;
+        )));
+    };
     if v < 0 {
         return Err(crate::argument_err(format!(
             "{field} must be >= 0, got {v}"
@@ -818,12 +980,12 @@ pub(crate) fn extract_opt_mem_bytes(
                 crate::argument_err(format!("{field}: invalid memory size string {s:?}"))
             });
     }
-    let v: i128 = val.extract().map_err(|_| {
-        crate::type_err(format!(
+    let Some(v) = try_extract_scalar_i128(val)? else {
+        return Err(crate::type_err(format!(
             "{field} must be an integer or memory size string, got {}",
             type_name_str(val)
-        ))
-    })?;
+        )));
+    };
     if v < 0 {
         return Err(crate::argument_err(format!(
             "{field} must be >= 0, got {v}"
@@ -1294,6 +1456,22 @@ pub(crate) fn check_untyped_ndim_range(
                 "{label} must be {min_ndim}D..={max_ndim}D, got {ndim}D"
             )));
         }
+        return Ok(());
+    }
+    if min_ndim > 0 && (obj.is_instance_of::<PyFloat>() || obj.is_instance_of::<PyInt>()) {
+        return Err(crate::dimension_err(format!(
+            "{label} must be {min_ndim}D..={max_ndim}D, got 0D"
+        )));
+    }
+    if let Some(ndim) = obj
+        .getattr_opt("ndim")?
+        .and_then(|n| n.extract::<usize>().ok())
+    {
+        if ndim < min_ndim || ndim > max_ndim {
+            return Err(crate::dimension_err(format!(
+                "{label} must be {min_ndim}D..={max_ndim}D, got {ndim}D"
+            )));
+        }
     }
     Ok(())
 }
@@ -1384,7 +1562,8 @@ pub(crate) fn is_f32_ndim_range(
 }
 
 #[inline(never)]
-pub(crate) fn parse_pos_usize(val: i64, name: &str) -> PyResult<usize> {
+pub(crate) fn parse_pos_usize(val: StrictI64, name: &str) -> PyResult<usize> {
+    let val = val.0;
     if val <= 0 {
         return Err(crate::argument_err(format!(
             "{name} must be >= 1, got {val}"
@@ -1394,7 +1573,8 @@ pub(crate) fn parse_pos_usize(val: i64, name: &str) -> PyResult<usize> {
 }
 
 #[inline(never)]
-pub(crate) fn parse_nonneg_usize(val: i64, name: &str) -> PyResult<usize> {
+pub(crate) fn parse_nonneg_usize(val: StrictI64, name: &str) -> PyResult<usize> {
+    let val = val.0;
     if val < 0 {
         return Err(crate::argument_err(format!(
             "{name} must be non-negative, got {val}"
@@ -1404,7 +1584,10 @@ pub(crate) fn parse_nonneg_usize(val: i64, name: &str) -> PyResult<usize> {
 }
 
 #[inline(never)]
-pub(crate) fn parse_opt_nonneg_usize(val: Option<i64>, name: &str) -> PyResult<Option<usize>> {
+pub(crate) fn parse_opt_nonneg_usize(
+    val: Option<StrictI64>,
+    name: &str,
+) -> PyResult<Option<usize>> {
     match val {
         None => Ok(None),
         Some(v) => Ok(Some(parse_nonneg_usize(v, name)?)),
@@ -2708,7 +2891,7 @@ pub(crate) fn borrow_1d_or_2d<'py, T: Element + Copy + Send + Sync>(
     match ndim {
         1 => Ok(finish_1d_or_2d_arr1(py, conv.cast::<PyArray1<T>>()?)),
         2 => Ok(finish_1d_or_2d_arr2(conv.cast::<PyArray2<T>>()?)),
-        _ => Err(value_err(format!(
+        _ => Err(crate::dimension_err(format!(
             "{name} must be a 1D or 2D array, got {ndim}D"
         ))),
     }
@@ -2764,7 +2947,7 @@ pub(crate) fn borrow_2d_or_3d<'py, T: Element + Copy + Send + Sync>(
     match ndim {
         2 => Ok(finish_2d_or_3d_arr2(conv.cast::<PyArray2<T>>()?)),
         3 => Ok(finish_2d_or_3d_arr3(conv.cast::<PyArray3<T>>()?)),
-        _ => Err(value_err(format!(
+        _ => Err(crate::dimension_err(format!(
             "{name} must be 2D (ncol, nlev) or 3D (n_outer, nlev, n_inner), got {ndim}D"
         ))),
     }
@@ -2841,7 +3024,7 @@ pub(crate) fn borrow_1_2_3d<'py, T: Element + Copy + Send + Sync>(
         1 => Ok(finish_123_arr1(py, conv.cast::<PyArray1<T>>()?)),
         2 => Ok(finish_123_arr2(conv.cast::<PyArray2<T>>()?)),
         3 => Ok(finish_123_arr3(conv.cast::<PyArray3<T>>()?)),
-        _ => Err(value_err(format!(
+        _ => Err(crate::dimension_err(format!(
             "{name} must be 1D, 2D, or 3D, got {ndim}D"
         ))),
     }
@@ -3772,5 +3955,16 @@ mod tests {
         assert!(!is_real_float_dtype("complex128"));
         assert!(!is_real_float_dtype("int32"));
         assert!(!is_real_float_dtype("bool"));
+    }
+
+    #[test]
+    fn is_integer_dtype_kind_rejects_bool_float_and_non_numeric() {
+        assert!(is_integer_dtype_kind("i"));
+        assert!(is_integer_dtype_kind("u"));
+        assert!(!is_integer_dtype_kind("b"));
+        assert!(!is_integer_dtype_kind("f"));
+        assert!(!is_integer_dtype_kind("c"));
+        assert!(!is_integer_dtype_kind("U"));
+        assert!(!is_integer_dtype_kind("O"));
     }
 }

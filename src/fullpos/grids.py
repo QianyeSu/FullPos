@@ -500,7 +500,15 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
     if isinstance(spec, RegularLatLonGrid):
         return spec
     if isinstance(spec, str):
-        return _parse_regular_latlon_str(spec)
+        stripped = spec.strip()
+        if stripped.startswith("{"):
+            parsed = from_grid_spec(stripped)
+            if not isinstance(parsed, RegularLatLonGrid) or parsed.kind != "regular_ll":
+                raise ValueError(
+                    f"expected regular_ll grid specification, got {type(parsed).__name__}"
+                )
+            return parsed
+        return _parse_regular_latlon_str(stripped)
     if isinstance(spec, Mapping):
         if "family" in spec:
             parsed_gribx = _from_gribx_grid_spec(spec)
@@ -536,6 +544,8 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
                 name=spec.get("name"),
             )
         grid_inc = spec.get("grid")
+        if isinstance(grid_inc, str):
+            return parse_regular_latlon_grid(grid_inc)
         if isinstance(grid_inc, (list, tuple)):
             if len(grid_inc) == 2:
                 lon_step_inc, lat_step_inc = grid_inc[0], grid_inc[1]
@@ -2743,8 +2753,29 @@ def parse_healpix_grid(spec: str | HealpixGrid | Mapping) -> HealpixGrid:
     if isinstance(spec, HealpixGrid):
         return spec
     if isinstance(spec, str):
-        return _parse_healpix_str(spec)
+        stripped = spec.strip()
+        if stripped.startswith("{"):
+            parsed = from_grid_spec(stripped)
+            if not isinstance(parsed, HealpixGrid):
+                raise ValueError(
+                    f"expected HEALPix grid specification, got {type(parsed).__name__}"
+                )
+            return parsed
+        return _parse_healpix_str(stripped)
     if isinstance(spec, Mapping):
+        grid_shorthand = spec.get("grid")
+        if isinstance(grid_shorthand, str):
+            parsed_hp = parse_healpix_grid(grid_shorthand)
+            order_override = _string_attr(
+                spec,
+                "order",
+                "orderingConvention",
+                "GRIB_orderingConvention",
+                "ordering",
+            )
+            if order_override is not None:
+                return HealpixGrid(nside=parsed_hp.nside, order=order_override)
+            return parsed_hp
         nside = _int_attr(spec, "nside", "Nside", "GRIB_Nside", "GRIB_nside")
         if nside is None:
             raise ValueError("HEALPix mapping specification requires 'nside'")
@@ -3728,11 +3759,27 @@ def named_grid(
     return _parse_grid_str(raw)
 
 
+_MAX_FIGURE_SPEC_DEPTH = 16
+
+
 def _parse_figure_spec(
     raw: Any,
     *,
     default_radius: float = EARTH_RADIUS_ECMWF,
 ) -> tuple[float, float | None, float | None]:
+    seen_ids: set[int] = set()
+    depth = 0
+    while isinstance(raw, Mapping) and "name" in raw and len(raw) == 1:
+        obj_id = id(raw)
+        if obj_id in seen_ids:
+            raise ValueError("cyclic figure specification detected")
+        if depth >= _MAX_FIGURE_SPEC_DEPTH:
+            raise ValueError(
+                f"figure specification nesting exceeds maximum depth ({_MAX_FIGURE_SPEC_DEPTH})"
+            )
+        seen_ids.add(obj_id)
+        depth += 1
+        raw = raw["name"]
     if raw is None or (isinstance(raw, Mapping) and not raw):
         return float(default_radius), None, None
     if isinstance(raw, str):
@@ -3751,8 +3798,6 @@ def _parse_figure_spec(
                 raw, "radius_m", "radius", "r", "earth_radius", default=default_radius
             )
             return r, None, None
-        if "name" in raw and len(raw) == 1:
-            return _parse_figure_spec(raw["name"], default_radius=default_radius)
         a_val = _get_opt_float(raw, "a", "semi_major_axis", "major_axis_m")
         b_val = _get_opt_float(raw, "b", "semi_minor_axis", "minor_axis_m")
         r_val = _get_opt_float(raw, "r", "radius", "radius_m", "earth_radius")
@@ -4432,7 +4477,14 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
                 "unstructured grid_spec requires 'latitudes' and 'longitudes'"
             )
         return unstructured_grid(
-            lats, lons, name=str(spec.get("name") or "unstructured")
+            lats,
+            lons,
+            cell_areas=spec.get("cell_areas"),
+            triangles=spec.get("triangles"),
+            quads=spec.get("quads"),
+            cell_offsets=spec.get("cell_offsets"),
+            cell_vertices=spec.get("cell_vertices"),
+            name=str(spec.get("name") or "unstructured"),
         )
     if raw_type in {"curvilinear", "curvilinear_grid"}:
         lats = _first_non_none(spec, "latitudes", "latitude", "lats", "lats_2d")
@@ -4823,12 +4875,23 @@ def to_grid_spec(grid: Any) -> dict[str, Any]:
                 and np.array_equal(grid.lons, canon.lons)
             ):
                 return {"grid": grid.name}
-        return {
+        spec_ug: dict[str, Any] = {
             "type": "unstructured",
             "latitudes": [float(v) for v in grid.lats],
             "longitudes": [float(v) for v in grid.lons],
             "name": grid.name,
         }
+        if grid.cell_areas is not None:
+            spec_ug["cell_areas"] = grid.cell_areas.tolist()
+        if grid.triangles is not None:
+            spec_ug["triangles"] = grid.triangles.tolist()
+        if grid.quads is not None:
+            spec_ug["quads"] = grid.quads.tolist()
+        if grid.cell_offsets is not None:
+            spec_ug["cell_offsets"] = grid.cell_offsets.tolist()
+        if grid.cell_vertices is not None:
+            spec_ug["cell_vertices"] = grid.cell_vertices.tolist()
+        return spec_ug
     raise TypeError(f"unsupported grid type for to_grid_spec: {type(grid).__name__}")
 
 

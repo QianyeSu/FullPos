@@ -822,6 +822,7 @@ def _vertical_velocity_impl(
                 vdim=vdim,
                 n_3d_fields=n_3d_fields,
                 include_output_3d=True,
+                auto_stream=auto_stream,
             )
 
         if div is None and not can_stream:
