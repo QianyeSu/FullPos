@@ -865,18 +865,7 @@ impl StreamingBudgetAccumulator {
         }
 
         self.update_pressure_chunk_impl(
-            k_start,
-            k_stop,
-            u_s,
-            v_s,
-            q_s,
-            t_s,
-            p_s,
-            p_is_1d,
-            phi_s,
-            n_outer,
-            n_inner,
-            &thermo,
+            k_start, k_stop, u_s, v_s, q_s, t_s, p_s, p_is_1d, phi_s, n_outer, n_inner, &thermo,
         );
         self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some())
     }
