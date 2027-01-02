@@ -436,12 +436,16 @@ def _run_horiz_batch_op(
     )
     has_lazy = any(
         _has_lazy_storage(val) for _, val in aligned_items if val is not None
-    )
+    ) or any(_has_lazy_storage(sval) for _, sval in scalar_inputs if sval is not None)
     npoints = int(math.prod(horiz_shape))
-    scalar_arrays: dict[str, np.ndarray | None] = {
-        sname: (np.asarray(sval, dtype=np.float64) if sval is not None else None)
-        for sname, sval in scalar_inputs
-    }
+    scalar_arrays: dict[str, np.ndarray | None] = (
+        {}
+        if has_lazy
+        else {
+            sname: (np.asarray(sval, dtype=np.float64) if sval is not None else None)
+            for sname, sval in scalar_inputs
+        }
+    )
 
     def _run_eager_chunk(
         chunk_map: dict[str, np.ndarray],
@@ -524,6 +528,37 @@ def _run_horiz_batch_op(
                 lead_chunks_opt = cand_lead
             if not _has_unknown_chunks(lead_chunks_opt):
                 break
+        if lead_chunks_opt is None and n_lead > 0:
+            for _, sval in scalar_inputs:
+                if sval is None:
+                    continue
+                s_work_cand = sval
+                if (
+                    is_dataarray(s_work_cand)
+                    and leading_dims
+                    and set(s_work_cand.dims) == set(leading_dims)
+                    and tuple(s_work_cand.dims) != tuple(leading_dims)
+                ):
+                    s_work_cand = s_work_cand.transpose(*leading_dims)
+                d_scand = _lazy_backing(s_work_cand)
+                if d_scand is None or d_scand.ndim != n_lead:
+                    continue
+                if (
+                    tuple(
+                        s if (isinstance(s, float) and math.isnan(s)) else int(s)
+                        for s in d_scand.shape
+                    )
+                    != leading_shape
+                ):
+                    continue
+                cand_lead = _norm_chunks(d_scand.chunks)
+                if lead_chunks_opt is None or (
+                    _has_unknown_chunks(lead_chunks_opt)
+                    and not _has_unknown_chunks(cand_lead)
+                ):
+                    lead_chunks_opt = cand_lead
+                if not _has_unknown_chunks(lead_chunks_opt):
+                    break
         lead_chunks: tuple[tuple[Any, ...], ...] = (
             lead_chunks_opt
             if lead_chunks_opt is not None
@@ -568,6 +603,75 @@ def _run_horiz_batch_op(
             else:
                 dask_slots.append(-1)
                 captured[idx] = _extract_eager_array(val)
+
+        scalar_dask_slots: dict[str, int] = {}
+        eager_scalar_arrays: dict[str, np.ndarray] = {}
+        for sname, sval in scalar_inputs:
+            if sval is None:
+                continue
+            s_aligned = sval
+            if (
+                is_dataarray(s_aligned)
+                and leading_dims
+                and set(s_aligned.dims) == set(leading_dims)
+                and tuple(s_aligned.dims) != tuple(leading_dims)
+            ):
+                s_aligned = s_aligned.transpose(*leading_dims)
+            d_sarr = _lazy_backing(s_aligned)
+            if d_sarr is None:
+                eager_scalar_arrays[sname] = np.asarray(s_aligned, dtype=np.float64)
+                continue
+            s_known_shape = all(
+                not (isinstance(d, float) and math.isnan(d)) for d in d_sarr.shape
+            )
+            if d_sarr.ndim == 0:
+                d_sexp = d_sarr[(None,) * full_ndim]
+            elif (
+                s_known_shape and int(math.prod(int(d) for d in d_sarr.shape)) <= 1
+            ) or n_lead == 0:
+                rechunk_all = {
+                    ax: -1 for ax in range(d_sarr.ndim) if len(d_sarr.chunks[ax]) > 1
+                }
+                d_s1 = d_sarr.rechunk(rechunk_all) if rechunk_all else d_sarr
+                d_sexp = d_s1.reshape((1,) * full_ndim)
+            elif d_sarr.ndim == n_lead:
+                s_rechunk: dict[int, Any] = {}
+                for ax in range(n_lead):
+                    if d_sarr.chunks[ax] != lead_chunks[ax] and not _has_unknown_chunks(
+                        (lead_chunks[ax],)
+                    ):
+                        s_rechunk[ax] = lead_chunks[ax]
+                d_s1 = d_sarr.rechunk(s_rechunk) if s_rechunk else d_sarr
+                d_sexp = d_s1[(slice(None),) * n_lead + (None,) * horiz_ndim]
+            elif (
+                d_sarr.ndim == 1
+                and n_lead >= 2
+                and s_known_shape
+                and all(isinstance(d, int) for d in leading_shape)
+                and int(d_sarr.shape[0]) == math.prod(leading_shape)
+            ):
+                d_s1 = (
+                    d_sarr.rechunk({0: -1}) if len(d_sarr.chunks[0]) > 1 else d_sarr
+                ).reshape(leading_shape)
+                s_rechunk = {
+                    ax: lead_chunks[ax]
+                    for ax in range(n_lead)
+                    if d_s1.chunks[ax] != lead_chunks[ax]
+                    and not _has_unknown_chunks((lead_chunks[ax],))
+                }
+                if s_rechunk:
+                    d_s1 = d_s1.rechunk(s_rechunk)
+                d_sexp = d_s1[(slice(None),) * n_lead + (None,) * horiz_ndim]
+            else:
+                rechunk_all = {
+                    ax: -1 for ax in range(d_sarr.ndim) if len(d_sarr.chunks[ax]) > 1
+                }
+                d_s1 = d_sarr.rechunk(rechunk_all) if rechunk_all else d_sarr
+                d_sexp = d_s1.reshape((-1,))[
+                    (None,) * n_lead + (slice(None),) + (None,) * max(0, horiz_ndim - 1)
+                ]
+            scalar_dask_slots[sname] = len(lazy_inputs)
+            lazy_inputs.append(d_sexp)
 
         def _slice_captured_block(
             arr_c: np.ndarray,
@@ -702,11 +806,12 @@ def _run_horiz_batch_op(
                     cmap[name] = _slice_captured_block(
                         captured[idx], locs, chunk_loc, blk_shape
                     )
-            smap = {
+            smap: dict[str, np.ndarray] = {
                 sk: _slice_scalar_block(sv, locs, chunk_loc, blk_shape[:n_lead])
-                for sk, sv in scalar_arrays.items()
-                if sv is not None
+                for sk, sv in eager_scalar_arrays.items()
             }
+            for sk, slot in scalar_dask_slots.items():
+                smap[sk] = np.asarray(blocks[slot], dtype=np.float64).reshape(-1)
             evaluated = _run_eager_chunk(cmap, smap)
             box = np.empty((1,) * len(target_chunks_full), dtype=object)
             box[(0,) * len(target_chunks_full)] = evaluated

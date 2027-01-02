@@ -421,6 +421,7 @@ def _run_horiz_lazy_array(
     num_threads: int | None = None,
     out_dtype_override: np.dtype[Any] | None = None,
     aux_leading_arrays: tuple[Any, ...] = (),
+    aux_spatial_arrays: tuple[Any, ...] = (),
     preserve_axis_order: bool = False,
     run_block: Callable[..., np.ndarray],
 ) -> Any:
@@ -475,6 +476,26 @@ def _run_horiz_lazy_array(
         if aux_da.chunks != moved.chunks:
             aux_da = aux_da.rechunk(moved.chunks)
         aligned_aux.append(aux_da)
+
+    for s_aux in aux_spatial_arrays:
+        if s_aux is None:
+            continue
+        if is_dask_array(s_aux):
+            if s_aux.ndim == 0:
+                s_flat = s_aux.reshape((1,))
+            else:
+                rechunk_all = {
+                    i: -1 for i in range(s_aux.ndim) if len(s_aux.chunks[i]) > 1
+                }
+                s_single = s_aux.rechunk(rechunk_all) if rechunk_all else s_aux
+                s_flat = s_single.reshape((int(math.prod(s_single.shape)),))
+        else:
+            s_np = np.asarray(s_aux).reshape((-1,))
+            s_flat = da.from_array(s_np, chunks=(s_np.size,))
+        s_exp = s_flat[
+            (None,) * horiz_start + (slice(None),) + (None,) * max(0, horiz_ndim - 1)
+        ]
+        aligned_aux.append(s_exp)
 
     def _wrapped_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
         with scoped_threads(num_threads):
@@ -3443,9 +3464,45 @@ def caas_filter(
         leading_dims: list[str] | None = None,
         hdims: tuple[str, ...] | None = None,
         name: str,
-    ) -> np.ndarray | None:
+        keep_lazy: bool = False,
+    ) -> Any:
         if aux is None:
             return None
+        if keep_lazy and (is_dask_xarray(aux) or is_dask_array(aux)):
+            if is_dataarray(aux):
+                if (
+                    leading_dims is not None
+                    and hdims is not None
+                    and set(aux.dims) == set(leading_dims) | set(hdims)
+                ):
+                    d_aux: Any = aux.transpose(*leading_dims, *hdims).data
+                elif hdims is not None and set(aux.dims) == set(hdims):
+                    d_aux = aux.transpose(*hdims).data
+                else:
+                    d_aux = aux.data
+            else:
+                d_aux = aux
+            if d_aux.shape == horiz_shape or d_aux.shape == (n_pts,):
+                rechunk_all = {
+                    i: -1 for i in range(d_aux.ndim) if len(d_aux.chunks[i]) > 1
+                }
+                d_single = d_aux.rechunk(rechunk_all) if rechunk_all else d_aux
+                return d_single.reshape((n_pts,))
+            full_shape = leading_shape + horiz_shape
+            nfields = 1 if not leading_shape else int(np.prod(leading_shape))
+            if leading_shape and (
+                d_aux.shape == full_shape or d_aux.shape == (nfields, n_pts)
+            ):
+                return d_aux
+            if leading_shape and da_dims is None and d_aux.ndim == len(full_shape):
+                moved_aux, moved_lead, _, _ = _move_horizontal_axes_to_end(
+                    d_aux, horiz_shape, axis
+                )
+                if moved_lead == leading_shape:
+                    return moved_aux
+            raise ValueError(
+                f"{name} shape {d_aux.shape} does not match horizontal shape {horiz_shape} or full shape {full_shape}"
+            )
         if is_dataarray(aux):
             if (
                 leading_dims is not None
@@ -3482,6 +3539,74 @@ def caas_filter(
             f"{name} shape {arr_aux.shape} does not match horizontal shape {horiz_shape} or full shape {full_shape}"
         )
 
+    def _coerce_caas_aux_block(blk: np.ndarray, n_pts: int) -> np.ndarray:
+        target_dtype = np.float32 if blk.dtype == np.float32 else np.float64
+        return np.ascontiguousarray(blk, dtype=target_dtype).reshape((n_pts,))
+
+    def _run_caas_lazy_with_aux(
+        d_vals: Any,
+        *,
+        horiz_shape: tuple[int, ...],
+        n_pts: int,
+        eff_ax: int | tuple[int, ...],
+        w_arg: Any,
+        lo_arg: Any,
+        hi_arg: Any,
+        chunks_opt: Any = None,
+        preserve_axis_order: bool = False,
+    ) -> Any:
+        aux_spatial: list[Any] = []
+        w_slot = -1
+        lo_slot = -1
+        hi_slot = -1
+        if is_dask_array(w_arg):
+            w_slot = len(aux_spatial)
+            aux_spatial.append(w_arg)
+        if is_dask_array(lo_arg):
+            lo_slot = len(aux_spatial)
+            aux_spatial.append(lo_arg)
+        if is_dask_array(hi_arg):
+            hi_slot = len(aux_spatial)
+            aux_spatial.append(hi_arg)
+
+        def _run_blk(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
+            w_blk = (
+                _coerce_caas_aux_block(aux_blks[w_slot], n_pts)
+                if w_slot >= 0
+                else w_arg
+            )
+            lo_blk = (
+                _coerce_caas_aux_block(aux_blks[lo_slot], n_pts)
+                if lo_slot >= 0
+                else lo_arg
+            )
+            hi_blk = (
+                _coerce_caas_aux_block(aux_blks[hi_slot], n_pts)
+                if hi_slot >= 0
+                else hi_arg
+            )
+            return _run_caas_moved(
+                blk,
+                blk.shape[: blk.ndim - len(horiz_shape)],
+                horiz_shape,
+                w_blk,
+                lo_blk,
+                hi_blk,
+            )
+
+        return _run_horiz_lazy_array(
+            d_vals,
+            horiz_shape=horiz_shape,
+            tgt_shape=horiz_shape,
+            axis=eff_ax,
+            chunk_size=chunk_size,
+            chunks=chunks_opt,
+            num_threads=num_threads,
+            aux_spatial_arrays=tuple(aux_spatial),
+            preserve_axis_order=preserve_axis_order,
+            run_block=_run_blk,
+        )
+
     def _resolve_weights_for_da(
         da: xr.DataArray,
         hdims: tuple[str, ...],
@@ -3491,7 +3616,9 @@ def caas_filter(
         n_pts: int,
         grid_opt,
         area_cache: dict[object, np.ndarray],
-    ) -> np.ndarray | None:
+        *,
+        keep_lazy: bool = False,
+    ) -> Any:
         if weights is not None:
             return _prepare_aux_array(
                 weights,
@@ -3502,6 +3629,7 @@ def caas_filter(
                 leading_dims=leading_dims,
                 hdims=hdims,
                 name="weights",
+                keep_lazy=keep_lazy,
             )
         resolved_g = grid_opt
         if resolved_g is None:
@@ -3537,6 +3665,7 @@ def caas_filter(
             n_pts,
             grid_opt,
             area_cache,
+            keep_lazy=True,
         )
         lo_arg = _prepare_aux_array(
             lo,
@@ -3547,6 +3676,7 @@ def caas_filter(
             leading_dims=leading_dims,
             hdims=hdims,
             name="lo",
+            keep_lazy=True,
         )
         hi_arg = _prepare_aux_array(
             hi,
@@ -3557,30 +3687,32 @@ def caas_filter(
             leading_dims=leading_dims,
             hdims=hdims,
             name="hi",
+            keep_lazy=True,
         )
-        if is_dask_xarray(transposed):
+        has_lazy_aux = any(is_dask_array(a) for a in (w_arg, lo_arg, hi_arg))
+        if is_dask_xarray(transposed) or has_lazy_aux:
             if any(a is not None and a.ndim >= 2 for a in (w_arg, lo_arg, hi_arg)):
                 raise ValueError(
                     "Dask caas_filter requires spatial/scalar weights, lo, and hi"
                 )
-            aligned = _apply_lazy_da_named_chunks(
-                transposed, leading_dims, hdims, chunks
-            )
-            out_da = _run_horiz_lazy_array(
-                aligned.data,
+            if is_dask_xarray(transposed):
+                aligned = _apply_lazy_da_named_chunks(
+                    transposed, leading_dims, hdims, chunks
+                )
+                d_vals = aligned.data
+            else:
+                import dask.array as dask_da
+
+                t_np = np.asarray(transposed.values)
+                d_vals = dask_da.from_array(t_np, chunks=t_np.shape)
+            out_da = _run_caas_lazy_with_aux(
+                d_vals,
                 horiz_shape=horiz_shape,
-                tgt_shape=horiz_shape,
-                axis=-1,
-                chunk_size=chunk_size,
-                num_threads=num_threads,
-                run_block=lambda blk: _run_caas_moved(
-                    blk,
-                    blk.shape[: blk.ndim - len(hdims)],
-                    horiz_shape,
-                    w_arg,
-                    lo_arg,
-                    hi_arg,
-                ),
+                n_pts=n_pts,
+                eff_ax=-1,
+                w_arg=w_arg,
+                lo_arg=lo_arg,
+                hi_arg=hi_arg,
             )
             return out_da, target_dims
 
@@ -3688,16 +3820,26 @@ def caas_filter(
     if parsed_grid is not None:
         horiz_shape = _grid_horiz_shape(parsed_grid)
     elif weights is not None:
-        w_np = np.asarray(weights)
+        if (
+            is_dask_array(weights)
+            or is_dataarray(weights)
+            or isinstance(weights, np.ndarray)
+        ):
+            w_ndim = int(weights.ndim)
+            w_shape = tuple(int(s) for s in weights.shape)
+        else:
+            w_np = np.asarray(weights)
+            w_ndim = int(w_np.ndim)
+            w_shape = tuple(int(s) for s in w_np.shape)
         if isinstance(eff_axis, tuple):
             horiz_shape = tuple(values.shape[int(a)] for a in eff_axis)
         elif (
             int(eff_axis) == -1
-            and w_np.ndim >= 2
-            and values.ndim >= w_np.ndim
-            and values.shape[-w_np.ndim :] == w_np.shape
+            and w_ndim >= 2
+            and values.ndim >= w_ndim
+            and tuple(int(s) for s in values.shape[-w_ndim:]) == w_shape
         ):
-            horiz_shape = w_np.shape
+            horiz_shape = w_shape
         else:
             ax = int(eff_axis) + values.ndim if int(eff_axis) < 0 else int(eff_axis)
             horiz_shape = (values.shape[ax],)
@@ -3708,7 +3850,9 @@ def caas_filter(
         horiz_shape = (values.shape[ax],)
     n_pts = int(np.prod(horiz_shape))
 
-    if is_dask_array(values):
+    if is_dask_array(values) or any(
+        is_dask_array(a) or is_dask_xarray(a) for a in (weights, lo, hi)
+    ):
         w_arg_d = (
             grid_cell_areas(parsed_grid)
             if (weights is None and parsed_grid is not None)
@@ -3718,31 +3862,42 @@ def caas_filter(
                 leading_shape=(),
                 n_pts=n_pts,
                 name="weights",
+                keep_lazy=True,
             )
         )
         lo_arg_d = _prepare_aux_array(
-            lo, horiz_shape=horiz_shape, leading_shape=(), n_pts=n_pts, name="lo"
+            lo,
+            horiz_shape=horiz_shape,
+            leading_shape=(),
+            n_pts=n_pts,
+            name="lo",
+            keep_lazy=True,
         )
         hi_arg_d = _prepare_aux_array(
-            hi, horiz_shape=horiz_shape, leading_shape=(), n_pts=n_pts, name="hi"
-        )
-        return _run_horiz_lazy_array(
-            values,
+            hi,
             horiz_shape=horiz_shape,
-            tgt_shape=horiz_shape,
-            axis=eff_axis,
-            chunk_size=chunk_size,
-            chunks=chunks,
-            num_threads=num_threads,
+            leading_shape=(),
+            n_pts=n_pts,
+            name="hi",
+            keep_lazy=True,
+        )
+        if is_dask_array(values):
+            d_vals_raw: Any = values
+        else:
+            import dask.array as dask_da
+
+            vals_np = np.asarray(values)
+            d_vals_raw = dask_da.from_array(vals_np, chunks=vals_np.shape)
+        return _run_caas_lazy_with_aux(
+            d_vals_raw,
+            horiz_shape=horiz_shape,
+            n_pts=n_pts,
+            eff_ax=eff_axis,
+            w_arg=w_arg_d,
+            lo_arg=lo_arg_d,
+            hi_arg=hi_arg_d,
+            chunks_opt=chunks,
             preserve_axis_order=True,
-            run_block=lambda blk: _run_caas_moved(
-                blk,
-                blk.shape[: blk.ndim - len(horiz_shape)],
-                horiz_shape,
-                w_arg_d,
-                lo_arg_d,
-                hi_arg_d,
-            ),
         )
 
     arr = np.asarray(values)

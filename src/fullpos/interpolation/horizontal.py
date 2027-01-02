@@ -15,7 +15,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
-from .._mask_validation import coerce_bool_mask
+from .._mask_validation import coerce_bool_mask, coerce_lazy_bool_mask
 from .._resource_budget import _validate_chunk_size_arg, map_blocks_with_context
 from .._types import GridLike
 from .._xarray_compat import (
@@ -705,7 +705,8 @@ def _extract_target_mask_array(
     target_dims: tuple[str, ...] | None = None,
     target_grid: Any = None,
     allow_flat_1d: bool = False,
-) -> np.ndarray | None:
+    keep_lazy: bool = False,
+) -> Any:
     """Validate and align a NumPy or xarray.DataArray target_mask to target horizontal dims."""
     if target_mask is None:
         return None
@@ -752,12 +753,29 @@ def _extract_target_mask_array(
             raise ValueError(
                 f"target_mask dims {tm_dims} must match target horizontal dims {expected_desc}"
             )
+        if keep_lazy and is_dask_xarray(aligned_da):
+            mask_lazy = coerce_lazy_bool_mask(aligned_da.data, name="target_mask")
+            if mask_lazy.shape != target_shape:
+                raise ValueError(
+                    f"target_mask must have target horizontal shape {target_shape}, got {mask_lazy.shape}"
+                )
+            return mask_lazy
         mask = coerce_bool_mask(aligned_da.values, name="target_mask")
         if mask.shape != target_shape:
             raise ValueError(
                 f"target_mask must have target horizontal shape {target_shape}, got {mask.shape}"
             )
         return mask
+
+    if keep_lazy and is_dask_array(target_mask):
+        mask_lazy = coerce_lazy_bool_mask(target_mask, name="target_mask")
+        if mask_lazy.shape != target_shape and not (
+            allow_flat_1d and mask_lazy.shape == (int(math.prod(target_shape)),)
+        ):
+            raise ValueError(
+                f"target_mask must have target horizontal shape {target_shape}, got {mask_lazy.shape}"
+            )
+        return mask_lazy
 
     mask = coerce_bool_mask(target_mask, name="target_mask")
     if mask.shape != target_shape and not (
@@ -1179,8 +1197,13 @@ def _build_horizontal_slab_runner(
 
     tgt_deg_cache: tuple[np.ndarray, np.ndarray] | None = None
 
-    def _run_slab(flat_slab: np.ndarray, mask_slab: np.ndarray | None) -> np.ndarray:
+    def _run_slab(
+        flat_slab: np.ndarray,
+        mask_slab: np.ndarray | None,
+        tgt_mask_override: np.ndarray | None = None,
+    ) -> np.ndarray:
         nonlocal tgt_deg_cache
+        eff_tgt_mask = tgt_mask_arr if tgt_mask_override is None else tgt_mask_override
         is_single = flat_slab.ndim == 1
         n_rows = 1 if is_single else flat_slab.shape[0]
         use_masked = use_masked_base
@@ -1209,6 +1232,11 @@ def _build_horizontal_slab_runner(
                 flat_tgt_lons_rad,
                 flat_tgt_mask,
             ) = prepared_meta
+            eff_flat_tgt_mask = (
+                flat_tgt_mask
+                if tgt_mask_override is None
+                else np.ascontiguousarray(tgt_mask_override.reshape(-1), dtype=bool)
+            )
 
             def _orient_flat(arr_in: np.ndarray, target_dt: Any) -> np.ndarray:
                 row_single = arr_in.ndim == 1
@@ -1260,7 +1288,7 @@ def _build_horizontal_slab_runner(
                         monotonic=mono,
                         kslwide=kslw,
                         flat_src_mask=sm1,
-                        flat_tgt_mask=flat_tgt_mask,
+                        flat_tgt_mask=eff_flat_tgt_mask,
                         missing_value=missing_value,
                         fallback_radius=fallback_radius,
                         fill_value=float("nan"),
@@ -1278,7 +1306,7 @@ def _build_horizontal_slab_runner(
                         monotonic=mono,
                         kslwide=kslw,
                         flat_src_mask=mask_c,
-                        flat_tgt_mask=flat_tgt_mask,
+                        flat_tgt_mask=eff_flat_tgt_mask,
                         missing_value=missing_value,
                         fallback_radius=fallback_radius,
                         fill_value=float("nan"),
@@ -1380,7 +1408,7 @@ def _build_horizontal_slab_runner(
                     monotonic=mono,
                     kslwide=kslw,
                     source_mask=mask_in,
-                    target_mask=tgt_mask_arr,
+                    target_mask=eff_tgt_mask,
                     missing_value=missing_value,
                     fallback_radius=fallback_radius,
                     missing_mode=eff_missing_mode,
@@ -1401,9 +1429,9 @@ def _build_horizontal_slab_runner(
             if n_rows == 1 and not is_single:
                 out = out.reshape((1,) + tgt_shape)
 
-        if not use_masked and tgt_mask_arr is not None:
+        if not use_masked and eff_tgt_mask is not None:
             mask_b = (
-                tgt_mask_arr if is_single else tgt_mask_arr.reshape((1,) + tgt_shape)
+                eff_tgt_mask if is_single else eff_tgt_mask.reshape((1,) + tgt_shape)
             )
             out = np.where(mask_b, out, out_dtype.type(np.nan))
         if out.dtype != out_dtype:
@@ -1459,11 +1487,15 @@ def _horizontal_interpolate(
         runner_prepared_geom = None
     tgt_shape = resolved_target["shape"]
     tgt_mask_arr = _extract_target_mask_array(
-        target_mask, tgt_shape, target_grid=resolved_target.get("grid")
+        target_mask, tgt_shape, target_grid=resolved_target.get("grid"), keep_lazy=True
     )
+    tgt_mask_is_dask = is_dask_array(tgt_mask_arr)
     disk_mask = resolved_target.get("disk_mask")
-    if disk_mask is not None:
-        tgt_mask_arr = disk_mask if tgt_mask_arr is None else (tgt_mask_arr & disk_mask)
+    static_tgt_mask: np.ndarray | None = None if tgt_mask_is_dask else tgt_mask_arr
+    if not tgt_mask_is_dask and disk_mask is not None:
+        static_tgt_mask = (
+            disk_mask if static_tgt_mask is None else (static_tgt_mask & disk_mask)
+        )
     val_dtype = np.dtype(values.dtype) if is_dask else np.asarray(values).dtype
     out_dtype = (
         np.dtype(np.float32) if val_dtype == np.float32 else np.dtype(np.float64)
@@ -1481,7 +1513,7 @@ def _horizontal_interpolate(
         fallback_radius=fallback_radius,
         source_mask=source_mask,
         target_mask=target_mask,
-        tgt_mask_arr=tgt_mask_arr,
+        tgt_mask_arr=static_tgt_mask,
         missing_value=missing_value,
         missing_mode=missing_mode,
         source_grid=source_grid,
@@ -1491,8 +1523,20 @@ def _horizontal_interpolate(
     )
 
     def _exec_moved(
-        arr_in: np.ndarray, lead_shape: tuple[int, ...], mask_arg: np.ndarray | None
+        arr_in: np.ndarray,
+        lead_shape: tuple[int, ...],
+        mask_arg: np.ndarray | None,
+        tgt_mask_block: np.ndarray | None = None,
     ) -> np.ndarray:
+        slab_fn = (
+            run_slab
+            if tgt_mask_block is None
+            else (
+                lambda flat_s, mask_s: run_slab(
+                    flat_s, mask_s, tgt_mask_override=tgt_mask_block
+                )
+            )
+        )
         return _run_horiz_slabbed_moved(
             arr_in,
             leading_shape=lead_shape,
@@ -1505,38 +1549,55 @@ def _horizontal_interpolate(
             operator_name=f"horizontal_{method}",
             mask_arg=mask_arg,
             rust_self_chunked=True,
-            run_slab=run_slab,
+            run_slab=slab_fn,
         )
 
-    if is_dask:
+    if is_dask or tgt_mask_is_dask:
         if is_dask_xarray(source_mask) or is_dask_array(source_mask):
             raise ValueError(
                 "Dask-backed source_mask is not supported; pass NumPy mask"
             )
-        axes = _normalize_axis(axis, values.ndim, len(source_shape))
+        if is_dask:
+            d_values: Any = values
+        else:
+            import dask.array as dask_da
+
+            vals_np = np.asarray(values)
+            d_values = dask_da.from_array(vals_np, chunks=vals_np.shape)
+        axes = _normalize_axis(axis, d_values.ndim, len(source_shape))
         lead_count = math.prod(
-            int(values.shape[i]) for i in range(values.ndim) if i not in axes
+            int(d_values.shape[i]) for i in range(d_values.ndim) if i not in axes
         )
         static_mask = _prepare_source_mask(
             source_mask,
-            values_shape=values.shape,
+            values_shape=d_values.shape,
             source_shape=source_shape,
             axis=axis,
             flat_count=lead_count,
         )
         if static_mask is not None and static_mask.ndim >= 2:
             raise ValueError("Dask horizontal_interpolate requires spatial source_mask")
+
+        def _run_lazy_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
+            tm_blk: np.ndarray | None = None
+            if tgt_mask_is_dask:
+                tm_blk = np.asarray(aux_blks[0], dtype=bool).reshape(tgt_shape)
+                if disk_mask is not None:
+                    tm_blk = tm_blk & disk_mask
+            return _exec_moved(
+                blk, blk.shape[: blk.ndim - len(source_shape)], static_mask, tm_blk
+            )
+
         return _run_horiz_lazy_array(
-            values,
+            d_values,
             horiz_shape=source_shape,
             tgt_shape=tgt_shape,
             axis=-1 if axis is None else axis,
             chunk_size=chunk_size,
             num_threads=num_threads,
             out_dtype_override=out_dtype,
-            run_block=lambda blk: _exec_moved(
-                blk, blk.shape[: blk.ndim - len(source_shape)], static_mask
-            ),
+            aux_spatial_arrays=(tgt_mask_arr,) if tgt_mask_is_dask else (),
+            run_block=_run_lazy_block,
         )
 
     arr = np.asarray(values)
@@ -1601,11 +1662,15 @@ def _horizontal_interpolate_data_array(
     target_grid = resolved_target["grid"]
     tgt_shape = resolved_target["shape"]
     tgt_mask_arr = _extract_target_mask_array(
-        target_mask, tgt_shape, target_grid=target_grid
+        target_mask, tgt_shape, target_grid=target_grid, keep_lazy=True
     )
+    tgt_mask_is_dask = is_dask_array(tgt_mask_arr)
     disk_mask = resolved_target.get("disk_mask")
-    if disk_mask is not None:
-        tgt_mask_arr = disk_mask if tgt_mask_arr is None else (tgt_mask_arr & disk_mask)
+    static_tgt_mask: np.ndarray | None = None if tgt_mask_is_dask else tgt_mask_arr
+    if not tgt_mask_is_dask and disk_mask is not None:
+        static_tgt_mask = (
+            disk_mask if static_tgt_mask is None else (static_tgt_mask & disk_mask)
+        )
     prepared_mask = _prepare_da_source_mask(
         source_mask, transposed, source, leading_dims, orig_obj=obj
     )
@@ -1625,7 +1690,7 @@ def _horizontal_interpolate_data_array(
         fallback_radius=fallback_radius,
         source_mask=source_mask,
         target_mask=target_mask,
-        tgt_mask_arr=tgt_mask_arr,
+        tgt_mask_arr=static_tgt_mask,
         missing_value=missing_value,
         missing_mode=missing_mode,
         source_grid=source_grid,
@@ -1634,8 +1699,20 @@ def _horizontal_interpolate_data_array(
     )
 
     def _exec_da_moved(
-        arr_in: np.ndarray, lead_shape: tuple[int, ...], mask_arg: np.ndarray | None
+        arr_in: np.ndarray,
+        lead_shape: tuple[int, ...],
+        mask_arg: np.ndarray | None,
+        tgt_mask_block: np.ndarray | None = None,
     ) -> np.ndarray:
+        slab_fn = (
+            run_slab
+            if tgt_mask_block is None
+            else (
+                lambda flat_s, mask_s: run_slab(
+                    flat_s, mask_s, tgt_mask_override=tgt_mask_block
+                )
+            )
+        )
         return _run_horiz_slabbed_moved(
             arr_in,
             leading_shape=lead_shape,
@@ -1648,17 +1725,24 @@ def _horizontal_interpolate_data_array(
             operator_name=f"horizontal_{method}",
             mask_arg=mask_arg,
             rust_self_chunked=True,
-            run_slab=run_slab,
+            run_slab=slab_fn,
         )
 
-    if is_dask_xarray(transposed):
+    if is_dask_xarray(transposed) or tgt_mask_is_dask:
         if is_dask_xarray(source_mask) or is_dask_array(source_mask):
             raise ValueError(
                 "Dask-backed source_mask is not supported; pass NumPy/eager mask"
             )
-        aligned = _apply_lazy_da_named_chunks(
-            transposed, leading_dims, tuple(source["dims"]), chunks
-        )
+        if is_dask_xarray(transposed):
+            aligned = _apply_lazy_da_named_chunks(
+                transposed, leading_dims, tuple(source["dims"]), chunks
+            )
+            aligned_data: Any = aligned.data
+        else:
+            import dask.array as dask_da
+
+            t_np = np.asarray(transposed.values)
+            aligned_data = dask_da.from_array(t_np, chunks=t_np.shape)
         src_hdims = tuple(source["dims"])
         n_src_pts = math.prod(source_shape)
         if prepared_mask is None:
@@ -1682,17 +1766,27 @@ def _horizontal_interpolate_data_array(
             static_mask = None
         if prepared_mask is not None and static_mask is None:
             raise ValueError("Dask horizontal_interpolate requires spatial source_mask")
+
+        def _run_da_lazy_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
+            tm_blk: np.ndarray | None = None
+            if tgt_mask_is_dask:
+                tm_blk = np.asarray(aux_blks[0], dtype=bool).reshape(tgt_shape)
+                if disk_mask is not None:
+                    tm_blk = tm_blk & disk_mask
+            return _exec_da_moved(
+                blk, blk.shape[: blk.ndim - len(source_shape)], static_mask, tm_blk
+            )
+
         out_values: Any = _run_horiz_lazy_array(
-            aligned.data,
+            aligned_data,
             horiz_shape=source_shape,
             tgt_shape=tgt_shape,
             axis=-1,
             chunk_size=chunk_size,
             num_threads=num_threads,
             out_dtype_override=out_dtype,
-            run_block=lambda blk: _exec_da_moved(
-                blk, blk.shape[: blk.ndim - len(source_shape)], static_mask
-            ),
+            aux_spatial_arrays=(tgt_mask_arr,) if tgt_mask_is_dask else (),
+            run_block=_run_da_lazy_block,
         )
     else:
         leading_shape_full = transposed.shape[: len(leading_dims)]
