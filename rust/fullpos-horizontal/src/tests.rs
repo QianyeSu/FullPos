@@ -6678,11 +6678,38 @@ fn masked_horizontal_honors_polar_mode_legacy_and_fallback() {
                         ref_f1[j]
                     );
                 }
-                // Masked polar cell in f0_nan[0] must resolve finitely with fallback_radius=2
+                // Masked polar cell in f0_nan[0] (North Pole, 80°N) must resolve finitely with fallback_radius=2
                 assert!(
-                    got[0].is_finite(),
-                    "{label} {method:?}/{mode:?} fallback failed"
+                    got[..ntgt].iter().all(|v| v.is_finite()),
+                    "{label} {method:?}/{mono:?}/{mode:?} fallback failed on masked field"
                 );
+                if mode == crate::PolarMode::Legacy {
+                    let got_no_fb =
+                        crate::horizontal_masked_kernel_batch_field_major_for_grid_with_polar_mode(
+                            &batch,
+                            2,
+                            src_grid.clone(),
+                            &src_lats,
+                            tgt_lats,
+                            tgt_lons,
+                            method,
+                            mono,
+                            1,
+                            mode,
+                            MaskedApplyOptions {
+                                fallback_radius: 0,
+                                missing_mode: MissingValueMode::Renormalize,
+                                ..MaskedApplyOptions::default()
+                            },
+                        )
+                        .unwrap();
+                    let np_idx = if label == "separable" { 24 } else { 0 };
+                    assert!(
+                        got_no_fb[np_idx].is_nan(),
+                        "{label} {method:?}/{mono:?} expected NaN at masked North Pole without fallback, got {}",
+                        got_no_fb[np_idx]
+                    );
+                }
             }
         }
     }

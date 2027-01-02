@@ -197,3 +197,40 @@ def test_masked_unstructured_targets_honor_polar_mode(method: str) -> None:
     np.testing.assert_allclose(
         got_batch[1], ref_1, rtol=1e-11, atol=1e-12, equal_nan=True
     )
+
+
+@pytest.mark.parametrize(
+    "method,shape_preserving",
+    [
+        ("bilinear", False),
+        ("quadratic12", False),
+        ("quadratic12", True),
+    ],
+)
+@pytest.mark.parametrize("polar_mode", ["legacy", "slextpol"])
+def test_regular_latlon_live_vs_fpw_polar_mode_parity(
+    tmp_path,
+    method: str,
+    shape_preserving: bool,
+    polar_mode: str,
+) -> None:
+    """RegularLatLonGrid live execution and .fpw weights must honor the same polar_mode."""
+    rng = np.random.default_rng(37)
+    kw: dict[str, object] = {"shape_preserving": True} if shape_preserving else {}
+    rg = Regridder(
+        "LL10",
+        "LL30.0",
+        method=method,
+        polar_mode=polar_mode,
+        **kw,
+    )
+    nlat, nlon = rg.source_shape
+    field = (280.0 + 25.0 * rng.standard_normal((nlat, nlon))).astype(np.float64)
+
+    fpw = tmp_path / f"ll_{method}_{int(shape_preserving)}_{polar_mode}.fpw"
+    rg.save_weights(fpw)
+    rg_loaded = Regridder.from_weights(fpw, mmap=False)
+
+    live = rg(field)
+    loaded = rg_loaded(field)
+    np.testing.assert_allclose(loaded, live, rtol=1e-11, atol=1e-12, equal_nan=True)
