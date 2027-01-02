@@ -298,6 +298,80 @@ def test_clear_caches_resets_conservative_and_healpix_caches_cleanly():
     np.testing.assert_array_equal(a1, a2)
 
 
+@pytest.mark.parametrize(
+    "src_name,tgt_name",
+    [
+        ("H3", "H6"),
+        ("H6", "H3"),
+        ("H3", "H9"),
+        ("H6", "H12"),
+        ("H3", "H5"),
+        ("H5", "H7"),
+    ],
+)
+def test_healpix_non_pow2_polar_ring_exact_conservation_and_zero_leakage(
+    src_name: str, tgt_name: str
+) -> None:
+    src_grid = parse_healpix_grid(src_name)
+    src_areas = grid_cell_areas(src_name)
+    tgt_areas = grid_cell_areas(tgt_name)
+
+    for pole_slice in (slice(0, 4), slice(src_grid.npoints - 4, src_grid.npoints)):
+        field = np.zeros(src_grid.npoints, dtype=np.float64)
+        field[pole_slice] = 1.0
+        out = conservative_interpolate(
+            field, source_grid=src_name, target_grid=tgt_name
+        )
+        src_mass = float(np.sum(field * src_areas))
+        tgt_mass = float(np.sum(out * tgt_areas))
+        rel_err = abs(tgt_mass - src_mass) / src_mass
+        assert rel_err < 1.0e-14, (
+            f"{src_name}->{tgt_name} ({pole_slice}): rel_err={rel_err:.3e}"
+        )
+
+        if src_name == "H3" and tgt_name == "H6" and pole_slice == slice(0, 4):
+            nz = np.flatnonzero(out > 0.0)
+            assert nz.size == 16, (
+                f"H3->H6 North polar ring expected 16 nonzero pixels, got {nz.size}"
+            )
+            np.testing.assert_allclose(out[nz], 1.0, rtol=1.0e-14, atol=1.0e-14)
+            # Zero leakage beyond the 16 exact child pixels (rings 3+ start at index 24)
+            assert float(np.max(np.abs(out[24:]))) == 0.0
+
+
+@pytest.mark.parametrize(
+    "src_name,tgt_name",
+    [
+        ("H3", "C4"),
+        ("C4", "H3"),
+        ("H6", "C8"),
+        ("C8", "H6"),
+        ("H5", "C6"),
+        ("C6", "H5"),
+    ],
+)
+def test_healpix_cubed_sphere_exact_polar_conservation(
+    src_name: str, tgt_name: str
+) -> None:
+    src_areas = grid_cell_areas(src_name).reshape(-1)
+    tgt_areas = grid_cell_areas(tgt_name).reshape(-1)
+    if src_name.startswith("H"):
+        src_grid = parse_healpix_grid(src_name)
+        field = np.zeros(src_grid.npoints, dtype=np.float64)
+        field[:4] = 1.0
+        field[-4:] = 2.0
+    else:
+        n = int(src_name[1:])
+        rng = np.random.default_rng(123)
+        field = (1.0 + rng.random((6, n, n))).astype(np.float64)
+
+    out = conservative_interpolate(field, source_grid=src_name, target_grid=tgt_name)
+    src_mass = float(np.sum(field.reshape(-1) * src_areas))
+    tgt_mass = float(np.sum(out.reshape(-1) * tgt_areas))
+    rel_err = abs(tgt_mass - src_mass) / src_mass
+    assert rel_err < 1.0e-13, f"{src_name}->{tgt_name}: rel_err={rel_err:.3e}"
+
+
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_gaussian_to_healpix_masks_nonlinear_and_quadratic12_parity(dtype):
     o8 = fullpos.grids.parse_grid("O8")

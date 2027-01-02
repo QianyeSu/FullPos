@@ -12,9 +12,9 @@ use fullpos_core::streaming::{
 use fullpos_core::{runtime_config, FullposError, HealpixGridSpec, HealpixOrder, Result};
 
 use crate::conservative::{
-    append_csr_slab, build_row_tiled_csr, chunks_to_csr, clip_poly_to_convex_quad_area,
-    csr_slab_budget_bytes, finalize_csr_weights, healpix_convex_pieces_ring, AreaSpec,
-    ConservativeGrid, Quad2D, RingGridDesc, RingLonSpec,
+    append_csr_slab, build_row_tiled_csr, chunks_to_csr, csr_slab_budget_bytes,
+    finalize_csr_weights, poly_lon_z_vs_healpix_pixel_area, precompute_healpix_target_geoms,
+    AreaSpec, ConservativeGrid, RingGridDesc, RingLonSpec,
 };
 use crate::fe::FeMesh;
 use crate::plan::{should_parallelize, BoundedLruCache, Fingerprint};
@@ -1236,13 +1236,6 @@ fn build_cubed_vs_ring_csr(
     (row_ptr, col_idx, weights)
 }
 
-/// Sutherland–Hodgman clipping of a `(lon, z)` polygon against a `Quad2D`
-/// (stack-allocated fast path up to 64 vertices with cold heap fallback).
-#[inline]
-fn clip_quad2d_poly(subject: &[[f64; 2]], clipper: &Quad2D, clip_shift_x: f64) -> f64 {
-    clip_poly_to_convex_quad_area::<64, _>(subject, clipper, clip_shift_x)
-}
-
 fn cubed_quad_to_lon_z_polys(
     q: [[f64; 3]; 4],
     panel: usize,
@@ -1336,58 +1329,10 @@ fn build_cubed_vs_healpix_csr(
     let (_, edge_1d) = gnomonic_1d_axes(n, cs.layout);
     let total_cs = cs.npoints();
     let hp_nested = hp.order == HealpixOrder::Nested;
+    let hp_ns_f = hp.nside as f64;
+    let area_eps = 1.0e-14 * hp.pixel_area_sr();
 
-    struct HpGeom {
-        pieces: [Quad2D; 2],
-        npieces: u8,
-        x_min: f64,
-        x_max: f64,
-        y_min: f64,
-        y_max: f64,
-        user_idx: u32,
-    }
-
-    let mut hp_geoms = Vec::with_capacity(hp.npoints);
-    let mut ring_z_min = vec![f64::INFINITY; hp.nrings];
-    let mut ring_z_max = vec![f64::NEG_INFINITY; hp.nrings];
-    for jr in 0..hp.nrings {
-        let start = hp.ring_offset(jr);
-        let nr = hp.ring_nlon(jr);
-        let mut r_ymin = f64::INFINITY;
-        let mut r_ymax = f64::NEG_INFINITY;
-        for rpix in start..start + nr {
-            let (pieces, npieces) = healpix_convex_pieces_ring(hp, rpix);
-            let mut x_min = f64::INFINITY;
-            let mut x_max = f64::NEG_INFINITY;
-            let mut y_min = f64::INFINITY;
-            let mut y_max = f64::NEG_INFINITY;
-            for pc in &pieces[..npieces as usize] {
-                let (a, b, c, d) = pc.bbox();
-                x_min = x_min.min(a);
-                x_max = x_max.max(b);
-                y_min = y_min.min(c);
-                y_max = y_max.max(d);
-            }
-            r_ymin = r_ymin.min(y_min);
-            r_ymax = r_ymax.max(y_max);
-            let user_idx = if hp_nested {
-                hp.ring_to_nest(rpix) as u32
-            } else {
-                rpix as u32
-            };
-            hp_geoms.push(HpGeom {
-                pieces,
-                npieces,
-                x_min,
-                x_max,
-                y_min,
-                y_max,
-                user_idx,
-            });
-        }
-        ring_z_min[jr] = r_ymin;
-        ring_z_max[jr] = r_ymax;
-    }
+    let (hp_geoms, ring_z_min, ring_z_max) = precompute_healpix_target_geoms(hp);
 
     let eval_cs_into = |cs_idx: usize,
                         z_filter: Option<(f64, f64)>,
@@ -1436,7 +1381,7 @@ fn build_cubed_vs_healpix_csr(
             for k in 0..span {
                 let col = (c_lo + k).rem_euclid(r_n as isize) as usize;
                 let hg = &hp_geoms[r_start + col];
-                if hg.y_max <= z_min || hg.y_min >= z_max {
+                if hg.pix.y_max <= z_min || hg.pix.y_min >= z_max {
                     continue;
                 }
                 // Reject pixels outside the active output slab before any polygon clipping.
@@ -1450,16 +1395,14 @@ fn build_cubed_vs_healpix_csr(
                 }
                 let mut area = 0.0_f64;
                 for shift in [-TWO_PI, 0.0, TWO_PI] {
-                    if hg.x_max + shift <= sx_min || hg.x_min + shift >= sx_max {
+                    if hg.pix.x_max + shift <= sx_min || hg.pix.x_min + shift >= sx_max {
                         continue;
                     }
                     for poly in &polys {
-                        for hp_p in &hg.pieces[..hg.npieces as usize] {
-                            area += clip_quad2d_poly(poly, hp_p, shift);
-                        }
+                        area += poly_lon_z_vs_healpix_pixel_area(poly, hp_ns_f, &hg.pix, shift);
                     }
                 }
-                if area > 1.0e-18 {
+                if area > area_eps {
                     if cubed_is_target {
                         local.push((cs_idx as u32, hg.user_idx, area));
                     } else if let Some((r0, _)) = row_filter {
@@ -1548,8 +1491,8 @@ fn build_cubed_vs_healpix_csr(
         let mut row_z_min = vec![f64::INFINITY; n_tgt];
         let mut row_z_max = vec![f64::NEG_INFINITY; n_tgt];
         for hg in &hp_geoms {
-            row_z_min[hg.user_idx as usize] = hg.y_min;
-            row_z_max[hg.user_idx as usize] = hg.y_max;
+            row_z_min[hg.user_idx as usize] = hg.pix.y_min;
+            row_z_max[hg.user_idx as usize] = hg.pix.y_max;
         }
         for t0 in (0..n_tgt).step_by(max_rows_per_slab) {
             let slab_pts = (n_tgt - t0).min(max_rows_per_slab);
