@@ -1271,6 +1271,7 @@ def _build_horizontal_slab_runner(
             f1 = fields_c if is_single else fields_c[0]
             if use_masked:
                 norm_m = _normalize_any_method(normalized_method)
+                norm_p = _normalize_polar_mode(polar_mode)
                 if n_rows == 1:
                     sm1 = (
                         None
@@ -1293,6 +1294,7 @@ def _build_horizontal_slab_runner(
                         fallback_radius=fallback_radius,
                         fill_value=float("nan"),
                         missing_mode=eff_missing_mode,
+                        polar_mode=norm_p,
                     )
                 else:
                     out = _horizontal_masked_regular_kernel_batch_prepared(
@@ -1311,6 +1313,7 @@ def _build_horizontal_slab_runner(
                         fallback_radius=fallback_radius,
                         fill_value=float("nan"),
                         missing_mode=eff_missing_mode,
+                        polar_mode=norm_p,
                     )
             elif use_prepared_regular:
                 norm_m = _normalize_regular_method(normalized_method)
@@ -1412,6 +1415,7 @@ def _build_horizontal_slab_runner(
                     missing_value=missing_value,
                     fallback_radius=fallback_radius,
                     missing_mode=eff_missing_mode,
+                    polar_mode=polar_mode,
                 )
             else:
                 active_fn = kernel if n_rows == 1 else batch_kernel

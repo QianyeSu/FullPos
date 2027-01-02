@@ -6581,3 +6581,109 @@ fn healpix_exact_analytic_polar_cap_overlaps_all_builders() {
         assert!(rel2 < 1.0e-13, "C{cs_n}->H{ns} conservation rel_err={rel2}");
     }
 }
+
+#[test]
+fn masked_horizontal_honors_polar_mode_legacy_and_fallback() {
+    let spec = GaussianGridSpec::regular(8, 16).unwrap();
+    let src_grid = SourceRowGrid::from(spec.clone());
+    let src_lats: Vec<f64> = (0..8)
+        .map(|i| (80.0 - 160.0 * (i as f64) / 7.0).to_radians())
+        .collect();
+    let nsrc = src_grid.npoints;
+
+    let mut f0 = vec![0.0_f64; nsrc];
+    let mut f1 = vec![0.0_f64; nsrc];
+    for i in 0..nsrc {
+        f0[i] = 270.0 + ((i % 13) as f64) * 2.5;
+        f1[i] = 260.0 + ((i % 11) as f64) * 3.0;
+    }
+    let mut batch = Vec::with_capacity(2 * nsrc);
+    let mut f0_nan = f0.clone();
+    f0_nan[0] = f64::NAN;
+    f0_nan[20] = f64::NAN;
+    batch.extend_from_slice(&f0_nan);
+    batch.extend_from_slice(&f1);
+
+    // Separable target grid spanning poles
+    let tlat_1d: Vec<f64> = [-90.0_f64, -60.0, 0.0, 60.0, 90.0]
+        .iter()
+        .map(|d| d.to_radians())
+        .collect();
+    let tlon_1d: Vec<f64> = (0..6).map(|i| (i as f64 * 60.0).to_radians()).collect();
+    let mut sep_lats = Vec::new();
+    let mut sep_lons = Vec::new();
+    for &la in &tlat_1d {
+        for &lo in &tlon_1d {
+            sep_lats.push(la);
+            sep_lons.push(lo);
+        }
+    }
+
+    // Scattered unstructured target points near poles
+    let scat_lats: Vec<f64> = [89.0_f64, 82.0, 15.0, -82.0, -89.0]
+        .iter()
+        .map(|d| d.to_radians())
+        .collect();
+    let scat_lons: Vec<f64> = [10.0_f64, 75.0, 140.0, 210.0, 305.0]
+        .iter()
+        .map(|d| d.to_radians())
+        .collect();
+
+    for (tgt_lats, tgt_lons, label) in [
+        (&sep_lats, &sep_lons, "separable"),
+        (&scat_lats, &scat_lons, "unstructured"),
+    ] {
+        for (method, mono) in [
+            (InterpolationMethod::Bilinear, MonotonicMode::None),
+            (InterpolationMethod::Quadratic12, MonotonicMode::None),
+            (InterpolationMethod::Quadratic12, MonotonicMode::Clamp4Point),
+        ] {
+            for mode in [crate::PolarMode::Legacy, crate::PolarMode::Slextpol] {
+                let ref_f1 = crate::horizontal_regular_kernel_for_grid_with_polar_mode(
+                    &f1,
+                    src_grid.clone(),
+                    &src_lats,
+                    tgt_lats,
+                    tgt_lons,
+                    method,
+                    mono,
+                    mode,
+                )
+                .unwrap();
+                let got =
+                    crate::horizontal_masked_kernel_batch_field_major_for_grid_with_polar_mode(
+                        &batch,
+                        2,
+                        src_grid.clone(),
+                        &src_lats,
+                        tgt_lats,
+                        tgt_lons,
+                        method,
+                        mono,
+                        1,
+                        mode,
+                        MaskedApplyOptions {
+                            fallback_radius: 2,
+                            missing_mode: MissingValueMode::Renormalize,
+                            ..MaskedApplyOptions::default()
+                        },
+                    )
+                    .unwrap();
+                let ntgt = tgt_lats.len();
+                for j in 0..ntgt {
+                    assert!(
+                        (got[ntgt + j] - ref_f1[j]).abs() <= 1.0e-11,
+                        "{label} {method:?}/{mono:?}/{mode:?} mismatch at {j}: got={} ref={}",
+                        got[ntgt + j],
+                        ref_f1[j]
+                    );
+                }
+                // Masked polar cell in f0_nan[0] must resolve finitely with fallback_radius=2
+                assert!(
+                    got[0].is_finite(),
+                    "{label} {method:?}/{mode:?} fallback failed"
+                );
+            }
+        }
+    }
+}
