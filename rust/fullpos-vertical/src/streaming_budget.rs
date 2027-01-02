@@ -26,8 +26,8 @@ use crate::constants::{
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, FloatSlice, FloatSliceIn,
-    HalfPressureSeamTracker, HalfPressureSpan, HydrostaticStreamState, MergeableAccumulator,
-    RowBuf, StreamingAccumulator, StreamingMemoryEstimate,
+    HalfPressureSeamTracker, HydrostaticStreamState, MergeableAccumulator, PendingHalfSpan, RowBuf,
+    StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::streaming_column::validate_chunked_half_pressures;
 
@@ -869,23 +869,32 @@ impl StreamingBudgetAccumulator {
             n_inner,
             self.hydrostatic.is_reversed(),
         )?;
-        let incoming_span = HalfPressureSpan::extract(
-            k_start,
-            k_stop,
-            p_s,
-            p_is_1d,
-            chunk_half_levels,
-            n_outer,
-            n_inner,
-        );
-        if let Some(ref seam) = self.half_seam {
-            seam.validate_span(&incoming_span)?;
-        }
+        let pending_half = if let Some(ref seam) = self.half_seam {
+            Some(seam.validate_chunk(
+                k_start,
+                k_stop,
+                p_s,
+                p_is_1d,
+                chunk_half_levels,
+                n_outer,
+                n_inner,
+            )?)
+        } else {
+            None
+        };
         let thermo = resolve_custom_thermo(Some(self.hydrostatic.constants()))?;
         if self.ncol == 0 {
             self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some())?;
-            if let Some(ref mut seam) = self.half_seam {
-                seam.commit_span(incoming_span);
+            if let (Some(ref mut seam), Some(pending)) = (&mut self.half_seam, pending_half) {
+                seam.commit_chunk(
+                    pending,
+                    k_start,
+                    k_stop,
+                    p_s,
+                    chunk_half_levels,
+                    n_outer,
+                    n_inner,
+                );
             }
             return Ok(());
         }
@@ -894,8 +903,16 @@ impl StreamingBudgetAccumulator {
             k_start, k_stop, u_s, v_s, q_s, t_s, p_s, p_is_1d, phi_s, n_outer, n_inner, &thermo,
         );
         self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some())?;
-        if let Some(ref mut seam) = self.half_seam {
-            seam.commit_span(incoming_span);
+        if let (Some(ref mut seam), Some(pending)) = (&mut self.half_seam, pending_half) {
+            seam.commit_chunk(
+                pending,
+                k_start,
+                k_stop,
+                p_s,
+                chunk_half_levels,
+                n_outer,
+                n_inner,
+            );
         }
         Ok(())
     }
