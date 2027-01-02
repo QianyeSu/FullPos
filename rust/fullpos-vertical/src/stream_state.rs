@@ -3904,10 +3904,10 @@ impl HalfPressureSeamTracker {
         let parallelize = should_parallelize(ncol.saturating_mul(n_half));
         match pending {
             PendingHalfSpan::AppendInPlace => {
-                let last = self
-                    .spans
-                    .last_mut()
-                    .expect("AppendInPlace requires existing span");
+                let Some(last) = self.spans.last_mut() else {
+                    debug_assert!(false, "AppendInPlace requires existing span");
+                    return;
+                };
                 debug_assert_eq!(last.k_stop, k_start);
                 last.k_stop = k_stop;
                 if let SpanBoundary::PerCol {
@@ -3976,10 +3976,10 @@ impl HalfPressureSeamTracker {
                 }
             }
             PendingHalfSpan::PrependInPlace => {
-                let first = self
-                    .spans
-                    .first_mut()
-                    .expect("PrependInPlace requires existing span");
+                let Some(first) = self.spans.first_mut() else {
+                    debug_assert!(false, "PrependInPlace requires existing span");
+                    return;
+                };
                 debug_assert_eq!(first.k_start, k_stop);
                 first.k_start = k_start;
                 if let SpanBoundary::PerCol {
