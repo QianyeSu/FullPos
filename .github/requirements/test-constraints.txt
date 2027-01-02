@@ -1,0 +1,16 @@
+# Pinned CI test and stubtest constraints across Python 3.10, 3.12, and 3.14.
+# NumPy major-version selection is controlled by the matrix NUMPY_SPEC
+# (numpy>=1.26,<2 on Python 3.10; numpy>=2 on Python 3.12 and 3.14).
+maturin==1.17.3
+pytest==9.2.0
+pytest-xdist==3.9.0
+mypy==2.5.0
+dask==2026.11.0
+xarray==2025.6.1; python_version < "3.12"
+xarray==2026.12.0; python_version >= "3.12"
+zarr==2.18.3; python_version < "3.12"
+zarr==3.5.0; python_version >= "3.12"
+scipy==1.15.3; python_version < "3.12"
+scipy==1.18.1; python_version >= "3.12"
+pyproj==3.7.1; python_version < "3.12"
+pyproj==3.8.0; python_version >= "3.12"
