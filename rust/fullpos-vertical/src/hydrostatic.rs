@@ -2271,20 +2271,30 @@ fn gprh_unified_impl(
                 ));
             }
         }
-        GprhPressure::Hybrid { ps, .. } => {
+        GprhPressure::Hybrid { ak, bk, ps } => {
             if ps.len() != ncol {
                 return Err(FullposError::dim_mismatch(
                     format!("ps length {ncol}"),
                     ps.len().to_string(),
                 ));
             }
+            let mut ps_min = f64::INFINITY;
+            let mut ps_max = f64::NEG_INFINITY;
             for (j, &p_s) in ps.iter().enumerate() {
                 if !p_s.is_finite() || p_s <= 0.0 {
                     return Err(FullposError::InvalidArgument(format!(
                         "gprh_hybrid: surface pressure must be positive and finite at col {j}, got {p_s}"
                     )));
                 }
+                if p_s < ps_min {
+                    ps_min = p_s;
+                }
+                if p_s > ps_max {
+                    ps_max = p_s;
+                }
             }
+            validate_hybrid_coeffs(ak, bk, nlev)?;
+            let _ = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
         }
     }
     if clip && (!rh_min.is_finite() || !rh_max.is_finite() || rh_min > rh_max) {

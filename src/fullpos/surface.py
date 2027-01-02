@@ -61,6 +61,7 @@ from .metadata import (
     _DERIVED_VAR_ATTRS,
     _VAR_IDENTITY_GRIB_ATTRS,
     append_history,
+    finalize_attrs,
     format_regrid_history,
     preserve_source_grid_attrs,
     update_target_grid_attrs,
@@ -1362,6 +1363,9 @@ def _lazy_map_aligned_arrays(
     target_chunks: Any = None,
     broadcast_shape: tuple[int, ...] | None = None,
     out_keys_len: int | None = None,
+    num_threads: int | None = None,
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
 ) -> Any:
     import dask.array as dask_da
 
@@ -1446,12 +1450,21 @@ def _lazy_map_aligned_arrays(
             return map_blocks_with_context(
                 _unk_blk,
                 *dask_slots,
+                context_num_threads=num_threads,
+                context_budget=budget,
+                context_policy=policy,
                 dtype=out_dtype,
                 chunks=((out_keys_len,), *eff_chunks),
                 new_axis=0,
             )
         return map_blocks_with_context(
-            _unk_blk, *dask_slots, dtype=out_dtype, chunks=eff_chunks
+            _unk_blk,
+            *dask_slots,
+            context_num_threads=num_threads,
+            context_budget=budget,
+            context_policy=policy,
+            dtype=out_dtype,
+            chunks=eff_chunks,
         )
     dask_items = [a for a in arrays if is_dask_array(a)]
     d_primary = max(dask_items, key=lambda x: x.ndim)
@@ -1483,11 +1496,22 @@ def _lazy_map_aligned_arrays(
         return map_blocks_with_context(
             fn,
             *aligned,
+            context_num_threads=num_threads,
+            context_budget=budget,
+            context_policy=policy,
             dtype=out_dtype,
             chunks=((out_keys_len,), *eff_chunks),
             new_axis=0,
         )
-    return map_blocks_with_context(fn, *aligned, dtype=out_dtype, chunks=eff_chunks)
+    return map_blocks_with_context(
+        fn,
+        *aligned,
+        context_num_threads=num_threads,
+        context_budget=budget,
+        context_policy=policy,
+        dtype=out_dtype,
+        chunks=eff_chunks,
+    )
 
 
 def _run_dict_slabbed(
@@ -1978,6 +2002,7 @@ def diagnose_surface_achmt(
     surface_constants: SurfaceLayerConstantsLike = None,
     moist_constants: MoistThermoConstantsLike = None,
     keep_attrs: bool = True,
+    num_threads: int | None = None,
 ):
     """Diagnose screen-level 2 m (``t2m``, ``q2m``, ``rh2m``) and 10 m (``u10m``, ``v10m``,
     ``wind_speed_10m``) fields via OpenIFS ``FPACHMT`` Monin–Obukhov surface-layer similarity.
@@ -2051,6 +2076,9 @@ def diagnose_surface_achmt(
             out_dtype=out_dtype,
             broadcast_shape=broadcast_shape,
             out_keys_len=len(out_names),
+            num_threads=num_threads,
+            budget=budget,
+            policy=policy,
         )
         raw = {k: stacked[i] for i, k in enumerate(out_names)}
         out_shape: tuple[Any, ...] = tuple(stacked.shape[1:])
@@ -2090,6 +2118,7 @@ def diagnose_surface_achmt(
             chunk_size=chunk_size,
             budget=budget,
             policy=policy,
+            num_threads=num_threads,
         )
         out_shape = broadcast_shape
 
@@ -2168,11 +2197,17 @@ def _run_modify_precip_slabbed(
     chunk_size: int | Literal["auto"] | None,
     budget: ResourceBudget | None,
     policy: PlannerPolicy | None = None,
+    num_threads: int | None = None,
 ) -> np.ndarray:
     from . import _ectrans
 
     _validate_chunk_size_arg(chunk_size, 1)
     eff_policy = coerce_planner_policy(policy)
+    eff_threads = (
+        num_threads
+        if num_threads is not None
+        else (budget.num_threads if budget is not None else None)
+    )
     work_dtype = (
         np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
     )
@@ -2182,7 +2217,7 @@ def _run_modify_precip_slabbed(
         else np.ascontiguousarray(arr, dtype=work_dtype)
     )
     if not lead_shape:
-        with scoped_threads(budget.num_threads if budget is not None else None):
+        with scoped_threads(eff_threads):
             res = _call_modify_precip(_ectrans, arr_c.reshape(tail_shape), pl_arr)
         return res.reshape(tail_shape)
 
@@ -2209,7 +2244,7 @@ def _run_modify_precip_slabbed(
         policy=eff_policy,
         operator=op,
     )
-    with scoped_threads(budget.num_threads if budget is not None else None):
+    with scoped_threads(eff_threads):
         if slab_k >= n_fields:
             return _call_modify_precip(_ectrans, flat, pl_arr).reshape(
                 lead_shape + tail_shape
@@ -2230,6 +2265,7 @@ def _lazy_modify_precip(
     chunk_size: int | Literal["auto"] | None,
     budget: ResourceBudget | None,
     policy: PlannerPolicy | None = None,
+    num_threads: int | None = None,
 ) -> Any:
 
     _validate_chunk_size_arg(chunk_size, 1)
@@ -2251,11 +2287,13 @@ def _lazy_modify_precip(
             chunk_size=chunk_size,
             budget=budget,
             policy=policy,
+            num_threads=num_threads,
         )
 
     return map_blocks_with_context(
         _blk,
         d_ready,
+        context_num_threads=num_threads,
         context_budget=budget,
         context_policy=policy,
         dtype=work_dtype,
@@ -2273,6 +2311,7 @@ def modify_precipitation_field(
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | None = None,
+    num_threads: int | None = None,
 ):
     """Apply OpenIFS CY49R1 ``FPMODPREC`` precipitation pre-modification prior to horizontal interpolation.
 
@@ -2297,6 +2336,7 @@ def modify_precipitation_field(
                 chunk_size=chunk_size,
                 budget=budget,
                 policy=policy,
+                num_threads=num_threads,
             ),
             skip_non_horizontal=False,
             keep_attrs=keep_attrs,
@@ -2371,6 +2411,7 @@ def modify_precipitation_field(
                 chunk_size=chunk_size,
                 budget=budget,
                 policy=policy,
+                num_threads=num_threads,
             )
         else:
             res = _run_modify_precip_slabbed(
@@ -2381,6 +2422,7 @@ def modify_precipitation_field(
                 chunk_size=chunk_size,
                 budget=budget,
                 policy=policy,
+                num_threads=num_threads,
             )
 
         xr = import_xarray()
@@ -2425,6 +2467,7 @@ def modify_precipitation_field(
                 chunk_size=chunk_size,
                 budget=budget,
                 policy=policy,
+                num_threads=num_threads,
             )
             return (
                 dask_da.moveaxis(out_d, -1, ax_norm)
@@ -2447,6 +2490,7 @@ def modify_precipitation_field(
             chunk_size=chunk_size,
             budget=budget,
             policy=policy,
+            num_threads=num_threads,
         )
         return dask_da.transpose(out_d, iperm) if iperm is not None else out_d
 
@@ -2471,6 +2515,7 @@ def modify_precipitation_field(
             chunk_size=chunk_size,
             budget=budget,
             policy=policy,
+            num_threads=num_threads,
         )
         return np.moveaxis(res, -1, ax) if ax not in (-1, arr.ndim - 1) else res
 
@@ -2491,6 +2536,7 @@ def modify_precipitation_field(
         chunk_size=chunk_size,
         budget=budget,
         policy=policy,
+        num_threads=num_threads,
     )
     return np.transpose(res, inv_perm) if inv_perm is not None else res
 
@@ -2862,11 +2908,14 @@ def diagnose_sim_ref_max(
             num_threads=num_threads,
         )
         xr = import_xarray()
-        attrs = dict(reflectivity.attrs) if keep_attrs else {}
-        attrs["long_name"] = "Simulated maximum radar reflectivity"
-        attrs = append_history(
-            attrs,
-            f"fullpos diagnose_sim_ref_max max_height_m={eff_max_h} clip_non_negative={eff_clip}",
+        attrs = finalize_attrs(
+            reflectivity.attrs,
+            keep_attrs=keep_attrs,
+            updates={"long_name": "Simulated maximum radar reflectivity"},
+            history_entry=(
+                f"fullpos diagnose_sim_ref_max max_height_m={eff_max_h} "
+                f"clip_non_negative={eff_clip}"
+            ),
         )
         return xr.DataArray(
             res,
@@ -3317,13 +3366,13 @@ def diagnose_simulated_reflectivity(
         and _shapes_compatible(tuple(ref_da.shape), out_shape)
     ):
         xr = import_xarray()
-        base_attrs = dict(temperature.attrs) if keep_attrs else {}
         if len(out_keys) == 1:
             k = out_keys[0]
-            attrs = dict(base_attrs)
-            attrs["units"] = unit_attrs[k]
-            attrs = append_history(
-                attrs, f"fullpos diagnose_simulated_reflectivity units={units_norm}"
+            attrs = finalize_attrs(
+                temperature.attrs,
+                keep_attrs=keep_attrs,
+                updates={"units": unit_attrs[k]},
+                history_entry=f"fullpos diagnose_simulated_reflectivity units={units_norm}",
             )
             return xr.DataArray(
                 raw[k],
@@ -3338,7 +3387,11 @@ def diagnose_simulated_reflectivity(
                 dims=ref_da.dims,
                 coords=ref_da.coords,
                 name=k,
-                attrs={**base_attrs, "units": unit_attrs[k]},
+                attrs=finalize_attrs(
+                    temperature.attrs,
+                    keep_attrs=keep_attrs,
+                    updates={"units": unit_attrs[k]},
+                ),
             )
             for k in out_keys
         }
@@ -3346,8 +3399,10 @@ def diagnose_simulated_reflectivity(
             return da_map
         return xr.Dataset(
             da_map,
-            attrs=append_history(
-                base_attrs, "fullpos diagnose_simulated_reflectivity units=both"
+            attrs=finalize_attrs(
+                temperature.attrs,
+                keep_attrs=keep_attrs,
+                history_entry="fullpos diagnose_simulated_reflectivity units=both",
             ),
         )
     if len(out_keys) == 1:

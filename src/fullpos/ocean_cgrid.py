@@ -66,6 +66,7 @@ from .grids import (
 from .metadata import (
     append_history,
     clear_grid_grib_attrs,
+    finalize_attrs,
     format_regrid_history,
     update_target_grid_attrs,
 )
@@ -1730,15 +1731,21 @@ def cgrid_divergence(
             num_threads=num_threads,
         )
         xr = import_xarray()
-        coords, attrs, _ = _cgrid_coords_and_gm(
+        coords, base_attrs, _ = _cgrid_coords_and_gm(
             u_t, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs
         )
-        attrs["standard_name"] = "divergence_of_sea_water_velocity"
-        attrs["long_name"] = "Horizontal divergence on Arakawa-C T-grid"
-        attrs["units"] = "s-1"
-        attrs["fullpos_grid_kind"] = "arakawa_c"
-        attrs = append_history(
-            attrs, f"fullpos cgrid_divergence grid={cg.name} north_fold={cg.north_fold}"
+        attrs = finalize_attrs(
+            base_attrs,
+            keep_attrs=keep_attrs,
+            updates={
+                "standard_name": "divergence_of_sea_water_velocity",
+                "long_name": "Horizontal divergence on Arakawa-C T-grid",
+                "units": "s-1",
+                "fullpos_grid_kind": "arakawa_c",
+            },
+            history_entry=(
+                f"fullpos cgrid_divergence grid={cg.name} north_fold={cg.north_fold}"
+            ),
         )
         return xr.DataArray(
             div_arr,

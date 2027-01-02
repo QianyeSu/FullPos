@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     import numpy as np
     import xarray as xr
 
+    from ._resource_budget import ResourceBudget
     from ._vertical.constants import ThermodynamicConstantsLike
     from ._vertical.vfe import VfeConfigLike
     from .interpolation.zarr_io import StreamRegridPlan, WorkerPoolPlan
@@ -1470,6 +1471,7 @@ class FullposDataArrayAccessor(
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
         chunks: dict[str, int] | None = None,
+        budget: ResourceBudget | None = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
     ) -> xr.DataArray:
@@ -1489,6 +1491,7 @@ class FullposDataArrayAccessor(
             chunk_size=chunk_size,
             forward_chunk_size=True,
             chunks=chunks,
+            budget=budget,
             max_mem=max_mem,
             num_threads=num_threads,
         )
@@ -1506,6 +1509,7 @@ class FullposDataArrayAccessor(
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
         chunks: dict[str, int] | None = None,
+        budget: ResourceBudget | None = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
     ) -> xr.DataArray:
@@ -1525,6 +1529,7 @@ class FullposDataArrayAccessor(
             chunk_size=chunk_size,
             forward_chunk_size=True,
             chunks=chunks,
+            budget=budget,
             max_mem=max_mem,
             num_threads=num_threads,
         )
@@ -3289,6 +3294,7 @@ class FullposDatasetAccessor(
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
         chunks: dict[str, int] | None = None,
+        budget: ResourceBudget | None = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
     ) -> xr.Dataset:
@@ -3310,6 +3316,7 @@ class FullposDatasetAccessor(
             chunk_size=chunk_size,
             forward_chunk_size=True,
             chunks=chunks,
+            budget=budget,
             max_mem=max_mem,
             num_threads=num_threads,
         )
@@ -3329,6 +3336,7 @@ class FullposDatasetAccessor(
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
         chunks: dict[str, int] | None = None,
+        budget: ResourceBudget | None = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
     ) -> xr.Dataset:
@@ -3350,6 +3358,7 @@ class FullposDatasetAccessor(
             chunk_size=chunk_size,
             forward_chunk_size=True,
             chunks=chunks,
+            budget=budget,
             max_mem=max_mem,
             num_threads=num_threads,
         )

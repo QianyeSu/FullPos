@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
     _HAS_NATIVE = False
 
 
-def _analytical_space_view_areas_sr(grid) -> np.ndarray:
+def _pointwise_space_view_areas_sr(grid) -> np.ndarray:
     valid = grid.earth_disk_mask()
     h, k = grid.scale_factors()
     hk = h * k
@@ -78,14 +78,25 @@ def test_space_view_valid_solid_angles_and_off_disk_zero(
     assert np.all(areas_sr[~disk] == 0.0)
     assert np.all(np.isfinite(areas_sr[disk]) & (areas_sr[disk] > 0.0))
 
-    # Total valid disk solid angle agrees to < 0.5% with analytical solid angles
-    ref_areas = _analytical_space_view_areas_sr(sv)
-    total_got = float(np.sum(areas_sr[disk]))
-    total_ref = float(np.sum(ref_areas[disk]))
-    assert abs(total_got - total_ref) / total_ref < 0.005
-    np.testing.assert_allclose(areas_sr, ref_areas, rtol=1e-12, atol=1e-14)
+    # Interior pixels well away from the limb agree with center-Jacobian area at O(dx^2)
+    h, _ = sv.scale_factors()
+    interior_core = disk & np.isfinite(h) & (h > 0.5)
+    assert bool(interior_core.any())
+    ref_areas = _pointwise_space_view_areas_sr(sv)
+    np.testing.assert_allclose(
+        areas_sr[interior_core],
+        ref_areas[interior_core],
+        rtol=3.5e-2 if shape_n == 21 else 2.0e-3,
+        atol=1e-12,
+    )
 
-    # End-to-end mass_streamfunction with NaN off-disk wind matches analytical single-bin integral
+    # Total valid disk solid angle is bounded by exact visible Earth solid angle (< 4*pi)
+    total_got = float(np.sum(areas_sr[disk]))
+    exact_sphere_cap = 2.0 * math.pi * (1.0 - _WGS84_A / (_WGS84_A + sv.altitude))
+    assert 0.85 * exact_sphere_cap < total_got <= exact_sphere_cap * 1.001
+    assert total_got < 4.0 * math.pi
+
+    # End-to-end mass_streamfunction with NaN off-disk wind matches exact single-bin integral
     p_half = np.array([0.0, 50_000.0, 100_000.0], dtype=np.float64)
     v_2d = np.where(disk, _RG, np.nan)
     v = np.broadcast_to(v_2d[None, :, :], (2, shape_n, shape_n)).copy()
@@ -98,9 +109,93 @@ def test_space_view_valid_solid_angles_and_off_disk_zero(
         bin_edges=np.array([-90.0, 90.0], dtype=np.float64),
         below_surface="clamp",
     )
-    expected_psi = (EARTH_RADIUS_ECMWF / math.pi) * total_ref * 100_000.0
+    expected_radius = math.sqrt(_projected_authalic_radius_sq(sv))
+    expected_psi = (expected_radius / math.pi) * total_got * 100_000.0
     assert np.isfinite(psi[0, 0])
-    assert abs(float(psi[0, 0]) - expected_psi) / expected_psi < 0.005
+    assert abs(float(psi[0, 0]) - expected_psi) / expected_psi < 1e-12
+
+
+def test_space_view_limb_scale_factors_and_disk_area_no_blowup() -> None:
+    """Regression test: limb-grazing 101x101 SpaceView must not blow up area or zero k."""
+    if not _HAS_NATIVE:
+        pytest.skip("native extension unavailable")
+
+    r_earth = EARTH_RADIUS_ECMWF
+    alt = 35_785_831.0
+    r_sat = r_earth + alt
+    x_limb = math.asin(r_earth / r_sat)
+    t_limb = math.sqrt(r_sat * r_sat - r_earth * r_earth)
+    k_limb_expected = alt / t_limb
+    exact_cap_sr = 2.0 * math.pi * (1.0 - r_earth / r_sat)  # 5.333603 sr
+
+    # 1. Limb-aligned 101x101 grid where outermost axial pixels graze x_limb:
+    #    previously inflated a single pixel to 3.4436 sr and total area to 18.851155 sr.
+    dx_grazing = (x_limb - 1.0e-12) / 50.0
+    sv_grazing = space_view_grid(
+        nx=101,
+        ny=101,
+        dx=dx_grazing,
+        dy=dx_grazing,
+        sat_lon=0.0,
+        sat_lat=0.0,
+        altitude=alt,
+        sweep_axis="y",
+        earth_radius=r_earth,
+    )
+    disk = sv_grazing.earth_disk_mask()
+    spec, _, _, _ = _resolve_msf_grid_spec(sv_grazing, axis="meridional")
+    areas = spec["cell_areas_sr"].reshape(101, 101)
+
+    assert np.all(areas[~disk] == 0.0)
+    assert np.all(np.isfinite(areas[disk]) & (areas[disk] > 0.0))
+    assert float(np.max(areas)) < 0.01  # previously 3.4436 sr
+    total_area = float(np.sum(areas))
+    assert total_area <= exact_cap_sr
+    assert total_area > 0.93 * exact_cap_sr  # ~5.03 sr vs 5.333603 sr (5.7% rim)
+
+    # 2. Scale factors (h, k) at 1e-14 to 1e-17 rad inside x_limb stay accurate & finite
+    for delta in (1.0e-14, 1.0e-15, 1.0e-16, 3.0e-17):
+        x_pt = x_limb - delta
+        sv_pt = space_view_grid(
+            nx=1,
+            ny=1,
+            dx=0.001,
+            dy=0.001,
+            x0=x_pt,
+            y0=0.0,
+            sat_lon=0.0,
+            sat_lat=0.0,
+            altitude=alt,
+            sweep_axis="y",
+            earth_radius=r_earth,
+        )
+        h_arr, k_arr = sv_pt.scale_factors()
+        mf_arr = sv_pt.map_factor()
+        h_val = float(h_arr[0, 0])
+        k_val = float(k_arr[0, 0])
+        mf_val = float(mf_arr[0, 0])
+        assert math.isfinite(h_val) and h_val >= 0.0
+        assert abs(k_val - k_limb_expected) < 1.0e-6
+        assert abs(h_val * k_val - mf_val * mf_val) <= 1.0e-14 + 1.0e-12 * mf_val**2
+
+    # 3. Off-disk point returns (NaN, NaN) scale factors and 0.0 area
+    sv_off = space_view_grid(
+        nx=1,
+        ny=1,
+        dx=0.001,
+        dy=0.001,
+        x0=x_limb + 1.0e-4,
+        y0=0.0,
+        sat_lon=0.0,
+        sat_lat=0.0,
+        altitude=alt,
+        sweep_axis="y",
+        earth_radius=r_earth,
+    )
+    h_off, k_off = sv_off.scale_factors()
+    assert math.isnan(float(h_off[0, 0])) and math.isnan(float(k_off[0, 0]))
+    spec_off, _, _, _ = _resolve_msf_grid_spec(sv_off, axis="meridional")
+    assert float(spec_off["cell_areas_sr"][0]) == 0.0
 
 
 @pytest.mark.parametrize(
