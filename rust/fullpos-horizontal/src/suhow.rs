@@ -13,6 +13,7 @@ use fullpos_core::streaming::par_chunks_mut_2;
 use fullpos_core::{runtime_config, FullposError, GaussianGridSpec, Result};
 
 use crate::plan::should_parallelize;
+use crate::weights::is_stable_renorm_wsum;
 
 /// Two times pi (`ZDEPI = 2.0_JPRB * PI` in OpenIFS `SUHOW1`/`SUHOX1`).
 const TWO_PI: f64 = 2.0 * PI;
@@ -1150,8 +1151,9 @@ pub fn suhow1_for_grid(
 /// (`source_mask[idx] > 0.0` indicates a valid source point).
 ///
 /// Renormalizes remaining unmasked stencil weights to sum to `1.0`; when all
-/// stencil weights are masked (or sum near zero), zeroes the row so downstream
-/// kernels emit `PUNDEF` / `NaN`.
+/// stencil weights are masked, or when the remaining weight sum is non-positive,
+/// non-finite, or severely cancelled relative to `sum(|w|)`, zeroes the row so
+/// downstream kernels emit `PUNDEF` / `NaN`.
 pub fn suhow2(base: &Suhow1Weights, source_mask: &[f64]) -> Result<Suhow2Weights> {
     let n_targets = base.n_targets;
     let kbinl = base.kbinl;
@@ -1166,6 +1168,7 @@ pub fn suhow2(base: &Suhow1Weights, source_mask: &[f64]) -> Result<Suhow2Weights
     for j in 0..n_targets {
         let off = j * kbinl;
         let mut sum = 0.0_f64;
+        let mut abs_sum = 0.0_f64;
         for k in 0..kbinl {
             let src_idx = base.kl0[off + k];
             let m = *source_mask.get(src_idx).ok_or_else(|| {
@@ -1178,15 +1181,16 @@ pub fn suhow2(base: &Suhow1Weights, source_mask: &[f64]) -> Result<Suhow2Weights
                 let w = base.weights[off + k];
                 masked_weights[off + k] = w;
                 sum += w;
+                abs_sum += w.abs();
             }
         }
-        if sum.abs() > f64::EPSILON * 10.0 {
+        if is_stable_renorm_wsum(sum, abs_sum) {
             let inv = 1.0 / sum;
             for k in 0..kbinl {
                 masked_weights[off + k] *= inv;
             }
         } else {
-            // Fall back to zero weights (triggers PUNDEF in FPINT4/FPINT12) when no valid mask weight remains.
+            // Fall back to zero weights (triggers PUNDEF in FPINT4/FPINT12) when no stable positive mask weight remains.
             for k in 0..kbinl {
                 masked_weights[off + k] = 0.0;
             }
