@@ -734,6 +734,111 @@ fn suhow_raw_multilinear_and_suhow2_mask_renormalization() {
 }
 
 #[test]
+fn suhow2_renormalization_stability_guard() {
+    let spec = GaussianGridSpec::regular(8, 16).unwrap();
+    let src_lats = nonuniform_desc_lats_rad(8);
+    let tlats = [0.5 * (src_lats[3] + src_lats[4])];
+    let tlons = [0.35_f64];
+
+    let base_q12 = suhow1(
+        &spec,
+        &src_lats,
+        &tlats,
+        &tlons,
+        InterpolationMethod::Quadratic12,
+    )
+    .unwrap();
+    assert_eq!(base_q12.kbinl, 12);
+    assert!((base_q12.weights.iter().sum::<f64>() - 1.0).abs() < 1.0e-13);
+
+    // 1. Masked Quadratic12 stencil with a negative remaining sum must zero the row
+    // instead of dividing by a negative denominator and inverting signs.
+    let mut neg_mask = vec![1.0_f64; spec.npoints];
+    let mut neg_remaining_sum = 0.0_f64;
+    for (&src_idx, &w) in base_q12.kl0.iter().zip(base_q12.weights.iter()) {
+        if w >= 0.0 {
+            neg_mask[src_idx] = 0.0;
+        } else {
+            neg_remaining_sum += w;
+        }
+    }
+    assert!(
+        neg_remaining_sum < 0.0,
+        "expected negative remaining Quadratic12 sum, got {neg_remaining_sum}"
+    );
+    let masked_neg = suhow2(&base_q12, &neg_mask).unwrap();
+    assert!(
+        masked_neg.masked_weights.iter().all(|&w| w == 0.0),
+        "negative remaining weight sum should zero the row, got {:?}",
+        masked_neg.masked_weights
+    );
+
+    // 2. Severe cancellation (0 < sum <= 1e-11 * abs_sum) must zero the row
+    // instead of amplifying weights.
+    let mut cancelled = base_q12.clone();
+    cancelled.weights.fill(0.0);
+    cancelled.weights[0] = 1.0;
+    cancelled.weights[1] = -1.0 + 1.0e-13;
+    let all_valid_mask = vec![1.0_f64; spec.npoints];
+    let masked_cancelled = suhow2(&cancelled, &all_valid_mask).unwrap();
+    assert!(
+        masked_cancelled.masked_weights.iter().all(|&w| w == 0.0),
+        "severely cancelled weight sum should zero the row, got {:?}",
+        masked_cancelled.masked_weights
+    );
+
+    // 3. Non-finite unmasked weights (NaN, +inf, -inf) must zero the row.
+    for bad_weight in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut non_finite = base_q12.clone();
+        non_finite.weights[0] = bad_weight;
+        let masked_non_finite = suhow2(&non_finite, &all_valid_mask).unwrap();
+        assert!(
+            masked_non_finite
+                .masked_weights
+                .iter()
+                .all(|&w| w == 0.0 && w.is_finite()),
+            "non-finite unmasked weight {bad_weight:?} should zero the row, got {:?}",
+            masked_non_finite.masked_weights
+        );
+    }
+
+    // 4. Valid masked Bilinear and Quadratic12 stencils still renormalize to sum to 1.0.
+    let base_bilin = suhow1(
+        &spec,
+        &src_lats,
+        &tlats,
+        &tlons,
+        InterpolationMethod::Bilinear,
+    )
+    .unwrap();
+    let mut bilin_mask = vec![1.0_f64; spec.npoints];
+    bilin_mask[base_bilin.kl0[0]] = 0.0;
+    let masked_bilin = suhow2(&base_bilin, &bilin_mask).unwrap();
+    assert_eq!(masked_bilin.masked_weights[0], 0.0);
+    assert!(
+        (masked_bilin.masked_weights.iter().sum::<f64>() - 1.0).abs() < 1.0e-14,
+        "valid masked Bilinear weights should sum to 1.0"
+    );
+
+    let mut q12_valid_mask = vec![1.0_f64; spec.npoints];
+    q12_valid_mask[base_q12.kl0[0]] = 0.0;
+    let masked_q12_valid = suhow2(&base_q12, &q12_valid_mask).unwrap();
+    assert_eq!(masked_q12_valid.masked_weights[0], 0.0);
+    assert!(
+        masked_q12_valid
+            .masked_weights
+            .iter()
+            .all(|w| w.is_finite()),
+        "valid masked Quadratic12 weights must be finite"
+    );
+    assert!(
+        (masked_q12_valid.masked_weights.iter().sum::<f64>() - 1.0).abs() < 1.0e-13,
+        "valid masked Quadratic12 weights should sum to 1.0, got {}",
+        masked_q12_valid.masked_weights.iter().sum::<f64>()
+    );
+}
+
+#[test]
 fn plan_cache_reuse_separability_lru_eviction_and_clear() {
     let _cfg_guard = crate::plan::RUNTIME_CONFIG_TEST_LOCK
         .read()
