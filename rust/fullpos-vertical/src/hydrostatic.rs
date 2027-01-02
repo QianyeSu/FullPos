@@ -927,6 +927,35 @@ pub(crate) fn gpgeo_col(
     }
 }
 
+/// Integrate hydrostatic geopotential for a single column (CY49R1 `GPGEO` VFD) and return
+/// `true` iff `phi_half[1..=nlev]` is finite and non-increasing
+/// (`phi_half[1] >= phi_half[2] >= ... >= phi_half[nlev]`).
+#[inline]
+pub(crate) fn gpgeo_col_monotonic(
+    temp: &[f64],
+    r_moist: &[f64],
+    lnpr: &[f64],
+    alph: &[f64],
+    orog: f64,
+    phi_half: &mut [f64],
+    phi_full: &mut [f64],
+) -> bool {
+    let nlev = temp.len();
+    let mut non_increasing_finite = orog.is_finite();
+    phi_half[nlev] = orog;
+    for k in (0..nlev).rev() {
+        let rt = r_moist[k] * temp[k];
+        let phi_bot = phi_half[k + 1];
+        let phi_top = phi_bot + rt * lnpr[k];
+        phi_half[k] = phi_top;
+        phi_full[k] = phi_bot + alph[k] * rt;
+        if k >= 1 {
+            non_increasing_finite &= phi_top >= phi_bot && phi_top < f64::INFINITY;
+        }
+    }
+    non_increasing_finite
+}
+
 /// Integrate hydrostatic geopotential at half and full levels (`GPGEO`, CY49R1).
 ///
 /// Accumulates **bottom-up** (`k = nlev - 1` down to `0`) from `orography_geopotential`
