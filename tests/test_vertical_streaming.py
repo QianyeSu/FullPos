@@ -2764,3 +2764,382 @@ def test_streaming_vertical_interp_ppuv_zero_size_returns_tuple(
     assert isinstance(q_c, np.ndarray)
     assert q_c.shape == (ncol, nout) and q_c.dtype == dtype
     np.testing.assert_array_equal(q_c, expected)
+
+
+def test_mixed_precision_streaming_accumulators_match_f64_reference() -> None:
+    """Mixed f32/f64 chunks match all-f64 references across every streaming accumulator."""
+    nlev, nlat, nlon = 12, 3, 4
+    ncol = nlat * nlon
+    ak = np.linspace(0.0, 20_000.0, nlev + 1, dtype=np.float64)
+    bk = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64) ** 1.5
+    ps = np.linspace(97_000.0, 102_000.0, ncol, dtype=np.float64)
+    phis = np.linspace(0.0, 2_500.0, ncol, dtype=np.float64)
+    z_sfc = phis / 9.80665
+
+    rng = np.random.default_rng(2026)
+    shape = (nlat, nlev, nlon)
+    lev_frac = np.linspace(0.0, 1.0, nlev, dtype=np.float32)[None, :, None]
+    t32 = (210.0 + 85.0 * lev_frac + rng.normal(0.0, 1.5, size=shape)).astype(
+        np.float32
+    )
+    q32 = (0.0005 + 0.012 * (lev_frac**2) + rng.uniform(0.0, 0.001, size=shape)).astype(
+        np.float32
+    )
+    u32 = rng.normal(8.0, 6.0, size=shape).astype(np.float32)
+    v32 = rng.normal(-3.0, 5.0, size=shape).astype(np.float32)
+    cc32 = np.clip(
+        lev_frac * 0.8 + rng.uniform(-0.1, 0.2, size=shape), 0.0, 1.0
+    ).astype(np.float32)
+    phi32 = np.broadcast_to(
+        ((1.0 - lev_frac) * 140_000.0 + 1_000.0).astype(np.float32), shape
+    ).copy()
+    p_half_1d_32 = np.linspace(1_000.0, 101_000.0, nlev + 1, dtype=np.float32)
+    p_half_3d_32 = np.broadcast_to(
+        p_half_1d_32[None, :, None], (nlat, nlev + 1, nlon)
+    ).copy()
+
+    # Include a NaN in one column for NaN/skipna parity on column/budget accumulators.
+    q32_nan = q32.copy()
+    q32_nan[0, 3, 1] = np.float32(np.nan)
+
+    t64 = t32.astype(np.float64)
+    q64 = q32.astype(np.float64)
+    q64_nan = q32_nan.astype(np.float64)
+    u64 = u32.astype(np.float64)
+    v64 = v32.astype(np.float64)
+    cc64 = cc32.astype(np.float64)
+    phi64 = phi32.astype(np.float64)
+    p_half_1d_64 = p_half_1d_32.astype(np.float64)
+    p_half_3d_64 = p_half_3d_32.astype(np.float64)
+
+    rtol, atol = 1e-11, 1e-12
+    chunks = [(0, 4), (4, 8), (8, 12)]
+
+    # 1. StreamingColumnIntegralAccumulator: scalar (chunked pressure), IVT, energy
+    for skipna in (False, True):
+        sc_mix = rs.StreamingColumnIntegralAccumulator.half_pressure_chunked(
+            "generic", ncol, nlev, skipna=skipna
+        )
+        sc_ref = rs.StreamingColumnIntegralAccumulator.half_pressure_chunked(
+            "generic", ncol, nlev, skipna=skipna
+        )
+        for ks, ke in chunks:
+            sc_mix.update_scalar(
+                ks, ke, q32_nan[:, ks:ke, :], p_half_3d_64[:, ks : ke + 1, :]
+            )
+            sc_ref.update_scalar(
+                ks, ke, q64_nan[:, ks:ke, :], p_half_3d_64[:, ks : ke + 1, :]
+            )
+        np.testing.assert_allclose(
+            sc_mix.finalize(), sc_ref.finalize(), rtol=rtol, atol=atol, equal_nan=True
+        )
+
+        ivt_mix = rs.StreamingColumnIntegralAccumulator.hybrid(
+            "ivt", ak, bk, ps, skipna=skipna
+        )
+        ivt_ref = rs.StreamingColumnIntegralAccumulator.hybrid(
+            "ivt", ak, bk, ps, skipna=skipna
+        )
+        for ks, ke in chunks:
+            ivt_mix.update_ivt(
+                ks, ke, q64_nan[:, ks:ke, :], u32[:, ks:ke, :], v32[:, ks:ke, :]
+            )
+            ivt_ref.update_ivt(
+                ks, ke, q64_nan[:, ks:ke, :], u64[:, ks:ke, :], v64[:, ks:ke, :]
+            )
+        for a, b in zip(ivt_mix.finalize(), ivt_ref.finalize(), strict=True):
+            np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=True)
+
+        en_mix = rs.StreamingColumnIntegralAccumulator.hybrid(
+            "energy", ak, bk, ps, has_q=True, has_ke=True, skipna=skipna
+        )
+        en_ref = rs.StreamingColumnIntegralAccumulator.hybrid(
+            "energy", ak, bk, ps, has_q=True, has_ke=True, skipna=skipna
+        )
+        for ks, ke in chunks:
+            en_mix.update_energy(
+                ks,
+                ke,
+                t64[:, ks:ke, :],
+                q=q32_nan[:, ks:ke, :],
+                phi=phi32[:, ks:ke, :],
+                u=u32[:, ks:ke, :],
+                v=v64[:, ks:ke, :],
+            )
+            en_ref.update_energy(
+                ks,
+                ke,
+                t64[:, ks:ke, :],
+                q=q64_nan[:, ks:ke, :],
+                phi=phi64[:, ks:ke, :],
+                u=u64[:, ks:ke, :],
+                v=v64[:, ks:ke, :],
+            )
+        res_en_mix = en_mix.finalize()
+        res_en_ref = en_ref.finalize()
+        for k in res_en_ref:
+            np.testing.assert_allclose(
+                res_en_mix[k], res_en_ref[k], rtol=rtol, atol=atol, equal_nan=True
+            )
+
+        # 2. StreamingBudgetAccumulator: hybrid and pressure (1D & 3D p_half)
+        bh_mix = rs.StreamingBudgetAccumulator.hybrid(
+            ak, bk, ps, phis=phis, skipna=skipna
+        )
+        bh_ref = rs.StreamingBudgetAccumulator.hybrid(
+            ak, bk, ps, phis=phis, skipna=skipna
+        )
+        bp_mix = rs.StreamingBudgetAccumulator.pressure(
+            ncol, nlev, phis=phis, skipna=skipna
+        )
+        bp_ref = rs.StreamingBudgetAccumulator.pressure(
+            ncol, nlev, phis=phis, skipna=skipna
+        )
+        for ks, ke in chunks:
+            bh_mix.update(
+                ks,
+                ke,
+                u32[:, ks:ke, :],
+                v32[:, ks:ke, :],
+                q32_nan[:, ks:ke, :],
+                t64[:, ks:ke, :],
+                phi=phi32[:, ks:ke, :],
+            )
+            bh_ref.update(
+                ks,
+                ke,
+                u64[:, ks:ke, :],
+                v64[:, ks:ke, :],
+                q64_nan[:, ks:ke, :],
+                t64[:, ks:ke, :],
+                phi=phi64[:, ks:ke, :],
+            )
+            bp_mix.update(
+                ks,
+                ke,
+                u32[:, ks:ke, :],
+                v64[:, ks:ke, :],
+                q32_nan[:, ks:ke, :],
+                t32[:, ks:ke, :],
+                phi=phi64[:, ks:ke, :],
+                p_half=p_half_3d_32[:, ks : ke + 1, :],
+            )
+            bp_ref.update(
+                ks,
+                ke,
+                u64[:, ks:ke, :],
+                v64[:, ks:ke, :],
+                q64_nan[:, ks:ke, :],
+                t64[:, ks:ke, :],
+                phi=phi64[:, ks:ke, :],
+                p_half=p_half_3d_64[:, ks : ke + 1, :],
+            )
+        for mix_m, ref_m in (
+            (bh_mix.finalize(), bh_ref.finalize()),
+            (bp_mix.finalize(), bp_ref.finalize()),
+        ):
+            for k in ref_m:
+                np.testing.assert_allclose(
+                    mix_m[k], ref_m[k], rtol=rtol, atol=atol, equal_nan=True
+                )
+
+    # 3. StreamingConservativeRemapAccumulator
+    dst_p_half = np.array([1_000.0, 30_000.0, 70_000.0, 101_000.0], dtype=np.float64)
+    rm_mix = rs.StreamingConservativeRemapAccumulator.pressures(
+        ncol, nlev, dst_p_half, method="ppm"
+    )
+    rm_ref = rs.StreamingConservativeRemapAccumulator.pressures(
+        ncol, nlev, dst_p_half, method="ppm"
+    )
+    for ks, ke in chunks:
+        rm_mix.update(ks, ke, q32[:, ks:ke, :], p_half_1d_64[ks : ke + 1])
+        rm_ref.update(ks, ke, q64[:, ks:ke, :], p_half_1d_64[ks : ke + 1])
+    np.testing.assert_allclose(
+        rm_mix.finalize(), rm_ref.finalize(), rtol=rtol, atol=atol, equal_nan=True
+    )
+
+    # 4. StreamingVerticalInterpAccumulator (ppuv mixed f32/f64 promotes output to f64)
+    tgt_p = np.array([30_000.0, 60_000.0, 85_000.0], dtype=np.float64)
+    vi_mix = rs.StreamingVerticalInterpAccumulator.hybrid(
+        "ppuv", ak, bk, ps, tgt_p, input_itemsize=4
+    )
+    vi_ref = rs.StreamingVerticalInterpAccumulator.hybrid(
+        "ppuv", ak, bk, ps, tgt_p, input_itemsize=8
+    )
+    vi_f32 = rs.StreamingVerticalInterpAccumulator.hybrid(
+        "ppuv", ak, bk, ps, tgt_p, input_itemsize=4
+    )
+    for ks, ke in reversed(chunks):
+        vi_mix.update(ks, ke, u32[:, ks:ke, :], v64[:, ks:ke, :])
+        vi_ref.update(ks, ke, u64[:, ks:ke, :], v64[:, ks:ke, :])
+        vi_f32.update(ks, ke, u32[:, ks:ke, :], v32[:, ks:ke, :])
+    u_mix_out, v_mix_out = vi_mix.finalize()
+    u_ref_out, v_ref_out = vi_ref.finalize()
+    u_f32_out, v_f32_out = vi_f32.finalize()
+    assert u_mix_out.dtype == np.float64 and v_mix_out.dtype == np.float64
+    assert u_f32_out.dtype == np.float32 and v_f32_out.dtype == np.float32
+    np.testing.assert_allclose(
+        u_mix_out, u_ref_out, rtol=rtol, atol=atol, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        v_mix_out, v_ref_out, rtol=rtol, atol=atol, equal_nan=True
+    )
+
+    # 5. StreamingOceanVerticalAccumulator (depth & isopycnal)
+    z_src_32 = np.linspace(5.0, 1_105.0, nlev, dtype=np.float32)
+    z_src_64 = z_src_32.astype(np.float64)
+    z_dst = np.array([50.0, 250.0, 700.0], dtype=np.float64)
+    oc_mix = rs.StreamingOceanVerticalAccumulator.create("depth", ncol, nlev, z_dst)
+    oc_ref = rs.StreamingOceanVerticalAccumulator.create("depth", ncol, nlev, z_dst)
+    for ks, ke in chunks:
+        oc_mix.update(ks, ke, t32[:, ks:ke, :], z_src_64[ks:ke])
+        oc_ref.update(ks, ke, t64[:, ks:ke, :], z_src_64[ks:ke])
+    np.testing.assert_allclose(
+        oc_mix.finalize(), oc_ref.finalize(), rtol=rtol, atol=atol, equal_nan=True
+    )
+
+    oc_t32 = (22.0 - 15.0 * lev_frac + np.zeros(shape, dtype=np.float32)).astype(
+        np.float32
+    )
+    oc_s32 = (34.5 + 1.0 * lev_frac + np.zeros(shape, dtype=np.float32)).astype(
+        np.float32
+    )
+    oc_t64 = oc_t32.astype(np.float64)
+    oc_s64 = oc_s32.astype(np.float64)
+    iso_dst = np.array([1025.0, 1026.5, 1027.5], dtype=np.float64)
+    iso_mix = rs.StreamingOceanVerticalAccumulator.create(
+        "isopycnal", ncol, nlev, iso_dst
+    )
+    iso_ref = rs.StreamingOceanVerticalAccumulator.create(
+        "isopycnal", ncol, nlev, iso_dst
+    )
+    for ks, ke in chunks:
+        iso_mix.update(
+            ks,
+            ke,
+            u32[:, ks:ke, :],
+            z_src_32[ks:ke],
+            temp=oc_t64[:, ks:ke, :],
+            sal=oc_s32[:, ks:ke, :],
+        )
+        iso_ref.update(
+            ks,
+            ke,
+            u64[:, ks:ke, :],
+            z_src_64[ks:ke],
+            temp=oc_t64[:, ks:ke, :],
+            sal=oc_s64[:, ks:ke, :],
+        )
+    np.testing.assert_allclose(
+        iso_mix.finalize(), iso_ref.finalize(), rtol=rtol, atol=atol, equal_nan=True
+    )
+
+    # 6. All seven bottom-up weather streaming accumulators
+    storm_u = np.full(ncol, 5.0, dtype=np.float64)
+    storm_v = np.full(ncol, 2.0, dtype=np.float64)
+    u10 = np.full(ncol, 4.0, dtype=np.float64)
+    v10 = np.full(ncol, -1.0, dtype=np.float64)
+    precip = np.full(ncol, 1e-4, dtype=np.float64)
+
+    weather_pairs = [
+        (
+            rs.StreamingFreezingLevelAccumulator.hybrid(ak, bk, ps, z_sfc=z_sfc),
+            rs.StreamingFreezingLevelAccumulator.hybrid(ak, bk, ps, z_sfc=z_sfc),
+            lambda acc, ks, ke, mix: acc.update(
+                ks,
+                ke,
+                t32[:, ks:ke, :] if mix else t64[:, ks:ke, :],
+                q=q64[:, ks:ke, :],
+            ),
+        ),
+        (
+            rs.StreamingCloudBaseAccumulator.hybrid(ak, bk, ps, z_sfc=z_sfc),
+            rs.StreamingCloudBaseAccumulator.hybrid(ak, bk, ps, z_sfc=z_sfc),
+            lambda acc, ks, ke, mix: acc.update(
+                ks,
+                ke,
+                cc32[:, ks:ke, :] if mix else cc64[:, ks:ke, :],
+                t64[:, ks:ke, :],
+                q=q32[:, ks:ke, :] if mix else q64[:, ks:ke, :],
+            ),
+        ),
+        (
+            rs.StreamingSrhAccumulator.hybrid(ak, bk, ps, storm_u, storm_v, orog=phis),
+            rs.StreamingSrhAccumulator.hybrid(ak, bk, ps, storm_u, storm_v, orog=phis),
+            lambda acc, ks, ke, mix: acc.update(
+                ks,
+                ke,
+                u32[:, ks:ke, :] if mix else u64[:, ks:ke, :],
+                v64[:, ks:ke, :],
+                t32[:, ks:ke, :] if mix else t64[:, ks:ke, :],
+                q=q32[:, ks:ke, :] if mix else q64[:, ks:ke, :],
+            ),
+        ),
+        (
+            rs.StreamingWindGustAccumulator.hybrid(ak, bk, ps, u10, v10),
+            rs.StreamingWindGustAccumulator.hybrid(ak, bk, ps, u10, v10),
+            lambda acc, ks, ke, mix: acc.update(
+                ks,
+                ke,
+                u32[:, ks:ke, :] if mix else u64[:, ks:ke, :],
+                v64[:, ks:ke, :],
+            ),
+        ),
+        (
+            rs.StreamingPrecipitationTypeAccumulator.hybrid(
+                ak, bk, ps, use_wet_bulb=True
+            ),
+            rs.StreamingPrecipitationTypeAccumulator.hybrid(
+                ak, bk, ps, use_wet_bulb=True
+            ),
+            lambda acc, ks, ke, mix: acc.update(
+                ks,
+                ke,
+                t32[:, ks:ke, :] if mix else t64[:, ks:ke, :],
+                precip=precip,
+                q=q64[:, ks:ke, :],
+            ),
+        ),
+        (
+            rs.StreamingCapeCinAccumulator.hybrid(ak, bk, ps, orog=phis),
+            rs.StreamingCapeCinAccumulator.hybrid(ak, bk, ps, orog=phis),
+            lambda acc, ks, ke, mix: acc.update(
+                ks,
+                ke,
+                t32[:, ks:ke, :] if mix else t64[:, ks:ke, :],
+                q64[:, ks:ke, :],
+            ),
+        ),
+        (
+            rs.StreamingTropopauseAccumulator.hybrid(ak, bk, ps, mode=1),
+            rs.StreamingTropopauseAccumulator.hybrid(ak, bk, ps, mode=1),
+            lambda acc, ks, ke, mix: acc.update(
+                ks,
+                ke,
+                t32[:, ks:ke, :] if mix else t64[:, ks:ke, :],
+                q=q64[:, ks:ke, :],
+            ),
+        ),
+    ]
+
+    for acc_mix, acc_ref, step_fn in weather_pairs:
+        for ks, ke in reversed(chunks):
+            d_mix = step_fn(acc_mix, ks, ke, True)
+            d_ref = step_fn(acc_ref, ks, ke, False)
+            assert d_mix == d_ref
+            if d_mix:
+                break
+        out_mix = acc_mix.finalize()
+        out_ref = acc_ref.finalize()
+        if isinstance(out_ref, dict):
+            for k in out_ref:
+                if out_ref[k] is None:
+                    assert out_mix[k] is None
+                else:
+                    np.testing.assert_allclose(
+                        out_mix[k], out_ref[k], rtol=rtol, atol=atol, equal_nan=True
+                    )
+        else:
+            np.testing.assert_allclose(
+                out_mix, out_ref, rtol=rtol, atol=atol, equal_nan=True
+            )
