@@ -77,11 +77,11 @@ use crate::ffi::{
     borrow_1d, borrow_2d_c, borrow_2d_fortran, borrow_3d_fortran, borrow_mut_c_array_disjoint,
     borrow_nd_c, borrow_opt_nd_c, borrow_optional_bool_mask_1d, borrow_optional_bool_mask_batch,
     can_borrow_contiguous, coerce_contiguous_ndim, copy_1d_c, copy_2d_row_major, copy_nd_c,
-    dispatch_f32_f64, extract_mapping_items, extract_opt_1d_f64, extract_opt_f64,
-    extract_opt_usize, extract_req_nonneg_usize, into_c_pyarray2, into_fortran_pyarray2,
-    into_pyarray1, into_pyarray_1d_or_2d, into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray,
-    is_f32_ndim, normalize_axis, reject_bool_like, unknown_key_err, value_err, Buf1D, Buf2D,
-    BufBoolMask, ByteSpan, FfiFloat,
+    dispatch_f32_f64, extract_dict_opt_bool, extract_mapping_items, extract_opt_1d_f64,
+    extract_opt_f64, extract_opt_usize, extract_req_nonneg_usize, into_c_pyarray2,
+    into_fortran_pyarray2, into_pyarray1, into_pyarray_1d_or_2d,
+    into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, is_f32_ndim, normalize_axis,
+    reject_bool_like, unknown_key_err, value_err, Buf1D, Buf2D, BufBoolMask, ByteSpan, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
@@ -2876,13 +2876,7 @@ pub(crate) fn parse_conservative_grid<'py>(
                 extract_opt_1d_f64(py, dict.get_item("lat_bounds_rad")?.as_ref(), "array")?
                     .map(|b| b.as_slice().to_vec());
             if lat_bounds_rad.is_none() {
-                let use_weights: Option<bool> = match dict
-                    .get_item("use_gaussian_weights")?
-                    .filter(|v| !v.is_none())
-                {
-                    Some(v) => Some(v.is_truthy()?),
-                    None => None,
-                };
+                let use_weights = extract_dict_opt_bool(dict, "use_gaussian_weights")?;
                 let lats_s = lats_b.as_slice();
                 if use_weights != Some(false) && lats_s.len() >= 2 && lats_s.len() == nloen.len() {
                     let symmetric_global =
