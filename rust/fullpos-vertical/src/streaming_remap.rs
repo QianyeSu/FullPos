@@ -8,8 +8,8 @@
 
 use fullpos_core::runtime_config::stream_tile_cols;
 use fullpos_core::streaming::{
-    eval_gphpre_layer_fast, par_chunks_mut, par_chunks_mut_2, par_for_each_vec,
-    try_par_for_each_range_dyn,
+    balanced_chunk_size, eval_gphpre_layer_fast, par_chunks_mut, par_chunks_mut_2,
+    par_for_each_vec, try_par_for_each_range_dyn,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
 
@@ -4136,8 +4136,9 @@ impl StreamingOceanVerticalAccumulator {
         let use_par = should_parallelize(self.ncol.saturating_mul(chunk_levels));
         let bottom_depth = self.bottom_depth.as_deref();
         if n_inner == 1 {
+            let range_w = balanced_chunk_size(self.ncol, tile_w, 4_096);
             if is_cons {
-                try_par_for_each_range_dyn(self.ncol, tile_w, use_par, &|j0, j1| {
+                try_par_for_each_range_dyn(self.ncol, range_w, use_par, &|j0, j1| {
                     let mut v_buf = RowBuf::new();
                     let mut c_buf = RowBuf::new();
                     for j in j0..j1 {
@@ -4172,8 +4173,54 @@ impl StreamingOceanVerticalAccumulator {
                     }
                     Ok(())
                 })
+            } else if bottom_depth.is_none() {
+                try_par_for_each_range_dyn(self.ncol, range_w, use_par, &|j0, j1| {
+                    let mut c_buf = RowBuf::new();
+                    for j in j0..j1 {
+                        let c_src =
+                            coord_chunk.read_slice_f64(j * chunk_levels, chunk_levels, &mut c_buf);
+                        let mut ss = self.src_sign[j];
+                        let mut lc = self.last_mono_z[j];
+                        let mut idx = 0usize;
+                        while (ss == 0 || !lc.is_finite()) && idx < c_src.len() {
+                            if !validate_ocean_depth_step_range(
+                                f64::NEG_INFINITY,
+                                f64::INFINITY,
+                                c_src[idx],
+                                &mut ss,
+                                &mut lc,
+                            ) {
+                                return Err(ocean_mono_err());
+                            }
+                            idx += 1;
+                        }
+                        let tail = &c_src[idx..];
+                        if ss > 0 {
+                            for &zk in tail {
+                                if zk > lc {
+                                    if zk.is_finite() {
+                                        lc = zk;
+                                    }
+                                } else if zk.is_finite() {
+                                    return Err(ocean_mono_err());
+                                }
+                            }
+                        } else if ss < 0 {
+                            for &zk in tail {
+                                if zk < lc {
+                                    if zk.is_finite() {
+                                        lc = zk;
+                                    }
+                                } else if zk.is_finite() {
+                                    return Err(ocean_mono_err());
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })
             } else {
-                try_par_for_each_range_dyn(self.ncol, tile_w, use_par, &|j0, j1| {
+                try_par_for_each_range_dyn(self.ncol, range_w, use_par, &|j0, j1| {
                     let mut c_buf = RowBuf::new();
                     for j in j0..j1 {
                         let b_depth = bottom_depth.map(|b| b[j]);
@@ -5202,6 +5249,18 @@ fn validate_ocean_cons_step(
         return true;
     }
     let sign = *src_sign;
+    if *has_wet != 0 {
+        let prev_edge = *last_coord;
+        if sign > 0 {
+            if e0 >= prev_edge && e1 >= e0 {
+                *last_coord = e1;
+                return true;
+            }
+        } else if sign < 0 && e0 <= prev_edge && e1 <= e0 {
+            *last_coord = e1;
+            return true;
+        }
+    }
     let (a_raw, b_raw) = if sign > 0 {
         (e0, e1)
     } else if sign < 0 {
