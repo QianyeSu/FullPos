@@ -242,6 +242,10 @@ pub trait FullposFloat: Copy + Clone + Send + Sync + PartialOrd + Debug + 'stati
     /// Return `true` if neither `NaN` nor infinite.
     fn is_finite(self) -> bool;
 
+    /// Branchlessly return `self` bit-identically if finite (preserving `-0.0` and subnormals),
+    /// or `NaN` if `±Inf` or `NaN`, via IEEE-754 `self - (self - self)`.
+    fn finite_or_nan(self) -> Self;
+
     /// Return the absolute value.
     fn abs(self) -> Self;
 
@@ -276,6 +280,12 @@ impl FullposFloat for f32 {
     #[inline]
     fn is_finite(self) -> bool {
         f32::is_finite(self)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::eq_op)]
+    fn finite_or_nan(self) -> Self {
+        self - (self - self)
     }
 
     #[inline]
@@ -322,6 +332,12 @@ impl FullposFloat for f64 {
     #[inline]
     fn is_finite(self) -> bool {
         f64::is_finite(self)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::eq_op)]
+    fn finite_or_nan(self) -> Self {
+        self - (self - self)
     }
 
     #[inline]
