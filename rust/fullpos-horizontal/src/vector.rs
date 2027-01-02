@@ -17,7 +17,57 @@ use fullpos_core::{runtime_config, FullposError, FullposFloat, Result};
 
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{should_parallelize, validate_batch_and_mask};
-use crate::weights::{check_renorm_wsum_upper_bound, is_stable_renorm_wsum};
+use crate::weights::{is_stable_renorm_wsum, RENORM_WSUM_REL_EPS};
+
+#[cold]
+#[inline(never)]
+fn is_stable_renorm_vector_uv<T: FullposFloat>(
+    wsum: f64,
+    u_src: &[T],
+    v_src: &[T],
+    mask: Option<&[bool]>,
+    cols: &[u32],
+    ws: &[f64],
+) -> bool {
+    if !wsum.is_finite() || wsum <= 0.0 {
+        return false;
+    }
+    let total_abs: f64 = ws.iter().map(|w| w.abs()).sum();
+    if total_abs.is_finite() && wsum > RENORM_WSUM_REL_EPS * total_abs {
+        return true;
+    }
+    let mut abs_wsum = 0.0_f64;
+    for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+        let c = c_u32 as usize;
+        if mask.is_none_or(|m| m[c])
+            && u_src[c].to_f64().is_finite()
+            && v_src[c].to_f64().is_finite()
+        {
+            abs_wsum += w.abs();
+        }
+    }
+    is_stable_renorm_wsum(wsum, abs_wsum)
+}
+
+#[cold]
+#[inline(never)]
+fn is_stable_renorm_vec3(wsum: f64, src_vec3: &[[f64; 3]], cols: &[u32], ws: &[f64]) -> bool {
+    if !wsum.is_finite() || wsum <= 0.0 {
+        return false;
+    }
+    let total_abs: f64 = ws.iter().map(|w| w.abs()).sum();
+    if total_abs.is_finite() && wsum > RENORM_WSUM_REL_EPS * total_abs {
+        return true;
+    }
+    let mut abs_wsum = 0.0_f64;
+    for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+        let v3 = src_vec3[c_u32 as usize];
+        if v3[0].is_finite() && v3[1].is_finite() && v3[2].is_finite() {
+            abs_wsum += w.abs();
+        }
+    }
+    is_stable_renorm_wsum(wsum, abs_wsum)
+}
 
 type TileSlices3<'a, T> = (
     usize,
@@ -865,27 +915,10 @@ fn eval_vector_csr_row_cold<T: FullposFloat>(
         let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
         return (T::from_f64(u_out), T::from_f64(v_out));
     }
-    let bad_wsum = if n_missing == cols.len() || (check_heaviest && heaviest_missing) {
-        true
-    } else {
-        match check_renorm_wsum_upper_bound(wsum, ws) {
-            Some(stable) => !stable,
-            None => {
-                let mut abs_wsum = 0.0_f64;
-                for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
-                    let c = c_u32 as usize;
-                    if mask.is_none_or(|m| m[c])
-                        && u_src[c].to_f64().is_finite()
-                        && v_src[c].to_f64().is_finite()
-                    {
-                        abs_wsum += w.abs();
-                    }
-                }
-                !is_stable_renorm_wsum(wsum, abs_wsum)
-            }
-        }
-    };
-    if bad_wsum {
+    if n_missing == cols.len()
+        || (check_heaviest && heaviest_missing)
+        || !is_stable_renorm_vector_uv(wsum, u_src, v_src, mask, cols, ws)
+    {
         (nan, nan)
     } else {
         let inv_w = 1.0 / wsum;
@@ -1288,24 +1321,10 @@ fn eval_vector_csr_row_cold_vec3<T: FullposFloat>(
         let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
         return (T::from_f64(u_out), T::from_f64(v_out));
     }
-    let bad_wsum = if n_missing == cols.len() || (check_heaviest && heaviest_missing) {
-        true
-    } else {
-        match check_renorm_wsum_upper_bound(wsum, ws) {
-            Some(stable) => !stable,
-            None => {
-                let mut abs_wsum = 0.0_f64;
-                for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
-                    let v3 = src_vec3[c_u32 as usize];
-                    if v3[0].is_finite() && v3[1].is_finite() && v3[2].is_finite() {
-                        abs_wsum += w.abs();
-                    }
-                }
-                !is_stable_renorm_wsum(wsum, abs_wsum)
-            }
-        }
-    };
-    if bad_wsum {
+    if n_missing == cols.len()
+        || (check_heaviest && heaviest_missing)
+        || !is_stable_renorm_vec3(wsum, src_vec3, cols, ws)
+    {
         (nan, nan)
     } else {
         let inv_w = 1.0 / wsum;

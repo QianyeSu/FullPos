@@ -1240,34 +1240,40 @@ impl FePlan {
 /// rejects non-positive remaining weight sums and denominators severely cancelled
 /// relative to `sum(|w|)` (`wsum <= RENORM_WSUM_REL_EPS * abs_wsum`), while keeping
 /// non-negative stencils (`wsum == abs_wsum`) and well-conditioned signed stencils intact.
-const RENORM_WSUM_REL_EPS: f64 = 1.0e-11;
+pub(crate) const RENORM_WSUM_REL_EPS: f64 = 1.0e-11;
 
 #[inline]
 pub(crate) fn is_stable_renorm_wsum(wsum: f64, abs_wsum: f64) -> bool {
     wsum.is_finite() && abs_wsum.is_finite() && wsum > 0.0 && wsum > RENORM_WSUM_REL_EPS * abs_wsum
 }
 
-/// Fast post-loop stability bound over the contiguous row weight slice.
+/// Precompute `2 * RENORM_WSUM_REL_EPS * max(|w|)` once per batch or tile so masked rows
+/// can prove renormalization stability inline in a single multiply-compare.
 ///
-/// Keeps `abs_wsum` out of the hot stencil accumulation loop: since surviving
-/// `sum(|w|) <= sum(|ws|)`, `Some(true)` proves stability without re-reading
-/// source values or masks. Returns `None` only in the rare near-cancelled or
-/// non-finite weight case where the caller evaluates the exact surviving `sum(|w|)`.
-#[inline(never)]
-pub(crate) fn check_renorm_wsum_upper_bound(wsum: f64, ws: &[f64]) -> Option<bool> {
-    if !wsum.is_finite() || wsum <= 0.0 {
-        return Some(false);
+/// Returns `f64::INFINITY` if any weight is non-finite (`NaN` or `±inf`) or if
+/// `max(|w|) < 1e-290` (forcing exact cold verification without subnormal underflow).
+#[inline]
+pub(crate) fn precompute_renorm_eps_max_w(weights: &[f64]) -> f64 {
+    let mut max_abs_w = 0.0_f64;
+    for &w in weights {
+        let aw = w.abs();
+        if !aw.is_finite() {
+            return f64::INFINITY;
+        }
+        if aw > max_abs_w {
+            max_abs_w = aw;
+        }
     }
-    let total_abs: f64 = ws.iter().map(|w| w.abs()).sum();
-    if total_abs.is_finite() && wsum > RENORM_WSUM_REL_EPS * total_abs {
-        return Some(true);
+    if max_abs_w >= 1.0e-290 {
+        (2.0 * RENORM_WSUM_REL_EPS) * max_abs_w
+    } else {
+        f64::INFINITY
     }
-    None
 }
 
 #[cold]
 #[inline(never)]
-fn eval_csr_row_missing_is_stable<T: FullposFloat>(
+pub(crate) fn eval_csr_row_missing_is_stable<T: FullposFloat>(
     wsum: f64,
     src: &[T],
     mask: Option<&[bool]>,
@@ -1277,8 +1283,9 @@ fn eval_csr_row_missing_is_stable<T: FullposFloat>(
     if !wsum.is_finite() || wsum <= 0.0 {
         return false;
     }
-    if let Some(stable) = check_renorm_wsum_upper_bound(wsum, ws) {
-        return stable;
+    let total_abs: f64 = ws.iter().map(|w| w.abs()).sum();
+    if total_abs.is_finite() && wsum > RENORM_WSUM_REL_EPS * total_abs {
+        return true;
     }
     let mut abs_wsum = 0.0_f64;
     for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
@@ -1303,6 +1310,33 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
     nan: T,
     oob: Option<&AtomicBool>,
     always_normalize: bool,
+) -> T {
+    eval_csr_row_missing_bounded(
+        src,
+        mask,
+        cols,
+        ws,
+        mode,
+        nan,
+        oob,
+        always_normalize,
+        f64::INFINITY,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_csr_row_missing_bounded<T: FullposFloat>(
+    src: &[T],
+    mask: Option<&[bool]>,
+    cols: &[u32],
+    ws: &[f64],
+    mode: MissingValueMode,
+    nan: T,
+    oob: Option<&AtomicBool>,
+    always_normalize: bool,
+    fast_eps_max_w: f64,
 ) -> T {
     if cols.is_empty() {
         return nan;
@@ -1391,9 +1425,10 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
     if n_missing == 0 && !always_normalize {
         return T::from_f64(acc);
     }
+    let fast_ok = wsum.is_finite() && wsum > 0.0 && wsum > fast_eps_max_w * (ws.len() as f64);
     if n_missing == cols.len()
         || (check_heaviest && heaviest_missing)
-        || !eval_csr_row_missing_is_stable(wsum, src, mask, cols, ws)
+        || (!fast_ok && !eval_csr_row_missing_is_stable(wsum, src, mask, cols, ws))
     {
         nan
     } else {
@@ -1415,6 +1450,7 @@ fn eval_csr_field_range<T: FullposFloat>(
     mode: MissingValueMode,
     oob: &AtomicBool,
     bad_rp: &AtomicBool,
+    fast_eps_max_w: f64,
 ) {
     let nan = T::from_f64(f64::NAN);
     if mode == MissingValueMode::Heaviest || mask.is_some() {
@@ -1428,7 +1464,7 @@ fn eval_csr_field_range<T: FullposFloat>(
             }
             let start = start_u64 as usize;
             let end = end_u64 as usize;
-            *dst = eval_csr_row_missing(
+            *dst = eval_csr_row_missing_bounded(
                 src,
                 mask,
                 &col_idx[start..end],
@@ -1437,6 +1473,7 @@ fn eval_csr_field_range<T: FullposFloat>(
                 nan,
                 Some(oob),
                 false,
+                fast_eps_max_w,
             );
         }
         return;
@@ -1495,16 +1532,47 @@ fn eval_csr_field<T: FullposFloat>(
     bad_rp: &AtomicBool,
 ) {
     let n_tgt = out.len();
+    let fast_eps_max_w = if mask.is_some()
+        && matches!(
+            mode,
+            MissingValueMode::Renormalize | MissingValueMode::MissingIfHeaviest
+        ) {
+        precompute_renorm_eps_max_w(weights)
+    } else {
+        f64::INFINITY
+    };
     if parallelize_inner && should_parallelize(n_tgt) {
         let tile = target_tile_size();
         par_chunks_mut(out, tile, true, |start, chunk| {
             eval_csr_field_range(
-                row_ptr, col_idx, weights, nnz_u64, src, mask, start, chunk, mode, oob, bad_rp,
+                row_ptr,
+                col_idx,
+                weights,
+                nnz_u64,
+                src,
+                mask,
+                start,
+                chunk,
+                mode,
+                oob,
+                bad_rp,
+                fast_eps_max_w,
             );
         });
     } else {
         eval_csr_field_range(
-            row_ptr, col_idx, weights, nnz_u64, src, mask, 0, out, mode, oob, bad_rp,
+            row_ptr,
+            col_idx,
+            weights,
+            nnz_u64,
+            src,
+            mask,
+            0,
+            out,
+            mode,
+            oob,
+            bad_rp,
+            fast_eps_max_w,
         );
     }
 }

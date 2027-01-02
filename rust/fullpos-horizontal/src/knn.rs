@@ -59,7 +59,9 @@ use crate::spatial::{
     approx_eq_d2, chord_m_to_unit_chord2, latlon_to_unit_xyz, unit_chord2_to_chord_m, KdScratch,
     SphereKdTree, EARTH_RADIUS_M,
 };
-use crate::weights::{check_renorm_wsum_upper_bound, eval_csr_row_missing, is_stable_renorm_wsum};
+use crate::weights::{
+    eval_csr_row_missing, eval_csr_row_missing_is_stable, precompute_renorm_eps_max_w,
+};
 
 /// Earth radius squared [m^2] for exact MIR `Point3::distance2` scaling.
 const EARTH_RADIUS_M2: f64 = EARTH_RADIUS_M * EARTH_RADIUS_M;
@@ -2137,6 +2139,7 @@ impl KnnPlan {
                         } else {
                             let check_heaviest =
                                 missing_mode == MissingValueMode::MissingIfHeaviest;
+                            let fast_eps_max_w = precompute_renorm_eps_max_w(weights);
                             for (k, dst) in out_slice.iter_mut().enumerate() {
                                 let t = base + k;
                                 let start = row_ptr[t] as usize;
@@ -2170,28 +2173,19 @@ impl KnnPlan {
                                     *dst = T::from_f64(acc);
                                 } else {
                                     let n_entries = end - start;
-                                    let bad_wsum = if n_missing == n_entries
+                                    let fast_ok = wsum.is_finite()
+                                        && wsum > 0.0
+                                        && wsum > fast_eps_max_w * (n_entries as f64);
+                                    let bad_wsum = n_missing == n_entries
                                         || (check_heaviest && heaviest_missing)
-                                    {
-                                        true
-                                    } else {
-                                        match check_renorm_wsum_upper_bound(
-                                            wsum,
-                                            &weights[start..end],
-                                        ) {
-                                            Some(stable) => !stable,
-                                            None => {
-                                                let mut abs_wsum = 0.0_f64;
-                                                for j in start..end {
-                                                    let c = col_idx[j] as usize;
-                                                    if mask[c] && src[c].to_f64().is_finite() {
-                                                        abs_wsum += weights[j].abs();
-                                                    }
-                                                }
-                                                !is_stable_renorm_wsum(wsum, abs_wsum)
-                                            }
-                                        }
-                                    };
+                                        || (!fast_ok
+                                            && !eval_csr_row_missing_is_stable(
+                                                wsum,
+                                                src,
+                                                Some(mask),
+                                                &col_idx[start..end],
+                                                &weights[start..end],
+                                            ));
                                     *dst = if bad_wsum {
                                         nan
                                     } else {
