@@ -495,20 +495,23 @@ fn vertical_velocity_strided_core(
     match coord {
         VerticalCoordErased::Hybrid { ak, bk, ps } => {
             let hyb = HybridGeom::new(ak, bk, nlev, ps, ncol)?;
-            if hyb.reversed {
-                return Err(FullposError::InvalidArgument(
-                    "vertical_velocity hybrid mode expects top-to-bottom ordering (p[0] < p[nlev])"
-                        .to_string(),
-                ));
-            }
             let mut out = FloatOutBuf::zeros(ncol * out_nlev, is_f32_out);
             let skipna = config.skipna;
             let has_ug = u_grad_lnps.is_some() || fused.is_some();
             let top_pressure = thermo.top_pressure();
-            let has_zero_top = ps.iter().any(|&p| ak[0] + bk[0] * p <= top_pressure);
+            let top_half_idx = if hyb.reversed { nlev } else { 0 };
+            let has_zero_top = ps
+                .iter()
+                .any(|&p| ak[top_half_idx] + bk[top_half_idx] * p <= top_pressure);
             let mut vc = Vec::with_capacity(nlev);
-            for k in 0..nlev {
-                vc.push(ak[k + 1] * bk[k] - ak[k] * bk[k + 1]);
+            if hyb.reversed {
+                for k in 0..nlev {
+                    vc.push(ak[k] * bk[k + 1] - ak[k + 1] * bk[k]);
+                }
+            } else {
+                for k in 0..nlev {
+                    vc.push(ak[k + 1] * bk[k] - ak[k] * bk[k + 1]);
+                }
             }
 
             let eval_col = |j: usize,
@@ -526,38 +529,41 @@ fn vertical_velocity_strided_core(
                         0.0
                     };
                     let has_t = temperature.is_some();
-                    for kh in 0..=nlev {
-                        let s_kh = skipna_half_s_eff(s_col, kh, nlev, true, skipna);
-                        let ug_h = if !has_ug || kh == 0 {
+                    let top_k = if hyb.reversed { nlev - 1 } else { 0 };
+                    let bot_k = if hyb.reversed { 0 } else { nlev - 1 };
+                    for step in 0..=nlev {
+                        let kh_glob = if hyb.reversed { nlev - step } else { step };
+                        let s_kh = skipna_half_s_eff(s_col, step, nlev, true, skipna);
+                        let ug_h = if !has_ug || step == 0 {
                             0.0
-                        } else if kh == nlev {
-                            ug_at(nlev - 1)
+                        } else if step == nlev {
+                            ug_at(bot_k)
                         } else {
-                            0.5 * (ug_at(kh - 1) + ug_at(kh))
+                            0.5 * (ug_at(kh_glob - 1) + ug_at(kh_glob))
                         };
                         let t_h = if !has_t {
                             0.0
-                        } else if kh == 0 {
-                            t_at(0)
-                        } else if kh == nlev {
-                            t_at(nlev - 1)
+                        } else if step == 0 {
+                            t_at(top_k)
+                        } else if step == nlev {
+                            t_at(bot_k)
                         } else {
-                            half_level_avg(t_at(kh - 1), t_at(kh), skipna)
+                            half_level_avg(t_at(kh_glob - 1), t_at(kh_glob), skipna)
                         };
-                        let q_kh = if kh == 0 {
-                            q_at(0)
-                        } else if kh == nlev {
-                            q_at(nlev - 1)
+                        let q_kh = if step == 0 {
+                            q_at(top_k)
+                        } else if step == nlev {
+                            q_at(bot_k)
                         } else {
-                            match (q_at(kh - 1), q_at(kh)) {
+                            match (q_at(kh_glob - 1), q_at(kh_glob)) {
                                 (Some(qa), Some(qb)) => Some(half_level_avg(qa, qb, skipna)),
                                 _ => None,
                             }
                         };
                         let val = eval_hybrid_half_val(
-                            &hyb, config, kh, ps_j, s_kh, ug_h, dps_dt, t_h, q_kh, thermo,
+                            &hyb, config, kh_glob, ps_j, s_kh, ug_h, dps_dt, t_h, q_kh, thermo,
                         );
-                        out_at(kh, val);
+                        out_at(kh_glob, val);
                     }
                     return;
                 }
@@ -566,8 +572,9 @@ fn vertical_velocity_strided_core(
                 } else {
                     0.0
                 };
-                for k in 0..nlev {
-                    let s_top = skipna_s_eff(s_col[k], s_col[k + 1], skipna);
+                for step in 0..nlev {
+                    let k = if hyb.reversed { nlev - 1 - step } else { step };
+                    let s_top = skipna_s_eff(s_col[step], s_col[step + 1], skipna);
                     let val = eval_hybrid_full_val(
                         &hyb,
                         vc[k],
@@ -576,7 +583,7 @@ fn vertical_velocity_strided_core(
                         k,
                         ps_j,
                         s_top,
-                        s_col[k + 1],
+                        s_col[step + 1],
                         div_at(k),
                         ug_at(k),
                         dps_dt,
@@ -617,7 +624,8 @@ fn vertical_velocity_strided_core(
                 sc.sum[..tw].fill(0.0);
                 sc.flags[..tw].fill(0);
                 sc.s_tile[..tw].fill(0.0);
-                for k in 0..nlev {
+                for step in 0..nlev {
+                    let k = if hyb.reversed { nlev - 1 - step } else { step };
                     let da_k = hyb.da[k];
                     let db_k = hyb.db[k];
                     for lj in 0..tw {
@@ -632,7 +640,7 @@ fn vertical_velocity_strided_core(
                         } else {
                             d
                         };
-                        sc.s_tile[(k + 1) * tw + lj] = step_cumsum_state(
+                        sc.s_tile[(step + 1) * tw + lj] = step_cumsum_state(
                             eff,
                             dp_k,
                             skipna,
@@ -4748,6 +4756,213 @@ mod tests {
                     let (got2, dps2) = run_rev_chunks(&mut acc_rev, false);
                     assert_bits_eq(&got2, &got1);
                     assert_bits_eq(&dps2, &dps1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reversed_hybrid_monolithic_matches_ascending_all_outputs_skipna_and_fused() {
+        let tc = ThermodynamicConstants::default();
+        for nlev in [1_usize, 6_usize] {
+            let (ak_asc, bk_asc) = if nlev == 1 {
+                (vec![0.0_f64, 0.0], vec![0.0_f64, 1.0])
+            } else {
+                (
+                    vec![0.0_f64, 5_000.0, 15_000.0, 20_000.0, 15_000.0, 5_000.0, 0.0],
+                    vec![0.0_f64, 0.0, 0.05, 0.25, 0.55, 0.80, 1.0],
+                )
+            };
+            let ak_rev: Vec<f64> = ak_asc.iter().copied().rev().collect();
+            let bk_rev: Vec<f64> = bk_asc.iter().copied().rev().collect();
+
+            for (n_outer, n_inner) in [(1_usize, 5_usize), (2, 4), (4, 1)] {
+                let ncol = n_outer * n_inner;
+                let ps: Vec<f64> = (0..ncol)
+                    .map(|j| 82_000.0 + (j % 5) as f64 * 4_500.0)
+                    .collect();
+                let dlnps_dt: Vec<f64> =
+                    (0..ncol).map(|j| ((j % 3) as f64 - 1.0) * 1.5e-6).collect();
+                let gx: Vec<f64> = (0..ncol).map(|j| ((j % 5) as f64 - 2.0) * 1.0e-7).collect();
+                let gy: Vec<f64> = (0..ncol).map(|j| ((j % 4) as f64 - 1.5) * 1.2e-7).collect();
+
+                let make_3d = |f: fn(usize, usize, usize) -> f64| -> Vec<f64> {
+                    let mut v = vec![0.0_f64; n_outer * nlev * n_inner];
+                    for o in 0..n_outer {
+                        for k in 0..nlev {
+                            for i in 0..n_inner {
+                                v[(o * nlev + k) * n_inner + i] = f(o, k, i);
+                            }
+                        }
+                    }
+                    v
+                };
+                let flip_lev = |src: &[f64], nl: usize| -> Vec<f64> {
+                    let mut dst = vec![0.0_f64; n_outer * nl * n_inner];
+                    for o in 0..n_outer {
+                        for k in 0..nl {
+                            let kf = nl - 1 - k;
+                            for i in 0..n_inner {
+                                dst[(o * nl + kf) * n_inner + i] = src[(o * nl + k) * n_inner + i];
+                            }
+                        }
+                    }
+                    dst
+                };
+
+                let mut div_asc = make_3d(|o, k, i| ((o + k + i) as f64 - 3.5) * 1.2e-5);
+                let u_asc = make_3d(|o, k, i| ((o * 2 + k + i) as f64 - 2.0) * 3.5);
+                let v_asc = make_3d(|o, k, i| ((o + k * 2 + i) as f64 - 3.0) * 2.5);
+                let ug_asc = make_3d(|o, k, i| ((o + 2 * k + i) as f64 - 4.0) * 6.0e-6);
+                let mut temp_asc = make_3d(|o, k, i| 220.0 + (o + k * 10 + i * 3) as f64);
+                let mut q_asc = make_3d(|o, k, i| 0.001 + (o + k + i) as f64 * 0.0008);
+
+                for skipna in [false, true] {
+                    if skipna && nlev > 2 {
+                        div_asc[n_inner] = f64::NAN;
+                        temp_asc[2 * n_inner] = f64::NAN;
+                        q_asc[2 * n_inner] = f64::NAN;
+                    }
+                    let div_rev = flip_lev(&div_asc, nlev);
+                    let u_rev = flip_lev(&u_asc, nlev);
+                    let v_rev = flip_lev(&v_asc, nlev);
+                    let ug_rev = flip_lev(&ug_asc, nlev);
+                    let temp_rev = flip_lev(&temp_asc, nlev);
+                    let q_rev = flip_lev(&q_asc, nlev);
+
+                    for output in [
+                        VerticalVelocityOutput::Omega,
+                        VerticalVelocityOutput::W,
+                        VerticalVelocityOutput::SigmaDot,
+                    ] {
+                        let dln_cases: &[Option<&[f64]>] =
+                            if output == VerticalVelocityOutput::SigmaDot {
+                                &[Some(dlnps_dt.as_slice()), None]
+                            } else {
+                                &[None]
+                            };
+                        for &dln_opt in dln_cases {
+                            for loc in [LevelLocation::Full, LevelLocation::Half] {
+                                let out_nlev = match loc {
+                                    LevelLocation::Full => nlev,
+                                    LevelLocation::Half => nlev + 1,
+                                };
+                                let cfg = VerticalVelocityConfig {
+                                    output,
+                                    level_location: loc,
+                                    skipna,
+                                };
+                                let ref_asc = vertical_velocity_strided::<f64, f64>(
+                                    &div_asc,
+                                    Some(&ug_asc),
+                                    dln_opt,
+                                    Some(&temp_asc),
+                                    Some(&q_asc),
+                                    n_outer,
+                                    nlev,
+                                    n_inner,
+                                    VerticalCoord::Hybrid {
+                                        ak: &ak_asc,
+                                        bk: &bk_asc,
+                                        ps: &ps,
+                                    },
+                                    cfg,
+                                    &tc,
+                                )
+                                .unwrap();
+                                let got_rev = vertical_velocity_strided::<f64, f64>(
+                                    &div_rev,
+                                    Some(&ug_rev),
+                                    dln_opt,
+                                    Some(&temp_rev),
+                                    Some(&q_rev),
+                                    n_outer,
+                                    nlev,
+                                    n_inner,
+                                    VerticalCoord::Hybrid {
+                                        ak: &ak_rev,
+                                        bk: &bk_rev,
+                                        ps: &ps,
+                                    },
+                                    cfg,
+                                    &tc,
+                                )
+                                .unwrap();
+                                let expected_rev = flip_lev(&ref_asc, out_nlev);
+                                for (idx, (&a, &b)) in
+                                    got_rev.iter().zip(expected_rev.iter()).enumerate()
+                                {
+                                    if a.is_nan() && b.is_nan() {
+                                        continue;
+                                    }
+                                    assert!(
+                                        (a - b).abs() <= 1e-12 + 1e-11 * b.abs(),
+                                        "mono rev vvel mismatch (nlev={nlev}, {output:?}, {loc:?}, skipna={skipna}, {n_outer}x{n_inner}) idx={idx}: {a} vs {b}"
+                                    );
+                                }
+
+                                // Fused u . grad(ln ps) parity
+                                let ref_fused = vertical_velocity_strided_fused::<f64, f64>(
+                                    &div_asc,
+                                    FusedUGradLnps {
+                                        u: &u_asc,
+                                        v: &v_asc,
+                                        grad_lnps_x: &gx,
+                                        grad_lnps_y: &gy,
+                                    },
+                                    dln_opt,
+                                    Some(&temp_asc),
+                                    Some(&q_asc),
+                                    n_outer,
+                                    nlev,
+                                    n_inner,
+                                    VerticalCoord::Hybrid {
+                                        ak: &ak_asc,
+                                        bk: &bk_asc,
+                                        ps: &ps,
+                                    },
+                                    cfg,
+                                    &tc,
+                                )
+                                .unwrap();
+                                let got_fused = vertical_velocity_strided_fused::<f64, f64>(
+                                    &div_rev,
+                                    FusedUGradLnps {
+                                        u: &u_rev,
+                                        v: &v_rev,
+                                        grad_lnps_x: &gx,
+                                        grad_lnps_y: &gy,
+                                    },
+                                    dln_opt,
+                                    Some(&temp_rev),
+                                    Some(&q_rev),
+                                    n_outer,
+                                    nlev,
+                                    n_inner,
+                                    VerticalCoord::Hybrid {
+                                        ak: &ak_rev,
+                                        bk: &bk_rev,
+                                        ps: &ps,
+                                    },
+                                    cfg,
+                                    &tc,
+                                )
+                                .unwrap();
+                                let expected_fused = flip_lev(&ref_fused, out_nlev);
+                                for (idx, (&a, &b)) in
+                                    got_fused.iter().zip(expected_fused.iter()).enumerate()
+                                {
+                                    if a.is_nan() && b.is_nan() {
+                                        continue;
+                                    }
+                                    assert!(
+                                        (a - b).abs() <= 1e-12 + 1e-11 * b.abs(),
+                                        "mono rev fused vvel mismatch (nlev={nlev}, {output:?}, {loc:?}, skipna={skipna}) idx={idx}: {a} vs {b}"
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
