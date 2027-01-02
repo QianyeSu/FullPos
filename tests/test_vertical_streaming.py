@@ -1660,7 +1660,7 @@ def test_vertical_interp_hybrid_float32_input_itemsize4() -> None:
         )
         est64 = acc64.estimate_memory_bytes(cl)
         est32 = acc32.estimate_memory_bytes(cl)
-        assert est32.state_bytes < est64.state_bytes
+        assert est32.state_bytes == est64.state_bytes
         assert est32.per_level_input_bytes < est64.per_level_input_bytes
 
         for ks, ke in _bottom_up_ranges(nlev, cl):
@@ -2599,26 +2599,55 @@ def test_streaming_vertical_interp_promotes_f32_accumulator_on_f64_chunks() -> N
             assert got_reused.dtype == np.float64
             np.testing.assert_allclose(got_reused, ref, rtol=1e-14, atol=1e-14)
 
-    # Mixed f32 then f64 chunks on input_itemsize=4 accumulator
-    q32 = q64.astype(np.float32)
+    # Mixed f32 then f64 chunks on input_itemsize=4 accumulator across all modes
     ranges = _bottom_up_ranges(nlev, 7)
-    acc_mixed = fp.StreamingVerticalInterpAccumulator.hybrid(
-        "ppq", ak, bk, ps, tgt_p, input_itemsize=4
-    )
-    acc_ref = fp.StreamingVerticalInterpAccumulator.hybrid(
-        "ppq", ak, bk, ps, tgt_p, input_itemsize=8
-    )
-    for idx, (ks, ke) in enumerate(ranges):
-        chunk = q32[ks:ke] if idx == 0 else q64[ks:ke]
-        acc_mixed.update(ks, ke, chunk)
-        acc_ref.update(ks, ke, chunk)
+    for mode, f0_64, f1_64 in [
+        ("ppq", q64, None),
+        ("ppt", t64, None),
+        ("ppuv", u64, v64),
+        ("ppgeop", t64, None),
+    ]:
+        f0_32 = f0_64.astype(np.float32)
+        f1_32 = f1_64.astype(np.float32) if f1_64 is not None else None
+        acc_mixed = fp.StreamingVerticalInterpAccumulator.hybrid(
+            mode,
+            ak,
+            bk,
+            ps,
+            tgt_p,
+            orog=orog if mode == "ppgeop" else None,
+            input_itemsize=4,
+        )
+        acc_ref = fp.StreamingVerticalInterpAccumulator.hybrid(
+            mode,
+            ak,
+            bk,
+            ps,
+            tgt_p,
+            orog=orog if mode == "ppgeop" else None,
+            input_itemsize=8,
+        )
+        for idx, (ks, ke) in enumerate(ranges):
+            if idx == 0:
+                c0 = f0_32[ks:ke]
+                c1 = f1_32[ks:ke] if f1_32 is not None else None
+            else:
+                c0 = f0_64[ks:ke]
+                c1 = f1_64[ks:ke] if f1_64 is not None else None
+            acc_mixed.update(ks, ke, c0, c1)
+            acc_ref.update(ks, ke, c0, c1)
 
-    out_mixed = acc_mixed.finalize(consume=True)
-    out_ref = acc_ref.finalize(consume=True)
-    assert isinstance(out_mixed, np.ndarray) and isinstance(out_ref, np.ndarray)
-    assert out_mixed.dtype == np.float64
-    np.testing.assert_allclose(out_mixed[:, 0], out_ref[:, 0], rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(out_mixed[:, 2:], out_ref[:, 2:], rtol=1e-14, atol=1e-14)
+        out_mixed = acc_mixed.finalize(consume=True)
+        out_ref = acc_ref.finalize(consume=True)
+        if mode == "ppuv":
+            assert isinstance(out_mixed, tuple) and isinstance(out_ref, tuple)
+            assert out_mixed[0].dtype == np.float64 and out_mixed[1].dtype == np.float64
+            np.testing.assert_allclose(out_mixed[0], out_ref[0], rtol=1e-14, atol=1e-14)
+            np.testing.assert_allclose(out_mixed[1], out_ref[1], rtol=1e-14, atol=1e-14)
+        else:
+            assert isinstance(out_mixed, np.ndarray) and isinstance(out_ref, np.ndarray)
+            assert out_mixed.dtype == np.float64
+            np.testing.assert_allclose(out_mixed, out_ref, rtol=1e-14, atol=1e-14)
 
 
 def test_streaming_column_integral_empty_finalize_and_post_consume_guards() -> None:

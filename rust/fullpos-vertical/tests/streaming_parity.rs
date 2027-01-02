@@ -3272,7 +3272,7 @@ fn test_vertical_interp_edge_cases_and_f32_typed() {
     )
     .unwrap();
     let a_q32_mem = a_q32.estimate_memory_bytes(7).unwrap();
-    assert!(a_q32_mem.state_bytes < a_q64_mem.state_bytes);
+    assert_eq!(a_q32_mem.state_bytes, a_q64_mem.state_bytes);
     assert!(a_q32_mem.per_level_input_bytes < a_q64_mem.per_level_input_bytes);
 
     let mut a_t32 = StreamingVerticalInterpAccumulator::new_hybrid(
@@ -5550,80 +5550,89 @@ fn streaming_vertical_interp_promotes_f32_accumulator_on_f64_and_mixed_chunks() 
     }
 
     // 2. Mixed precision stream: lower chunk f32, upper chunks f64.
-    //    Earlier f32 outputs must be preserved as f64 and upper f64 outputs must keep full precision.
+    //    All targets (including lower targets resolved during the f32 chunk) must match
+    //    input_itemsize=8 to full f64 precision across Ppq, Ppt, Ppuv, and Ppgeop.
     let q32: Vec<f32> = q64.iter().map(|&x| x as f32).collect();
+    let t32: Vec<f32> = t64.iter().map(|&x| x as f32).collect();
+    let u32: Vec<f32> = u64.iter().map(|&x| x as f32).collect();
+    let v32: Vec<f32> = v64.iter().map(|&x| x as f32).collect();
     let ranges = chunk_ranges_bottom_up(nlev, 7);
     assert!(ranges.len() >= 2);
-    let mut mixed_acc = StreamingVerticalInterpAccumulator::new_hybrid(
-        VerticalStreamInterpMode::Ppq,
-        &ak,
-        &bk,
-        &ps,
-        None,
-        &tgt_p,
-        true,
-        nout,
-        tc,
-        4,
-    )
-    .unwrap();
-    let mut ref_mixed = StreamingVerticalInterpAccumulator::new_hybrid(
-        VerticalStreamInterpMode::Ppq,
-        &ak,
-        &bk,
-        &ps,
-        None,
-        &tgt_p,
-        true,
-        nout,
-        tc,
-        8,
-    )
-    .unwrap();
+    for (mode, f0_32, f1_32, f0_64, f1_64) in [
+        (VerticalStreamInterpMode::Ppq, &q32, None, &q64, None),
+        (
+            VerticalStreamInterpMode::Ppt { extrapolate: true },
+            &t32,
+            None,
+            &t64,
+            None,
+        ),
+        (
+            VerticalStreamInterpMode::Ppuv,
+            &u32,
+            Some(&v32),
+            &u64,
+            Some(&v64),
+        ),
+        (
+            VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+            &t32,
+            None,
+            &t64,
+            None,
+        ),
+    ] {
+        let orog_opt =
+            matches!(mode, VerticalStreamInterpMode::Ppgeop { .. }).then_some(orog.as_slice());
+        let mut mixed_acc = StreamingVerticalInterpAccumulator::new_hybrid(
+            mode, &ak, &bk, &ps, orog_opt, &tgt_p, true, nout, tc, 4,
+        )
+        .unwrap();
+        let mut ref_mixed = StreamingVerticalInterpAccumulator::new_hybrid(
+            mode, &ak, &bk, &ps, orog_opt, &tgt_p, true, nout, tc, 8,
+        )
+        .unwrap();
 
-    for (idx, &(ks, ke)) in ranges.iter().enumerate() {
-        if idx == 0 {
-            let c32 = slice_chunk(&q32, n_outer, nlev, n_inner, ks, ke);
-            mixed_acc
-                .update_chunk::<f32>(ks, ke, &c32, None, n_outer, n_inner)
-                .unwrap();
-            ref_mixed
-                .update_chunk::<f32>(ks, ke, &c32, None, n_outer, n_inner)
-                .unwrap();
-        } else {
-            let c64 = slice_chunk(&q64, n_outer, nlev, n_inner, ks, ke);
-            mixed_acc
-                .update_chunk::<f64>(ks, ke, &c64, None, n_outer, n_inner)
-                .unwrap();
-            ref_mixed
-                .update_chunk::<f64>(ks, ke, &c64, None, n_outer, n_inner)
-                .unwrap();
+        for (idx, &(ks, ke)) in ranges.iter().enumerate() {
+            if idx == 0 {
+                let c0 = slice_chunk(f0_32, n_outer, nlev, n_inner, ks, ke);
+                let c1 = f1_32.map(|f| slice_chunk(f, n_outer, nlev, n_inner, ks, ke));
+                mixed_acc
+                    .update_chunk::<f32>(ks, ke, &c0, c1.as_deref(), n_outer, n_inner)
+                    .unwrap();
+                ref_mixed
+                    .update_chunk::<f32>(ks, ke, &c0, c1.as_deref(), n_outer, n_inner)
+                    .unwrap();
+            } else {
+                let c0 = slice_chunk(f0_64, n_outer, nlev, n_inner, ks, ke);
+                let c1 = f1_64.map(|f| slice_chunk(f, n_outer, nlev, n_inner, ks, ke));
+                mixed_acc
+                    .update_chunk::<f64>(ks, ke, &c0, c1.as_deref(), n_outer, n_inner)
+                    .unwrap();
+                ref_mixed
+                    .update_chunk::<f64>(ks, ke, &c0, c1.as_deref(), n_outer, n_inner)
+                    .unwrap();
+            }
         }
-    }
 
-    let (mixed_buf, _) = mixed_acc.finalize_typed_with_consume(false).unwrap();
-    let mixed_out = match mixed_buf {
-        InterpOutBuf::F64(v) => v,
-        InterpOutBuf::F32(_) => panic!("expected InterpOutBuf::F64 after mixed f32/f64 chunks"),
-    };
-    let (ref_out, _) = ref_mixed.finalize().unwrap();
-    // Lowest target (920 hPa) was evaluated while buffer was f32, so allow f32 ULP there;
-    // upper targets (450 hPa, 200 hPa) were evaluated after promotion and must match to f64 precision.
-    assert_eq!(mixed_out.len(), ncol * nout);
-    for j in 0..ncol {
-        let low_idx = j * nout;
-        assert!(
-            (mixed_out[low_idx] - ref_out[low_idx]).abs() <= 1e-6,
-            "lower target mismatch at col {j}"
-        );
-        for ti in 2..nout {
-            let hi_idx = j * nout + ti;
-            assert!(
-                (mixed_out[hi_idx] - ref_out[hi_idx]).abs() <= 1e-14,
-                "upper target lost f64 precision at col {j}, ti {ti}: got={} ref={}",
-                mixed_out[hi_idx],
-                ref_out[hi_idx]
-            );
+        let (mixed_buf0, mixed_buf1) = mixed_acc.finalize_typed_with_consume(false).unwrap();
+        let mixed_out0 = match mixed_buf0 {
+            InterpOutBuf::F64(v) => v,
+            InterpOutBuf::F32(_) => panic!("expected InterpOutBuf::F64 after mixed f32/f64 chunks"),
+        };
+        let (ref_out0, ref_out1) = ref_mixed.finalize().unwrap();
+        assert_eq!(mixed_out0.len(), ncol * nout);
+        assert_close_slice(&mixed_out0, &ref_out0, 1e-14, 1e-14, "mixed f32/f64 out0");
+        if let Some(ref1) = ref_out1 {
+            let mixed_out1 = match mixed_buf1.expect("expected out1 for Ppuv") {
+                InterpOutBuf::F64(v) => v,
+                InterpOutBuf::F32(_) => {
+                    panic!("expected InterpOutBuf::F64 for out1 after mixed f32/f64 chunks")
+                }
+            };
+            assert_close_slice(&mixed_out1, &ref1, 1e-14, 1e-14, "mixed f32/f64 out1");
+        } else {
+            assert!(mixed_buf1.is_none());
         }
     }
 }
