@@ -142,6 +142,32 @@ def test_synthesis_and_vordiv_into_reject_overlapping_buffers(
             v_ov,
         )
 
+    # Distinct memoryview objects over a shared bytearray bypass rust-numpy's
+    # base-object alias check and must still be rejected by byte-span checks.
+    itemsize = np.dtype(dtype).itemsize
+    raw = bytearray(3 * _NPOINTS * itemsize)
+    mv_in = memoryview(raw)[: _NSPEC2 * itemsize]
+    mv_out = memoryview(raw)[4 * itemsize : (4 + _NPOINTS) * itemsize]
+    with pytest.raises(FullposArgumentError, match="overlap"):
+        rs.synthesis_into(
+            np.frombuffer(mv_in, dtype=dtype),
+            _PL,
+            _TRUNC,
+            np.frombuffer(mv_out, dtype=dtype),
+        )
+
+    mv_u = memoryview(raw)[: _NPOINTS * itemsize]
+    mv_v = memoryview(raw)[itemsize : (1 + _NPOINTS) * itemsize]
+    with pytest.raises(FullposArgumentError, match="overlap"):
+        rs.vordiv_synthesis_into(
+            np.zeros(_NSPEC2, dtype=dtype),
+            np.zeros(_NSPEC2, dtype=dtype),
+            _PL,
+            _TRUNC,
+            np.frombuffer(mv_u, dtype=dtype),
+            np.frombuffer(mv_v, dtype=dtype),
+        )
+
 
 def test_vordiv_synthesis_rejects_mixed_f32_f64_dtypes() -> None:
     vor_f32 = np.zeros((1, _NSPEC2), dtype=np.float32)
