@@ -21,6 +21,7 @@ from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import (
+    align_labeled_dataarray,
     normalize_pressure_input,
     normalize_surface_pressure_to_pa,
     pressure_array_in_pa,
@@ -969,47 +970,16 @@ def _normalize_da_surface_pressure(
         return xr_mod.DataArray(arr, dims=other_dims)
 
     ps = _normalize_surface_pressure(ps)
-
-    if "time" in reference.dims and "time" not in ps.dims:
-        raise ValueError(
-            "surface_pressure must include a time dimension when values has time"
-        )
-    if "time" in reference.dims and "time" in ps.dims:
-        same_time = (
-            "time" not in ps.coords
-            and "time" not in reference.coords
-            and _dim_size_equal(ps.sizes["time"], reference.sizes["time"])
-        ) or (
-            "time" in ps.coords
-            and "time" in reference.coords
-            and _dim_size_equal(ps.sizes["time"], reference.sizes["time"])
-            and (
-                ps.coords["time"].values is reference.coords["time"].values
-                or np.array_equal(
-                    ps.coords["time"].values, reference.coords["time"].values
-                )
-            )
-            and ("time" not in ps.indexes or ps.indexes["time"].is_unique)
-        )
-        if not same_time:
-            try:
-                ps = ps.sel(time=reference["time"])
-            except Exception as exc:
-                raise ValueError(
-                    "surface_pressure time coordinate does not cover the input field times"
-                ) from exc
-
-    target_dims = tuple(d for d in reference.dims if d != vertical_dim)
-    if set(ps.dims) != set(target_dims):
-        raise ValueError(
-            f"surface_pressure dims {ps.dims} must match non-vertical dims {target_dims}"
-        )
-    for d in target_dims:
-        if not _dim_size_equal(ps.sizes[d], reference.sizes[d]):
-            raise ValueError(
-                f"surface_pressure dimension {d!r} has size {ps.sizes[d]}, expected {reference.sizes[d]}"
-            )
-    return ps if ps.dims == target_dims else ps.transpose(*target_dims)
+    target_dims = tuple(str(d) for d in reference.dims if d != vertical_dim)
+    required_dims = ("time",) if "time" in reference.dims else ()
+    return align_labeled_dataarray(
+        reference,
+        ps,
+        target_dims=target_dims,
+        name="surface_pressure",
+        allow_broadcast=False,
+        required_dims=required_dims,
+    )
 
 
 def _align_da_half_pressures(
@@ -1136,18 +1106,15 @@ def _align_da_half_pressures(
         )
         return True, out, None, int(out.size - 1)
 
-    other_dims = tuple(d for d in reference.dims if d != vertical_dim)
-    extra_dims = [d for d in p_half.dims if d not in other_dims]
-    if len(extra_dims) != 1 or set(p_half.dims) - {extra_dims[0]} != set(other_dims):
+    other_dims = tuple(str(d) for d in reference.dims if d != vertical_dim)
+    extra_dims = [str(d) for d in p_half.dims if str(d) not in other_dims]
+    if len(extra_dims) != 1 or set(str(d) for d in p_half.dims) - {
+        extra_dims[0]
+    } != set(other_dims):
         raise ValueError(
             f"{name} dims {p_half.dims} must match non-vertical dims {other_dims} plus one half-level dimension"
         )
-    p_vdim = str(extra_dims[0])
-    for d in other_dims:
-        if not _dim_size_equal(p_half.sizes[d], reference.sizes[d]):
-            raise ValueError(
-                f"{name} dimension {d!r} has size {p_half.sizes[d]}, expected {reference.sizes[d]}"
-            )
+    p_vdim = extra_dims[0]
     n_if = p_half.sizes[p_vdim]
     if n_if < 2:
         raise ValueError(f"{name} must contain at least 2 half-level interfaces")
@@ -1155,8 +1122,17 @@ def _align_da_half_pressures(
         raise ValueError(
             f"{name} half-level dimension {p_vdim!r} has size {n_if}, expected {expected_n}"
         )
-    desired_dims = tuple(p_vdim if d == vertical_dim else d for d in reference.dims)
-    aligned = p_half if p_half.dims == desired_dims else p_half.transpose(*desired_dims)
+    desired_dims = tuple(
+        p_vdim if str(d) == vertical_dim else str(d) for d in reference.dims
+    )
+    aligned = align_labeled_dataarray(
+        reference,
+        p_half,
+        target_dims=desired_dims,
+        name=name,
+        allow_broadcast=False,
+        align_dims=other_dims,
+    )
     aligned = pressure_to_pa_da(aligned, dim_name=p_vdim, update_attrs=True)
     return False, aligned, p_vdim, int(n_if - 1)
 

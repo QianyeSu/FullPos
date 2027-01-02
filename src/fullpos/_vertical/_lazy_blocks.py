@@ -23,6 +23,7 @@ from .._units import is_pint_quantity
 from .._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray
 from ..errors import FullposDimensionError
 from ..native import get_native_module, load_native_fn
+from ._common import align_labeled_dataarray
 from ._hybrid import (
     compute_target_full_level_pressures_tolerant,
     validate_half_levels_1d,
@@ -123,45 +124,46 @@ def _align_labeled_aux(
     v_axis: int,
     has_v: bool,
 ) -> Any:
-    """Transpose and broadcast a labeled auxiliary DataArray to match ``primary_obj`` dims."""
+    """Align coordinates, broadcast, and transpose a labeled auxiliary DataArray to match ``primary_obj``."""
     if not (is_dataarray(primary_obj) and is_dataarray(item)):
         return item
+    if item.ndim == 0:
+        return item
 
-    primary_dims = primary_obj.dims
+    primary_dims = tuple(str(d) for d in primary_obj.dims)
+    item_dims = tuple(str(d) for d in item.dims)
     v_dim = primary_dims[v_axis]
     non_v_dims = primary_dims[:v_axis] + primary_dims[v_axis + 1 :]
+    aux_name = str(getattr(item, "name", None) or "auxiliary")
 
     if has_v:
-        if v_dim in item.dims:
+        if v_dim in item_dims:
             item_vdim = v_dim
         else:
-            extra_dims = [d for d in item.dims if d not in non_v_dims]
+            extra_dims = [d for d in item_dims if d not in non_v_dims]
             if len(extra_dims) != 1:
                 return item
             item_vdim = extra_dims[0]
         target_dims = primary_dims[:v_axis] + (item_vdim,) + primary_dims[v_axis + 1 :]
-        if item.dims == target_dims:
-            return item
-        if set(item.dims).issubset(set(target_dims)):
-            missing = [d for d in non_v_dims if d not in item.dims]
-            if missing and all(
-                not is_unknown_size(primary_obj.sizes[d]) for d in missing
-            ):
-                expand_dict = {d: int(primary_obj.sizes[d]) for d in missing}
-                item = item.expand_dims(expand_dict)
-            if item.dims != target_dims and set(item.dims) == set(target_dims):
-                item = item.transpose(*target_dims)
+        if set(item_dims).issubset(set(target_dims)):
+            return align_labeled_dataarray(
+                primary_obj,
+                item,
+                target_dims=target_dims,
+                name=aux_name,
+                allow_broadcast=True,
+                align_dims=non_v_dims,
+            )
         return item
 
-    if item.dims == non_v_dims:
-        return item
-    if set(item.dims).issubset(set(non_v_dims)):
-        missing = [d for d in non_v_dims if d not in item.dims]
-        if missing and all(not is_unknown_size(primary_obj.sizes[d]) for d in missing):
-            expand_dict = {d: int(primary_obj.sizes[d]) for d in missing}
-            item = item.expand_dims(expand_dict)
-        if item.dims != non_v_dims and set(item.dims) == set(non_v_dims):
-            item = item.transpose(*non_v_dims)
+    if set(item_dims).issubset(set(non_v_dims)):
+        return align_labeled_dataarray(
+            primary_obj,
+            item,
+            target_dims=non_v_dims,
+            name=aux_name,
+            allow_broadcast=True,
+        )
     return item
 
 

@@ -22,7 +22,6 @@ from .._units import (
     wrap_pint_output,
 )
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray
-from ..errors import FullposDimensionError
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -34,7 +33,11 @@ from ..grids import (
 )
 from ..metadata import append_history, resolve_source_grid
 from ..native import add_native_runtime_dir, get_native_module, load_native_fn
-from ._common import pressure_array_in_pa, pressure_to_pa_da
+from ._common import (
+    align_labeled_dataarray,
+    pressure_array_in_pa,
+    pressure_to_pa_da,
+)
 from ._hybrid import (
     _find_hybrid_dim,
     _hybrid_aux_var_names,
@@ -51,7 +54,7 @@ from ._lazy_blocks import (
     map_lazy_relative_humidity,
 )
 from ._level_order import hybrid_levels_reversed
-from ._shape_utils import dim_sizes_equal, is_unknown_size, shapes_equal
+from ._shape_utils import shapes_equal
 from ._stream_dispatch import (
     align_surface_pressure,
     build_vertical_operator_profile,
@@ -1057,53 +1060,16 @@ def _align_orography_field(
         raise TypeError("orography_geopotential must be an xarray.DataArray")
     if hybrid_dim is not None and hybrid_dim in orography_geopotential.dims:
         raise ValueError("orography_geopotential must not include the hybrid dimension")
-    orog = orography_geopotential
-    if "time" in reference.dims:
-        if "time" in orog.dims:
-            same_time = (
-                "time" in orog.coords
-                and "time" in reference.coords
-                and dim_sizes_equal(orog.sizes["time"], reference.sizes["time"])
-                and (
-                    orog.coords["time"].values is reference.coords["time"].values
-                    or np.array_equal(
-                        orog.coords["time"].values, reference.coords["time"].values
-                    )
-                )
-                and ("time" not in orog.indexes or orog.indexes["time"].is_unique)
-            )
-            if not same_time:
-                try:
-                    orog = orog.sel(time=reference["time"])
-                except Exception as exc:
-                    raise ValueError(
-                        "orography_geopotential time coordinate does not cover input times"
-                    ) from exc
-        else:
-            if "time" not in reference.coords and is_unknown_size(
-                reference.sizes["time"]
-            ):
-                raise FullposDimensionError(
-                    "cannot expand orography_geopotential along 'time' with unknown (nan) "
-                    "Dask chunk size; call .compute_chunk_sizes() on the input first"
-                )
-            orog = orog.expand_dims({"time": reference["time"]})
-    ref_horizontal = tuple(
-        dim for dim in reference.dims if dim != hybrid_dim and dim != "time"
+    target_dims = tuple(str(dim) for dim in reference.dims if dim != hybrid_dim)
+    required_dims = tuple(dim for dim in target_dims if dim != "time")
+    return align_labeled_dataarray(
+        reference,
+        orography_geopotential,
+        target_dims=target_dims,
+        name="orography_geopotential",
+        allow_broadcast=True,
+        required_dims=required_dims,
     )
-    orog_horizontal = tuple(dim for dim in orog.dims if dim != "time")
-    if orog_horizontal != ref_horizontal:
-        raise ValueError(
-            "orography_geopotential horizontal dimensions must match input horizontal dimensions: "
-            f"expected {ref_horizontal}, got {orog_horizontal}"
-        )
-    for dim in orog_horizontal:
-        if not dim_sizes_equal(orog.sizes[dim], reference.sizes[dim]):
-            raise ValueError(
-                f"orography_geopotential dimension {dim!r} has size {orog.sizes[dim]}, expected {reference.sizes[dim]}"
-            )
-    target_dims = tuple(dim for dim in reference.dims if dim != hybrid_dim)
-    return orog if orog.dims == target_dims else orog.transpose(*target_dims)
 
 
 def _normalize_diagnostic_pressure_levels(levels) -> np.ndarray:
