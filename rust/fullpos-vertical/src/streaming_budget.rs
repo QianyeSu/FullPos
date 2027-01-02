@@ -1041,6 +1041,112 @@ impl StreamingBudgetAccumulator {
                 .saturating_mul(chunk_levels)
                 .saturating_mul(n_inner)
                 .saturating_add(col_start);
+
+            let eval_hybrid_geom = |k_glob: usize, lj: usize, has_phi: bool| {
+                let k_next = k_glob.saturating_add(1);
+                let ps_j = ps_row[lj];
+                if has_phi {
+                    (da[k_glob] + db[k_glob] * ps_j, 0.0, 0.0, 0.0)
+                } else {
+                    let p0 = ak[k_glob] + bk[k_glob] * ps_j;
+                    let p1 = ak[k_next] + bk[k_next] * ps_j;
+                    let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+                    let is_top = if !reversed {
+                        k_glob == 0
+                    } else {
+                        k_glob == last_lev
+                    };
+                    let (lp, al) =
+                        eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure);
+                    let pm = if skipna { 0.5 * (pt + pb) } else { 0.0 };
+                    (pb - pt, lp, al, pm)
+                }
+            };
+
+            if let Some((u_s, v_s, q_s, t_s, phi_s)) =
+                as_homogeneous_f32(u_chunk, v_chunk, q_chunk, t_chunk, phi_chunk)
+            {
+                let mut step_lk_f32 = |lk: usize| {
+                    let k_glob = k_start.saturating_add(lk);
+                    let row_off = base.saturating_add(lk.saturating_mul(n_inner));
+                    let row_end = row_off.saturating_add(tile_cols);
+                    let u_row = &u_s[row_off..row_end];
+                    let v_row = &v_s[row_off..row_end];
+                    let q_row = &q_s[row_off..row_end];
+                    let t_row = &t_s[row_off..row_end];
+                    let phi_row = phi_s.map(|s| &s[row_off..row_end]);
+
+                    if !reversed && k_glob < n_pure_p {
+                        let dp = prefix_dp[k_glob];
+                        let lnpr = prefix_lnpr[k_glob];
+                        let alph = prefix_alph[k_glob];
+                        let p_mid = if skipna {
+                            0.5 * (ak[k_glob] + ak[k_glob.saturating_add(1)])
+                        } else {
+                            0.0
+                        };
+                        for lj in 0..tile_cols {
+                            if !skipna && tile.m.nan_hit[lj] != 0 {
+                                continue;
+                            }
+                            let _ = step_budget_strided_col(
+                                &mut tile,
+                                lj,
+                                f64::from(u_row[lj]),
+                                f64::from(v_row[lj]),
+                                f64::from(q_row[lj]),
+                                f64::from(t_row[lj]),
+                                dp,
+                                lnpr,
+                                alph,
+                                p_mid,
+                                phi_row.map(|pr| f64::from(pr[lj])),
+                                skipna,
+                                t_ref_h,
+                                thermo,
+                                formulation,
+                            );
+                        }
+                    } else {
+                        let has_phi = phi_row.is_some();
+                        for lj in 0..tile_cols {
+                            if !skipna && tile.m.nan_hit[lj] != 0 {
+                                continue;
+                            }
+                            let (dp, lnpr, alph, p_mid) = eval_hybrid_geom(k_glob, lj, has_phi);
+                            let _ = step_budget_strided_col(
+                                &mut tile,
+                                lj,
+                                f64::from(u_row[lj]),
+                                f64::from(v_row[lj]),
+                                f64::from(q_row[lj]),
+                                f64::from(t_row[lj]),
+                                dp,
+                                lnpr,
+                                alph,
+                                p_mid,
+                                phi_row.map(|pr| f64::from(pr[lj])),
+                                skipna,
+                                t_ref_h,
+                                thermo,
+                                formulation,
+                            );
+                        }
+                    }
+                };
+
+                if !reversed {
+                    for lk in (0..chunk_levels).rev() {
+                        step_lk_f32(lk);
+                    }
+                } else {
+                    for lk in 0..chunk_levels {
+                        step_lk_f32(lk);
+                    }
+                }
+                return;
+            }
+
             let mut u_buf = RowBuf::new();
             let mut v_buf = RowBuf::new();
             let mut q_buf = RowBuf::new();
@@ -1088,34 +1194,12 @@ impl StreamingBudgetAccumulator {
                         );
                     }
                 } else {
-                    let k_next = k_glob.saturating_add(1);
-                    let a0 = ak[k_glob];
-                    let b0 = bk[k_glob];
-                    let a1 = ak[k_next];
-                    let b1 = bk[k_next];
-                    let da_k = da[k_glob];
-                    let db_k = db[k_glob];
-                    let is_top = if !reversed {
-                        k_glob == 0
-                    } else {
-                        k_glob == last_lev
-                    };
+                    let has_phi = phi_row.is_some();
                     for lj in 0..tile_cols {
                         if !skipna && tile.m.nan_hit[lj] != 0 {
                             continue;
                         }
-                        let ps_j = ps_row[lj];
-                        let (dp, lnpr, alph, p_mid) = if phi_row.is_some() {
-                            (da_k + db_k * ps_j, 0.0, 0.0, 0.0)
-                        } else {
-                            let p0 = a0 + b0 * ps_j;
-                            let p1 = a1 + b1 * ps_j;
-                            let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                            let (lp, al) =
-                                eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure);
-                            let pm = if skipna { 0.5 * (pt + pb) } else { 0.0 };
-                            (pb - pt, lp, al, pm)
-                        };
+                        let (dp, lnpr, alph, p_mid) = eval_hybrid_geom(k_glob, lj, has_phi);
                         let _ = step_budget_strided_col(
                             &mut tile,
                             lj,
@@ -1270,6 +1354,98 @@ impl StreamingBudgetAccumulator {
                 .saturating_mul(p_stride)
                 .saturating_mul(n_inner)
                 .saturating_add(col_start);
+
+            let p_f32_opt = if p_is_1d {
+                Some(None)
+            } else if let FloatSlice::F32(p_s) = p_half_chunk {
+                Some(Some(p_s))
+            } else {
+                None
+            };
+            if let (Some((u_s, v_s, q_s, t_s, phi_s)), Some(p_f32)) = (
+                as_homogeneous_f32(u_chunk, v_chunk, q_chunk, t_chunk, phi_chunk),
+                p_f32_opt,
+            ) {
+                let mut step_lk_f32 = |lk: usize| {
+                    let k_glob = k_start.saturating_add(lk);
+                    let lk_next = lk.saturating_add(1);
+                    let row_off = base.saturating_add(lk.saturating_mul(n_inner));
+                    let row_end = row_off.saturating_add(tile_cols);
+                    let u_row = &u_s[row_off..row_end];
+                    let v_row = &v_s[row_off..row_end];
+                    let q_row = &q_s[row_off..row_end];
+                    let t_row = &t_s[row_off..row_end];
+                    let phi_row = phi_s.map(|s| &s[row_off..row_end]);
+                    let has_phi = phi_row.is_some();
+                    let is_top = if !reversed {
+                        k_glob == 0
+                    } else {
+                        k_glob == last_lev
+                    };
+                    let p0_off = p_base.saturating_add(lk.saturating_mul(n_inner));
+                    let p1_off = p_base.saturating_add(lk_next.saturating_mul(n_inner));
+                    let p_1d_pair = if p_is_1d {
+                        (p_half_chunk.get_f64(lk), p_half_chunk.get_f64(lk_next))
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let p_rows = p_f32.map(|p_s| {
+                        (
+                            &p_s[p0_off..p0_off.saturating_add(tile_cols)],
+                            &p_s[p1_off..p1_off.saturating_add(tile_cols)],
+                        )
+                    });
+
+                    for lj in 0..tile_cols {
+                        if !skipna && tile.m.nan_hit[lj] != 0 {
+                            continue;
+                        }
+                        let (p0, p1) = if let Some((p0_r, p1_r)) = p_rows {
+                            (f64::from(p0_r[lj]), f64::from(p1_r[lj]))
+                        } else {
+                            p_1d_pair
+                        };
+                        let (dp, lnpr, alph, p_mid) = eval_pressure_layer_geom(
+                            p0,
+                            p1,
+                            reversed,
+                            is_top,
+                            has_phi,
+                            skipna,
+                            top_pressure,
+                        );
+                        let _ = step_budget_strided_col(
+                            &mut tile,
+                            lj,
+                            f64::from(u_row[lj]),
+                            f64::from(v_row[lj]),
+                            f64::from(q_row[lj]),
+                            f64::from(t_row[lj]),
+                            dp,
+                            lnpr,
+                            alph,
+                            p_mid,
+                            phi_row.map(|pr| f64::from(pr[lj])),
+                            skipna,
+                            t_ref_h,
+                            thermo,
+                            formulation,
+                        );
+                    }
+                };
+
+                if !reversed {
+                    for lk in (0..chunk_levels).rev() {
+                        step_lk_f32(lk);
+                    }
+                } else {
+                    for lk in 0..chunk_levels {
+                        step_lk_f32(lk);
+                    }
+                }
+                return;
+            }
+
             let mut u_buf = RowBuf::new();
             let mut v_buf = RowBuf::new();
             let mut q_buf = RowBuf::new();
@@ -1287,6 +1463,7 @@ impl StreamingBudgetAccumulator {
                 let q_row = q_chunk.read_slice_f64(row_off, tile_cols, &mut q_buf);
                 let t_row = t_chunk.read_slice_f64(row_off, tile_cols, &mut t_buf);
                 let phi_row = phi_chunk.map(|s| s.read_slice_f64(row_off, tile_cols, &mut phi_buf));
+                let has_phi = phi_row.is_some();
                 let is_top = if !reversed {
                     k_glob == 0
                 } else {
@@ -1317,22 +1494,15 @@ impl StreamingBudgetAccumulator {
                     } else {
                         p_1d_pair
                     };
-                    let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
-                    let dp = pb - pt;
-                    let (lnpr, alph, p_mid) =
-                        if phi_row.is_some() || !pt.is_finite() || !pb.is_finite() {
-                            (0.0, 0.0, 0.0)
-                        } else {
-                            let (lp, al) = eval_gphpre_layer_fast(
-                                pt,
-                                pb,
-                                is_top,
-                                pt <= top_pressure,
-                                top_pressure,
-                            );
-                            let pm = if skipna { 0.5 * (pt + pb) } else { 0.0 };
-                            (lp, al, pm)
-                        };
+                    let (dp, lnpr, alph, p_mid) = eval_pressure_layer_geom(
+                        p0,
+                        p1,
+                        reversed,
+                        is_top,
+                        has_phi,
+                        skipna,
+                        top_pressure,
+                    );
                     let _ = step_budget_strided_col(
                         &mut tile,
                         lj,
@@ -2058,6 +2228,62 @@ fn step_budget_layer(
 }
 
 #[inline(always)]
+#[allow(clippy::type_complexity)]
+fn as_homogeneous_f32<'a>(
+    u: FloatSlice<'a>,
+    v: FloatSlice<'a>,
+    q: FloatSlice<'a>,
+    t: FloatSlice<'a>,
+    phi: Option<FloatSlice<'a>>,
+) -> Option<(
+    &'a [f32],
+    &'a [f32],
+    &'a [f32],
+    &'a [f32],
+    Option<&'a [f32]>,
+)> {
+    match (u, v, q, t, phi) {
+        (
+            FloatSlice::F32(u_s),
+            FloatSlice::F32(v_s),
+            FloatSlice::F32(q_s),
+            FloatSlice::F32(t_s),
+            None,
+        ) => Some((u_s, v_s, q_s, t_s, None)),
+        (
+            FloatSlice::F32(u_s),
+            FloatSlice::F32(v_s),
+            FloatSlice::F32(q_s),
+            FloatSlice::F32(t_s),
+            Some(FloatSlice::F32(p_s)),
+        ) => Some((u_s, v_s, q_s, t_s, Some(p_s))),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_pressure_layer_geom(
+    p0: f64,
+    p1: f64,
+    reversed: bool,
+    is_top: bool,
+    has_phi: bool,
+    skipna: bool,
+    top_pressure: f64,
+) -> (f64, f64, f64, f64) {
+    let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
+    let dp = pb - pt;
+    if has_phi || !pt.is_finite() || !pb.is_finite() {
+        (dp, 0.0, 0.0, 0.0)
+    } else {
+        let (lp, al) = eval_gphpre_layer_fast(pt, pb, is_top, pt <= top_pressure, top_pressure);
+        let pm = if skipna { 0.5 * (pt + pb) } else { 0.0 };
+        (dp, lp, al, pm)
+    }
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn step_budget_strided_col(
     tile: &mut BudgetTile<'_>,
@@ -2121,6 +2347,66 @@ fn run_budget_1d_tiles<F>(
     let run_tile = |(t_idx, mut tile): (usize, BudgetTile<'_>)| {
         let col_start = t_idx.saturating_mul(stream_tile);
         let tile_cols = tile.m.m_dry.len();
+        if let Some((u_s, v_s, q_s, t_s, phi_s)) =
+            as_homogeneous_f32(u_chunk, v_chunk, q_chunk, t_chunk, phi_chunk)
+        {
+            for lj in 0..tile_cols {
+                if !skipna && tile.m.nan_hit[lj] != 0 {
+                    continue;
+                }
+                let j = col_start.saturating_add(lj);
+                let off = j.saturating_mul(chunk_levels);
+                let end = off.saturating_add(chunk_levels);
+                let u_col = &u_s[off..end];
+                let v_col = &v_s[off..end];
+                let q_col = &q_s[off..end];
+                let t_col = &t_s[off..end];
+                let phi_col = phi_s.map(|s| &s[off..end]);
+                let mut phi_b = tile.phi_half[lj];
+                let mut gap_slot = tile.last_t.as_deref_mut().map(|s| &mut s[lj]);
+
+                let mut step_k = |lk: usize| -> bool {
+                    let (dp, lnpr, alph, p_mid) = layer_geom(j, lk, phi_col.is_none());
+                    step_budget_layer(
+                        &mut tile.m,
+                        lj,
+                        f64::from(u_col[lk]),
+                        f64::from(v_col[lk]),
+                        f64::from(q_col[lk]),
+                        f64::from(t_col[lk]),
+                        dp,
+                        lnpr,
+                        alph,
+                        p_mid,
+                        phi_col.map(|pc| f64::from(pc[lk])),
+                        &mut phi_b,
+                        gap_slot.as_deref_mut(),
+                        skipna,
+                        t_ref_h,
+                        thermo,
+                        formulation,
+                    )
+                };
+
+                if !reversed {
+                    for lk in (0..chunk_levels).rev() {
+                        if !step_k(lk) {
+                            break;
+                        }
+                    }
+                } else {
+                    for lk in 0..chunk_levels {
+                        if !step_k(lk) {
+                            break;
+                        }
+                    }
+                }
+                if phi_col.is_none() {
+                    tile.phi_half[lj] = phi_b;
+                }
+            }
+            return;
+        }
         let mut u_buf = RowBuf::new();
         let mut v_buf = RowBuf::new();
         let mut q_buf = RowBuf::new();
