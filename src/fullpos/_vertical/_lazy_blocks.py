@@ -778,13 +778,17 @@ def _lazy_identity_block(
     *,
     ak: np.ndarray,
     bk: np.ndarray,
+    out_dtype: np.dtype[Any] | None = None,
 ) -> np.ndarray:
     """Pure, pickleable block callback for CDCONF='M' identity model-level copy."""
     ps_vals = np.asarray(ps_block, dtype=np.float64)
     invalid = validate_hybrid_ab_tolerant(ak, bk, ps_vals)
-    out = np.asarray(val_block, dtype=np.float64).copy()
+    target_dtype = (
+        _block_float_dtype(val_block) if out_dtype is None else np.dtype(out_dtype)
+    )
+    out = np.array(val_block, dtype=target_dtype, copy=True)
     if out.size > 0 and np.any(invalid):
-        out = np.where(invalid, np.nan, out)
+        np.copyto(out, np.nan, where=invalid)
     return out
 
 
@@ -1217,6 +1221,7 @@ def map_lazy_model_level_identity(
     surface_pressure: Any,
     ak: np.ndarray,
     bk: np.ndarray,
+    work_dtype: np.dtype[Any] | None = None,
 ) -> Any:
     """Build a lazy Dask array for CDCONF='M' identity copy with per-block validation."""
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
@@ -1224,6 +1229,9 @@ def map_lazy_model_level_identity(
     )
     if _has_zero_chunk_axis(primary):
         _validate_lazy_hybrid_geometry(ak, bk, None, min_nlev=1)
+    target_dtype = (
+        _block_float_dtype(primary) if work_dtype is None else np.dtype(work_dtype)
+    )
     out_chunks = (
         non_v_chunks[:v_axis] + (primary.chunks[v_axis],) + non_v_chunks[v_axis:]
     )
@@ -1233,9 +1241,10 @@ def map_lazy_model_level_identity(
         aligned_aux[0],
         ak=ak,
         bk=bk,
-        dtype=np.float64,
+        out_dtype=target_dtype,
+        dtype=target_dtype,
         chunks=out_chunks,
-        meta=np.empty((), dtype=np.float64),
+        meta=np.empty((), dtype=target_dtype),
     )
 
 

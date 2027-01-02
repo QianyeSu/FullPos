@@ -339,6 +339,174 @@ def test_interpolate_to_model_levels_identity_and_target_ps_masked_parity(
             )
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("ps_case", ["clean", "mixed", "all_masked"])
+def test_interpolate_to_model_levels_identity_dtype_and_inplace_mask_parity(
+    dtype: Any,
+    ps_case: str,
+) -> None:
+    """CDCONF='M' identity path preserves float32/float64 dtype across eager, streamed, budgeted, and Dask."""
+    dask_array = pytest.importorskip("dask.array")
+    nlev, ncol = 6, 6
+    ak, bk = _hybrid_grid(nlev, ak_top=0.0)
+    ps_np = _masked_ps(ps_case)
+    invalid = ~(np.isfinite(ps_np) & (ps_np > 0.0))
+    ps_da = xr.DataArray(ps_np, dims=("col",))
+
+    eta = np.linspace(0.05, 1.0, nlev, dtype=np.float64)
+    col_shift = np.linspace(-1.2, 1.2, ncol, dtype=np.float64)[None, :]
+    t_vals = ((220.0 + 72.0 * eta)[:, None] + col_shift).astype(dtype)
+    q_vals = np.broadcast_to((0.011 * eta**2).astype(dtype)[:, None], (nlev, ncol))
+    u_vals = ((22.0 - 12.0 * eta)[:, None] + col_shift).astype(dtype)
+    v_vals = ((-4.0 + 9.0 * eta)[:, None] - 0.5 * col_shift).astype(dtype)
+
+    # Mark scalar input read-only to verify single-copy in-place masking never mutates inputs.
+    t_vals.flags.writeable = False
+    t_orig = t_vals.copy()
+
+    ds = xr.Dataset(
+        {
+            "t": xr.DataArray(t_vals, dims=("level", "col")),
+            "q": xr.DataArray(q_vals, dims=("level", "col")),
+            "u": xr.DataArray(u_vals, dims=("level", "col")),
+            "v": xr.DataArray(v_vals, dims=("level", "col")),
+        }
+    )
+    ds_f64 = xr.Dataset({k: v.astype(np.float64) for k, v in ds.data_vars.items()})
+
+    common: dict[str, Any] = dict(
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak.copy(), bk.copy()),
+        surface_pressure=ps_da,
+        variables=("t", "q", "u", "v"),
+    )
+    ref_f64 = interpolate_to_model_levels(ds_f64, auto_stream=False, **common)
+    mono = interpolate_to_model_levels(ds, auto_stream=False, **common)
+    streamed = interpolate_to_model_levels(
+        ds, auto_stream=True, chunks={"level": 2}, **common
+    )
+    with fp.resource_budget(max_mem="4KiB"):
+        budgeted = interpolate_to_model_levels(ds, auto_stream=None, **common)
+
+    ds_lazy = ds.chunk({"level": nlev, "col": 2})
+    lazy_out = interpolate_to_model_levels(
+        ds_lazy,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak.copy(), bk.copy()),
+        surface_pressure=ps_da.chunk({"col": 2}),
+        variables=("t", "q", "u", "v"),
+    )
+    expected_dtype = np.dtype(dtype)
+    for key in ("t", "q", "u", "v"):
+        assert isinstance(lazy_out[key].data, dask_array.Array)
+        assert lazy_out[key].dtype == expected_dtype
+        assert lazy_out[key].data._meta.dtype == expected_dtype
+    lazy_computed = lazy_out.compute()
+
+    # Input read-only array must remain untouched.
+    np.testing.assert_array_equal(t_vals, t_orig)
+
+    for got in (mono, streamed, budgeted, lazy_computed):
+        for key in ("t", "q", "u", "v"):
+            assert got[key].dtype == expected_dtype
+            assert got[key].values.flags.writeable
+            np.testing.assert_allclose(
+                got[key].values.astype(np.float64),
+                ref_f64[key].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
+            )
+            if np.any(invalid):
+                assert np.all(np.isnan(got[key].values[:, invalid]))
+
+
+def test_interpolate_to_model_levels_identity_v_axis_and_mixed_wind_dtype() -> None:
+    """Identity copy handles non-zero v_axis, mixed (float32, float64) winds, non-float inputs, and 1D float32."""
+    dask_array = pytest.importorskip("dask.array")
+    ntime, nlev, ncol = 2, 5, 6
+    ak, bk = _hybrid_grid(nlev, ak_top=0.0)
+    ps_np = np.stack([_masked_ps("mixed"), _masked_ps("clean")], axis=0)
+    ps_da = xr.DataArray(ps_np, dims=("time", "col"))
+    invalid = ~(np.isfinite(ps_np) & (ps_np > 0.0))
+
+    # Non-zero v_axis (time, level, col) with float32 scalar and mixed (float32, float64) wind pair.
+    base = np.arange(ntime * nlev * ncol, dtype=np.float32).reshape(ntime, nlev, ncol)
+    q_da = xr.DataArray(base, dims=("time", "level", "col"), name="q")
+    u_da = xr.DataArray((base + 1.0).astype(np.float32), dims=("time", "level", "col"))
+    v_da = xr.DataArray((base - 2.0).astype(np.float64), dims=("time", "level", "col"))
+    ds = xr.Dataset({"q": q_da, "u": u_da, "v": v_da})
+
+    eager = interpolate_to_model_levels(
+        ds,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak.copy(), bk.copy()),
+        surface_pressure=ps_da,
+        variables=("q", "u", "v"),
+        auto_stream=False,
+    )
+    lazy = interpolate_to_model_levels(
+        ds.chunk({"time": 1, "level": nlev, "col": 3}),
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak.copy(), bk.copy()),
+        surface_pressure=ps_da.chunk({"time": 1, "col": 3}),
+        variables=("q", "u", "v"),
+    )
+
+    assert eager["q"].dtype == np.float32
+    assert eager["u"].dtype == np.float64
+    assert eager["v"].dtype == np.float64
+    for key, exp_dt in (("q", np.float32), ("u", np.float64), ("v", np.float64)):
+        assert isinstance(lazy[key].data, dask_array.Array)
+        assert lazy[key].dtype == np.dtype(exp_dt)
+        assert lazy[key].data._meta.dtype == np.dtype(exp_dt)
+
+    lazy_c = lazy.compute()
+    for key in ("q", "u", "v"):
+        assert lazy_c[key].dtype == eager[key].dtype
+        np.testing.assert_allclose(
+            lazy_c[key].values,
+            eager[key].values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
+        )
+        for t_idx in range(ntime):
+            assert np.all(np.isnan(eager[key].values[t_idx, :, invalid[t_idx]]))
+            assert np.all(np.isfinite(eager[key].values[t_idx, :, ~invalid[t_idx]]))
+
+    # Non-float integer input promotes to float64 cleanly when masking invalid ps.
+    int_da = xr.DataArray(
+        np.arange(nlev * ncol, dtype=np.int32).reshape(ncol, nlev),
+        dims=("col", "level"),
+        name="q",
+    )
+    int_out = interpolate_to_model_levels(
+        int_da,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak.copy(), bk.copy()),
+        surface_pressure=xr.DataArray(_masked_ps("mixed"), dims=("col",)),
+        auto_stream=False,
+    )
+    assert int_out.dtype == np.float64
+    assert np.all(np.isnan(int_out.values[invalid[0], :]))
+    assert np.all(np.isfinite(int_out.values[~invalid[0], :]))
+
+    # 1D float32 vertical-only column with 0D masked ps preserves float32.
+    col1d_f32 = xr.DataArray(
+        np.linspace(230.0, 290.0, nlev, dtype=np.float32), dims=("level",), name="t"
+    )
+    out1d_f32 = interpolate_to_model_levels(
+        col1d_f32,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak.copy(), bk.copy()),
+        surface_pressure=xr.DataArray(np.nan),
+        auto_stream=False,
+    )
+    assert out1d_f32.dtype == np.float32
+    assert np.all(np.isnan(out1d_f32.values))
+
+
 def test_interpolate_to_model_levels_distinct_target_ps_and_identity_validation() -> (
     None
 ):
