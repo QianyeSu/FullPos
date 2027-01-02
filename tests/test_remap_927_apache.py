@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 import numpy as np
+import pytest
 import xarray as xr
 
 import fullpos
@@ -1595,3 +1596,484 @@ def test_resolve_apache_batch_cols_zero_scratch_modeling() -> None:
     assert cols_zero < ncol
     assert cols_zero > cols_legacy
     assert cols_zero >= 3 * cols_legacy
+
+
+def _make_cubic_apache_dataarrays(
+    n: int = 5,
+) -> dict[str, object]:
+    """Construct asymmetric cubic ``(level, lat, lon)`` DataArrays so transposes change values."""
+    ak, bk = _ifs_ab(n)
+    lat = np.linspace(-30.0, 30.0, n, dtype=np.float64)
+    lon = np.linspace(10.0, 50.0, n, dtype=np.float64)
+    lev = np.arange(1, n + 1, dtype=np.int64)
+    plev = np.arange(10, 10 + n, dtype=np.int64)
+
+    eta_f = (np.arange(n, dtype=np.float64) + 0.5) / n
+    lat_i = np.arange(n, dtype=np.float64)[:, None]
+    lon_j = np.arange(n, dtype=np.float64)[None, :]
+
+    ps1_np = 92000.0 + 1800.0 * lat_i + 700.0 * lon_j + 150.0 * lat_i * lon_j
+    oro1_np = (200.0 + 450.0 * lat_i + 120.0 * lon_j) * _RG
+    oro2_np = (1200.0 + 150.0 * lat_i + 500.0 * lon_j) * _RG
+
+    t_np = (
+        215.0
+        + 68.0 * eta_f[:, None, None]
+        + 2.5 * lat_i[None, :, :]
+        - 1.1 * lon_j[None, :, :]
+    )
+    u_np = (
+        6.0
+        + 18.0 * (1.0 - eta_f[:, None, None])
+        + 0.9 * lat_i[None, :, :]
+        + 0.4 * lon_j[None, :, :]
+    )
+    v_np = (
+        -3.0
+        + 7.0 * np.sin(np.pi * eta_f[:, None, None])
+        - 0.6 * lat_i[None, :, :]
+        + 0.8 * lon_j[None, :, :]
+    )
+    q_np = (
+        2.0e-5
+        + 0.008 * (eta_f[:, None, None] ** 2)
+        + 4.0e-4 * lat_i[None, :, :]
+        + 1.5e-4 * lon_j[None, :, :]
+    )
+    tr_np = (
+        1.0e-6
+        + 2.0e-6 * eta_f[:, None, None]
+        + 3.0e-7 * lat_i[None, :, :]
+        - 1.0e-7 * lon_j[None, :, :]
+    )
+
+    t_cols = np.ascontiguousarray(np.moveaxis(t_np, 0, -1).reshape(n * n, n))
+    q_cols = np.ascontiguousarray(np.moveaxis(q_np, 0, -1).reshape(n * n, n))
+    ps2_np = fpps_terrain_ps(
+        t_cols,
+        ak,
+        bk,
+        ps1_np.reshape(-1),
+        oro1_np.reshape(-1),
+        oro2_np.reshape(-1),
+        q=q_cols,
+    ).reshape(n, n)
+
+    base_levels = np.linspace(25000.0, 95000.0, n, dtype=np.float64)
+    tgt_3d_np = (
+        base_levels[:, None, None]
+        + 900.0 * lat_i[None, :, :]
+        - 400.0 * lon_j[None, :, :]
+    )
+
+    coords_3d = {"level": lev, "lat": lat, "lon": lon}
+    coords_2d = {"lat": lat, "lon": lon}
+    coords_tgt = {"plev": plev, "lat": lat, "lon": lon}
+    return {
+        "ak": ak,
+        "bk": bk,
+        "t": xr.DataArray(t_np, dims=("level", "lat", "lon"), coords=coords_3d),
+        "u": xr.DataArray(u_np, dims=("level", "lat", "lon"), coords=coords_3d),
+        "v": xr.DataArray(v_np, dims=("level", "lat", "lon"), coords=coords_3d),
+        "q": xr.DataArray(q_np, dims=("level", "lat", "lon"), coords=coords_3d),
+        "tr": xr.DataArray(tr_np, dims=("level", "lat", "lon"), coords=coords_3d),
+        "ps1": xr.DataArray(ps1_np, dims=("lat", "lon"), coords=coords_2d),
+        "ps2": xr.DataArray(ps2_np, dims=("lat", "lon"), coords=coords_2d),
+        "oro1": xr.DataArray(oro1_np, dims=("lat", "lon"), coords=coords_2d),
+        "oro2": xr.DataArray(oro2_np, dims=("lat", "lon"), coords=coords_2d),
+        "targets_3d": xr.DataArray(
+            tgt_3d_np, dims=("plev", "lat", "lon"), coords=coords_tgt
+        ),
+        "targets_1d": xr.DataArray(base_levels, dims=("plev",), coords={"plev": plev}),
+    }
+
+
+def test_apache_pressure_interpolate_aligns_transposed_and_reversed_dataarrays() -> (
+    None
+):
+    """Transposed dims and reversed coords on DataArray inputs must match canonical output."""
+    d = _make_cubic_apache_dataarrays(n=5)
+    ak = d["ak"]
+    bk = d["bk"]
+    t_da = d["t"]
+    u_da = d["u"]
+    v_da = d["v"]
+    q_da = d["q"]
+    tr_da = d["tr"]
+    ps1_da = d["ps1"]
+    ps2_da = d["ps2"]
+    oro1_da = d["oro1"]
+    oro2_da = d["oro2"]
+    tgt_3d_da = d["targets_3d"]
+    tgt_1d_da = d["targets_1d"]
+    assert isinstance(t_da, xr.DataArray)
+    assert isinstance(u_da, xr.DataArray)
+    assert isinstance(v_da, xr.DataArray)
+    assert isinstance(q_da, xr.DataArray)
+    assert isinstance(tr_da, xr.DataArray)
+    assert isinstance(ps1_da, xr.DataArray)
+    assert isinstance(ps2_da, xr.DataArray)
+    assert isinstance(oro1_da, xr.DataArray)
+    assert isinstance(oro2_da, xr.DataArray)
+    assert isinstance(tgt_3d_da, xr.DataArray)
+    assert isinstance(tgt_1d_da, xr.DataArray)
+
+    ref = apache_pressure_interpolate(
+        t_da,
+        u_da,
+        v_da,
+        q_da,
+        ak,
+        bk,
+        ps1_da,
+        tgt_3d_da,
+        ps2_da,
+        lescale=True,
+        tracers=[tr_da],
+        source_orography=oro1_da,
+        target_orography=oro2_da,
+        axis=0,
+    )
+
+    def _assert_matches_ref(actual: tuple[object, ...]) -> None:
+        for a, r in zip(actual[:4], ref[:4], strict=True):
+            np.testing.assert_allclose(a, r, rtol=1e-13, atol=1e-13)
+        assert isinstance(actual[4], list) and isinstance(ref[4], list)
+        np.testing.assert_allclose(actual[4][0], ref[4][0], rtol=1e-13, atol=1e-13)
+
+    # 1. Transposed surface pressure (lon, lat) on square grid
+    _assert_matches_ref(
+        apache_pressure_interpolate(
+            t_da,
+            u_da,
+            v_da,
+            q_da,
+            ak,
+            bk,
+            ps1_da.transpose("lon", "lat"),
+            tgt_3d_da,
+            ps2_da.transpose("lon", "lat"),
+            lescale=True,
+            tracers=[tr_da],
+            source_orography=oro1_da,
+            target_orography=oro2_da,
+            axis=0,
+        )
+    )
+
+    # 2. Transposed source & target orography with lescale=True
+    _assert_matches_ref(
+        apache_pressure_interpolate(
+            t_da,
+            u_da,
+            v_da,
+            q_da,
+            ak,
+            bk,
+            ps1_da,
+            tgt_3d_da,
+            ps2_da,
+            lescale=True,
+            tracers=[tr_da],
+            source_orography=oro1_da.transpose("lon", "lat"),
+            target_orography=oro2_da.transpose("lon", "lat"),
+            axis=0,
+        )
+    )
+
+    # 3. Transposed 3D humidity, winds, and tracers on cubic grid
+    _assert_matches_ref(
+        apache_pressure_interpolate(
+            t_da,
+            u_da.transpose("lon", "lat", "level"),
+            v_da.transpose("lat", "level", "lon"),
+            q_da.transpose("lon", "lat", "level"),
+            ak,
+            bk,
+            ps1_da,
+            tgt_3d_da,
+            ps2_da,
+            lescale=True,
+            tracers=[tr_da.transpose("lon", "level", "lat")],
+            source_orography=oro1_da,
+            target_orography=oro2_da,
+            axis=0,
+        )
+    )
+
+    # 4. Transposed 3D targets (horizontal transpose and vertical-axis permutation)
+    _assert_matches_ref(
+        apache_pressure_interpolate(
+            t_da,
+            u_da,
+            v_da,
+            q_da,
+            ak,
+            bk,
+            ps1_da,
+            tgt_3d_da.transpose("lon", "lat", "plev"),
+            ps2_da,
+            lescale=True,
+            tracers=[tr_da],
+            source_orography=oro1_da,
+            target_orography=oro2_da,
+            axis=0,
+        )
+    )
+
+    # 5. Reversed level, lat, and lon coordinates on auxiliary DataArrays
+    _assert_matches_ref(
+        apache_pressure_interpolate(
+            t_da,
+            u_da.isel(level=slice(None, None, -1), lat=slice(None, None, -1)),
+            v_da.isel(level=slice(None, None, -1), lon=slice(None, None, -1)),
+            q_da.isel(level=slice(None, None, -1)),
+            ak,
+            bk,
+            ps1_da.isel(lat=slice(None, None, -1), lon=slice(None, None, -1)),
+            tgt_3d_da.isel(lat=slice(None, None, -1)),
+            ps2_da.isel(lon=slice(None, None, -1)),
+            lescale=True,
+            tracers=[tr_da.isel(level=slice(None, None, -1))],
+            source_orography=oro1_da.isel(lat=slice(None, None, -1)),
+            target_orography=oro2_da.isel(lon=slice(None, None, -1)),
+            axis=0,
+        )
+    )
+
+    # 6. 1D flattened surface DataArray of length ncol and 1D targets DataArray remain valid
+    ref_1d = apache_pressure_interpolate(
+        t_da,
+        u_da,
+        v_da,
+        q_da,
+        ak,
+        bk,
+        ps1_da,
+        tgt_1d_da,
+        axis=0,
+    )
+    ps1_flat = xr.DataArray(ps1_da.values.reshape(-1), dims=("col",))
+    got_1d = apache_pressure_interpolate(
+        t_da,
+        u_da,
+        v_da,
+        q_da,
+        ak,
+        bk,
+        ps1_flat,
+        tgt_1d_da,
+        axis=0,
+    )
+    for a, r in zip(got_1d, ref_1d, strict=True):
+        np.testing.assert_allclose(a, r, rtol=1e-13, atol=1e-13)
+
+
+def test_apache_pressure_interpolate_dataarray_mismatch_and_legacy_2d() -> None:
+    """Mismatched DataArray dims/coords raise ValueError; 2D DataArrays align on legacy path."""
+    d = _make_cubic_apache_dataarrays(n=5)
+    ak = d["ak"]
+    bk = d["bk"]
+    t_da = d["t"]
+    u_da = d["u"]
+    v_da = d["v"]
+    q_da = d["q"]
+    ps1_da = d["ps1"]
+    tgt_3d_da = d["targets_3d"]
+    assert isinstance(t_da, xr.DataArray)
+    assert isinstance(u_da, xr.DataArray)
+    assert isinstance(v_da, xr.DataArray)
+    assert isinstance(q_da, xr.DataArray)
+    assert isinstance(ps1_da, xr.DataArray)
+    assert isinstance(tgt_3d_da, xr.DataArray)
+
+    # Mismatched coordinate values on q
+    q_bad_coord = q_da.assign_coords(level=np.arange(100, 105, dtype=np.int64))
+    with pytest.raises(ValueError, match="coordinate 'level'"):
+        apache_pressure_interpolate(
+            t_da, u_da, v_da, q_bad_coord, ak, bk, ps1_da, tgt_3d_da, axis=0
+        )
+
+    # Mismatched coordinate values on ps
+    ps_bad_coord = ps1_da.assign_coords(lat=np.linspace(0.0, 40.0, 5))
+    with pytest.raises(ValueError, match="coordinate 'lat'"):
+        apache_pressure_interpolate(
+            t_da, u_da, v_da, q_da, ak, bk, ps_bad_coord, tgt_3d_da, axis=0
+        )
+
+    # Incompatible dimension names on q, ps, and 3D targets
+    q_bad_dim = xr.DataArray(q_da.values, dims=("level", "y", "x"))
+    with pytest.raises(ValueError, match="dims"):
+        apache_pressure_interpolate(
+            t_da, u_da, v_da, q_bad_dim, ak, bk, ps1_da, tgt_3d_da, axis=0
+        )
+
+    ps_bad_dim = xr.DataArray(ps1_da.values, dims=("y", "x"))
+    with pytest.raises(ValueError, match="dims"):
+        apache_pressure_interpolate(
+            t_da, u_da, v_da, q_da, ak, bk, ps_bad_dim, tgt_3d_da, axis=0
+        )
+
+    tgt_bad_dim = xr.DataArray(tgt_3d_da.values, dims=("plev", "y", "x"))
+    with pytest.raises(ValueError, match="dims"):
+        apache_pressure_interpolate(
+            t_da, u_da, v_da, q_da, ak, bk, ps1_da, tgt_bad_dim, axis=0
+        )
+
+    # Legacy 2D fast path with transposed & coordinate-reversed DataArrays
+    col_coords = np.arange(25, dtype=np.int64)
+    lev_coords = np.arange(1, 6, dtype=np.int64)
+    plev_coords = np.arange(10, 15, dtype=np.int64)
+    t_2d = xr.DataArray(
+        np.moveaxis(t_da.values, 0, -1).reshape(25, 5),
+        dims=("col", "level"),
+        coords={"col": col_coords, "level": lev_coords},
+    )
+    u_2d = xr.DataArray(
+        np.moveaxis(u_da.values, 0, -1).reshape(25, 5),
+        dims=("col", "level"),
+        coords={"col": col_coords, "level": lev_coords},
+    )
+    v_2d = xr.DataArray(
+        np.moveaxis(v_da.values, 0, -1).reshape(25, 5),
+        dims=("col", "level"),
+        coords={"col": col_coords, "level": lev_coords},
+    )
+    q_2d = xr.DataArray(
+        np.moveaxis(q_da.values, 0, -1).reshape(25, 5),
+        dims=("col", "level"),
+        coords={"col": col_coords, "level": lev_coords},
+    )
+    ps_2d = xr.DataArray(
+        ps1_da.values.reshape(25), dims=("col",), coords={"col": col_coords}
+    )
+    tgt_2d = xr.DataArray(
+        np.moveaxis(tgt_3d_da.values, 0, -1).reshape(25, 5),
+        dims=("col", "plev"),
+        coords={"col": col_coords, "plev": plev_coords},
+    )
+
+    ref_2d = apache_pressure_interpolate(
+        t_2d, u_2d, v_2d, q_2d, ak, bk, ps_2d, tgt_2d, axis=-1
+    )
+    got_2d = apache_pressure_interpolate(
+        t_2d,
+        u_2d.transpose("level", "col"),
+        v_2d.isel(level=slice(None, None, -1)),
+        q_2d.transpose("level", "col").isel(col=slice(None, None, -1)),
+        ak,
+        bk,
+        ps_2d.isel(col=slice(None, None, -1)),
+        tgt_2d.transpose("plev", "col").isel(col=slice(None, None, -1)),
+        axis=-1,
+    )
+    for a, r in zip(got_2d, ref_2d, strict=True):
+        np.testing.assert_allclose(a, r, rtol=1e-13, atol=1e-13)
+
+    # Raw NumPy t with transposed DataArray surface/3D auxiliary inputs
+    ref_np = apache_pressure_interpolate(
+        t_da.values,
+        u_da.values,
+        v_da.values,
+        q_da.values,
+        ak,
+        bk,
+        ps1_da.values,
+        tgt_3d_da.values,
+        axis=0,
+    )
+    got_mixed = apache_pressure_interpolate(
+        t_da.values,
+        u_da.transpose("lon", "lat", "level"),
+        v_da.transpose("level", "lon", "lat"),
+        q_da.transpose("lon", "lat", "level"),
+        ak,
+        bk,
+        ps1_da.transpose("lon", "lat"),
+        tgt_3d_da.transpose("plev", "lon", "lat"),
+        axis=0,
+    )
+    for a, r in zip(got_mixed, ref_np, strict=True):
+        np.testing.assert_allclose(a, r, rtol=1e-13, atol=1e-13)
+
+    # Raw NumPy t (5, 4, 6) with transposed 3D targets ("lon", "lat", "plev") shape (6, 4, 3)
+    # where n_out (3) differs from both nlat (4) and nlon (6)
+    nlat_asym, nlon_asym, n_out_asym = 4, 6, 3
+    t_asym = np.linspace(220.0, 290.0, 5 * nlat_asym * nlon_asym).reshape(
+        5, nlat_asym, nlon_asym
+    )
+    u_asym = np.ones_like(t_asym) * 2.0
+    v_asym = np.ones_like(t_asym) * -1.0
+    q_asym = np.full_like(t_asym, 1e-3)
+    ps_asym = np.full((nlat_asym, nlon_asym), 100000.0)
+    tgt_asym_vals = np.broadcast_to(
+        np.array([30000.0, 50000.0, 85000.0])[:, None, None],
+        (n_out_asym, nlat_asym, nlon_asym),
+    ).copy()
+    tgt_asym_da = xr.DataArray(
+        tgt_asym_vals,
+        dims=("plev", "lat", "lon"),
+        coords={
+            "plev": [30000.0, 50000.0, 85000.0],
+            "lat": np.linspace(60.0, -60.0, nlat_asym),
+            "lon": np.linspace(0.0, 300.0, nlon_asym),
+        },
+    )
+    ref_asym = apache_pressure_interpolate(
+        t_asym, u_asym, v_asym, q_asym, ak, bk, ps_asym, tgt_asym_vals, axis=0
+    )
+    got_asym = apache_pressure_interpolate(
+        t_asym,
+        u_asym,
+        v_asym,
+        q_asym,
+        ak,
+        bk,
+        ps_asym,
+        tgt_asym_da.transpose("lon", "lat", "plev"),
+        axis=0,
+    )
+    for a, r in zip(got_asym, ref_asym, strict=True):
+        np.testing.assert_allclose(a, r, rtol=1e-13, atol=1e-13)
+
+    # Unindexed duplicate labels in reference DataArray (with unique aux coords) must raise ValueError
+    dup_ref = xr.DataArray(
+        t_da.values,
+        dims=("level", "lat", "lon"),
+        coords={"level": [0, 1, 2, 3, 4], "lat": [10.0, 10.0, 20.0, 30.0, 40.0]},
+    )
+    dup_ref = dup_ref.drop_indexes("lat")
+    u_other = xr.DataArray(
+        u_da.values,
+        dims=("level", "lat", "lon"),
+        coords={"level": [0, 1, 2, 3, 4], "lat": [10.0, 20.0, 30.0, 40.0, 50.0]},
+    )
+    u_other = u_other.drop_indexes("lat")
+    with pytest.raises(ValueError, match="duplicate|do not match"):
+        apache_pressure_interpolate(
+            dup_ref,
+            u_other,
+            u_other,
+            None,
+            ak,
+            bk,
+            ps1_da.values,
+            tgt_3d_da.values,
+            axis=0,
+        )
+
+    # Coordless t shape (5, 1, 5) with 1D ps dims=("lat",) length 5 (size == ncol != t.sizes["lat"])
+    t_coordless = xr.DataArray(np.full((5, 1, 5), 260.0), dims=("level", "lat", "lon"))
+    ps_bad_1d = xr.DataArray(np.full(5, 100000.0), dims=("lat",))
+    with pytest.raises(ValueError, match="length 5"):
+        apache_pressure_interpolate(
+            t_coordless,
+            None,
+            None,
+            None,
+            ak,
+            bk,
+            ps_bad_1d,
+            np.array([50000.0, 85000.0]),
+            axis=0,
+        )

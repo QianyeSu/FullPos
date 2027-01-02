@@ -654,9 +654,248 @@ def test_fpps_terrain_ps_and_remap_927_propagate_nan_columns_across_paths(
         assert np.all(np.isnan(mono[var].values[:, 0, 1]))
         assert np.all(np.isnan(mono[var].values[:, 0, 2]))
         assert np.all(np.isnan(corphy[var].values[:, 0, 1]))
-        if not reversed_levels:
-            assert np.all(np.isnan(corphy[var].values[:, 0, 2]))
+        assert np.all(np.isnan(corphy[var].values[:, 0, 2]))
         # Clean valid columns remain finite across both oro1 != oro2 and oro1 == oro2
         assert np.all(np.isfinite(mono[var].values[:, 0, 0]))
         assert np.all(np.isfinite(mono[var].values[:, 1, 1]))
         assert np.all(np.isfinite(mono[var].values[:, 1, 2]))
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["corphy", "surface", "correct_surface_orography", "hydrostatic"],
+)
+def test_remap_model_levels_corphy_reversed_hybrid_and_constants_parity(
+    method: str,
+) -> None:
+    """corphy and aliases pick the lowest atmospheric level regardless of hybrid order."""
+    nlev = 6
+    s = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
+    ak = 20_000.0 * s * (1.0 - s)
+    ak[0] = 0.0
+    bk = s**2
+    t_prof = 212.0 + 78.0 * np.linspace(0.05, 1.0, nlev)
+    t_top = np.broadcast_to(t_prof[:, None, None], (nlev, 2, 2)).copy()
+    t_top[-1, 0, 1] = np.nan  # surface-layer mask
+
+    ps = xr.DataArray(np.full((2, 2), 100_000.0), dims=("lat", "lon"), name="sp")
+    ds_top = xr.Dataset(
+        {"t": xr.DataArray(t_top, dims=("hybrid", "lat", "lon")), "sp": ps}
+    )
+    ds_bot = xr.Dataset(
+        {"t": xr.DataArray(t_top[::-1].copy(), dims=("hybrid", "lat", "lon")), "sp": ps}
+    )
+    oro1 = xr.DataArray(np.full((2, 2), 1000.0), dims=("lat", "lon"))
+    oro2 = xr.DataArray(np.full((2, 2), 5000.0), dims=("lat", "lon"))
+
+    out_top = fp.remap_model_levels_3d(
+        ds_top,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        source_orography=oro1,
+        target_orography=oro2,
+        sp_correction_method=method,
+    )
+    out_bot = fp.remap_model_levels_3d(
+        ds_bot,
+        hybrid_coefficients=(ak[::-1], bk[::-1]),
+        target_hybrid_coefficients=(ak[::-1], bk[::-1]),
+        surface_pressure=ps,
+        source_orography=oro1,
+        target_orography=oro2,
+        sp_correction_method=method,
+    )
+    out_bot_slab = fp.remap_model_levels_3d(
+        ds_bot,
+        hybrid_coefficients=(ak[::-1], bk[::-1]),
+        target_hybrid_coefficients=(ak[::-1], bk[::-1]),
+        surface_pressure=ps,
+        source_orography=oro1,
+        target_orography=oro2,
+        sp_correction_method=method,
+        max_mem="4KiB",
+    )
+
+    np.testing.assert_allclose(
+        out_bot["t"].values[::-1],
+        out_top["t"].values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        out_bot["sp"].values,
+        out_top["sp"].values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        out_bot_slab["t"].values,
+        out_bot["t"].values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        out_bot_slab["sp"].values,
+        out_bot["sp"].values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    assert np.all(np.isnan(out_bot["t"].values[:, 0, 1]))
+    assert np.isnan(out_bot["sp"].values[0, 1])
+
+    if method == "corphy":
+        custom_tc = fp.ThermodynamicConstants(rd=320.0)
+        out_top_c = fp.remap_model_levels_3d(
+            ds_top,
+            hybrid_coefficients=(ak, bk),
+            target_hybrid_coefficients=(ak, bk),
+            surface_pressure=ps,
+            source_orography=oro1,
+            target_orography=oro2,
+            sp_correction_method="corphy",
+            constants=custom_tc,
+        )
+        out_bot_c = fp.remap_model_levels_3d(
+            ds_bot,
+            hybrid_coefficients=(ak[::-1], bk[::-1]),
+            target_hybrid_coefficients=(ak[::-1], bk[::-1]),
+            surface_pressure=ps,
+            source_orography=oro1,
+            target_orography=oro2,
+            sp_correction_method="corphy",
+            constants=custom_tc,
+        )
+        np.testing.assert_allclose(
+            out_bot_c["sp"].values,
+            out_top_c["sp"].values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
+        )
+        assert not np.isclose(out_bot_c["sp"].values[0, 0], out_bot["sp"].values[0, 0])
+
+
+@pytest.mark.parametrize("bad_kind", ["neg_top", "nonmonotonic", "nan", "inf"])
+def test_hybrid_rh_w_and_target_pressure_reject_invalid_half_pressures(
+    bad_kind: str,
+) -> None:
+    """gprh_hybrid, convert_vertical_velocity_hybrid, and target full-level pressures reject invalid half-levels."""
+    from fullpos._vertical._hybrid import compute_target_full_level_pressures_tolerant
+    from fullpos._vertical.diagnostics import diagnose_relative_humidity
+    from fullpos._vertical.model_level import interpolate_to_model_levels
+    from fullpos._vertical.thermodynamics import diagnose_vertical_velocity
+
+    nlev = 6
+    eta = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
+    ak = 20_000.0 * eta * (1.0 - eta)
+    bk = eta**2
+    ak[0] = ak[-1] = 0.0
+    bk[0] = 0.0
+    bk[-1] = 1.0
+
+    ak_bad = ak.copy()
+    if bad_kind == "neg_top":
+        ak_bad[0] = -100.0
+    elif bad_kind == "nonmonotonic":
+        ak_bad[2], ak_bad[3] = ak_bad[3] + 25_000.0, ak_bad[2] - 25_000.0
+    elif bad_kind == "nan":
+        ak_bad[0] = np.nan
+    else:
+        ak_bad[0] = np.inf
+
+    t = xr.DataArray(
+        np.broadcast_to(np.linspace(220.0, 290.0, nlev)[:, None], (nlev, 4)).copy(),
+        dims=("level", "x"),
+        name="t",
+    )
+    q = xr.DataArray(np.full((nlev, 4), 0.004), dims=("level", "x"), name="q")
+    ps = xr.DataArray(
+        np.array([101_000.0, 99_000.0, 98_000.0, 96_000.0]),
+        dims=("x",),
+        name="sp",
+    )
+
+    for use_dask in (False, True):
+        t_in = t.chunk({"x": 2}) if use_dask else t
+        q_in = q.chunk({"x": 2}) if use_dask else q
+        ps_in = ps.chunk({"x": 2}) if use_dask else ps
+        with pytest.raises(ValueError):
+            res = diagnose_relative_humidity(
+                t_in, q_in, hybrid_coefficients=(ak_bad, bk), surface_pressure=ps_in
+            )
+            if use_dask:
+                res.compute()
+        with pytest.raises(ValueError):
+            res = diagnose_vertical_velocity(
+                q_in,
+                temperature=t_in,
+                output="w",
+                hybrid_coefficients=(ak_bad, bk),
+                surface_pressure=ps_in,
+            )
+            if use_dask:
+                res.compute()
+        with pytest.raises(ValueError):
+            res = interpolate_to_model_levels(
+                q_in,
+                hybrid_coefficients=(ak, bk),
+                target_hybrid_coefficients=(ak_bad, bk),
+                surface_pressure=ps_in,
+                target_surface_pressure=ps_in,
+            )
+            if use_dask:
+                res.compute()
+
+    # Direct tolerant helper across all-valid, mixed-NaN, all-invalid, and ncol==0 surface pressures.
+    for ps_case in (
+        np.array([101_000.0, 98_000.0]),
+        np.array([101_000.0, np.nan]),
+        np.array([np.nan, -1.0]),
+        np.array([], dtype=np.float64),
+    ):
+        with pytest.raises(ValueError):
+            compute_target_full_level_pressures_tolerant(ak_bad, bk, ps_case)
+
+    # Empty ncol == 0 inputs also reject invalid hybrid coefficients consistently.
+    t_empty = t.isel(x=slice(0, 0))
+    q_empty = q.isel(x=slice(0, 0))
+    ps_empty = ps.isel(x=slice(0, 0))
+    with pytest.raises(ValueError):
+        diagnose_relative_humidity(
+            t_empty,
+            q_empty,
+            hybrid_coefficients=(ak_bad, bk),
+            surface_pressure=ps_empty,
+        )
+    with pytest.raises(ValueError):
+        diagnose_vertical_velocity(
+            q_empty,
+            temperature=t_empty,
+            output="w",
+            hybrid_coefficients=(ak_bad, bk),
+            surface_pressure=ps_empty,
+        )
+    with pytest.raises(ValueError):
+        interpolate_to_model_levels(
+            q_empty,
+            hybrid_coefficients=(ak, bk),
+            target_hybrid_coefficients=(ak_bad, bk),
+            surface_pressure=ps_empty,
+            target_surface_pressure=ps_empty,
+        )
+
+    # Valid reversed hybrid ordering continues to succeed and matches top-down.
+    p_top = compute_target_full_level_pressures_tolerant(
+        ak, bk, np.array([101_000.0, np.nan])
+    )
+    p_bot = compute_target_full_level_pressures_tolerant(
+        ak[::-1], bk[::-1], np.array([101_000.0, np.nan])
+    )
+    np.testing.assert_allclose(
+        p_bot[:, ::-1], p_top, rtol=1e-12, atol=1e-12, equal_nan=True
+    )

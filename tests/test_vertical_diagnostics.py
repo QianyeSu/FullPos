@@ -868,3 +868,249 @@ def test_direct_pyo3_vertical_diagnostics_fortran_order_safety():
     sr_f = rs.diagnose_srh(u_f, v_f, orog, t_f, q_f, ak, bk, ps)
     for a, b in zip(sr_c, sr_f, strict=False):
         np.testing.assert_array_equal(a, b)
+
+
+def test_diagnose_wet_bulb_potential_temperature_transposed_3d_pressure() -> None:
+    """Transposed 3-D pressure DataArrays align by dimension name and match canonical output."""
+    levels = np.array([20000.0, 50000.0, 85000.0, 100000.0], dtype=np.float64)
+    lat = np.array([-30.0, 0.0, 30.0], dtype=np.float64)
+    lon = np.array([10.0, 20.0], dtype=np.float64)
+
+    p_3d = np.broadcast_to(levels[:, None, None], (4, 3, 2)).copy()
+    p_3d += np.linspace(0.0, 500.0, 6, dtype=np.float64).reshape(1, 3, 2)
+    t_3d = 215.0 + 75.0 * (p_3d / 100000.0)
+    q_3d = 1e-4 + 0.012 * (p_3d / 100000.0) ** 2
+
+    coords = {"level": np.arange(4), "lat": lat, "lon": lon}
+    t_da = xr.DataArray(t_3d, dims=("level", "lat", "lon"), coords=coords)
+    q_da = xr.DataArray(q_3d, dims=("level", "lat", "lon"), coords=coords)
+    p_da = xr.DataArray(p_3d, dims=("level", "lat", "lon"), coords=coords)
+    p_transposed = p_da.transpose("lat", "lon", "level")
+
+    expected = diagnose_wet_bulb_potential_temperature(t_da, q_da, pressure=p_da)
+    actual = diagnose_wet_bulb_potential_temperature(t_da, q_da, pressure=p_transposed)
+
+    assert actual.dims == expected.dims
+    np.testing.assert_allclose(actual.values, expected.values, rtol=0.0, atol=1e-12)
+
+
+def test_resolve_vertical_axis_and_tropopause_with_lat_lon_z() -> None:
+    """Inputs with (lat, lon, z) resolve 'z' as the vertical axis instead of axis 0."""
+    from fullpos._vertical.thermodynamics import _resolve_vertical_axis_and_pressure
+
+    p_levels = np.array(
+        [
+            5000.0,
+            10000.0,
+            15000.0,
+            20000.0,
+            25000.0,
+            30000.0,
+            40000.0,
+            50000.0,
+            70000.0,
+            85000.0,
+            100000.0,
+        ],
+        dtype=np.float64,
+    )
+    t_profile = np.array(
+        [216.0, 214.0, 215.0, 218.0, 224.0, 232.0, 246.0, 258.0, 275.0, 286.0, 296.0],
+        dtype=np.float64,
+    )
+    lat = np.array([-20.0, 0.0, 20.0], dtype=np.float64)
+    lon = np.array([0.0, 45.0], dtype=np.float64)
+
+    t_z_first = xr.DataArray(
+        np.broadcast_to(t_profile[:, None, None], (len(p_levels), 3, 2)).copy(),
+        dims=("z", "lat", "lon"),
+        coords={"z": np.arange(len(p_levels)), "lat": lat, "lon": lon},
+    )
+    p_z_first = xr.DataArray(
+        np.broadcast_to(p_levels[:, None, None], (len(p_levels), 3, 2)).copy(),
+        dims=("z", "lat", "lon"),
+        coords={"z": np.arange(len(p_levels)), "lat": lat, "lon": lon},
+    )
+    t_lat_lon_z = t_z_first.transpose("lat", "lon", "z")
+    p_lat_lon_z = p_z_first.transpose("lat", "lon", "z")
+
+    mode, vert_dim, p_resolved, *_ = _resolve_vertical_axis_and_pressure(
+        t_lat_lon_z,
+        pressure=p_z_first,
+        surface_pressure=None,
+        hybrid_coefficients=None,
+        chunks=None,
+        fn_name="diagnose_tropopause",
+    )
+    assert mode == "pressure_nd"
+    assert vert_dim == "z"
+    assert p_resolved.dims == ("lat", "lon", "z")
+    np.testing.assert_allclose(
+        p_resolved.values, p_lat_lon_z.values, rtol=0.0, atol=0.0
+    )
+
+    trop_expected = diagnose_tropopause(t_z_first, pressure=p_z_first, method="wmo")
+    trop_actual = diagnose_tropopause(t_lat_lon_z, pressure=p_lat_lon_z, method="wmo")
+
+    assert trop_actual["pressure"].dims == ("lat", "lon")
+    np.testing.assert_allclose(
+        trop_actual["pressure"].values,
+        trop_expected["pressure"].values,
+        rtol=0.0,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        trop_actual["temperature"].values,
+        trop_expected["temperature"].values,
+        rtol=0.0,
+        atol=1e-12,
+    )
+
+
+def test_pressure_dataarray_reversed_and_mismatched_level_coords() -> None:
+    """Reversed 1-D/3-D pressure coordinates reindex lazily; mismatched labels raise ValueError."""
+    from fullpos._vertical.thermodynamics import _resolve_vertical_axis_and_pressure
+    from fullpos._xarray_compat import is_dask_array
+
+    levels = np.array([20000.0, 50000.0, 85000.0, 100000.0], dtype=np.float64)
+    lat = np.array([-15.0, 15.0], dtype=np.float64)
+    lon = np.array([0.0, 30.0], dtype=np.float64)
+
+    p_3d = np.broadcast_to(levels[:, None, None], (4, 2, 2)).copy()
+    t_3d = 220.0 + 70.0 * (p_3d / 100000.0)
+    q_3d = 2e-4 + 0.01 * (p_3d / 100000.0) ** 2
+
+    coords = {"level": np.array([1, 2, 3, 4]), "lat": lat, "lon": lon}
+    t_da = xr.DataArray(t_3d, dims=("level", "lat", "lon"), coords=coords)
+    q_da = xr.DataArray(q_3d, dims=("level", "lat", "lon"), coords=coords)
+    p_3d_da = xr.DataArray(p_3d, dims=("level", "lat", "lon"), coords=coords)
+    p_1d_da = xr.DataArray(levels, dims=("level",), coords={"level": coords["level"]})
+
+    expected = diagnose_wet_bulb_potential_temperature(t_da, q_da, pressure=p_3d_da)
+
+    p_3d_reversed = p_3d_da.isel(level=slice(None, None, -1))
+    actual_3d = diagnose_wet_bulb_potential_temperature(
+        t_da, q_da, pressure=p_3d_reversed
+    )
+    np.testing.assert_allclose(actual_3d.values, expected.values, rtol=0.0, atol=1e-12)
+
+    p_1d_reversed = p_1d_da.isel(level=slice(None, None, -1))
+    actual_1d = diagnose_wet_bulb_potential_temperature(
+        t_da, q_da, pressure=p_1d_reversed
+    )
+    np.testing.assert_allclose(actual_1d.values, expected.values, rtol=0.0, atol=1e-12)
+
+    p_3d_mismatched = p_3d_da.assign_coords(level=np.array([1, 2, 3, 99]))
+    with pytest.raises(ValueError, match="pressure coordinate 'level'"):
+        diagnose_wet_bulb_potential_temperature(t_da, q_da, pressure=p_3d_mismatched)
+
+    p_1d_mismatched = p_1d_da.assign_coords(level=np.array([1, 2, 3, 99]))
+    with pytest.raises(ValueError, match="pressure coordinate 'level'"):
+        diagnose_wet_bulb_potential_temperature(t_da, q_da, pressure=p_1d_mismatched)
+
+    dask_array = pytest.importorskip("dask.array")
+    p_lazy_reordered = xr.DataArray(
+        dask_array.from_array(
+            p_3d_reversed.transpose("lat", "lon", "level").values, chunks=(1, 2, 2)
+        ),
+        dims=("lat", "lon", "level"),
+        coords=p_3d_reversed.transpose("lat", "lon", "level").coords,
+    )
+    mode, vert_dim, p_resolved, *_ = _resolve_vertical_axis_and_pressure(
+        t_da,
+        pressure=p_lazy_reordered,
+        surface_pressure=None,
+        hybrid_coefficients=None,
+        chunks=None,
+        fn_name="diagnose_wet_bulb_potential_temperature",
+    )
+    assert mode == "pressure_nd"
+    assert vert_dim == "level"
+    assert p_resolved.dims == ("level", "lat", "lon")
+    assert is_dask_array(p_resolved.data)
+    np.testing.assert_allclose(
+        p_resolved.compute().values, p_3d_da.values, rtol=0.0, atol=0.0
+    )
+
+
+def test_resolve_vertical_axis_ambiguous_and_unambiguous_custom_dims() -> None:
+    """Ambiguous custom dims raise ValueError; unique non-horizontal and 1-D dims resolve safely."""
+    from fullpos._vertical.thermodynamics import _resolve_vertical_axis_and_pressure
+
+    p_vals = np.linspace(20000.0, 100000.0, 4, dtype=np.float64)
+
+    ambiguous_ref = xr.DataArray(
+        np.full((2, 3, 4), 260.0, dtype=np.float64), dims=("foo", "bar", "baz")
+    )
+    ambiguous_p = xr.DataArray(
+        np.broadcast_to(p_vals[None, None, :], (2, 3, 4)).copy(),
+        dims=("foo", "bar", "baz"),
+    )
+    with pytest.raises(ValueError, match="cannot infer vertical dimension"):
+        _resolve_vertical_axis_and_pressure(
+            ambiguous_ref,
+            pressure=ambiguous_p,
+            surface_pressure=None,
+            hybrid_coefficients=None,
+            chunks=None,
+            fn_name="diagnose_tropopause",
+        )
+    with pytest.raises(ValueError, match="cannot infer vertical dimension"):
+        _resolve_vertical_axis_and_pressure(
+            ambiguous_ref,
+            pressure=p_vals,
+            surface_pressure=None,
+            hybrid_coefficients=None,
+            chunks=None,
+            fn_name="diagnose_tropopause",
+        )
+
+    multi_vert_ref = xr.DataArray(
+        np.full((2, 3, 4), 260.0, dtype=np.float64), dims=("z", "depth", "lat")
+    )
+    multi_vert_p = xr.DataArray(
+        np.broadcast_to(p_vals[None, None, :], (2, 3, 4)).copy(),
+        dims=("z", "depth", "lat"),
+    )
+    with pytest.raises(ValueError, match="ambiguous vertical dimension"):
+        _resolve_vertical_axis_and_pressure(
+            multi_vert_ref,
+            pressure=multi_vert_p,
+            surface_pressure=None,
+            hybrid_coefficients=None,
+            chunks=None,
+            fn_name="diagnose_tropopause",
+        )
+
+    unique_custom_ref = xr.DataArray(
+        np.full((2, 3, 4), 260.0, dtype=np.float64), dims=("lat", "lon", "custom_v")
+    )
+    unique_custom_p = xr.DataArray(
+        np.broadcast_to(p_vals[None, None, :], (2, 3, 4)).copy(),
+        dims=("lat", "lon", "custom_v"),
+    )
+    mode, vert_dim, *_ = _resolve_vertical_axis_and_pressure(
+        unique_custom_ref,
+        pressure=unique_custom_p,
+        surface_pressure=None,
+        hybrid_coefficients=None,
+        chunks=None,
+        fn_name="diagnose_tropopause",
+    )
+    assert mode == "pressure_nd"
+    assert vert_dim == "custom_v"
+
+    sole_1d_ref = xr.DataArray(
+        np.full((4,), 260.0, dtype=np.float64), dims=("custom_only",)
+    )
+    sole_1d_p = xr.DataArray(p_vals, dims=("custom_only",))
+    mode_1d, vert_dim_1d, *_ = _resolve_vertical_axis_and_pressure(
+        sole_1d_ref,
+        pressure=sole_1d_p,
+        surface_pressure=None,
+        hybrid_coefficients=None,
+        chunks=None,
+        fn_name="diagnose_tropopause",
+    )
+    assert mode_1d == "pressure_nd"
+    assert vert_dim_1d == "custom_only"

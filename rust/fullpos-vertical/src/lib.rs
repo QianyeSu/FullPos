@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod apache;
+pub(crate) mod col_buf;
 pub mod column_cumsum;
 pub mod column_integral;
 pub mod conservative_remap;

@@ -1067,6 +1067,15 @@ def detect_vertical_dim(
     )
 
 
+def native_float_dtype(obj: Any) -> np.dtype[Any]:
+    """Preserve float32 for zero-copy FFI column widening; promote other dtypes to float64."""
+    return (
+        np.dtype(np.float32)
+        if getattr(obj, "dtype", None) == np.float32
+        else np.dtype(np.float64)
+    )
+
+
 def flatten_hybrid_columns(
     obj: xr.DataArray,
     hybrid_dim: str,
@@ -2530,6 +2539,7 @@ __all__ = [
     "estimate_vertical_interp_memory",
     "extract_chunk_strided",
     "flatten_hybrid_columns",
+    "native_float_dtype",
     "flatten_surface_columns",
     "is_streaming_dataarray",
     "is_temperature_name",

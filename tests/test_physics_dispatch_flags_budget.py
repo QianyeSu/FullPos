@@ -298,3 +298,184 @@ def test_run_column_streamed_numpy_horizontal_slabs_under_tight_budget() -> None
     assert len(slab_shapes) > 1
     np.testing.assert_allclose(out_vstream["sum"], expected_sum, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(out_vstream["max"], expected_max, rtol=1e-12, atol=1e-12)
+
+
+class _ColumnSumAcc:
+    def __init__(self, spatial_shape: tuple[int, ...]) -> None:
+        self._sum = np.zeros(spatial_shape, dtype=np.float64)
+
+    def update(self, v_chunk: Any) -> bool:
+        self._sum += np.asarray(v_chunk).sum(axis=0)
+        return False
+
+    def finalize(self, consume: bool = False) -> np.ndarray:
+        return self._sum
+
+
+def test_run_column_streamed_numpy_int_chunks_honors_budget_and_matches_dataarray(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rng = np.random.default_rng(11)
+    arr = rng.normal(3.0, 1.5, size=(8, 12, 10))
+    da = _field(arr)
+    expected = arr.sum(axis=0)
+
+    spy_calls: list[dict[str, Any]] = []
+    orig_resolve = disp.resolve_leading_slab_chunks
+
+    def spy_resolve(*args: Any, **kwargs: Any) -> Any:
+        out = orig_resolve(*args, **kwargs)
+        spy_calls.append({"kwargs": kwargs, "result": out})
+        return out
+
+    monkeypatch.setattr(disp, "resolve_leading_slab_chunks", spy_resolve)
+
+    np_slabs: list[tuple[int, ...]] = []
+    da_slabs: list[tuple[int, ...]] = []
+
+    def make_acc(
+        log: list[tuple[int, ...]],
+    ) -> Any:
+        def _factory(block: Any, selection: dict[str, slice]) -> _ColumnSumAcc:
+            log.append(tuple(block.shape))
+            return _ColumnSumAcc(tuple(block.shape)[1:])
+
+        return _factory
+
+    def feed_chunk(
+        acc: _ColumnSumAcc,
+        v_chunk: Any,
+        k_start: int,
+        k_stop: int,
+        selection: dict[str, slice],
+    ) -> bool:
+        return acc.update(v_chunk)
+
+    with fullpos.resource_budget(max_mem=1024):
+        out_np = disp.run_column_streamed(
+            arr,
+            make_accumulator=make_acc(np_slabs),
+            feed_chunk=feed_chunk,
+            axis=0,
+            chunks=4,
+            allow_vertical_stream=True,
+            drop_vertical_dim=True,
+        )
+        out_da = disp.run_column_streamed(
+            da,
+            make_accumulator=make_acc(da_slabs),
+            feed_chunk=feed_chunk,
+            vertical_dim="lev",
+            chunks=4,
+            allow_vertical_stream=True,
+            drop_vertical_dim=True,
+        )
+
+    assert len(spy_calls) == 1
+    assert spy_calls[0]["result"] is not None
+    assert spy_calls[0]["kwargs"]["force_stream"] is False
+    assert len(np_slabs) > 1
+    assert len(np_slabs) == len(da_slabs)
+    np.testing.assert_allclose(out_np, expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(out_da), expected, rtol=1e-12, atol=1e-12)
+
+    # Explicit budget= passes through identically to context resource_budget
+    explicit_slabs: list[tuple[int, ...]] = []
+    spy_calls.clear()
+    explicit_budget = fullpos.ResourceBudget(max_mem=1024)
+    out_budget = disp.run_column_streamed(
+        arr,
+        make_accumulator=make_acc(explicit_slabs),
+        feed_chunk=feed_chunk,
+        axis=0,
+        chunks=4,
+        budget=explicit_budget,
+        allow_vertical_stream=True,
+        drop_vertical_dim=True,
+    )
+    assert len(spy_calls) == 1
+    assert spy_calls[0]["kwargs"]["budget"] is explicit_budget
+    assert len(explicit_slabs) == len(np_slabs)
+    np.testing.assert_allclose(out_budget, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_run_column_streamed_numpy_force_stream_and_edge_cases() -> None:
+    rng = np.random.default_rng(13)
+    arr = rng.normal(1.0, 0.5, size=(6, 6, 4))
+    expected = arr.sum(axis=0)
+
+    slab_shapes: list[tuple[int, ...]] = []
+
+    def make_acc(block: np.ndarray, selection: dict[str, slice]) -> _ColumnSumAcc:
+        slab_shapes.append(tuple(block.shape))
+        return _ColumnSumAcc(tuple(block.shape)[1:])
+
+    def feed_chunk(
+        acc: _ColumnSumAcc,
+        v_chunk: np.ndarray,
+        k_start: int,
+        k_stop: int,
+        selection: dict[str, slice],
+    ) -> bool:
+        return acc.update(v_chunk)
+
+    # allow_vertical_stream=False with auto_stream=True forces horizontal slabbing
+    slab_shapes.clear()
+    out_forced = disp.run_column_streamed(
+        arr,
+        make_accumulator=make_acc,
+        feed_chunk=feed_chunk,
+        axis=0,
+        auto_stream=True,
+        allow_vertical_stream=False,
+        drop_vertical_dim=True,
+    )
+    assert len(slab_shapes) > 1
+    np.testing.assert_allclose(out_forced, expected, rtol=1e-12, atol=1e-12)
+
+    # Explicit integer horizontal chunks still take precedence when vertical streaming is off
+    slab_shapes.clear()
+    out_explicit = disp.run_column_streamed(
+        arr,
+        make_accumulator=make_acc,
+        feed_chunk=feed_chunk,
+        axis=0,
+        chunks=2,
+        auto_stream=True,
+        allow_vertical_stream=False,
+        drop_vertical_dim=True,
+    )
+    assert len(slab_shapes) == 3
+    assert all(s == (6, 2, 4) for s in slab_shapes)
+    np.testing.assert_allclose(out_explicit, expected, rtol=1e-12, atol=1e-12)
+
+    # auto_stream=False stays monolithic even under tight budget
+    slab_shapes.clear()
+    with fullpos.resource_budget(max_mem=512):
+        out_mono = disp.run_column_streamed(
+            arr,
+            make_accumulator=make_acc,
+            feed_chunk=feed_chunk,
+            axis=0,
+            auto_stream=False,
+            allow_vertical_stream=False,
+            drop_vertical_dim=True,
+        )
+    assert slab_shapes == [arr.shape]
+    np.testing.assert_allclose(out_mono, expected, rtol=1e-12, atol=1e-12)
+
+    # 1D vertical-only NumPy array preserves selections = [{}]
+    arr_1d = rng.normal(2.0, 1.0, size=(8,))
+    slab_shapes.clear()
+    out_1d = disp.run_column_streamed(
+        arr_1d,
+        make_accumulator=make_acc,
+        feed_chunk=feed_chunk,
+        axis=0,
+        chunks=4,
+        auto_stream=True,
+        allow_vertical_stream=False,
+        drop_vertical_dim=True,
+    )
+    assert slab_shapes == [(8,)]
+    np.testing.assert_allclose(out_1d, arr_1d.sum(axis=0), rtol=1e-12, atol=1e-12)

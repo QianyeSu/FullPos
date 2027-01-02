@@ -21,6 +21,7 @@ from ._stream_dispatch import (
     flatten_hybrid_columns,
     flatten_surface_columns,
     is_streaming_dataarray,
+    native_float_dtype,
     resolve_hybrid_target_geometry,
     resolve_leading_chunks_arg,
     slice_aligned,
@@ -786,7 +787,7 @@ def _pv_target_pressures(
 ) -> np.ndarray:
     """Compute native target pressures for iso-PV surfaces."""
     return get_native_module().potential_vorticity_pressures(
-        flatten_hybrid_columns(pv, request.hybrid_dim),
+        flatten_hybrid_columns(pv, request.hybrid_dim, dtype=native_float_dtype(pv)),
         request.ak,
         request.bk,
         ps_flat if ps_flat is not None else flatten_surface_columns(ps_block),
