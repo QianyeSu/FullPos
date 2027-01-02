@@ -2297,7 +2297,7 @@ impl PreparedProjection {
                 )
             }
             Self::SpaceView { .. } => {
-                let Some(sol) = self.space_view_solve(x, y) else {
+                let Some(sol) = self.space_view_solve(x, y, true) else {
                     return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
                 };
                 let (sp, cp) = sol.phi.sin_cos();
@@ -2546,7 +2546,7 @@ impl PreparedProjection {
     }
 
     #[inline]
-    fn space_view_solve(&self, x: f64, y: f64) -> Option<SpaceViewSolution> {
+    fn space_view_solve(&self, x: f64, y: f64, need_angles: bool) -> Option<SpaceViewSolution> {
         let Self::SpaceView {
             a,
             gamma,
@@ -2623,9 +2623,12 @@ impl PreparedProjection {
         let px = sat_pos[0] + t * d[0];
         let py = sat_pos[1] + t * d[1];
         let pz = sat_pos[2] + t * d[2];
-        let rho = px.hypot(py);
-        let phi = (gamma * pz).atan2(rho);
-        let lam = py.atan2(px);
+        let (phi, lam) = if need_angles {
+            let rho = px.hypot(py);
+            ((gamma * pz).atan2(rho), py.atan2(px))
+        } else {
+            (0.0, 0.0)
+        };
 
         let g_vec = [px, py, gamma * pz];
         let g_ddx = dot3(g_vec, dd_dx);
@@ -2672,7 +2675,7 @@ impl PreparedProjection {
 
     #[inline]
     fn space_view_scale_factors(&self, x: f64, y: f64) -> (f64, f64) {
-        let Some(sol) = self.space_view_solve(x, y) else {
+        let Some(sol) = self.space_view_solve(x, y, false) else {
             return (f64::NAN, f64::NAN);
         };
         let s1 = dot3(sol.wx, sol.wx) + dot3(sol.wy, sol.wy);
