@@ -2148,8 +2148,8 @@ impl KnnPlan {
                                 let mut acc = 0.0_f64;
                                 let mut wsum = 0.0_f64;
                                 let mut n_missing = 0_usize;
-                                let mut heaviest = f64::NEG_INFINITY;
-                                let mut heaviest_missing = false;
+                                let mut heaviest = 0.0_f64;
+                                let mut heaviest_missing = check_heaviest;
                                 for j in start..end {
                                     let c = col_idx[j] as usize;
                                     let w = weights[j];
@@ -2166,13 +2166,13 @@ impl KnnPlan {
                                         heaviest_missing = miss;
                                     }
                                 }
-                                if n_missing == 0 {
+                                if check_heaviest && heaviest_missing {
+                                    *dst = nan;
+                                } else if n_missing == 0 {
                                     *dst = T::from_f64(acc);
                                 } else {
                                     let n_entries = end - start;
-                                    let force_nan = n_missing == n_entries
-                                        || (check_heaviest && heaviest_missing)
-                                        || wsum.abs() <= 1.0e-15;
+                                    let force_nan = n_missing == n_entries || wsum.abs() <= 1.0e-15;
                                     *dst = if force_nan {
                                         nan
                                     } else {

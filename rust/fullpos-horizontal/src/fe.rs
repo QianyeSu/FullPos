@@ -2100,8 +2100,8 @@ impl FePlan {
         let mut n_missing = 0_usize;
         let mut finite_w_sum = 0.0_f64;
         let mut finite_val_sum = 0.0_f64;
-        let mut heaviest_w = -1.0_f64;
-        let mut heaviest_is_missing = false;
+        let mut heaviest_w = 0.0_f64;
+        let mut heaviest_is_missing = true;
 
         for k in 0..4 {
             let v_idx = idx[k];
@@ -2143,9 +2143,9 @@ impl FePlan {
             }
             FeMissingMode::Heaviest => {
                 let mut best_k = None;
-                let mut best_w = f64::NEG_INFINITY;
+                let mut best_w = 0.0_f64;
                 for k in 0..4 {
-                    if idx[k] != EMPTY_VERTEX && w[k] != 0.0 && best_w < w[k] {
+                    if idx[k] != EMPTY_VERTEX && best_w < w[k] {
                         best_w = w[k];
                         best_k = Some(k);
                     }
@@ -2190,9 +2190,17 @@ impl FePlan {
                         .zip(w_slice.iter())
                         .zip(out_slice.iter_mut())
                     {
-                        let k = heaviest_weight_index(&w).unwrap_or(0);
-                        let v = src[idx[k] as usize];
-                        *dst = if v.to_f64().is_finite() { v } else { nan };
+                        *dst = match heaviest_weight_index(&w) {
+                            Some(k) => {
+                                let v = src[idx[k] as usize];
+                                if v.to_f64().is_finite() {
+                                    v
+                                } else {
+                                    nan
+                                }
+                            }
+                            None => nan,
+                        };
                     }
                 }
                 FeStencilKind::AllTriangles => {
@@ -2201,9 +2209,17 @@ impl FePlan {
                         .zip(w_slice.iter())
                         .zip(out_slice.iter_mut())
                     {
-                        let k = heaviest_weight_index(&w[..3]).unwrap_or(0);
-                        let v = src[idx[k] as usize];
-                        *dst = if v.to_f64().is_finite() { v } else { nan };
+                        *dst = match heaviest_weight_index(&w[..3]) {
+                            Some(k) => {
+                                let v = src[idx[k] as usize];
+                                if v.to_f64().is_finite() {
+                                    v
+                                } else {
+                                    nan
+                                }
+                            }
+                            None => nan,
+                        };
                     }
                 }
                 FeStencilKind::General => {
@@ -2213,7 +2229,7 @@ impl FePlan {
                         .zip(out_slice.iter_mut())
                     {
                         let mut best_k = None;
-                        let mut best_w = f64::NEG_INFINITY;
+                        let mut best_w = 0.0_f64;
                         for k in 0..4 {
                             if idx[k] != EMPTY_VERTEX && best_w < w[k] {
                                 best_w = w[k];
