@@ -798,3 +798,131 @@ def test_recursive_scans_catch_nested_vertical_and_detach_submodules(
     assert len(detach_errs) == 2
     assert any("rust/fullpos-py/src/submod/helper.rs:1" in e for e in detach_errs)
     assert any("rust/fullpos-py/src/submod/lib.rs:1" in e for e in detach_errs)
+
+
+def test_live_repo_passes_local_tooling_portability() -> None:
+    assert guardrails.scan_local_tooling_portability(REPO_ROOT) == []
+
+
+def test_local_tooling_portability_rejects_posix_only_patterns(
+    tmp_path: pathlib.Path,
+) -> None:
+    bad_pre_commit = """
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-yaml
+        entry: env python3 /dev/null
+  - repo: local
+    hooks:
+      - id: bad-env
+        entry: env PYTHONDONTWRITEBYTECODE=1 python -B tools/check_ci_guardrails.py
+        language: system
+      - id: bad-py3
+        entry: python3 -B tools/fast_verify.py --run-mypy 3.10
+        language: system
+      - id: bad-devnull
+        entry: python -B -m mypy --cache-dir=/dev/null src/fullpos
+        language: system
+      - id: good-hook
+        entry: python -B tools/fast_verify.py --run-mypy 3.12
+        language: system
+"""
+    (tmp_path / ".pre-commit-config.yaml").write_text(bad_pre_commit, encoding="utf-8")
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir(parents=True)
+    (tools_dir / "fast_verify.py").write_text(
+        'CACHE_DIR = "/dev/null"\n', encoding="utf-8"
+    )
+
+    errs = guardrails.scan_local_tooling_portability(tmp_path)
+    assert any("non-portable Unix 'env'" in e for e in errs)
+    assert any("non-portable 'python3'" in e for e in errs)
+    assert any("non-portable '/dev/null' in local pre-commit hook" in e for e in errs)
+    assert any(
+        "non-portable '/dev/null' literal in tools/fast_verify.py:1" in e for e in errs
+    )
+    # Non-local repo hook entries and portable local hooks must not be flagged.
+    assert len(errs) == 4
+
+    # Also exercise fallback line-based parser directly.
+    fallback_errs = guardrails._check_pre_commit_portability_fallback(
+        bad_pre_commit, ".pre-commit-config.yaml"
+    )
+    assert len(fallback_errs) == 3
+
+
+def test_wheel_workflow_verification_guardrail(tmp_path: pathlib.Path) -> None:
+    valid_workflow = """
+name: Build and publish wheels
+jobs:
+  verify-wheels:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${FULL_MATRIX}" = "true" ]; then
+            python3 -B tools/verify_wheels.py --release dist-wheels
+          else
+            python3 -B tools/verify_wheels.py --release --abis cp312 dist-wheels
+          fi
+      - name: Upload verified wheels artifact
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+  attest-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo attest
+  publish-github-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo gh-release
+  publish-pypi:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo pypi
+"""
+    workflows_dir = tmp_path / ".github" / "workflows"
+    workflows_dir.mkdir(parents=True)
+    wf_file = workflows_dir / "build-wheels.yml"
+    wf_file.write_text(valid_workflow, encoding="utf-8")
+    assert guardrails.scan_wheel_workflow_verification(tmp_path) == []
+
+    # 1. Restricting verify-wheels back to refs/tags/v must fail.
+    tag_gated_verify = valid_workflow.replace(
+        "if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')",
+        "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+    )
+    errs = guardrails.check_wheel_workflow_verification_source(
+        tag_gated_verify, ".github/workflows/build-wheels.yml"
+    )
+    assert any("must not restrict execution to refs/tags/v" in e for e in errs)
+
+    # 2. Dropping --release from tools/verify_wheels.py must fail.
+    no_release_flag = valid_workflow.replace(
+        "tools/verify_wheels.py --release", "tools/verify_wheels.py"
+    )
+    errs = guardrails.check_wheel_workflow_verification_source(
+        no_release_flag, ".github/workflows/build-wheels.yml"
+    )
+    assert any("must invoke tools/verify_wheels.py --release" in e for e in errs)
+
+    # 3. Removing refs/tags/v guard from any publish/attest job must fail.
+    for job_name in ("attest-release", "publish-github-release", "publish-pypi"):
+        unguarded = valid_workflow.replace(
+            f"  {job_name}:\n    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+            f"  {job_name}:\n    if: github.event_name != 'pull_request'",
+        )
+        errs = guardrails.check_wheel_workflow_verification_source(
+            unguarded, ".github/workflows/build-wheels.yml"
+        )
+        assert any(
+            job_name in e and "must guard execution on refs/tags/v" in e for e in errs
+        )
