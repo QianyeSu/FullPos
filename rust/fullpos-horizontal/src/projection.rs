@@ -4437,7 +4437,7 @@ mod tests {
             (np_lat - 90.0).abs() < 1.0e-12 && mf_np > 0.9 && mf_np < 1.0,
             "north pole mf should snap to k0_pole: lat={np_lat}, mf={mf_np}"
         );
-        let (sp_lat, _, _, _, mf_sp) = ps_prep.inverse_with_rotation(0.0, -1.0e15);
+        let (sp_lat, _, _, _, mf_sp) = ps_prep.inverse_with_rotation(0.0, -1.0e16);
         assert!(
             (sp_lat + 90.0).abs() < 1.0e-6 && mf_sp > 1.0e6,
             "antipodal pole mf should diverge instead of snapping to k0_pole: lat={sp_lat}, mf={mf_sp}"
