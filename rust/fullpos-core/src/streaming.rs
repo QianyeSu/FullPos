@@ -581,27 +581,17 @@ pub fn par_for_each_range_with_scratch<S, I, F>(
         return;
     }
     let step = tile_size.max(1);
-    let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        par_for_each_range_with_scratch_dyn(
-            total,
-            step,
-            true,
-            &|| ErasedScratch::from_boxed(init()),
-            &|start, end, erased| {
-                // SAFETY: `erased` was constructed by `ErasedScratch::from_boxed::<S>` above.
-                let scratch = unsafe { erased.as_mut::<S>() };
-                f(start, end, scratch);
-            },
-        );
-    } else {
-        let mut scratch = init();
-        for tile_idx in 0..n_tiles {
-            let start = tile_idx.saturating_mul(step);
-            let end = start.saturating_add(step).min(total);
-            f(start, end, &mut scratch);
-        }
-    }
+    par_for_each_range_with_scratch_dyn(
+        total,
+        step,
+        parallel,
+        &|| ErasedScratch::from_boxed(init()),
+        &|start, end, erased| {
+            // SAFETY: `erased` was constructed by `ErasedScratch::from_boxed::<S>` above.
+            let scratch = unsafe { erased.as_mut::<S>() };
+            f(start, end, scratch);
+        },
+    );
 }
 
 /// Fallible variant of [`par_for_each_range_with_scratch`].
@@ -622,32 +612,21 @@ where
         return Ok(());
     }
     let step = tile_size.max(1);
-    let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        try_par_for_each_range_with_scratch_dyn(
-            total,
-            step,
-            true,
-            &|| ErasedScratch::from_boxed(init()),
-            &|start, end, erased| {
-                // SAFETY: `erased` was constructed by `ErasedScratch::from_boxed::<S>` above.
-                let scratch = unsafe { erased.as_mut::<S>() };
-                f(start, end, scratch)
-            },
-        )
-    } else {
-        let mut scratch = init();
-        for tile_idx in 0..n_tiles {
-            let start = tile_idx.saturating_mul(step);
-            let end = start.saturating_add(step).min(total);
-            f(start, end, &mut scratch)?;
-        }
-        Ok(())
-    }
+    try_par_for_each_range_with_scratch_dyn(
+        total,
+        step,
+        parallel,
+        &|| ErasedScratch::from_boxed(init()),
+        &|start, end, erased| {
+            // SAFETY: `erased` was constructed by `ErasedScratch::from_boxed::<S>` above.
+            let scratch = unsafe { erased.as_mut::<S>() };
+            f(start, end, scratch)
+        },
+    )
 }
 
 /// Apply `f(chunk_start, chunk)` across disjoint chunks of `slice` of size `chunk_size`,
-/// routing parallel execution through [`par_for_each_range_dyn`].
+/// routing execution through [`par_for_each_range_dyn`].
 #[inline]
 pub fn par_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
     slice: &mut [T],
@@ -660,19 +639,12 @@ pub fn par_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
         return;
     }
     let step = chunk_size.max(1);
-    let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        let buf = DisjointMutSlice::new(slice);
-        par_for_each_range_dyn(total, step, true, &|start, end| {
-            // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let chunk = unsafe { buf.range_mut(start, end) };
-            f(start, chunk);
-        });
-    } else {
-        for (tile_idx, chunk) in slice.chunks_mut(step).enumerate() {
-            f(tile_idx.saturating_mul(step), chunk);
-        }
-    }
+    let buf = DisjointMutSlice::new(slice);
+    par_for_each_range_dyn(total, step, parallel, &|start, end| {
+        // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let chunk = unsafe { buf.range_mut(start, end) };
+        f(start, chunk);
+    });
 }
 
 /// Fallible variant of [`par_chunks_mut`].
@@ -688,20 +660,12 @@ pub fn try_par_chunks_mut<T: Send, F: Fn(usize, &mut [T]) -> Result<()> + Sync>(
         return Ok(());
     }
     let step = chunk_size.max(1);
-    let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        let buf = DisjointMutSlice::new(slice);
-        try_par_for_each_range_dyn(total, step, true, &|start, end| {
-            // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let chunk = unsafe { buf.range_mut(start, end) };
-            f(start, chunk)
-        })
-    } else {
-        for (tile_idx, chunk) in slice.chunks_mut(step).enumerate() {
-            f(tile_idx.saturating_mul(step), chunk)?;
-        }
-        Ok(())
-    }
+    let buf = DisjointMutSlice::new(slice);
+    try_par_for_each_range_dyn(total, step, parallel, &|start, end| {
+        // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let chunk = unsafe { buf.range_mut(start, end) };
+        f(start, chunk)
+    })
 }
 
 /// Apply `f(chunk_start, c0, c1)` across paired disjoint chunks of `s0` and `s1`.
@@ -718,26 +682,15 @@ pub fn par_chunks_mut_2<T0: Send, T1: Send, F: Fn(usize, &mut [T0], &mut [T1]) +
         return;
     }
     let step = chunk_size.max(1);
-    let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        let b0 = DisjointMutSlice::new(&mut s0[..total]);
-        let b1 = DisjointMutSlice::new(&mut s1[..total]);
-        par_for_each_range_dyn(total, step, true, &|start, end| {
-            // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let c0 = unsafe { b0.range_mut(start, end) };
-            // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let c1 = unsafe { b1.range_mut(start, end) };
-            f(start, c0, c1);
-        });
-    } else {
-        for (tile_idx, (c0, c1)) in s0[..total]
-            .chunks_mut(step)
-            .zip(s1[..total].chunks_mut(step))
-            .enumerate()
-        {
-            f(tile_idx.saturating_mul(step), c0, c1);
-        }
-    }
+    let b0 = DisjointMutSlice::new(&mut s0[..total]);
+    let b1 = DisjointMutSlice::new(&mut s1[..total]);
+    par_for_each_range_dyn(total, step, parallel, &|start, end| {
+        // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let c0 = unsafe { b0.range_mut(start, end) };
+        // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let c1 = unsafe { b1.range_mut(start, end) };
+        f(start, c0, c1);
+    });
 }
 
 /// Fallible variant of [`par_chunks_mut_2`].
@@ -758,27 +711,15 @@ pub fn try_par_chunks_mut_2<
         return Ok(());
     }
     let step = chunk_size.max(1);
-    let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        let b0 = DisjointMutSlice::new(&mut s0[..total]);
-        let b1 = DisjointMutSlice::new(&mut s1[..total]);
-        try_par_for_each_range_dyn(total, step, true, &|start, end| {
-            // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let c0 = unsafe { b0.range_mut(start, end) };
-            // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let c1 = unsafe { b1.range_mut(start, end) };
-            f(start, c0, c1)
-        })
-    } else {
-        for (tile_idx, (c0, c1)) in s0[..total]
-            .chunks_mut(step)
-            .zip(s1[..total].chunks_mut(step))
-            .enumerate()
-        {
-            f(tile_idx.saturating_mul(step), c0, c1)?;
-        }
-        Ok(())
-    }
+    let b0 = DisjointMutSlice::new(&mut s0[..total]);
+    let b1 = DisjointMutSlice::new(&mut s1[..total]);
+    try_par_for_each_range_dyn(total, step, parallel, &|start, end| {
+        // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let c0 = unsafe { b0.range_mut(start, end) };
+        // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let c1 = unsafe { b1.range_mut(start, end) };
+        f(start, c0, c1)
+    })
 }
 
 /// Apply `f(chunk_start, c0, c1, c2)` across three paired disjoint slices.
@@ -801,30 +742,18 @@ pub fn par_chunks_mut_3<
         return;
     }
     let step = chunk_size.max(1);
-    let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        let b0 = DisjointMutSlice::new(&mut s0[..total]);
-        let b1 = DisjointMutSlice::new(&mut s1[..total]);
-        let b2 = DisjointMutSlice::new(&mut s2[..total]);
-        par_for_each_range_dyn(total, step, true, &|start, end| {
-            // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let c0 = unsafe { b0.range_mut(start, end) };
-            // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let c1 = unsafe { b1.range_mut(start, end) };
-            // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let c2 = unsafe { b2.range_mut(start, end) };
-            f(start, c0, c1, c2);
-        });
-    } else {
-        for (tile_idx, ((c0, c1), c2)) in s0[..total]
-            .chunks_mut(step)
-            .zip(s1[..total].chunks_mut(step))
-            .zip(s2[..total].chunks_mut(step))
-            .enumerate()
-        {
-            f(tile_idx.saturating_mul(step), c0, c1, c2);
-        }
-    }
+    let b0 = DisjointMutSlice::new(&mut s0[..total]);
+    let b1 = DisjointMutSlice::new(&mut s1[..total]);
+    let b2 = DisjointMutSlice::new(&mut s2[..total]);
+    par_for_each_range_dyn(total, step, parallel, &|start, end| {
+        // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let c0 = unsafe { b0.range_mut(start, end) };
+        // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let c1 = unsafe { b1.range_mut(start, end) };
+        // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let c2 = unsafe { b2.range_mut(start, end) };
+        f(start, c0, c1, c2);
+    });
 }
 
 /// Fallible variant of [`par_chunks_mut_3`].
@@ -847,31 +776,18 @@ pub fn try_par_chunks_mut_3<
         return Ok(());
     }
     let step = chunk_size.max(1);
-    let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        let b0 = DisjointMutSlice::new(&mut s0[..total]);
-        let b1 = DisjointMutSlice::new(&mut s1[..total]);
-        let b2 = DisjointMutSlice::new(&mut s2[..total]);
-        try_par_for_each_range_dyn(total, step, true, &|start, end| {
-            // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let c0 = unsafe { b0.range_mut(start, end) };
-            // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let c1 = unsafe { b1.range_mut(start, end) };
-            // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let c2 = unsafe { b2.range_mut(start, end) };
-            f(start, c0, c1, c2)
-        })
-    } else {
-        for (tile_idx, ((c0, c1), c2)) in s0[..total]
-            .chunks_mut(step)
-            .zip(s1[..total].chunks_mut(step))
-            .zip(s2[..total].chunks_mut(step))
-            .enumerate()
-        {
-            f(tile_idx.saturating_mul(step), c0, c1, c2)?;
-        }
-        Ok(())
-    }
+    let b0 = DisjointMutSlice::new(&mut s0[..total]);
+    let b1 = DisjointMutSlice::new(&mut s1[..total]);
+    let b2 = DisjointMutSlice::new(&mut s2[..total]);
+    try_par_for_each_range_dyn(total, step, parallel, &|start, end| {
+        // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let c0 = unsafe { b0.range_mut(start, end) };
+        // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let c1 = unsafe { b1.range_mut(start, end) };
+        // SAFETY: `try_par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let c2 = unsafe { b2.range_mut(start, end) };
+        f(start, c0, c1, c2)
+    })
 }
 
 /// Apply `f(chunk_start, chunk, &mut scratch)` across disjoint chunks of `slice`,
@@ -894,20 +810,12 @@ pub fn par_chunks_mut_with_scratch<T, S, I, F>(
         return;
     }
     let step = chunk_size.max(1);
-    let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        let buf = DisjointMutSlice::new(slice);
-        par_for_each_range_with_scratch(total, step, true, init, |start, end, scratch| {
-            // SAFETY: `par_for_each_range_with_scratch_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let chunk = unsafe { buf.range_mut(start, end) };
-            f(start, chunk, scratch);
-        });
-    } else {
-        let mut scratch = init();
-        for (tile_idx, chunk) in slice.chunks_mut(step).enumerate() {
-            f(tile_idx.saturating_mul(step), chunk, &mut scratch);
-        }
-    }
+    let buf = DisjointMutSlice::new(slice);
+    par_for_each_range_with_scratch(total, step, parallel, init, |start, end, scratch| {
+        // SAFETY: `par_for_each_range_with_scratch_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let chunk = unsafe { buf.range_mut(start, end) };
+        f(start, chunk, scratch);
+    });
 }
 
 /// Fallible variant of [`par_chunks_mut_with_scratch`].
@@ -930,21 +838,12 @@ where
         return Ok(());
     }
     let step = chunk_size.max(1);
-    let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        let buf = DisjointMutSlice::new(slice);
-        try_par_for_each_range_with_scratch(total, step, true, init, |start, end, scratch| {
-            // SAFETY: `try_par_for_each_range_with_scratch_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
-            let chunk = unsafe { buf.range_mut(start, end) };
-            f(start, chunk, scratch)
-        })
-    } else {
-        let mut scratch = init();
-        for (tile_idx, chunk) in slice.chunks_mut(step).enumerate() {
-            f(tile_idx.saturating_mul(step), chunk, &mut scratch)?;
-        }
-        Ok(())
-    }
+    let buf = DisjointMutSlice::new(slice);
+    try_par_for_each_range_with_scratch(total, step, parallel, init, |start, end, scratch| {
+        // SAFETY: `try_par_for_each_range_with_scratch_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
+        let chunk = unsafe { buf.range_mut(start, end) };
+        f(start, chunk, scratch)
+    })
 }
 
 /// Return `true` iff `pred(start, end)` returns `true` for every tile covering `0..total`,
@@ -960,28 +859,16 @@ pub fn par_all_range<F: Fn(usize, usize) -> bool + Sync>(
         return true;
     }
     let step = tile_size.max(1);
-    let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        let ok = core::sync::atomic::AtomicBool::new(true);
-        par_for_each_range_dyn(total, step, true, &|start, end| {
-            if !ok.load(core::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            if !pred(start, end) {
-                ok.store(false, core::sync::atomic::Ordering::Relaxed);
-            }
-        });
-        ok.load(core::sync::atomic::Ordering::Relaxed)
-    } else {
-        for tile_idx in 0..n_tiles {
-            let start = tile_idx.saturating_mul(step);
-            let end = start.saturating_add(step).min(total);
-            if !pred(start, end) {
-                return false;
-            }
+    let ok = core::sync::atomic::AtomicBool::new(true);
+    par_for_each_range_dyn(total, step, parallel, &|start, end| {
+        if !ok.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
         }
-        true
-    }
+        if !pred(start, end) {
+            ok.store(false, core::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    ok.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Return `true` iff `pred(start, end)` returns `true` for at least one tile covering `0..total`.
@@ -995,8 +882,8 @@ pub fn par_any_range<F: Fn(usize, usize) -> bool + Sync>(
     !par_all_range(total, tile_size, parallel, |s, e| !pred(s, e))
 }
 
-/// Map `0..total` via `f(idx)` into a `Vec<R>` in chunks of `tile_size`, routing parallel
-/// execution through [`par_for_each_range_dyn`].
+/// Map `0..total` via `f(idx)` into a `Vec<R>` in chunks of `tile_size`, routing execution
+/// through [`par_for_each_range_dyn`].
 #[inline]
 pub fn par_map_collect<R: Send, F: Fn(usize) -> R + Sync>(
     total: usize,
@@ -1008,21 +895,17 @@ pub fn par_map_collect<R: Send, F: Fn(usize) -> R + Sync>(
         return Vec::new();
     }
     let step = tile_size.max(1);
-    if parallel && total.div_ceil(step) > 1 {
-        let out = UninitVecGuard::with_len(total);
-        par_for_each_range(total, step, true, |start, end| {
-            for idx in start..end {
-                // SAFETY: `[start, end)` is exclusively assigned to this tile (`0..total`).
-                unsafe {
-                    out.write_slot(idx, f(idx));
-                }
+    let out = UninitVecGuard::with_len(total);
+    par_for_each_range(total, step, parallel, |start, end| {
+        for idx in start..end {
+            // SAFETY: `[start, end)` is exclusively assigned to this tile (`0..total`).
+            unsafe {
+                out.write_slot(idx, f(idx));
             }
-        });
-        // SAFETY: Every slot `0..total` was written exactly once above before returning.
-        unsafe { out.into_vec() }
-    } else {
-        (0..total).map(f).collect()
-    }
+        }
+    });
+    // SAFETY: Every slot `0..total` was written exactly once above before returning.
+    unsafe { out.into_vec() }
 }
 
 /// Fallible variant of [`par_map_collect`].
@@ -1037,23 +920,19 @@ pub fn try_par_map_collect<R: Send, F: Fn(usize) -> Result<R> + Sync>(
         return Ok(Vec::new());
     }
     let step = tile_size.max(1);
-    if parallel && total.div_ceil(step) > 1 {
-        let out = UninitVecGuard::with_len(total);
-        try_par_for_each_range(total, step, true, |start, end| {
-            for idx in start..end {
-                let val = f(idx)?;
-                // SAFETY: `[start, end)` is exclusively assigned to this tile (`0..total`).
-                unsafe {
-                    out.write_slot(idx, val);
-                }
+    let out = UninitVecGuard::with_len(total);
+    try_par_for_each_range(total, step, parallel, |start, end| {
+        for idx in start..end {
+            let val = f(idx)?;
+            // SAFETY: `[start, end)` is exclusively assigned to this tile (`0..total`).
+            unsafe {
+                out.write_slot(idx, val);
             }
-            Ok(())
-        })?;
-        // SAFETY: `try_par_for_each_range` succeeded, so every slot `0..total` was written once.
-        Ok(unsafe { out.into_vec() })
-    } else {
-        (0..total).map(f).collect()
-    }
+        }
+        Ok(())
+    })?;
+    // SAFETY: `try_par_for_each_range` succeeded, so every slot `0..total` was written once.
+    Ok(unsafe { out.into_vec() })
 }
 
 /// Map `0..total` via `f(idx, &mut scratch)` into a `Vec<R>` checking out one scratch
@@ -1076,22 +955,17 @@ where
         return Vec::new();
     }
     let step = tile_size.max(1);
-    if parallel && total.div_ceil(step) > 1 {
-        let out = UninitVecGuard::with_len(total);
-        par_for_each_range_with_scratch(total, step, true, init, |start, end, scratch| {
-            for idx in start..end {
-                // SAFETY: `[start, end)` is exclusively assigned to this tile (`0..total`).
-                unsafe {
-                    out.write_slot(idx, f(idx, scratch));
-                }
+    let out = UninitVecGuard::with_len(total);
+    par_for_each_range_with_scratch(total, step, parallel, init, |start, end, scratch| {
+        for idx in start..end {
+            // SAFETY: `[start, end)` is exclusively assigned to this tile (`0..total`).
+            unsafe {
+                out.write_slot(idx, f(idx, scratch));
             }
-        });
-        // SAFETY: Every slot `0..total` was written exactly once above before returning.
-        unsafe { out.into_vec() }
-    } else {
-        let mut scratch = init();
-        (0..total).map(|i| f(i, &mut scratch)).collect()
-    }
+        }
+    });
+    // SAFETY: Every slot `0..total` was written exactly once above before returning.
+    unsafe { out.into_vec() }
 }
 
 /// Fallible variant of [`par_map_collect_with_scratch`].
@@ -1113,27 +987,22 @@ where
         return Ok(Vec::new());
     }
     let step = tile_size.max(1);
-    if parallel && total.div_ceil(step) > 1 {
-        let out = UninitVecGuard::with_len(total);
-        try_par_for_each_range_with_scratch(total, step, true, init, |start, end, scratch| {
-            for idx in start..end {
-                let val = f(idx, scratch)?;
-                // SAFETY: `[start, end)` is exclusively assigned to this tile (`0..total`).
-                unsafe {
-                    out.write_slot(idx, val);
-                }
+    let out = UninitVecGuard::with_len(total);
+    try_par_for_each_range_with_scratch(total, step, parallel, init, |start, end, scratch| {
+        for idx in start..end {
+            let val = f(idx, scratch)?;
+            // SAFETY: `[start, end)` is exclusively assigned to this tile (`0..total`).
+            unsafe {
+                out.write_slot(idx, val);
             }
-            Ok(())
-        })?;
-        // SAFETY: `try_par_for_each_range_with_scratch` succeeded, so every slot `0..total` was written once.
-        Ok(unsafe { out.into_vec() })
-    } else {
-        let mut scratch = init();
-        (0..total).map(|i| f(i, &mut scratch)).collect()
-    }
+        }
+        Ok(())
+    })?;
+    // SAFETY: `try_par_for_each_range_with_scratch` succeeded, so every slot `0..total` was written once.
+    Ok(unsafe { out.into_vec() })
 }
 
-/// Consume `tiles` and apply `f(tile)` to each element, routing parallel dispatch through
+/// Consume `tiles` and apply `f(tile)` to each element, routing dispatch through
 /// [`par_for_each_range_dyn`] so callers do not monomorphize Rayon iterators.
 #[inline]
 pub fn par_for_each_vec<T: Send, F: Fn(T) + Sync>(tiles: Vec<T>, parallel: bool, f: F) {
@@ -1141,19 +1010,13 @@ pub fn par_for_each_vec<T: Send, F: Fn(T) + Sync>(tiles: Vec<T>, parallel: bool,
     if n == 0 {
         return;
     }
-    if parallel && n > 1 {
-        let guard = TakeVecGuard::from_vec(tiles);
-        par_for_each_range(n, 1, true, |start, end| {
-            for idx in start..end {
-                // SAFETY: `[start, end)` is visited exclusively once across parallel workers.
-                f(unsafe { guard.take(idx) });
-            }
-        });
-    } else {
-        for tile in tiles {
-            f(tile);
+    let guard = TakeVecGuard::from_vec(tiles);
+    par_for_each_range(n, 1, parallel, |start, end| {
+        for idx in start..end {
+            // SAFETY: `[start, end)` is visited exclusively once across workers.
+            f(unsafe { guard.take(idx) });
         }
-    }
+    });
 }
 
 /// Fallible variant of [`par_for_each_vec`].
@@ -1167,21 +1030,14 @@ pub fn try_par_for_each_vec<T: Send, F: Fn(T) -> Result<()> + Sync>(
     if n == 0 {
         return Ok(());
     }
-    if parallel && n > 1 {
-        let guard = TakeVecGuard::from_vec(tiles);
-        try_par_for_each_range(n, 1, true, |start, end| {
-            for idx in start..end {
-                // SAFETY: `[start, end)` is visited exclusively once across parallel workers.
-                f(unsafe { guard.take(idx) })?;
-            }
-            Ok(())
-        })
-    } else {
-        for tile in tiles {
-            f(tile)?;
+    let guard = TakeVecGuard::from_vec(tiles);
+    try_par_for_each_range(n, 1, parallel, |start, end| {
+        for idx in start..end {
+            // SAFETY: `[start, end)` is visited exclusively once across workers.
+            f(unsafe { guard.take(idx) })?;
         }
         Ok(())
-    }
+    })
 }
 
 /// Consume `tiles` and apply `f(tile, &mut scratch)` checking out one scratch buffer per
@@ -1198,20 +1054,13 @@ where
     if n == 0 {
         return;
     }
-    if parallel && n > 1 {
-        let guard = TakeVecGuard::from_vec(tiles);
-        par_for_each_range_with_scratch(n, 1, true, init, |start, end, scratch| {
-            for idx in start..end {
-                // SAFETY: `[start, end)` is visited exclusively once across parallel workers.
-                f(unsafe { guard.take(idx) }, scratch);
-            }
-        });
-    } else {
-        let mut scratch = init();
-        for tile in tiles {
-            f(tile, &mut scratch);
+    let guard = TakeVecGuard::from_vec(tiles);
+    par_for_each_range_with_scratch(n, 1, parallel, init, |start, end, scratch| {
+        for idx in start..end {
+            // SAFETY: `[start, end)` is visited exclusively once across workers.
+            f(unsafe { guard.take(idx) }, scratch);
         }
-    }
+    });
 }
 
 /// Fallible variant of [`par_for_each_vec_with_scratch`].
@@ -1232,22 +1081,14 @@ where
     if n == 0 {
         return Ok(());
     }
-    if parallel && n > 1 {
-        let guard = TakeVecGuard::from_vec(tiles);
-        try_par_for_each_range_with_scratch(n, 1, true, init, |start, end, scratch| {
-            for idx in start..end {
-                // SAFETY: `[start, end)` is visited exclusively once across parallel workers.
-                f(unsafe { guard.take(idx) }, scratch)?;
-            }
-            Ok(())
-        })
-    } else {
-        let mut scratch = init();
-        for tile in tiles {
-            f(tile, &mut scratch)?;
+    let guard = TakeVecGuard::from_vec(tiles);
+    try_par_for_each_range_with_scratch(n, 1, parallel, init, |start, end, scratch| {
+        for idx in start..end {
+            // SAFETY: `[start, end)` is visited exclusively once across workers.
+            f(unsafe { guard.take(idx) }, scratch)?;
         }
         Ok(())
-    }
+    })
 }
 
 /// Apply `f(idx, &mut item)` across elements of `slice`, routing parallel dispatch through
@@ -1366,18 +1207,12 @@ where
         .max(1)
         .min(pool.len())
         .min(n_items);
-    if !parallel || n_workers <= 1 {
-        let scratch = &mut pool[0];
-        for (idx, item) in items.iter_mut().enumerate() {
-            f(idx, item, scratch);
-        }
-        return;
-    }
+    let effective_workers = if parallel { n_workers } else { 1 };
     let items_view = DisjointMutSlice::new(items);
-    let pool_view = DisjointMutSlice::new(&mut pool[..n_workers]);
-    par_for_each_worker_stealing_dyn(n_items, n_workers, &|item_idx, worker_id| {
+    let pool_view = DisjointMutSlice::new(&mut pool[..effective_workers]);
+    par_for_each_worker_stealing_dyn(n_items, effective_workers, &|item_idx, worker_id| {
         // SAFETY: `par_for_each_worker_stealing_dyn` yields each `item_idx` in `0..n_items`
-        // at most once and hands a unique `worker_id` in `0..n_workers` to each worker task.
+        // at most once and hands a unique `worker_id` in `0..effective_workers` to each worker task.
         unsafe {
             let item = items_view.get_mut(item_idx);
             let scratch = pool_view.get_mut(worker_id);
@@ -1412,18 +1247,12 @@ where
         .max(1)
         .min(pool.len())
         .min(n_items);
-    if !parallel || n_workers <= 1 {
-        let scratch = &mut pool[0];
-        for (idx, item) in items.iter_mut().enumerate() {
-            f(idx, item, scratch)?;
-        }
-        return Ok(());
-    }
+    let effective_workers = if parallel { n_workers } else { 1 };
     let items_view = DisjointMutSlice::new(items);
-    let pool_view = DisjointMutSlice::new(&mut pool[..n_workers]);
-    try_par_for_each_worker_stealing_dyn(n_items, n_workers, &|item_idx, worker_id| {
+    let pool_view = DisjointMutSlice::new(&mut pool[..effective_workers]);
+    try_par_for_each_worker_stealing_dyn(n_items, effective_workers, &|item_idx, worker_id| {
         // SAFETY: `try_par_for_each_worker_stealing_dyn` yields each `item_idx` in `0..n_items`
-        // at most once and hands a unique `worker_id` in `0..n_workers` to each worker task.
+        // at most once and hands a unique `worker_id` in `0..effective_workers` to each worker task.
         unsafe {
             let item = items_view.get_mut(item_idx);
             let scratch = pool_view.get_mut(worker_id);
@@ -2230,6 +2059,226 @@ mod tests {
                 Ok(())
             });
         assert!(res.is_err());
+
+        // Sequential single-path dispatch through *_worker_stealing_dyn uses slot 0 exclusively.
+        let mut seq_items = vec![0usize; 33];
+        let mut seq_pool = vec![0usize; 4];
+        par_for_each_item_with_pool(&mut seq_items, &mut seq_pool, false, |idx, item, slot| {
+            *slot += 1;
+            *item = idx + 10;
+        });
+        assert_eq!(seq_items, (10..43).collect::<Vec<_>>());
+        assert_eq!(seq_pool, vec![33, 0, 0, 0]);
+
+        let mut seq_fail_items = vec![0usize; 20];
+        let mut seq_fail_pool = vec![0usize; 4];
+        let seq_res = try_par_for_each_item_with_pool(
+            &mut seq_fail_items,
+            &mut seq_fail_pool,
+            false,
+            |idx, item, slot| {
+                if idx == 7 {
+                    return Err(FullposError::InvalidArgument("seq pool abort".to_string()));
+                }
+                *slot += 1;
+                *item = idx + 1;
+                Ok(())
+            },
+        );
+        assert!(seq_res.is_err());
+        assert_eq!(seq_fail_pool, vec![7, 0, 0, 0]);
+        assert_eq!(&seq_fail_items[..7], &[1, 2, 3, 4, 5, 6, 7]);
+        assert!(seq_fail_items[7..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn sequential_single_path_dispatch_matches_parallel_and_preserves_drop_safety() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        struct DropTracker(usize, std::sync::Arc<AtomicUsize>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // Chunks (1, 2, 3, with_scratch) in sequential mode.
+        let mut c1 = vec![0usize; 105];
+        par_chunks_mut(&mut c1, 16, false, |start, chunk| {
+            for (k, dst) in chunk.iter_mut().enumerate() {
+                *dst = start + k + 1;
+            }
+        });
+        assert_eq!(c1, (1..=105).collect::<Vec<_>>());
+        assert!(try_par_chunks_mut(&mut c1, 16, false, |start, _| {
+            if start == 32 {
+                return Err(FullposError::InvalidArgument("seq chunk err".to_string()));
+            }
+            Ok(())
+        })
+        .is_err());
+
+        let mut a2 = vec![0usize; 50];
+        let mut b2 = vec![0usize; 50];
+        par_chunks_mut_2(&mut a2, &mut b2, 12, false, |start, ca, cb| {
+            for k in 0..ca.len() {
+                ca[k] = start + k;
+                cb[k] = (start + k) * 2;
+            }
+        });
+        assert!(a2.iter().enumerate().all(|(i, &v)| v == i));
+        assert!(b2.iter().enumerate().all(|(i, &v)| v == i * 2));
+        assert!(
+            try_par_chunks_mut_2(&mut a2, &mut b2, 12, false, |start, _, _| {
+                if start == 24 {
+                    return Err(FullposError::InvalidArgument("seq c2 err".to_string()));
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+
+        let mut a3 = vec![0usize; 45];
+        let mut b3 = vec![0usize; 45];
+        let mut c3 = vec![0usize; 45];
+        par_chunks_mut_3(&mut a3, &mut b3, &mut c3, 10, false, |start, ca, cb, cc| {
+            for k in 0..ca.len() {
+                ca[k] = start + k;
+                cb[k] = (start + k) * 2;
+                cc[k] = (start + k) * 3;
+            }
+        });
+        for i in 0..45 {
+            assert_eq!((a3[i], b3[i], c3[i]), (i, i * 2, i * 3));
+        }
+        assert!(
+            try_par_chunks_mut_3(&mut a3, &mut b3, &mut c3, 10, false, |start, _, _, _| {
+                if start == 20 {
+                    return Err(FullposError::InvalidArgument("seq c3 err".to_string()));
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+
+        let seq_inits = AtomicUsize::new(0);
+        let mut cs = vec![0usize; 70];
+        par_chunks_mut_with_scratch(
+            &mut cs,
+            16,
+            false,
+            || {
+                seq_inits.fetch_add(1, Ordering::Relaxed);
+                10usize
+            },
+            |start, chunk, scratch| {
+                for (k, dst) in chunk.iter_mut().enumerate() {
+                    *dst = start + k + *scratch;
+                }
+            },
+        );
+        assert_eq!(seq_inits.load(Ordering::Relaxed), 1);
+        assert_eq!(cs, (10..80).collect::<Vec<_>>());
+        assert!(try_par_chunks_mut_with_scratch(
+            &mut cs,
+            16,
+            false,
+            || 0usize,
+            |start, _, _| {
+                if start == 32 {
+                    return Err(FullposError::InvalidArgument("seq cs err".to_string()));
+                }
+                Ok(())
+            }
+        )
+        .is_err());
+
+        // par_all_range / par_any_range short-circuit in sequential mode.
+        let visited = AtomicUsize::new(0);
+        assert!(!par_all_range(100, 10, false, |start, _| {
+            visited.fetch_add(1, Ordering::Relaxed);
+            start < 20
+        }));
+        assert_eq!(visited.load(Ordering::Relaxed), 3);
+        assert!(par_any_range(100, 10, false, |start, _| start == 40));
+
+        // par_map_collect / try_par_map_collect / *_with_scratch in sequential mode with drop checks.
+        assert_eq!(
+            par_map_collect(32, 8, false, |i| i * 5),
+            (0..32).map(|i| i * 5).collect::<Vec<_>>()
+        );
+        let map_drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let map_err = try_par_map_collect(32, 8, false, |i| {
+            if i == 15 {
+                return Err(FullposError::InvalidArgument("seq map err".to_string()));
+            }
+            Ok(DropTracker(i, map_drops.clone()))
+        });
+        assert!(map_err.is_err());
+        assert_eq!(map_drops.load(Ordering::Relaxed), 15);
+
+        let ms_inits = AtomicUsize::new(0);
+        let ms_out = par_map_collect_with_scratch(
+            32,
+            8,
+            false,
+            || {
+                ms_inits.fetch_add(1, Ordering::Relaxed);
+                3usize
+            },
+            |i, s| i + *s,
+        );
+        assert_eq!(ms_inits.load(Ordering::Relaxed), 1);
+        assert_eq!(ms_out, (3..35).collect::<Vec<_>>());
+
+        let ms_drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let ms_err = try_par_map_collect_with_scratch(
+            32,
+            8,
+            false,
+            || 0usize,
+            |i, _| {
+                if i == 11 {
+                    return Err(FullposError::InvalidArgument("seq ms err".to_string()));
+                }
+                Ok(DropTracker(i, ms_drops.clone()))
+            },
+        );
+        assert!(ms_err.is_err());
+        assert_eq!(ms_drops.load(Ordering::Relaxed), 11);
+
+        // par_for_each_vec* sequential early-error and panic drop safety.
+        let vec_err_drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let vec_err_items: Vec<DropTracker> = (0..24)
+            .map(|i| DropTracker(i, vec_err_drops.clone()))
+            .collect();
+        let vec_err = try_par_for_each_vec(vec_err_items, false, |item| {
+            if item.0 == 9 {
+                return Err(FullposError::InvalidArgument("seq vec err".to_string()));
+            }
+            Ok(())
+        });
+        assert!(vec_err.is_err());
+        assert_eq!(vec_err_drops.load(Ordering::Relaxed), 24);
+
+        let vec_panic_drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let vec_panic_items: Vec<DropTracker> = (0..24)
+            .map(|i| DropTracker(i, vec_panic_drops.clone()))
+            .collect();
+        let vec_panic = catch_unwind(AssertUnwindSafe(|| {
+            par_for_each_vec_with_scratch(
+                vec_panic_items,
+                false,
+                || 0usize,
+                |item, _| {
+                    if item.0 == 12 {
+                        panic!("seq vec panic");
+                    }
+                },
+            );
+        }));
+        assert!(vec_panic.is_err());
+        assert_eq!(vec_panic_drops.load(Ordering::Relaxed), 24);
     }
 
     #[test]
