@@ -19,6 +19,8 @@ from ..grids import GaussianGrid
 from ..metadata import append_history
 from ..native import get_native_module, load_native_fn
 from ._common import (
+    _STANDARD_HORIZ_DIM_NAMES,
+    _STANDARD_VERT_DIM_NAMES,
     normalize_surface_pressure_to_pa,
     pressure_array_in_pa,
     pressure_to_pa_da,
@@ -45,6 +47,7 @@ from ._stream_dispatch import (
     construct_dataset_nan_safe,
     flatten_surface_columns,
     leading_chunk_selections,
+    native_float_dtype,
     output_selection,
     parse_chunks_arg,
     pressure_coord_in_pa,
@@ -314,6 +317,100 @@ def _wrap_thermo_field_da(
     )
 
 
+def _infer_vertical_dim(
+    reference: xr.DataArray,
+    *,
+    hybrid_dim: str | None,
+    pressure_dim: str | None,
+    prefer_pressure: bool = False,
+) -> str:
+    """Infer the vertical dimension of ``reference`` without blind axis-0 fallback."""
+    if prefer_pressure:
+        if pressure_dim is not None:
+            return pressure_dim
+        if hybrid_dim is not None:
+            return hybrid_dim
+    else:
+        if hybrid_dim is not None:
+            return hybrid_dim
+        if pressure_dim is not None:
+            return pressure_dim
+
+    if reference.ndim == 1:
+        return str(reference.dims[0])
+
+    known_vert = [str(d) for d in reference.dims if str(d) in _STANDARD_VERT_DIM_NAMES]
+    if len(known_vert) == 1:
+        return known_vert[0]
+    if len(known_vert) > 1:
+        raise ValueError(
+            f"ambiguous vertical dimension in input dims {tuple(reference.dims)!r}; "
+            f"multiple vertical dimension names matched: {known_vert!r}"
+        )
+
+    non_horiz = [
+        str(d) for d in reference.dims if str(d) not in _STANDARD_HORIZ_DIM_NAMES
+    ]
+    if len(non_horiz) == 1:
+        return non_horiz[0]
+
+    raise ValueError(
+        f"cannot infer vertical dimension unambiguously from input dims {tuple(reference.dims)!r}; "
+        "rename the vertical dimension to a standard vertical name or pass a 1-D pressure DataArray"
+    )
+
+
+def _align_pressure_coords(
+    pressure: xr.DataArray,
+    reference: xr.DataArray,
+    dims: tuple[Any, ...],
+) -> xr.DataArray:
+    """Validate and lazily reindex shared 1-D coordinates of ``pressure`` to match ``reference``."""
+    p_coords = pressure.coords
+    ref_coords = reference.coords
+    reindex_map: dict[Any, Any] = {}
+    for dim in dims:
+        if (
+            dim in p_coords
+            and dim in ref_coords
+            and p_coords[dim].ndim == 1
+            and ref_coords[dim].ndim == 1
+        ):
+            ref_coord = ref_coords[dim]
+            p_coord = p_coords[dim]
+            ref_vals = ref_coord.values
+            p_vals = p_coord.values
+            if p_vals is ref_vals and np.issubdtype(ref_vals.dtype, np.integer):
+                continue
+            if np.array_equal(p_vals, ref_vals):
+                continue
+            p_idx = pressure.indexes.get(dim)
+            ref_idx = reference.indexes.get(dim)
+            if (
+                p_idx is None
+                or ref_idx is None
+                or not p_idx.is_unique
+                or not ref_idx.is_unique
+            ):
+                raise ValueError(
+                    f"pressure coordinate {dim!r} does not match input coordinate {dim!r}"
+                )
+            try:
+                indexer = p_idx.get_indexer(ref_idx)
+            except Exception as exc:
+                raise ValueError(
+                    f"pressure coordinate {dim!r} labels do not match input coordinate {dim!r}"
+                ) from exc
+            if np.any(indexer < 0):
+                raise ValueError(
+                    f"pressure coordinate {dim!r} labels do not match input coordinate {dim!r}"
+                )
+            reindex_map[dim] = ref_coord
+    if reindex_map:
+        pressure = pressure.reindex(reindex_map)
+    return pressure
+
+
 def _resolve_vertical_axis_and_pressure(
     reference: xr.DataArray,
     *,
@@ -331,24 +428,43 @@ def _resolve_vertical_axis_and_pressure(
 
     if pressure is not None:
         if is_dataarray(pressure):
-            if pressure.dims == reference.dims and shapes_equal(
-                pressure.shape, reference.shape
+            p_da_in: Any = pressure
+            if (
+                p_da_in.ndim == reference.ndim
+                and set(p_da_in.dims) == set(reference.dims)
+                and all(
+                    dim_sizes_equal(p_da_in.sizes[d], reference.sizes[d])
+                    for d in reference.dims
+                )
             ):
-                vert_dim = hybrid_dim or pressure_dim or str(reference.dims[0])
+                if p_da_in.dims != reference.dims:
+                    p_da_in = p_da_in.transpose(*reference.dims)
+                p_da_in = _align_pressure_coords(p_da_in, reference, reference.dims)
+                vert_dim = _infer_vertical_dim(
+                    reference, hybrid_dim=hybrid_dim, pressure_dim=pressure_dim
+                )
                 return (
                     "pressure_nd",
                     vert_dim,
-                    pressure_to_pa_da(pressure, dim_name=vert_dim),
+                    pressure_to_pa_da(p_da_in, dim_name=vert_dim),
                     None,
                     None,
                     None,
                 )
-            if pressure.ndim == 1 and pressure.dims[0] in reference.dims:
-                vert_dim = str(pressure.dims[0])
+            if p_da_in.ndim == 1 and p_da_in.dims[0] in reference.dims:
+                vert_dim = str(p_da_in.dims[0])
+                if not dim_sizes_equal(
+                    p_da_in.sizes[vert_dim], reference.sizes[vert_dim]
+                ):
+                    raise ValueError(
+                        f"1-D pressure length ({p_da_in.sizes[vert_dim]}) does not match "
+                        f"vertical dimension {vert_dim!r} ({reference.sizes[vert_dim]})"
+                    )
+                p_da_in = _align_pressure_coords(p_da_in, reference, (vert_dim,))
                 return (
                     "pressure_1d",
                     vert_dim,
-                    pressure_coord_in_pa(pressure, vert_dim),
+                    pressure_coord_in_pa(p_da_in, vert_dim),
                     None,
                     None,
                     None,
@@ -362,12 +478,19 @@ def _resolve_vertical_axis_and_pressure(
                 raise ValueError(
                     f"pressure array shape {tuple(p_si.shape)} must be 1-D or match input shape {reference.shape}"
                 )
-            vert_dim = hybrid_dim or pressure_dim or str(reference.dims[0])
+            vert_dim = _infer_vertical_dim(
+                reference, hybrid_dim=hybrid_dim, pressure_dim=pressure_dim
+            )
             p_da = xr_mod.DataArray(p_si, dims=reference.dims, coords=reference.coords)
             return ("pressure_nd", vert_dim, p_da, None, None, None)
         p_arr = np.asarray(p_si, dtype=np.float64)
         if p_arr.ndim == 1:
-            vert_dim = pressure_dim or hybrid_dim or str(reference.dims[0])
+            vert_dim = _infer_vertical_dim(
+                reference,
+                hybrid_dim=hybrid_dim,
+                pressure_dim=pressure_dim,
+                prefer_pressure=True,
+            )
             if p_arr.size != reference.sizes[vert_dim]:
                 raise ValueError(
                     f"1-D pressure length ({p_arr.size}) does not match vertical dimension "
@@ -382,7 +505,9 @@ def _resolve_vertical_axis_and_pressure(
                 None,
             )
         if shapes_equal(p_arr.shape, reference.shape):
-            vert_dim = hybrid_dim or pressure_dim or str(reference.dims[0])
+            vert_dim = _infer_vertical_dim(
+                reference, hybrid_dim=hybrid_dim, pressure_dim=pressure_dim
+            )
             p_da = xr_mod.DataArray(p_arr, dims=reference.dims, coords=reference.coords)
             return ("pressure_nd", vert_dim, p_da, None, None, None)
         raise ValueError(
@@ -520,6 +645,7 @@ def diagnose_tropopause(
                 pv_threshold=pv_threshold,
                 source_grid=source_grid,
                 chunks=chunks,
+                auto_stream=auto_stream,
                 keep_attrs=keep_attrs,
                 constants=tc,
             )
@@ -616,6 +742,7 @@ def diagnose_tropopause(
                 + int(geopotential is not None),
                 name="diagnose_tropopause",
                 explicit_chunks=lead_chunks,
+                auto_stream=auto_stream,
             )
         want_geop = orog is not None or geopotential is not None
         fn = _native_vertical_fn("diagnose_tropopause_pressure")
@@ -681,13 +808,13 @@ def diagnose_tropopause(
                     ),
                 }
 
-            t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
-            q_flat = (
-                None
-                if q_block is None
-                else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
-            )
             if coord_mode == "hybrid":
+                t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
+                q_flat = (
+                    None
+                    if q_block is None
+                    else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
+                )
                 assert ps is not None
                 ps_block = slice_aligned(ps, selection)
                 orog_block = None if orog is None else slice_aligned(orog, selection)
@@ -705,6 +832,16 @@ def diagnose_tropopause(
                     config=cfg_dict,
                 )
             else:
+                t_flat = _flatten_vertical_columns_typed(
+                    t_block, vert_dim, native_float_dtype(t_block)
+                )
+                q_flat = (
+                    None
+                    if q_block is None
+                    else _flatten_vertical_columns_typed(
+                        q_block, vert_dim, native_float_dtype(q_block)
+                    )
+                )
                 p_arg = _resolve_pressure_arg(
                     coord_mode, p_resolved, selection, vert_dim
                 )
@@ -713,7 +850,7 @@ def diagnose_tropopause(
                     None
                     if g_block is None
                     else _flatten_vertical_columns_typed(
-                        g_block, vert_dim, np.dtype(np.float64)
+                        g_block, vert_dim, native_float_dtype(g_block)
                     )
                 )
                 lvls, pr, tp, gp = fn(
@@ -838,6 +975,7 @@ def _diagnose_pv_tropopause(
     pv_threshold: float,
     source_grid: str | GaussianGrid | None,
     chunks: Any,
+    auto_stream: bool | None = None,
     keep_attrs: bool,
     constants=None,
 ) -> xr.Dataset:
@@ -965,15 +1103,20 @@ def _diagnose_pv_tropopause(
         vdim=hybrid_dim,
         label="temperature",
     )
-    pv_lead_chunks = resolve_leading_slab_chunks(
-        temperature,
-        exclude_dims=(hybrid_dim,),
-        vdim=hybrid_dim,
-        nout=1,
-        n_fields=2 + int(specific_humidity is not None),
-        itemsize=8,
-        vertical_streaming_supported=False,
-        explicit_chunks=pv_explicit_chunks,
+    pv_lead_chunks = (
+        pv_explicit_chunks
+        if auto_stream is False
+        else resolve_leading_slab_chunks(
+            temperature,
+            exclude_dims=(hybrid_dim,),
+            vdim=hybrid_dim,
+            nout=1,
+            n_fields=2 + int(specific_humidity is not None),
+            itemsize=8,
+            vertical_streaming_supported=False,
+            explicit_chunks=pv_explicit_chunks,
+            force_stream=(auto_stream is True),
+        )
     )
     surf_dims, surf_coords, out_arrays = _run_surface_diagnostic_chunks(
         temperature,
@@ -1830,6 +1973,7 @@ def diagnose_cape_cin(
                 name="diagnose_cape_cin",
                 explicit_chunks=lead_chunks,
                 raw_chunks=chunks,
+                auto_stream=auto_stream,
             )
         want_mlcape = resolved_type == 6
         fn = _native_vertical_fn("diagnose_cape_cin")
@@ -2341,6 +2485,7 @@ def diagnose_srh(
                 + int(geopotential is not None),
                 name="diagnose_srh",
                 explicit_chunks=lead_chunks,
+                auto_stream=auto_stream,
             )
         fn = _native_vertical_fn("diagnose_srh")
 
@@ -2433,9 +2578,9 @@ def diagnose_srh(
                     ),
                 }
 
-            u_flat = _flatten_vertical_columns_typed(u_block, vert_dim, out_dtype)
-            v_flat = _flatten_vertical_columns_typed(v_block, vert_dim, out_dtype)
             if not use_geop:
+                u_flat = _flatten_vertical_columns_typed(u_block, vert_dim, out_dtype)
+                v_flat = _flatten_vertical_columns_typed(v_block, vert_dim, out_dtype)
                 assert temperature is not None and ps is not None
                 t_block = slice_aligned(temperature, selection)
                 q_block = slice_aligned(specific_humidity, selection)
@@ -2465,6 +2610,12 @@ def diagnose_srh(
                 )
             else:
                 assert geopotential is not None
+                u_flat = _flatten_vertical_columns_typed(
+                    u_block, vert_dim, native_float_dtype(u_block)
+                )
+                v_flat = _flatten_vertical_columns_typed(
+                    v_block, vert_dim, native_float_dtype(v_block)
+                )
                 g_block = slice_aligned(geopotential, selection)
                 p_block = slice_aligned(pressure, selection)
                 dp_block = slice_aligned(delp_neg, selection)
@@ -2478,17 +2629,17 @@ def diagnose_srh(
                     None,
                     None,
                     _flatten_vertical_columns_typed(
-                        g_block, vert_dim, np.dtype(np.float64)
+                        g_block, vert_dim, native_float_dtype(g_block)
                     ),
                     None
                     if p_block is None
                     else _flatten_vertical_columns_typed(
-                        p_block, vert_dim, np.dtype(np.float64)
+                        p_block, vert_dim, native_float_dtype(p_block)
                     ),
                     None
                     if dp_block is None
                     else _flatten_vertical_columns_typed(
-                        dp_block, vert_dim, np.dtype(np.float64)
+                        dp_block, vert_dim, native_float_dtype(dp_block)
                     ),
                     float(top_height),
                     resolved_motion,

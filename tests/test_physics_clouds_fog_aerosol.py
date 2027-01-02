@@ -1515,12 +1515,13 @@ def test_native_budget_triggered_streaming_chunk1_spy(
         plan = kwargs["plan"]
         events[-1]["should_stream"] = plan.should_stream
         events[-1]["ranges"] = list(ranges)
+        events[-1]["slabs"] += 1
         return ranges
 
     def spy_run_column_streamed(primary: Any, **kwargs: Any) -> Any:
         assert kwargs.get("auto_stream") is None
         orig_feed = kwargs["feed_chunk"]
-        rec: dict[str, Any] = {"feed_calls": 0, "max_chunk_levels": 0}
+        rec: dict[str, Any] = {"feed_calls": 0, "max_chunk_levels": 0, "slabs": 0}
         events.append(rec)
 
         def wrapped_feed(
@@ -1624,8 +1625,10 @@ def test_native_budget_triggered_streaming_chunk1_spy(
         assert events[idx]["should_stream"] is True
         assert len(events[idx]["ranges"]) == nlev
         assert events[idx]["max_chunk_levels"] == 1
-    assert events[3]["feed_calls"] == nlev
-    assert events[4]["feed_calls"] == nlev
+    assert events[3]["slabs"] > 1
+    assert events[3]["feed_calls"] == events[3]["slabs"] * nlev
+    assert events[4]["slabs"] > 1
+    assert events[4]["slabs"] <= events[4]["feed_calls"] <= events[4]["slabs"] * nlev
     assert events[5]["feed_calls"] >= 4
 
     for out in (cc_auto, cc_c1):
@@ -1701,3 +1704,53 @@ def test_streaming_sea_fog_set_surface_context_lifecycle_guards() -> None:
     acc.set_surface_context(
         sst=col["sst"], aer_ext_sfc=col["aer_ext_sfc"], eis=col["eis"]
     )
+
+
+@pytest.mark.skipif(
+    not _has_clouds_fog_aerosol_native(),
+    reason="compiled clouds/fog and aerosol fullpos._fullpos_rs bindings not available",
+)
+def test_streaming_cloud_base_set_convective_base_lifecycle_guards() -> None:
+    """set_convective_base rejects midstream and post-consume calls, and succeeds after reset."""
+    col = _synthetic_clouds_aerosol_column(np.float64)
+    nlev, ncol = col["t"].shape
+    acc_cls = native_mod.load_native_fn("StreamingCloudBaseLevelsAccumulator")
+    acc = acc_cls(nlev, ncol, dtype="float64")
+    conv_init = np.full(ncol, 250.0, dtype=np.float64)
+    conv_other = np.full(ncol, 100.0, dtype=np.float64)
+    acc.set_convective_base(conv_init)
+
+    acc.feed_chunk(
+        col["p"][3:6],
+        col["t"][3:6],
+        col["q"][3:6],
+        col["ql"][3:6],
+        col["qi"][3:6],
+        col["cc"][3:6],
+        col["geom"][3:6],
+        3,
+        6,
+    )
+    with pytest.raises(ValueError, match="before feeding chunks or after reset"):
+        acc.set_convective_base(conv_other)
+
+    acc.feed_chunk(
+        col["p"][0:3],
+        col["t"][0:3],
+        col["q"][0:3],
+        col["ql"][0:3],
+        col["qi"][0:3],
+        col["cc"][0:3],
+        col["geom"][0:3],
+        0,
+        3,
+    )
+    res = acc.finalize(consume=True)
+    assert np.all(np.isfinite(res["cbase_m"]))
+    assert not np.any(np.isclose(res["cbase_m"], 100.0))
+
+    with pytest.raises(RuntimeError, match="consumed"):
+        acc.set_convective_base(conv_other)
+
+    acc.reset()
+    acc.set_convective_base(conv_other)

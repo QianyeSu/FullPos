@@ -10,13 +10,15 @@ use fullpos_vertical::{
     StreamingMassStreamfunctionState, StreamingVerticalVelocityState, VerticalVelocityConfig,
     VerticalVelocityOutput, ZeroAllocFloat, DEFAULT_EARTH_RADIUS,
 };
-use numpy::{PyArray1, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::constants::extract_constants;
-use crate::ffi::{dispatch_f32_f64, extract_opt_1d_f64, mem_est_to_pydict, FfiFloat};
+use crate::ffi::{
+    dispatch_f32_f64, extract_opt_1d_f64, extract_req_nonneg_usize, mem_est_to_pydict, FfiFloat,
+};
 use crate::vertical_io::{
     extract_1d, extract_bound_arg, extract_ps_optional, extract_ps_required,
     extract_values_2d_or_3d, extract_vertical_coord, is_f32_values, resolve_coord_kind, run_coord,
@@ -484,16 +486,17 @@ fn mass_streamfunction_native<'py>(
     ps: Option<&Bound<'py, PyAny>>,
     target_pressures: Option<&Bound<'py, PyAny>>,
     axis: &str,
-    lat_min: f64,
-    lat_max: f64,
-    n_bins: Option<usize>,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lat_min: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lat_max: f64,
+    n_bins: Option<crate::ffi::StrictUsize>,
     bin_edges: Option<&Bound<'py, PyAny>>,
-    radius: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] radius: f64,
     below_surface: &str,
     skipna: Option<&Bound<'py, PyAny>>,
     barotropic_wind: Option<&Bound<'py, PyAny>>,
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let n_bins = n_bins.map(|v| v.0);
     let kind = resolve_coord_kind(p_half, p_full, ak, bk)?;
     let msf_axis = parse_msf_axis(axis)?;
     let bs_policy = parse_below_surface(below_surface)?;
@@ -745,7 +748,7 @@ macro_rules! impl_streaming_pymethods {
             fn estimate_memory_bytes<'py>(
                 &self,
                 py: Python<'py>,
-                chunk_levels: usize,
+                #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] chunk_levels: usize,
             ) -> PyResult<Bound<'py, PyDict>> {
                 let est = self
                     .inner
@@ -851,9 +854,9 @@ impl_streaming_pymethods!(
         #[allow(clippy::too_many_arguments)]
         fn new(
             py: Python<'_>,
-            n_outer: usize,
-            nlev: usize,
-            n_inner: usize,
+            n_outer: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] n_inner: usize,
             p_half: Option<&Bound<'_, PyAny>>,
             p_full: Option<&Bound<'_, PyAny>>,
             ak: Option<&Bound<'_, PyAny>>,
@@ -869,6 +872,8 @@ impl_streaming_pymethods!(
             is_3d: bool,
             constants: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
+    let n_outer = n_outer.0;
+    let nlev = nlev.0;
             let kind = resolve_coord_kind(p_half, p_full, ak, bk)?;
             let cfg = ColumnCumsumConfig {
                 direction: parse_direction(direction)?,
@@ -931,9 +936,11 @@ impl_streaming_pymethods!(
             &mut self,
             py: Python<'py>,
             chunk: &Bound<'py, PyAny>,
-            k_start: Option<usize>,
-            k_stop: Option<usize>,
+            k_start: Option<crate::ffi::StrictUsize>,
+            k_stop: Option<crate::ffi::StrictUsize>,
         ) -> PyResult<Bound<'py, PyAny>> {
+    let k_start = k_start.map(|v| v.0);
+    let k_stop = k_stop.map(|v| v.0);
             self.update_dispatch(py, chunk, k_start, k_stop)
         }
 
@@ -1047,8 +1054,8 @@ impl_streaming_pymethods!(
         #[allow(clippy::too_many_arguments)]
         fn new(
             py: Python<'_>,
-            n_outer: usize,
-            nlev: usize,
+            n_outer: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
             grid_spec: &Bound<'_, PyDict>,
             target_pressures: &Bound<'_, PyAny>,
             ak: Option<&Bound<'_, PyAny>>,
@@ -1057,11 +1064,11 @@ impl_streaming_pymethods!(
             p_full: Option<&Bound<'_, PyAny>>,
             ps: Option<&Bound<'_, PyAny>>,
             axis: &str,
-            lat_min: f64,
-            lat_max: f64,
-            n_bins: Option<usize>,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lat_min: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lat_max: f64,
+            n_bins: Option<crate::ffi::StrictUsize>,
             bin_edges: Option<&Bound<'_, PyAny>>,
-            radius: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] radius: f64,
             direction: &str,
             below_surface: &str,
             skipna: bool,
@@ -1069,6 +1076,9 @@ impl_streaming_pymethods!(
             is_3d: bool,
             constants: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
+    let n_outer = n_outer.0;
+    let nlev = nlev.0;
+    let n_bins = n_bins.map(|v| v.0);
             let kind = resolve_coord_kind(p_half, p_full, ak, bk)?;
             let msf_axis = parse_msf_axis(axis)?;
             let dir = parse_direction(direction)?;
@@ -1132,9 +1142,11 @@ impl_streaming_pymethods!(
             &mut self,
             py: Python<'_>,
             wind_chunk: &Bound<'_, PyAny>,
-            k_start: Option<usize>,
-            k_stop: Option<usize>,
+            k_start: Option<crate::ffi::StrictUsize>,
+            k_stop: Option<crate::ffi::StrictUsize>,
         ) -> PyResult<()> {
+    let k_start = k_start.map(|v| v.0);
+    let k_stop = k_stop.map(|v| v.0);
             self.update_dispatch(py, wind_chunk, k_start, k_stop)
         }
 
@@ -1324,9 +1336,9 @@ impl_streaming_pymethods!(
         #[allow(clippy::too_many_arguments)]
         fn new(
             py: Python<'_>,
-            n_outer: usize,
-            nlev: usize,
-            n_inner: usize,
+            n_outer: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] n_inner: usize,
             p_half: Option<&Bound<'_, PyAny>>,
             p_full: Option<&Bound<'_, PyAny>>,
             ak: Option<&Bound<'_, PyAny>>,
@@ -1340,6 +1352,8 @@ impl_streaming_pymethods!(
             is_3d: bool,
             constants: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
+    let n_outer = n_outer.0;
+    let nlev = nlev.0;
             let kind = resolve_coord_kind(p_half, p_full, ak, bk)?;
             let cfg = VerticalVelocityConfig {
                 output: parse_vvel_output(output)?,
@@ -1417,9 +1431,11 @@ impl_streaming_pymethods!(
             grad_lnps_y: Option<&Bound<'py, PyAny>>,
             temperature_chunk: Option<&Bound<'py, PyAny>>,
             specific_humidity_chunk: Option<&Bound<'py, PyAny>>,
-            k_start: Option<usize>,
-            k_stop: Option<usize>,
+            k_start: Option<crate::ffi::StrictUsize>,
+            k_stop: Option<crate::ffi::StrictUsize>,
         ) -> PyResult<Bound<'py, PyAny>> {
+    let k_start = k_start.map(|v| v.0);
+    let k_stop = k_stop.map(|v| v.0);
             self.update_dispatch(
                 py,
                 div_chunk,
@@ -1454,15 +1470,14 @@ fn extract_connectivity<const N: usize>(
     obj: &Bound<'_, PyAny>,
     name: &str,
 ) -> PyResult<Vec<[u32; N]>> {
-    let c = crate::ffi::coerce_contiguous(py, obj, "uint32", false)?;
-    let arr = c.extract::<PyReadonlyArray2<'_, u32>>()?;
-    let s = arr.shape();
-    if s[1] != N {
-        return Err(PyValueError::new_err(format!(
+    let buf = crate::ffi::borrow_2d_c::<u32>(py, obj, name, "uint32")?;
+    let (_, ncols) = buf.shape();
+    if ncols != N {
+        return Err(crate::dimension_err(format!(
             "{name} must have shape (n, {N})"
         )));
     }
-    let sl = arr.as_slice()?;
+    let sl = buf.as_slice();
     Ok(sl
         .chunks_exact(N)
         .map(|ch| core::array::from_fn(|i| ch[i]))
@@ -1487,8 +1502,8 @@ fn mesh_cell_areas_sr<'py>(
 
     let ngrid = match kind.trim().to_ascii_lowercase().as_str() {
         "curvilinear" => {
-            let ny: usize = dict_req(grid_spec, "ny", "curvilinear")?.extract()?;
-            let nx: usize = dict_req(grid_spec, "nx", "curvilinear")?.extract()?;
+            let ny = extract_req_nonneg_usize(&dict_req(grid_spec, "ny", "curvilinear")?, "ny")?;
+            let nx = extract_req_nonneg_usize(&dict_req(grid_spec, "nx", "curvilinear")?, "nx")?;
             let periodic_x = dict_bool_or(grid_spec, "periodic_x", false)?;
             let tripolar_north = dict_bool_or(grid_spec, "tripolar_north", false)?;
             NablaGrid::Curvilinear {

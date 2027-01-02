@@ -1234,6 +1234,43 @@ impl FePlan {
     }
 }
 
+/// Relative cancellation threshold for signed-weight renormalization.
+///
+/// Mirrors the `1e-11` relative cancellation guard in `compute_pseudo_laplace_weights`:
+/// rejects non-positive remaining weight sums and denominators severely cancelled
+/// relative to `sum(|w|)` (`wsum <= RENORM_WSUM_REL_EPS * abs_wsum`), while keeping
+/// non-negative stencils (`wsum == abs_wsum`) and well-conditioned signed stencils intact.
+pub(crate) const RENORM_WSUM_REL_EPS: f64 = 1.0e-11;
+
+#[inline]
+pub(crate) fn is_stable_renorm_wsum(wsum: f64, abs_wsum: f64) -> bool {
+    wsum.is_finite() && abs_wsum.is_finite() && wsum > 0.0 && wsum > RENORM_WSUM_REL_EPS * abs_wsum
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn eval_csr_row_missing_is_stable<T: FullposFloat>(
+    wsum: f64,
+    src: &[T],
+    mask: Option<&[bool]>,
+    cols: &[u32],
+    ws: &[f64],
+) -> bool {
+    if !wsum.is_finite() || wsum <= 0.0 {
+        return false;
+    }
+    let mut abs_wsum = 0.0_f64;
+    for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+        let c = c_u32 as usize;
+        if let Some(&raw_v) = src.get(c) {
+            if mask.is_none_or(|m| m[c]) && raw_v.to_f64().is_finite() {
+                abs_wsum += w.abs();
+            }
+        }
+    }
+    is_stable_renorm_wsum(wsum, abs_wsum)
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
@@ -1290,7 +1327,8 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
             wsum += w;
         }
         return if always_normalize {
-            if wsum > 0.0 {
+            let abs_wsum: f64 = ws.iter().map(|w| w.abs()).sum();
+            if is_stable_renorm_wsum(wsum, abs_wsum) {
                 T::from_f64(acc / wsum)
             } else {
                 nan
@@ -1332,12 +1370,20 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
     if n_missing == 0 && !always_normalize {
         return T::from_f64(acc);
     }
-    let bad_wsum = if always_normalize {
-        wsum <= 0.0
-    } else {
-        wsum.abs() <= 1.0e-15
-    };
-    if n_missing == cols.len() || (check_heaviest && heaviest_missing) || bad_wsum {
+    if n_missing == cols.len()
+        || (check_heaviest && heaviest_missing)
+        || !wsum.is_finite()
+        || wsum <= 0.0
+    {
+        return nan;
+    }
+    let mut total_abs = 0.0_f64;
+    for &w in ws {
+        total_abs += w.abs();
+    }
+    if !(total_abs.is_finite() && wsum > RENORM_WSUM_REL_EPS * total_abs)
+        && !eval_csr_row_missing_is_stable(wsum, src, mask, cols, ws)
+    {
         nan
     } else {
         T::from_f64(acc / wsum)
@@ -2012,7 +2058,7 @@ fn eval_quad12_renormalized_clamped<T: FullposFloat>(
             }
         }
     }
-    if !sum_w.is_finite() || sum_w.abs() <= 1.0e-15 {
+    if !eval_csr_row_missing_is_stable(sum_w, src, mask_row, &idx_s[..12], &w_s[..12]) {
         return nan;
     }
     let val = sum_wv / sum_w;
@@ -3169,5 +3215,159 @@ mod tests {
         assert_eq!(csr.weights[0].to_bits(), 1.0_f64.to_bits());
         assert_eq!(csr.weights[1], 1.4);
         assert_eq!(csr.weights[2], -0.4);
+    }
+
+    #[test]
+    fn csr_renormalization_guards_signed_weight_cancellation_and_preserves_valid_stencils() {
+        // Row 0: negative remaining wsum (w=[1.2, 0.1, -0.3], col 0 missing -> rem wsum=-0.2)
+        // Row 1: severely cancelled positive remaining wsum (w=[0.5, 1.0, -1.0+1e-12], col 0 missing -> rem wsum=1e-12, abs=2.0)
+        // Row 2: severely cancelled at 1e-11 (w=[0.5, 1.0, -1.0+1e-11], col 0 missing -> rem wsum=1e-11 <= 1e-11 * ~2.0)
+        // Row 3: all-zero remaining weights (w=[1.0, 0.0], col 0 missing -> rem wsum=0.0)
+        // Row 4: valid slightly signed stencil with modest negative lobe (w=[0.4, 0.8, -0.2], col 0 missing -> rem wsum=0.6, abs=1.0)
+        // Row 5: non-negative stencil (w=[0.4, 0.6], col 0 missing -> rem wsum=0.6 == abs)
+        // Row 6: signed stencil with zero missing entries stays on exact fast path
+        let row_ptr = vec![0_u64, 3, 6, 9, 11, 14, 16, 19];
+        let col_idx = vec![
+            0_u32, 1, 2, // row 0
+            0, 1, 2, // row 1
+            0, 1, 2, // row 2
+            0, 1, // row 3
+            0, 1, 2, // row 4
+            0, 1, // row 5
+            1, 2, 3, // row 6 (all valid)
+        ];
+        let weights = vec![
+            1.2,
+            0.1,
+            -0.3, // row 0
+            0.5,
+            1.0,
+            -1.0 + 1.0e-12, // row 1
+            0.5,
+            1.0,
+            -1.0 + 1.0e-11, // row 2
+            1.0,
+            0.0, // row 3
+            0.4,
+            0.8,
+            -0.2, // row 4
+            0.4,
+            0.6, // row 5
+            0.8,
+            0.4,
+            -0.2, // row 6
+        ];
+        let n_src = 4_usize;
+
+        // Unmasked NaN path (col 0 is NaN)
+        let vals_nan = vec![f64::NAN, 10.0, 20.0, 15.0];
+        let out_nan = apply_csr_batch(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n_src,
+            &vals_nan,
+            1,
+            None,
+            MissingValueMode::Renormalize,
+        )
+        .unwrap();
+
+        // Masked path (col 0 masked out, values finite)
+        let vals_fin = vec![12.0, 10.0, 20.0, 15.0];
+        let mask = vec![false, true, true, true];
+        let out_mask = apply_csr_batch(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n_src,
+            &vals_fin,
+            1,
+            Some(&mask),
+            MissingValueMode::Renormalize,
+        )
+        .unwrap();
+
+        for (label, out) in [("nan", &out_nan), ("mask", &out_mask)] {
+            assert!(out[0].is_nan(), "{label}: negative wsum must be NaN");
+            assert!(out[1].is_nan(), "{label}: 1e-12 cancelled wsum must be NaN");
+            assert!(out[2].is_nan(), "{label}: 1e-11 cancelled wsum must be NaN");
+            assert!(out[3].is_nan(), "{label}: zero wsum must be NaN");
+            let expected_signed = (0.8 * 10.0 - 0.2 * 20.0) / 0.6;
+            assert!(
+                (out[4] - expected_signed).abs() < 1.0e-12,
+                "{label}: well-conditioned signed stencil got {} expected {}",
+                out[4],
+                expected_signed
+            );
+            assert!(
+                (out[5] - 10.0).abs() < 1.0e-12,
+                "{label}: non-negative stencil got {}",
+                out[5]
+            );
+            let expected_full = 0.8 * 10.0 + 0.4 * 20.0 - 0.2 * 15.0;
+            assert!(
+                (out[6] - expected_full).abs() < 1.0e-12,
+                "{label}: unmasked full signed row got {}",
+                out[6]
+            );
+        }
+
+        // Real O8 -> O16 Quadratic12 CSR row where masking all positive entries leaves negative wsum
+        let src_grid = GaussianGridSpec::octahedral(8).unwrap();
+        let src_lats = synth_lats_rad(8);
+        let tgt_grid = GaussianGridSpec::octahedral(16).unwrap();
+        let tgt_lats_row = synth_lats_rad(16);
+        let mut flat_lats = Vec::with_capacity(tgt_grid.npoints);
+        let mut flat_lons = Vec::with_capacity(tgt_grid.npoints);
+        for (j, &nlon) in tgt_grid.nloen.iter().enumerate() {
+            for i in 0..nlon {
+                flat_lats.push(tgt_lats_row[j]);
+                flat_lons.push(2.0 * std::f64::consts::PI * (i as f64) / (nlon as f64));
+            }
+        }
+        let plan = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+            SourceRowGrid::from(&src_grid),
+            &src_lats,
+            &flat_lats,
+            &flat_lons,
+            InterpolationMethod::Quadratic12,
+            MonotonicMode::Off,
+            PolarMode::Legacy,
+        )
+        .unwrap();
+        let q12_csr = plan.to_csr().unwrap();
+        let target_row = (0..q12_csr.n_tgt)
+            .find(|&r| {
+                let s = q12_csr.row_ptr[r] as usize;
+                let e = q12_csr.row_ptr[r + 1] as usize;
+                q12_csr.weights[s..e].iter().any(|&w| w < 0.0)
+                    && q12_csr.weights[s..e].iter().any(|&w| w > 0.0)
+            })
+            .expect("expected signed Quadratic12 row");
+        let s = q12_csr.row_ptr[target_row] as usize;
+        let e = q12_csr.row_ptr[target_row + 1] as usize;
+        let mut q12_vals: Vec<f64> = (0..q12_csr.n_src).map(|i| 10.0 + (i % 11) as f64).collect();
+        for p in s..e {
+            if q12_csr.weights[p] > 0.0 {
+                q12_vals[q12_csr.col_idx[p] as usize] = f64::NAN;
+            }
+        }
+        let q12_out = apply_csr_batch(
+            &q12_csr.row_ptr,
+            &q12_csr.col_idx,
+            &q12_csr.weights,
+            q12_csr.n_src,
+            &q12_vals,
+            1,
+            None,
+            MissingValueMode::Renormalize,
+        )
+        .unwrap();
+        assert!(
+            q12_out[target_row].is_nan(),
+            "Quadratic12 row with negative remaining wsum must return NaN, got {}",
+            q12_out[target_row]
+        );
     }
 }

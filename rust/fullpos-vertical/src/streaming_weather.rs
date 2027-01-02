@@ -28,8 +28,8 @@ use crate::pp_chain::{ppsta_t_fast_with_tc, should_parallelize};
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, finite_positive_surface_pressure_range,
     reset_vec_with, take_or_clone_vec, validate_hybrid_coeffs, validate_hybrid_monotonicity_range,
-    validate_top_pressure_pa, ChunkSeamState, FloatSlice, HydrostaticStreamState, RowBuf,
-    StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    validate_top_pressure_pa, ChunkSeamState, FloatSlice, FloatSliceIn, HydrostaticStreamState,
+    RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::weather::{
     cloud_threshold_hits, effective_ptype_temp, freezing_crossing_accept,
@@ -446,11 +446,31 @@ impl StreamingFreezingLevelAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(t_chunk),
+            q_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up chunk `[k_start, k_stop)` using per-field borrowed `f32`/`f64` slices.
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(t_chunk),
-            q_chunk.map(FloatSlice::from_slice),
+            FloatSlice::from(t_chunk),
+            q_chunk.map(FloatSlice::from),
             n_outer,
             n_inner,
         )
@@ -984,12 +1004,35 @@ impl StreamingCloudBaseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(cc_chunk),
+            T::as_float_slice(t_chunk),
+            q_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up chunk `[k_start, k_stop)` using per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        cc_chunk: FloatSliceIn<'_>,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(cc_chunk),
-            FloatSlice::from_slice(t_chunk),
-            q_chunk.map(FloatSlice::from_slice),
+            FloatSlice::from(cc_chunk),
+            FloatSlice::from(t_chunk),
+            q_chunk.map(FloatSlice::from),
             n_outer,
             n_inner,
         )
@@ -1422,13 +1465,38 @@ impl StreamingSrhAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(u_chunk),
+            T::as_float_slice(v_chunk),
+            T::as_float_slice(t_chunk),
+            q_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up chunk `[k_start, k_stop)` using per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: FloatSliceIn<'_>,
+        v_chunk: FloatSliceIn<'_>,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(u_chunk),
-            FloatSlice::from_slice(v_chunk),
-            FloatSlice::from_slice(t_chunk),
-            q_chunk.map(FloatSlice::from_slice),
+            FloatSlice::from(u_chunk),
+            FloatSlice::from(v_chunk),
+            FloatSlice::from(t_chunk),
+            q_chunk.map(FloatSlice::from),
             n_outer,
             n_inner,
         )
@@ -2050,11 +2118,31 @@ impl StreamingWindGustAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(u_chunk),
+            T::as_float_slice(v_chunk),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up `(u, v)` chunks `[k_start, k_stop)` using per-field borrowed `f32`/`f64` slices.
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: FloatSliceIn<'_>,
+        v_chunk: FloatSliceIn<'_>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(u_chunk),
-            FloatSlice::from_slice(v_chunk),
+            FloatSlice::from(u_chunk),
+            FloatSlice::from(v_chunk),
             n_outer,
             n_inner,
         )
@@ -2577,11 +2665,35 @@ impl StreamingPrecipitationTypeAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(t_chunk),
+            q_chunk.map(T::as_float_slice),
+            precip_rate,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up temperature and optional specific humidity chunks `[k_start, k_stop)`
+    /// using per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: Option<FloatSliceIn<'_>>,
+        precip_rate: Option<&[f64]>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(t_chunk),
-            q_chunk.map(FloatSlice::from_slice),
+            FloatSlice::from(t_chunk),
+            q_chunk.map(FloatSlice::from),
             precip_rate,
             n_outer,
             n_inner,
@@ -3190,11 +3302,31 @@ impl StreamingCapeCinAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(t_chunk),
+            T::as_float_slice(q_chunk),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up `(t_chunk, q_chunk)` using per-field borrowed `f32`/`f64` slices.
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: FloatSliceIn<'_>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(t_chunk),
-            FloatSlice::from_slice(q_chunk),
+            FloatSlice::from(t_chunk),
+            FloatSlice::from(q_chunk),
             n_outer,
             n_inner,
         )
@@ -4374,11 +4506,32 @@ impl StreamingTropopauseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(t_chunk),
+            q_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up temperature and optional specific humidity chunk `[k_start, k_stop)`
+    /// using per-field borrowed `f32`/`f64` slices.
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(t_chunk),
-            q_chunk.map(FloatSlice::from_slice),
+            FloatSlice::from(t_chunk),
+            q_chunk.map(FloatSlice::from),
             n_outer,
             n_inner,
         )

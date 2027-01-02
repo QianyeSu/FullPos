@@ -456,3 +456,41 @@ def test_optional_xesmf_parity_if_available() -> None:
     fp_int = float(np.sum(fp_out * t_areas))
     assert abs(fp_int - src_int) / abs(src_int) < 1.0e-13
     assert np.corrcoef(fp_out.ravel(), esmf_out.ravel())[0, 1] > 0.999
+
+
+@pytest.mark.parametrize(
+    "src_name,tgt_name",
+    [
+        ("H3", "H6"),
+        ("H6", "H3"),
+        ("H3", "H9"),
+        ("H6", "H12"),
+        ("H3", "H5"),
+        ("H5", "H7"),
+    ],
+)
+@pytest.mark.parametrize("limiter", ["barth_jespersen", "none"])
+def test_conservative_2nd_healpix_non_pow2_polar_exact_conservation(
+    src_name: str, tgt_name: str, limiter: str
+) -> None:
+    src_grid = parse_grid(src_name)
+    assert isinstance(src_grid, HealpixGrid)
+    src_areas = grid_cell_areas(src_name)
+    tgt_areas = grid_cell_areas(tgt_name)
+
+    for pole_slice in (slice(0, 4), slice(src_grid.npoints - 4, src_grid.npoints)):
+        field = np.zeros(src_grid.npoints, dtype=np.float64)
+        field[pole_slice] = 1.0
+        out = conservative_interpolate(
+            field,
+            source_grid=src_name,
+            target_grid=tgt_name,
+            order=2,
+            limiter=limiter,
+        )
+        src_mass = float(np.sum(field * src_areas))
+        tgt_mass = float(np.sum(out * tgt_areas))
+        rel_err = abs(tgt_mass - src_mass) / src_mass
+        assert rel_err < 1.0e-14, (
+            f"2nd ({limiter}) {src_name}->{tgt_name} ({pole_slice}): rel_err={rel_err:.3e}"
+        )

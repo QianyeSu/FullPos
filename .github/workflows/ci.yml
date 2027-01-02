@@ -172,7 +172,7 @@ jobs:
           shared-key: "rust-test-${{ matrix.os }}"
           cache-workspace-crates: true
 
-      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: nextest
 
@@ -207,19 +207,20 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+          cache-dependency-path: .github/requirements/type-check.txt
 
       - name: Cache mypy incremental state (Python ${{ matrix.python-version }})
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/mypy-cache-${{ matrix.python-version }}
-          key: mypy-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml') }}-${{ github.sha }}
+          key: mypy-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', '.github/requirements/type-check.txt') }}-${{ github.sha }}
           restore-keys: |
-            mypy-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml') }}-
+            mypy-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', '.github/requirements/type-check.txt') }}-
 
       - name: Run mypy static type check & consumer typing (Python ${{ matrix.python-version }})
         run: |
           set -euo pipefail
-          python -B -m pip install --upgrade pip mypy numpy xarray pytest
+          python -B -m pip install -r .github/requirements/type-check.txt
           MYPY_CACHE="$RUNNER_TEMP/mypy-cache-${{ matrix.python-version }}"
           python -B -m mypy --config-file pyproject.toml --python-version "${{ matrix.python-version }}" --cache-dir "${MYPY_CACHE}" src/fullpos tools
           FULLPOS_MYPY_PYTHON_VERSION="${{ matrix.python-version }}" FULLPOS_MYPY_CACHE_DIR="${MYPY_CACHE}" FULLPOS_REQUIRE_MYPY=1 python -B -m pytest --noconftest -p no:cacheprovider -q tests/test_typing_stubs.py -k test_mypy_passes_when_installed
@@ -235,7 +236,7 @@ jobs:
         include: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
     runs-on: ${{ matrix.os }}
     env:
-      WHEEL_PROFILE: ${{ (needs.changes.outputs.full_ci == 'true' || matrix.os == 'windows-latest' || (matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12')) && 'dist' || 'fast-test' }}
+      WHEEL_PROFILE: ${{ (needs.changes.outputs.full_ci == 'true' || (matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12')) && 'dist' || 'fast-test' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -253,6 +254,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+          cache-dependency-path: |
+            .github/requirements/test-constraints.txt
+            pyproject.toml
 
       - name: Build wheel (${{ env.WHEEL_PROFILE }}), verify packaging (dist <= 9.50 MiB) & zero external Fortran/BLAS linkage
         shell: bash
@@ -260,7 +264,7 @@ jobs:
           NUMPY_SPEC: ${{ matrix.numpy-spec }}
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip "maturin>=1.0,<2.0" "$NUMPY_SPEC" xarray pytest "dask[array]" zarr scipy pyproj
+          python -B -m pip install -c .github/requirements/test-constraints.txt maturin "$NUMPY_SPEC" xarray pytest pytest-xdist "dask[array]" zarr scipy pyproj
           python -B -c 'import os, numpy as np; spec = os.environ["NUMPY_SPEC"]; actual = int(np.__version__.split(".", 1)[0]); expected = 1 if "<2" in spec else 2; assert actual == expected, f"Expected NumPy {expected}.x for {spec!r}, got {np.__version__}"; print(f"Verified NumPy {np.__version__} for {spec!r}")'
           PY_EXE="$(python -B -c 'import sys; print(sys.executable)')"
           maturin build --profile "${WHEEL_PROFILE}" --strip --out "$RUNNER_TEMP/wheels" -i "$PY_EXE"
@@ -287,14 +291,14 @@ jobs:
 
       - name: Run pytest suite
         shell: bash
-        run: python -B -m pytest --noconftest -p no:cacheprovider -q tests/
+        run: python -B -m pytest --noconftest -p no:cacheprovider -n auto --dist loadscope -q tests/
 
       - name: Validate native extension stub signatures (mypy.stubtest)
         if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12'
         shell: bash
         run: |
           set -euo pipefail
-          python -B -m pip install --upgrade mypy
+          python -B -m pip install -c .github/requirements/test-constraints.txt mypy
           python -B -m mypy.stubtest --mypy-config-file pyproject.toml --ignore-disjoint-bases --allowlist tools/stubtest_allowlist.txt fullpos._fullpos_rs
 
   hygiene-check:

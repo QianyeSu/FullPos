@@ -1070,6 +1070,38 @@ def append_history(attrs, entry: str) -> dict:
     return out
 
 
+def finalize_attrs(
+    base_attrs: Mapping[str, Any] | None = None,
+    *,
+    keep_attrs: bool = True,
+    updates: Mapping[str, Any] | None = None,
+    target_grid: Any = None,
+    history_entry: str | None = None,
+    drop_attrs: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Finalize output xarray ``attrs`` with consistent ``keep_attrs`` semantics.
+
+    Returns ``{}`` immediately when ``keep_attrs=False`` so callers never leak
+    stale attributes, CF metadata, or ``history`` entries. When ``keep_attrs=True``,
+    copies ``base_attrs``, optionally drops ``drop_attrs``, updates target-grid
+    metadata, merges ``updates``, and prepends ``history_entry`` via
+    :func:`append_history`.
+    """
+    if not keep_attrs:
+        return {}
+    out: dict[str, Any] = dict(base_attrs) if base_attrs else {}
+    if drop_attrs:
+        drop_set = set(drop_attrs)
+        out = {k: v for k, v in out.items() if k not in drop_set}
+    if target_grid is not None:
+        out = update_target_grid_attrs(out, target_grid)
+    if updates:
+        out.update(updates)
+    if history_entry:
+        out = append_history(out, history_entry)
+    return out
+
+
 def _build_wrapped_attrs(
     base_attrs: Mapping[str, Any] | None,
     *,
@@ -1079,19 +1111,14 @@ def _build_wrapped_attrs(
     history_entry: str | None = None,
     drop_attrs: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    if not keep_attrs:
-        return {}
-    out: dict[str, Any] = dict(base_attrs) if base_attrs else {}
-    if drop_attrs:
-        drop_set = set(drop_attrs)
-        out = {k: v for k, v in out.items() if k not in drop_set}
-    if target_grid is not None:
-        out = update_target_grid_attrs(out, target_grid)
-    if attrs:
-        out.update(attrs)
-    if history_entry:
-        out = append_history(out, history_entry)
-    return out
+    return finalize_attrs(
+        base_attrs,
+        keep_attrs=keep_attrs,
+        updates=attrs,
+        target_grid=target_grid,
+        history_entry=history_entry,
+        drop_attrs=drop_attrs,
+    )
 
 
 def wrap_xarray_dataarray(

@@ -30,12 +30,12 @@ use rayon::slice::ParallelSliceMut;
 use crate::conservative::{
     apply_hp_target_rings, band_dz, band_integral_cos_z, build_ring_lon_pieces,
     csr_slab_budget_bytes, equatorial_lon_breakpoints, finalize_csr_weights,
-    for_each_ring_pixel_fij, global_conservative_cache, healpix_convex_pieces_ring,
-    healpix_ring_j_k_to_fij, hp_fij_to_nest, hp_fij_to_ring, partition_csr_col_spans,
-    partition_csr_row_ranges, polar_lon_breakpoints, precompute_healpix_target_geoms,
-    quad_pieces_bbox, visit_lon_piece_overlaps, AreaSpec, ConservativeGrid, ConservativePlan,
-    ConservativePlanScratch, HealpixAnalyticHalf, HealpixAnalyticPixel, Poly2D, Quad2D,
-    QuadtreeMode, RingBandR, RingGridDesc, RingLonSpec, SepRowDenAccum,
+    for_each_ring_pixel_fij, global_conservative_cache, healpix_ring_j_k_to_fij, hp_fij_to_nest,
+    hp_fij_to_ring, partition_csr_col_spans, partition_csr_row_ranges, polar_lon_breakpoints,
+    precompute_healpix_target_geoms, visit_lon_piece_overlaps, AreaSpec, ConservativeGrid,
+    ConservativePlan, ConservativePlanScratch, HealpixAnalyticHalf, HealpixAnalyticPixel,
+    HpHalfOverlapKind, HpHalfOverlapPlan, QuadtreeMode, RingBandR, RingGridDesc, RingLonSpec,
+    SepRowDenAccum,
 };
 use crate::conservative_fct::{validate_mw_dp_non_negative, validate_mw_inputs, MwDpMeta};
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
@@ -3010,65 +3010,116 @@ fn compute_healpix_ring_overlaps_2nd(
 }
 
 #[inline]
-fn clip_quad_area_and_moments(
-    subject: &Quad2D,
-    clipper: &Quad2D,
-    clip_shift_x: f64,
+fn healpix_half_overlap_area_and_moments(
+    ns_a: f64,
+    ha: HealpixAnalyticHalf,
+    ns_b: f64,
+    hb: HealpixAnalyticHalf,
+    shift_b: f64,
 ) -> (f64, [f64; 3]) {
-    let sn = subject.len as usize;
-    let cn = clipper.len as usize;
-    if sn < 3 || cn < 3 {
-        return (0.0, [0.0; 3]);
-    }
-    let mut buf_a = Poly2D::<12>::empty();
-    buf_a.pts[..sn].copy_from_slice(&subject.pts[..sn]);
-    buf_a.len = sn;
-    let mut buf_b = Poly2D::<12>::empty();
-    let mut cur = &mut buf_a;
-    let mut nxt = &mut buf_b;
-    for i in 0..cn {
-        let (ax_raw, ay) = clipper.pts[i];
-        let (bx_raw, by) = clipper.pts[(i + 1) % cn];
-        let ax = ax_raw + clip_shift_x;
-        let bx = bx_raw + clip_shift_x;
-        let ex = bx - ax;
-        let ey = by - ay;
-        crate::conservative::clip_halfplane(cur, nxt, |(px, py)| ex * (py - ay) - ey * (px - ax));
-        if nxt.len < 3 {
-            return (0.0, [0.0; 3]);
-        }
-        core::mem::swap(&mut cur, &mut nxt);
-    }
+    const TWO_THIRDS: f64 = 2.0 / 3.0;
+    const INV_SQRT3: f64 = 0.577_350_269_189_625_7;
 
-    let mut total_area = 0.0_f64;
+    let Some(plan) = HpHalfOverlapPlan::build(ns_a, ha, ns_b, hb, shift_b) else {
+        return (0.0, [0.0; 3]);
+    };
+
+    let mut area = 0.0_f64;
     let mut jx = 0.0_f64;
     let mut jy = 0.0_f64;
     let mut jz = 0.0_f64;
-    let p0 = cur.pts[0];
-    for k in 1..cur.len - 1 {
-        let p1 = cur.pts[k];
-        let p2 = cur.pts[k + 1];
-        let tri_area = 0.5 * ((p1.0 - p0.0) * (p2.1 - p0.1) - (p2.0 - p0.0) * (p1.1 - p0.1)).abs();
-        if tri_area <= 0.0 {
+
+    for i in 0..plan.n_pts - 1 {
+        let t0 = plan.pts[i];
+        let t1 = plan.pts[i + 1];
+        let dt = t1 - t0;
+        if dt <= 0.0 {
             continue;
         }
-        total_area += tri_area;
-        let w = tri_area / 3.0;
-        let mids = [
-            (0.5 * (p0.0 + p1.0), 0.5 * (p0.1 + p1.1)),
-            (0.5 * (p1.0 + p2.0), 0.5 * (p1.1 + p2.1)),
-            (0.5 * (p2.0 + p0.0), 0.5 * (p2.1 + p0.1)),
-        ];
-        for (lam, z_raw) in mids {
-            let z = z_raw.clamp(-1.0, 1.0);
-            let rho = (1.0 - z * z).max(0.0).sqrt();
-            let (sl, cl) = lam.sin_cos();
-            jx += w * rho * cl;
-            jy += w * rho * sl;
-            jz += w * z;
+        let tm = 0.5 * (t0 + t1);
+        let lo_m = (plan.cw1 + plan.mw1 * tm).max(plan.cw2 + plan.mw2 * tm);
+        let hi_m = (plan.ce1 + plan.me1 * tm).min(plan.ce2 + plan.me2 * tm);
+        if hi_m <= lo_m {
+            continue;
+        }
+        area += TWO_THIRDS * dt * (hi_m - lo_m);
+
+        let half_dt = 0.5 * dt;
+        match plan.kind {
+            HpHalfOverlapKind::Polar { z_sign, u0 } => {
+                for q in 0..4 {
+                    let tq = tm + half_dt * GL4_NODES[q];
+                    let wq = half_dt * GL4_WEIGHTS[q];
+                    let u = u0 + tq;
+                    if u <= 0.0 {
+                        continue;
+                    }
+                    let lo = (plan.cw1 + plan.mw1 * tq).max(plan.cw2 + plan.mw2 * tq);
+                    let hi = (plan.ce1 + plan.me1 * tq).min(plan.ce2 + plan.me2 * tq);
+                    if hi <= lo {
+                        continue;
+                    }
+                    let lam_lo = plan.lam_ref + lo / u;
+                    let lam_hi = plan.lam_ref + hi / u;
+                    let u2_3 = (u * u) / 3.0;
+                    let z = z_sign * (1.0 - u2_3);
+                    let rho = (u * INV_SQRT3) * (2.0 - u2_3).max(0.0).sqrt();
+                    let dz_du = TWO_THIRDS * u;
+                    let da_q = wq * TWO_THIRDS * (hi - lo);
+                    let (s_lo, c_lo) = lam_lo.sin_cos();
+                    let (s_hi, c_hi) = lam_hi.sin_cos();
+                    jx += wq * dz_du * rho * (s_hi - s_lo);
+                    jy += wq * dz_du * rho * (c_lo - c_hi);
+                    jz += da_q * z;
+                }
+            }
+            HpHalfOverlapKind::Equatorial { v0 } => {
+                for q in 0..4 {
+                    let tq = tm + half_dt * GL4_NODES[q];
+                    let wq = half_dt * GL4_WEIGHTS[q];
+                    let lo = (plan.cw1 + plan.mw1 * tq).max(plan.cw2 + plan.mw2 * tq);
+                    let hi = (plan.ce1 + plan.me1 * tq).min(plan.ce2 + plan.me2 * tq);
+                    if hi <= lo {
+                        continue;
+                    }
+                    let lam_lo = plan.lam_ref + lo;
+                    let lam_hi = plan.lam_ref + hi;
+                    let v = v0 + tq;
+                    let z = TWO_THIRDS * (2.0 - v);
+                    let rho = (1.0 - z * z).max(0.0).sqrt();
+                    let da_q = wq * TWO_THIRDS * (hi - lo);
+                    let (s_lo, c_lo) = lam_lo.sin_cos();
+                    let (s_hi, c_hi) = lam_hi.sin_cos();
+                    jx += wq * TWO_THIRDS * rho * (s_hi - s_lo);
+                    jy += wq * TWO_THIRDS * rho * (c_lo - c_hi);
+                    jz += da_q * z;
+                }
+            }
         }
     }
-    (total_area, [jx, jy, jz])
+    (area, [jx, jy, jz])
+}
+
+#[inline]
+fn healpix_pixel_overlap_area_and_moments(
+    ns_a: f64,
+    pa: &HealpixAnalyticPixel,
+    ns_b: f64,
+    pb: &HealpixAnalyticPixel,
+    shift_b: f64,
+) -> (f64, [f64; 3]) {
+    let mut area = 0.0_f64;
+    let mut j_sum = [0.0_f64; 3];
+    for &ha in &pa.halves {
+        for &hb in &pb.halves {
+            let (a, jv) = healpix_half_overlap_area_and_moments(ns_a, ha, ns_b, hb, shift_b);
+            area += a;
+            j_sum[0] += jv[0];
+            j_sum[1] += jv[1];
+            j_sum[2] += jv[2];
+        }
+    }
+    (area, j_sum)
 }
 
 fn build_general_hp_to_hp_2nd_csr(
@@ -3078,6 +3129,10 @@ fn build_general_hp_to_hp_2nd_csr(
 ) -> (Vec<usize>, Vec<u32>, Vec<f64>, Vec<[f64; 3]>) {
     let tgt_np = tgt_hp.npoints;
     let src_nested = src_hp.order == HealpixOrder::Nested;
+    let ns_src = src_hp.nside;
+    let ns_src_f = ns_src as f64;
+    let ns_tgt_f = tgt_hp.nside as f64;
+    let area_eps = 1.0e-14 * src_hp.pixel_area_sr().min(tgt_hp.pixel_area_sr());
 
     let (tgt_geoms, ring_z_min, ring_z_max) = precompute_healpix_target_geoms(tgt_hp);
 
@@ -3085,49 +3140,50 @@ fn build_general_hp_to_hp_2nd_csr(
         let s_start = src_hp.ring_offset(js);
         let s_n = src_hp.ring_nlon(js);
         let mut local = Vec::with_capacity(s_n * 4);
-        for s_rpix in s_start..s_start + s_n {
-            let (s_pieces, s_np) = healpix_convex_pieces_ring(src_hp, s_rpix);
-            let (sx_min, sx_max, sy_min, sy_max) = quad_pieces_bbox(&s_pieces[..s_np as usize]);
+        for k_lon in 0..s_n {
+            let s_rpix = s_start + k_lon;
+            let (face, ix, iy) = healpix_ring_j_k_to_fij(src_hp, js, k_lon);
+            let s_pix = HealpixAnalyticPixel::from_fij(ns_src, face, ix, iy);
             let src_user = if src_nested {
                 src_hp.ring_to_nest(s_rpix) as u32
             } else {
                 s_rpix as u32
             };
-            let rt_start = ring_z_min.partition_point(|&zmin| zmin >= sy_max);
+            let rt_start = ring_z_min.partition_point(|&zmin| zmin >= s_pix.y_max);
             for (jt, &zmax_t) in ring_z_max.iter().enumerate().skip(rt_start) {
-                if zmax_t <= sy_min {
+                if zmax_t <= s_pix.y_min {
                     break;
                 }
                 let t_start = tgt_hp.ring_offset(jt);
                 let t_n = tgt_hp.ring_nlon(jt);
                 let dlon_t = tgt_hp.ring_dlon_rad(jt);
                 let lon0_t = tgt_hp.ring_lon0_rad(jt);
-                let c_lo = ((sx_min - lon0_t) / dlon_t - 1.5).floor() as isize;
-                let c_hi = ((sx_max - lon0_t) / dlon_t + 1.5).ceil() as isize;
+                let c_lo = ((s_pix.x_min - lon0_t) / dlon_t - 1.5).floor() as isize;
+                let c_hi = ((s_pix.x_max - lon0_t) / dlon_t + 1.5).ceil() as isize;
                 let span = (c_hi - c_lo + 1).min(t_n as isize);
                 for k in 0..span {
                     let ct = (c_lo + k).rem_euclid(t_n as isize) as usize;
                     let tg = &tgt_geoms[t_start + ct];
-                    if tg.y_max <= sy_min || tg.y_min >= sy_max {
+                    if tg.pix.y_max <= s_pix.y_min || tg.pix.y_min >= s_pix.y_max {
                         continue;
                     }
                     let mut area = 0.0_f64;
                     let mut j_sum = [0.0_f64; 3];
                     for shift in [-TWO_PI, 0.0, TWO_PI] {
-                        if tg.x_max + shift <= sx_min || tg.x_min + shift >= sx_max {
+                        if tg.pix.x_max + shift <= s_pix.x_min
+                            || tg.pix.x_min + shift >= s_pix.x_max
+                        {
                             continue;
                         }
-                        for sp in &s_pieces[..s_np as usize] {
-                            for tp in &tg.pieces[..tg.npieces as usize] {
-                                let (a, jv) = clip_quad_area_and_moments(sp, tp, shift);
-                                area += a;
-                                j_sum[0] += jv[0];
-                                j_sum[1] += jv[1];
-                                j_sum[2] += jv[2];
-                            }
-                        }
+                        let (a, jv) = healpix_pixel_overlap_area_and_moments(
+                            ns_src_f, &s_pix, ns_tgt_f, &tg.pix, shift,
+                        );
+                        area += a;
+                        j_sum[0] += jv[0];
+                        j_sum[1] += jv[1];
+                        j_sum[2] += jv[2];
                     }
-                    if area > 1.0e-18 {
+                    if area > area_eps {
                         local.push((tg.user_idx, src_user, area, j_sum));
                     }
                 }

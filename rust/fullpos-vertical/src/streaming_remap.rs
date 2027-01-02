@@ -33,7 +33,7 @@ use crate::pp_chain::{
 };
 use crate::stream_state::{
     ensure_not_consumed, fmax_fast, fmin_fast, prepare_hybrid_geom, reset_vec_with,
-    validate_hybrid_coeffs, validate_hybrid_stream_grid, ChunkSeamState, FloatSlice,
+    validate_hybrid_coeffs, validate_hybrid_stream_grid, ChunkSeamState, FloatSlice, FloatSliceIn,
     HydrostaticStreamState, RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 
@@ -532,6 +532,32 @@ impl StreamingConservativeRemapAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(q_chunk),
+            src_p_half_chunk.map(P::as_float_slice),
+            p_is_1d,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest contiguous top-down source chunk `[k_start, k_stop)` using per-field borrowed
+    /// `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        q_chunk: FloatSliceIn<'_>,
+        src_p_half_chunk: Option<FloatSliceIn<'_>>,
+        p_is_1d: bool,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let q_s = FloatSlice::from(q_chunk);
+        let p_opt = src_p_half_chunk.map(FloatSlice::from);
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -541,16 +567,16 @@ impl StreamingConservativeRemapAccumulator {
                 actual: (n_outer * n_inner).to_string(),
             });
         }
-        if q_chunk.len() != self.ncol * chunk_levels {
+        if q_s.len() != self.ncol * chunk_levels {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("q_chunk len {}", self.ncol * chunk_levels),
-                actual: q_chunk.len().to_string(),
+                actual: q_s.len().to_string(),
             });
         }
 
         let is_hybrid = !self.src_ak.is_empty();
         if !is_hybrid && self.src_p_half_1d.is_empty() {
-            let p_s = src_p_half_chunk.ok_or_else(|| {
+            let p_s = p_opt.ok_or_else(|| {
                 FullposError::InvalidArgument(
                     "src_p_half_chunk is required for chunked pressure remapping".to_string(),
                 )
@@ -574,15 +600,7 @@ impl StreamingConservativeRemapAccumulator {
             return Ok(());
         }
 
-        self.update_chunk_inner(
-            k_start,
-            k_stop,
-            FloatSlice::from_slice(q_chunk),
-            src_p_half_chunk.map(FloatSlice::from_slice),
-            p_is_1d,
-            n_outer,
-            n_inner,
-        )
+        self.update_chunk_inner(k_start, k_stop, q_s, p_opt, p_is_1d, n_outer, n_inner)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2035,6 +2053,29 @@ impl StreamingVerticalInterpAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(f0_chunk),
+            f1_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up chunk `[k_start, k_stop)` using per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        f0_chunk: FloatSliceIn<'_>,
+        f1_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let f0_s = FloatSlice::from(f0_chunk);
+        let f1_s = f1_chunk.map(FloatSlice::from);
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -2044,18 +2085,18 @@ impl StreamingVerticalInterpAccumulator {
                 actual: (n_outer * n_inner).to_string(),
             });
         }
-        if f0_chunk.len() != self.ncol * chunk_levels {
+        if f0_s.len() != self.ncol * chunk_levels {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("f0_chunk len {}", self.ncol * chunk_levels),
-                actual: f0_chunk.len().to_string(),
+                actual: f0_s.len().to_string(),
             });
         }
-        if matches!(self.mode, VerticalStreamInterpMode::Ppuv) && f1_chunk.is_none() {
+        if matches!(self.mode, VerticalStreamInterpMode::Ppuv) && f1_s.is_none() {
             return Err(FullposError::InvalidArgument(
                 "Ppuv streaming update requires both u (f0) and v (f1) chunks".to_string(),
             ));
         }
-        if let Some(f1) = f1_chunk {
+        if let Some(f1) = f1_s {
             if f1.len() != self.ncol * chunk_levels {
                 return Err(FullposError::DimensionMismatch {
                     expected: format!("f1_chunk len {}", self.ncol * chunk_levels),
@@ -2064,20 +2105,12 @@ impl StreamingVerticalInterpAccumulator {
             }
         }
         let thermo = self.constants.into_effective_custom()?;
-        if std::mem::size_of::<T>() > 4 {
+        if f0_s.is_f64() || f1_s.is_some_and(FloatSlice::is_f64) {
             self.out0.promote_to_f64();
             self.out1.promote_to_f64();
-            self.input_itemsize = self.input_itemsize.max(std::mem::size_of::<T>());
+            self.input_itemsize = self.input_itemsize.max(std::mem::size_of::<f64>());
         }
-        self.update_chunk_impl(
-            k_start,
-            k_stop,
-            FloatSlice::from_slice(f0_chunk),
-            f1_chunk.map(FloatSlice::from_slice),
-            n_outer,
-            n_inner,
-            thermo,
-        )
+        self.update_chunk_impl(k_start, k_stop, f0_s, f1_s, n_outer, n_inner, thermo)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3702,6 +3735,37 @@ impl StreamingOceanVerticalAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(values_chunk),
+            P::as_float_slice(coord_chunk),
+            coord_is_1d,
+            temp_chunk.map(T::as_float_slice),
+            sal_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest top-down chunk `[k_start, k_stop)` using per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        values_chunk: FloatSliceIn<'_>,
+        coord_chunk: FloatSliceIn<'_>,
+        coord_is_1d: bool,
+        temp_chunk: Option<FloatSliceIn<'_>>,
+        sal_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let values_s = FloatSlice::from(values_chunk);
+        let coord_s = FloatSlice::from(coord_chunk);
+        let temp_s = temp_chunk.map(FloatSlice::from);
+        let sal_s = sal_chunk.map(FloatSlice::from);
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -3711,10 +3775,10 @@ impl StreamingOceanVerticalAccumulator {
                 actual: (n_outer * n_inner).to_string(),
             });
         }
-        if values_chunk.len() != self.ncol * chunk_levels {
+        if values_s.len() != self.ncol * chunk_levels {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("values_chunk len {}", self.ncol * chunk_levels),
-                actual: values_chunk.len().to_string(),
+                actual: values_s.len().to_string(),
             });
         }
         let exp_c_levs = if matches!(self.mode, OceanStreamMode::ConservativeDepth) {
@@ -3727,15 +3791,15 @@ impl StreamingOceanVerticalAccumulator {
         } else {
             self.ncol * exp_c_levs
         };
-        if coord_chunk.len() != exp_c_len {
+        if coord_s.len() != exp_c_len {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("coord_chunk len {exp_c_len}"),
-                actual: coord_chunk.len().to_string(),
+                actual: coord_s.len().to_string(),
             });
         }
 
         if matches!(self.mode, OceanStreamMode::Isopycnal { .. }) {
-            let (Some(ts), Some(ss)) = (temp_chunk, sal_chunk) else {
+            let (Some(ts), Some(ss)) = (temp_s, sal_s) else {
                 return Err(FullposError::InvalidArgument(
                     "Isopycnal streaming requires temperature and salinity chunks".to_string(),
                 ));
@@ -3755,11 +3819,11 @@ impl StreamingOceanVerticalAccumulator {
         self.update_chunk_inner(
             k_start,
             k_stop,
-            FloatSlice::from_slice(values_chunk),
-            FloatSlice::from_slice(coord_chunk),
+            values_s,
+            coord_s,
             coord_is_1d,
-            temp_chunk.map(FloatSlice::from_slice),
-            sal_chunk.map(FloatSlice::from_slice),
+            temp_s,
+            sal_s,
             n_outer,
             n_inner,
         )

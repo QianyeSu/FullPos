@@ -307,3 +307,150 @@ def test_cli_exit_codes_for_single_and_release_modes(tmp_path: pathlib.Path) -> 
     )
     assert fail_release.returncode == 1
     assert "Expected 30 wheels" in fail_release.stderr
+
+
+@pytest.mark.parametrize(
+    "leaked_member",
+    [
+        "fullpos/kernel.rs",
+        "Cargo.toml",
+        "VALIDATION.md",
+        "CHANGELOG.md",
+        "extern/upstream.txt",
+        "legacy/old.py",
+        "tools/verify_wheels.py",
+    ],
+)
+def test_single_wheel_mode_rejects_source_leaks(
+    tmp_path: pathlib.Path, leaked_member: str
+) -> None:
+    whl = _make_wheel(
+        tmp_path / RELEASE_WHEEL_NAMES[0], extra_entries={leaked_member: b"leak"}
+    )
+    _, errors = verify_wheels.verify_wheels([whl])
+    assert any("Source/internal files leaked" in err for err in errors)
+
+
+@pytest.mark.parametrize("leaked_token", verify_wheels.FORBIDDEN_META_TOKENS)
+def test_single_wheel_mode_rejects_forbidden_metadata_tokens(
+    tmp_path: pathlib.Path, leaked_token: str
+) -> None:
+    whl = _make_wheel(
+        tmp_path / RELEASE_WHEEL_NAMES[0],
+        metadata=f"Metadata-Version: 2.3\nName: fullpos\nHome-page: {leaked_token}\n",
+    )
+    _, errors = verify_wheels.verify_wheels([whl])
+    assert any("Forbidden strings leaked" in err for err in errors)
+
+
+def test_single_wheel_mode_rejects_missing_and_non_utf8_metadata(
+    tmp_path: pathlib.Path,
+) -> None:
+    missing_meta = _make_wheel(tmp_path / "missing_meta.whl", metadata=None)
+    _, missing_errors = verify_wheels.verify_wheels([missing_meta])
+    assert any("Expected single METADATA" in err for err in missing_errors)
+
+    bad_utf8 = _make_wheel(tmp_path / "bad_utf8.whl", metadata=b"\xff\xfeinvalid")
+    _, utf8_errors = verify_wheels.verify_wheels([bad_utf8])
+    assert any("Invalid UTF-8" in err for err in utf8_errors)
+
+
+def _make_partial_release_dir(
+    tmp_path: pathlib.Path, abis: tuple[str, ...] = ("cp312",)
+) -> pathlib.Path:
+    dist_dir = tmp_path / "dist-partial"
+    dist_dir.mkdir()
+    for platform_tag in RELEASE_PLATFORM_TAGS:
+        for abi in abis:
+            _make_wheel(dist_dir / f"fullpos-0.8.0-{abi}-{abi}-{platform_tag}.whl")
+    return dist_dir
+
+
+def test_release_mode_partial_abis_passes_and_enforces_binary_only(
+    tmp_path: pathlib.Path,
+) -> None:
+    dist_dir = _make_partial_release_dir(tmp_path, ("cp312",))
+    verified, errors = verify_wheels.verify_wheels(
+        [dist_dir], release=True, abis=("cp312",)
+    )
+    assert errors == []
+    assert len(verified) == 5
+
+    cli_ok = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(VERIFY_WHEELS_PATH),
+            "--release",
+            "--abis",
+            "cp312",
+            str(dist_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_ok.returncode == 0
+    assert "WHEEL_VERIFY_OK mode=release wheels=5" in cli_ok.stdout
+
+    # Non-wheel sdist file must still be rejected in partial --release mode.
+    sdist = dist_dir / "fullpos-0.8.0.tar.gz"
+    sdist.write_bytes(b"sdist")
+    _, sdist_errors = verify_wheels.verify_wheels(
+        [dist_dir], release=True, abis=("cp312",)
+    )
+    assert any("Forbidden non-wheel" in err for err in sdist_errors)
+    sdist.unlink()
+
+    # Unexpected extra ABI wheel must be rejected.
+    extra = _make_wheel(dist_dir / "fullpos-0.8.0-cp313-cp313-win_amd64.whl")
+    _, extra_errors = verify_wheels.verify_wheels(
+        [dist_dir], release=True, abis=("cp312",)
+    )
+    assert any("Expected 5 wheels" in err and "found 6" in err for err in extra_errors)
+    extra.unlink()
+
+    # Missing platform must be rejected.
+    (dist_dir / "fullpos-0.8.0-cp312-cp312-win_amd64.whl").unlink()
+    _, missing_errors = verify_wheels.verify_wheels(
+        [dist_dir], release=True, abis=("cp312",)
+    )
+    assert any(
+        "platform='win_amd64'" in err and "abi='cp312'" in err for err in missing_errors
+    )
+    assert any(
+        "Expected 5 wheels" in err and "found 4" in err for err in missing_errors
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_abis", "expected_fragment"),
+    [
+        ("", "non-empty ABIs"),
+        (" , ", "non-empty ABIs"),
+        ("cp312,", "non-empty ABIs"),
+        ("cp399", "Unknown ABI(s)"),
+        ("cp312,cp399", "Unknown ABI(s)"),
+        ("cp312,cp312", "Duplicate ABI(s)"),
+    ],
+)
+def test_cli_rejects_invalid_abis(
+    tmp_path: pathlib.Path, raw_abis: str, expected_fragment: str
+) -> None:
+    dist_dir = _make_partial_release_dir(tmp_path, ("cp312",))
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(VERIFY_WHEELS_PATH),
+            "--release",
+            "--abis",
+            raw_abis,
+            str(dist_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert expected_fragment in proc.stderr

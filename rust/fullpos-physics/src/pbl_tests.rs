@@ -1959,6 +1959,47 @@ fn inversion_nonfinite_values_above_max_z_preserve_lower_inversion() {
 }
 
 #[test]
+fn streaming_inversion_set_lcl_lifecycle_guards() {
+    let g = DefaultThermo.g();
+    let nlev = 4;
+    let ncol = 1;
+    let t = [275.0_f64, 281.0, 286.0, 290.0];
+    let q = [0.002_f64, 0.004, 0.007, 0.010];
+    let p = [70_000.0_f64, 85_000.0, 95_000.0, 100_000.0];
+    let geom = [3000.0 * g, 1500.0 * g, 500.0 * g, 50.0 * g];
+    let lcl_init = [800.0_f64];
+    let lcl_other = [400.0_f64];
+
+    let mut inv =
+        StreamingInversionAccumulator::<f64>::new(nlev, ncol, None, None, None, None, None)
+            .unwrap();
+    assert!(inv.set_lcl(&lcl_init).is_ok());
+
+    inv.feed_chunk(&t[2..4], &q[2..4], &p[2..4], &geom[2..4], 2, 4)
+        .unwrap();
+    assert!(matches!(
+        inv.set_lcl(&lcl_other),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    inv.feed_chunk(&t[0..2], &q[0..2], &p[0..2], &geom[0..2], 0, 2)
+        .unwrap();
+    let res = inv.finalize_with_consume(true).unwrap();
+    assert!((res.lcl_m[0] - lcl_init[0]).abs() < 1e-12);
+
+    assert!(matches!(
+        inv.set_lcl(&lcl_other),
+        Err(FullposError::NumericalError(_))
+    ));
+
+    inv.reset();
+    assert!(inv.set_lcl(&lcl_other).is_ok());
+    inv.feed_chunk(&t, &q, &p, &geom, 0, nlev).unwrap();
+    let res_after_reset = inv.finalize_with_consume(true).unwrap();
+    assert!((res_after_reset.lcl_m[0] - lcl_other[0]).abs() < 1e-12);
+}
+
+#[test]
 fn streaming_pbl_and_ducting_lifecycle_guards() {
     let g = DefaultThermo.g();
     let nlev = 4;

@@ -26,7 +26,16 @@ except ImportError:
 else:
     yaml = _yaml
 
+tomllib: Any
+try:
+    import tomllib as _tomllib
+except ImportError:
+    tomllib = None
+else:
+    tomllib = _tomllib
+
 sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 _TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
@@ -130,6 +139,64 @@ WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS = frozenset(
     }
 )
 WORKFLOW_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", ">", ">>"})
+WHEEL_RELEASE_PUBLISH_JOBS: tuple[str, ...] = (
+    "attest-release",
+    "publish-github-release",
+    "publish-pypi",
+)
+WHEEL_VERIFY_RELEASE_CMD_RE = re.compile(
+    r"\btools/verify_wheels\.py\b[^\n]*--release\b"
+)
+WORKFLOW_PIP_INSTALL_VALUE_FLAGS = frozenset(
+    {
+        "-r",
+        "--requirement",
+        "-c",
+        "--constraint",
+        "-e",
+        "--editable",
+        "-t",
+        "--target",
+        "-i",
+        "--index-url",
+        "--extra-index-url",
+        "-f",
+        "--find-links",
+        "--cache-dir",
+        "--prefix",
+        "--root",
+        "--platform",
+        "--python-version",
+        "--implementation",
+        "--abi",
+        "--only-binary",
+        "--no-binary",
+        "-C",
+        "--config-settings",
+        "--global-option",
+        "--install-option",
+        "--trusted-host",
+        "--cert",
+        "--client-cert",
+        "--proxy",
+        "--retries",
+        "--timeout",
+        "--report",
+        "--log",
+        "--progress-bar",
+        "--upgrade-strategy",
+        "--keyring-provider",
+        "--use-feature",
+        "--use-deprecated",
+        "--exclude",
+    }
+)
+WORKFLOW_PIP_BIN_RE = re.compile(
+    r"^(?:.*[/\\])?pip(?:3(?:\.\d+)?)?(?:\.exe)?$", re.IGNORECASE
+)
+WORKFLOW_PIP_EXACT_PIN_RE = re.compile(
+    r"^[A-Za-z0-9._-]+(?:\[[A-Za-z0-9._,-]+\])?==[^=*\s]+$"
+)
 DOCKER_FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s#]+)(?:\s+[Aa][Ss]\s+([^\s#]+))?",
     re.IGNORECASE,
@@ -1456,6 +1523,116 @@ def _extract_gh_release_download_tag(command: str) -> str | None:
     return None
 
 
+def _check_workflow_pip_install(
+    command: str, label: str, lineno: int, errors: list[str]
+) -> None:
+    """Flag floating `pip install --upgrade pip` and unpinned `pip install` packages."""
+    lowered = command.lower()
+    if "pip" not in lowered or "install" not in lowered:
+        return
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+
+    subcommands: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in WORKFLOW_SHELL_SEPARATORS:
+            if current:
+                subcommands.append(current)
+                current = []
+            continue
+        if tok.endswith(";") and len(tok) > 1:
+            current.append(tok[:-1])
+            subcommands.append(current)
+            current = []
+            continue
+        current.append(tok)
+    if current:
+        subcommands.append(current)
+
+    for sub in subcommands:
+        install_idx: int | None = None
+        for idx in range(len(sub) - 1):
+            if sub[idx + 1] != "install":
+                continue
+            if WORKFLOW_PIP_BIN_RE.match(sub[idx]) or (
+                idx >= 1 and sub[idx - 1] == "-m" and sub[idx].lower() == "pip"
+            ):
+                install_idx = idx + 1
+                break
+        if install_idx is None:
+            continue
+
+        has_constraint = False
+        has_upgrade = False
+        packages: list[str] = []
+        pos = install_idx + 1
+        while pos < len(sub):
+            tok = sub[pos]
+            if tok == "--":
+                packages.extend(sub[pos + 1 :])
+                break
+            if tok in {"-U", "--upgrade"}:
+                has_upgrade = True
+                pos += 1
+                continue
+            if tok in {"-c", "--constraint"}:
+                has_constraint = True
+                pos += 2
+                continue
+            if tok.startswith("--constraint=") or (
+                tok.startswith("-c") and len(tok) > 2
+            ):
+                has_constraint = True
+                pos += 1
+                continue
+            if tok in WORKFLOW_PIP_INSTALL_VALUE_FLAGS:
+                pos += 2
+                continue
+            if tok.startswith("-"):
+                pos += 1
+                continue
+            packages.append(tok)
+            pos += 1
+
+        flagged_pip_upgrade = False
+        unpinned: list[str] = []
+        for pkg in packages:
+            pkg_name = re.split(r"[<>=!~;\[]", pkg, maxsplit=1)[0].strip().lower()
+            if (
+                has_upgrade
+                and pkg_name == "pip"
+                and not WORKFLOW_PIP_EXACT_PIN_RE.match(pkg)
+            ):
+                if not flagged_pip_upgrade:
+                    errors.append(
+                        f"floating pip upgrade in workflow: {label}:{lineno}: "
+                        f"{command.strip()} (remove --upgrade pip and pin dependencies in .github/requirements/)"
+                    )
+                    flagged_pip_upgrade = True
+                continue
+            if (
+                pkg.startswith("$")
+                or pkg.startswith((".", "/", "~"))
+                or "/" in pkg
+                or "\\" in pkg
+                or pkg.lower().endswith((".whl", ".tar.gz", ".zip"))
+            ):
+                continue
+            if has_constraint:
+                continue
+            if not WORKFLOW_PIP_EXACT_PIN_RE.match(pkg):
+                unpinned.append(pkg)
+        if unpinned:
+            errors.append(
+                f"unpinned pip install in workflow: {label}:{lineno}: "
+                f"{', '.join(unpinned)} in {command.strip()} "
+                "(pin with == or use -r/-c .github/requirements/...)"
+            )
+
+
 def _check_workflow_uses_ref(
     ref: str, label: str, lineno: int, errors: list[str]
 ) -> None:
@@ -1498,6 +1675,7 @@ def _check_workflow_run_script(
                 run_has_sha256sum = True
             if WORKFLOW_GH_RELEASE_DOWNLOAD_RE.search(combined):
                 run_gh_downloads.append((logical_start, combined))
+            _check_workflow_pip_install(combined, label, logical_start, errors)
         logical_start = None
         logical_parts = []
 
@@ -1648,6 +1826,7 @@ def _check_workflow_supply_chain_fallback(source: str, label: str) -> list[str]:
                     run_has_sha256sum = True
                 if WORKFLOW_GH_RELEASE_DOWNLOAD_RE.search(combined):
                     run_gh_downloads.append((logical_start, combined))
+                _check_workflow_pip_install(combined, label, logical_start, errors)
         logical_start = None
         logical_parts = []
 
@@ -1783,8 +1962,8 @@ def check_dockerfile_supply_chain_source(source: str, label: str) -> list[str]:
 
 
 def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
-    """Fail if any .github/docker/Dockerfile* uses unpinned FROM images, :latest, or curl|sh."""
-    docker_dir = root / ".github" / "docker"
+    """Fail if any docker/Dockerfile* uses unpinned FROM images, :latest, or curl|sh."""
+    docker_dir = root / "docker"
     if not docker_dir.is_dir():
         return []
     errors: list[str] = []
@@ -1801,6 +1980,745 @@ def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
     return errors
 
 
+PRE_COMMIT_ENV_RE = re.compile(r"(?:^|\s)env\s+")
+PRE_COMMIT_PYTHON3_RE = re.compile(r"\bpython3(?:\.\d+)?\b")
+PRE_COMMIT_REPO_RE = re.compile(r"^\s*-\s*repo:\s*(.+?)\s*$")
+PRE_COMMIT_ENTRY_RE = re.compile(r"^\s*entry:\s*(.+?)\s*$")
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return re.sub(r"\s+#.*$", "", value).strip()
+
+
+def _check_pre_commit_entry_portability(
+    entry: str, label: str, lineno: int, errors: list[str]
+) -> None:
+    if PRE_COMMIT_ENV_RE.search(entry):
+        errors.append(
+            f"non-portable Unix 'env' in local pre-commit hook: {label}:{lineno}: "
+            f"{entry} (set environment variables inside the Python entrypoint)"
+        )
+    if PRE_COMMIT_PYTHON3_RE.search(entry):
+        errors.append(
+            f"non-portable 'python3' in local pre-commit hook: {label}:{lineno}: "
+            f"{entry} (use 'python' for Windows compatibility)"
+        )
+    if "/dev/null" in entry:
+        errors.append(
+            f"non-portable '/dev/null' in local pre-commit hook: {label}:{lineno}: "
+            f"{entry} (resolve os.devnull inside Python)"
+        )
+
+
+def _check_pre_commit_portability_yaml(source: str, label: str) -> list[str] | None:
+    if yaml is None:
+        return None
+    try:
+        doc = yaml.compose(source, Loader=yaml.SafeLoader)
+    except Exception:
+        return None
+    if doc is None:
+        return []
+    if not isinstance(doc, yaml.MappingNode):
+        return None
+
+    def _mapping_get(node: Any, key_name: str) -> Any | None:
+        if not isinstance(node, yaml.MappingNode):
+            return None
+        for k_node, v_node in node.value:
+            if isinstance(k_node, yaml.ScalarNode) and k_node.value == key_name:
+                return v_node
+        return None
+
+    errors: list[str] = []
+    repos_node = _mapping_get(doc, "repos")
+    if not isinstance(repos_node, yaml.SequenceNode):
+        return errors
+    for repo_node in repos_node.value:
+        if not isinstance(repo_node, yaml.MappingNode):
+            continue
+        repo_val = _mapping_get(repo_node, "repo")
+        if (
+            not isinstance(repo_val, yaml.ScalarNode)
+            or repo_val.value.strip() != "local"
+        ):
+            continue
+        hooks_node = _mapping_get(repo_node, "hooks")
+        if not isinstance(hooks_node, yaml.SequenceNode):
+            continue
+        for hook_node in hooks_node.value:
+            entry_node = _mapping_get(hook_node, "entry")
+            if isinstance(entry_node, yaml.ScalarNode) and entry_node.value:
+                _check_pre_commit_entry_portability(
+                    entry_node.value.strip(),
+                    label,
+                    entry_node.start_mark.line + 1,
+                    errors,
+                )
+    return errors
+
+
+def _check_pre_commit_portability_fallback(source: str, label: str) -> list[str]:
+    errors: list[str] = []
+    in_local_repo = False
+    for lineno, line in enumerate(source.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        repo_match = PRE_COMMIT_REPO_RE.match(line)
+        if repo_match:
+            in_local_repo = _strip_yaml_scalar(repo_match.group(1)) == "local"
+            continue
+        if not in_local_repo:
+            continue
+        entry_match = PRE_COMMIT_ENTRY_RE.match(line)
+        if entry_match:
+            entry_val = _strip_yaml_scalar(entry_match.group(1))
+            _check_pre_commit_entry_portability(entry_val, label, lineno, errors)
+    return errors
+
+
+def check_pre_commit_portability_source(
+    source: str, label: str = ".pre-commit-config.yaml"
+) -> list[str]:
+    """Check local hooks in .pre-commit-config.yaml for POSIX-only env, python3, or /dev/null."""
+    yaml_errors = _check_pre_commit_portability_yaml(source, label)
+    if yaml_errors is not None:
+        return yaml_errors
+    return _check_pre_commit_portability_fallback(source, label)
+
+
+def check_fast_verify_portability_source(
+    source: str, label: str = "tools/fast_verify.py"
+) -> list[str]:
+    """Check tools/fast_verify.py for hardcoded '/dev/null' string literals."""
+    errors: list[str] = []
+    try:
+        tree = ast.parse(source, filename=label)
+    except SyntaxError:
+        return errors
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if "/dev/null" in node.value:
+                errors.append(
+                    f"non-portable '/dev/null' literal in {label}:{node.lineno}: "
+                    "use os.devnull for cross-platform portability"
+                )
+    return errors
+
+
+def scan_local_tooling_portability(root: pathlib.Path) -> list[str]:
+    """Fail if local pre-commit hooks or tools/fast_verify.py embed POSIX-only commands/paths."""
+    errors: list[str] = []
+    pre_commit = root / ".pre-commit-config.yaml"
+    if pre_commit.is_file():
+        errors.extend(
+            check_pre_commit_portability_source(
+                pre_commit.read_text(encoding="utf-8"),
+                pre_commit.relative_to(root).as_posix(),
+            )
+        )
+    fast_verify_path = root / "tools" / "fast_verify.py"
+    if fast_verify_path.is_file():
+        errors.extend(
+            check_fast_verify_portability_source(
+                fast_verify_path.read_text(encoding="utf-8"),
+                fast_verify_path.relative_to(root).as_posix(),
+            )
+        )
+    return errors
+
+
+def _extract_workflow_jobs_yaml(
+    source: str,
+) -> dict[str, tuple[str | None, list[str]]] | None:
+    """Extract job-level `if` and step `run` scripts via PyYAML, or None if unavailable."""
+    if yaml is None:
+        return None
+    try:
+        data = yaml.safe_load(source)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_jobs = data.get("jobs")
+    if not isinstance(raw_jobs, dict):
+        return {}
+
+    result: dict[str, tuple[str | None, list[str]]] = {}
+    for job_name, job_cfg in raw_jobs.items():
+        if not isinstance(job_cfg, dict):
+            continue
+        raw_if = job_cfg.get("if")
+        job_if = str(raw_if).strip() if raw_if is not None else None
+        runs: list[str] = []
+        raw_steps = job_cfg.get("steps")
+        if isinstance(raw_steps, list):
+            for step in raw_steps:
+                if isinstance(step, dict) and isinstance(step.get("run"), str):
+                    runs.append(step["run"])
+        result[str(job_name)] = (job_if, runs)
+    return result
+
+
+def _extract_workflow_jobs_fallback(
+    source: str,
+) -> dict[str, tuple[str | None, list[str]]]:
+    """Indentation-based fallback extractor for job-level `if` and step `run` scripts."""
+    jobs: dict[str, tuple[str | None, list[str]]] = {}
+    in_jobs = False
+    job_indent: int | None = None
+    current_job: str | None = None
+    job_prop_indent: int | None = None
+    in_steps = False
+    steps_indent: int | None = None
+    run_indent: int | None = None
+    run_lines: list[str] = []
+
+    def _flush_run() -> None:
+        nonlocal run_indent, run_lines
+        if run_indent is not None and current_job is not None:
+            jobs[current_job][1].append("\n".join(run_lines))
+        run_indent = None
+        run_lines = []
+
+    for line in source.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+
+        if run_indent is not None:
+            if not stripped:
+                run_lines.append("")
+                continue
+            if indent > run_indent:
+                run_lines.append(line)
+                continue
+            _flush_run()
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if not in_jobs:
+            if indent == 0 and re.match(r"^jobs:\s*(?:#.*)?$", stripped):
+                in_jobs = True
+            continue
+
+        if indent == 0:
+            break
+
+        if job_indent is None:
+            job_indent = indent
+
+        if indent == job_indent:
+            job_match = re.match(r"^([A-Za-z0-9_-]+):\s*(?:#.*)?$", stripped)
+            if job_match:
+                current_job = job_match.group(1)
+                jobs[current_job] = (None, [])
+                job_prop_indent = None
+                in_steps = False
+                steps_indent = None
+            continue
+
+        if current_job is None or indent < job_indent:
+            continue
+
+        if job_prop_indent is None:
+            job_prop_indent = indent
+
+        if indent == job_prop_indent:
+            in_steps = False
+            steps_indent = None
+            if stripped.startswith("if:"):
+                raw_if = re.sub(r"\s+#.*$", "", stripped[3:]).strip()
+                _, existing_runs = jobs[current_job]
+                jobs[current_job] = (raw_if, existing_runs)
+            elif re.match(r"^steps:\s*(?:#.*)?$", stripped):
+                in_steps = True
+                steps_indent = indent
+            continue
+
+        if in_steps and steps_indent is not None and indent > steps_indent:
+            run_match = WORKFLOW_RUN_KEY_RE.match(line)
+            if run_match:
+                inline = run_match.group(2).strip()
+                if WORKFLOW_BLOCK_SCALAR_RE.match(inline):
+                    run_indent = indent
+                    run_lines = []
+                else:
+                    jobs[current_job][1].append(inline)
+
+    _flush_run()
+    return jobs
+
+
+def _run_scripts_invoke_release_verify(runs: list[str]) -> bool:
+    """Return True if any non-comment line in `runs` invokes `tools/verify_wheels.py --release`."""
+    for script in runs:
+        for raw_line in script.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            code_line = re.sub(r"\s+#.*$", "", raw_line)
+            if WHEEL_VERIFY_RELEASE_CMD_RE.search(code_line):
+                return True
+    return False
+
+
+def check_wheel_workflow_verification_source(source: str, label: str) -> list[str]:
+    """Verify build-wheels.yml runs verify-wheels on non-tag builds and guards publish jobs to tags."""
+    jobs = _extract_workflow_jobs_yaml(source)
+    if jobs is None:
+        jobs = _extract_workflow_jobs_fallback(source)
+
+    errors: list[str] = []
+    if "verify-wheels" not in jobs:
+        errors.append(f"missing verify-wheels job in {label}")
+    else:
+        verify_if, verify_runs = jobs["verify-wheels"]
+        if verify_if is not None and "refs/tags/v" in verify_if:
+            errors.append(
+                f"verify-wheels job in {label} must not restrict execution to "
+                f"refs/tags/v: {verify_if}"
+            )
+        if not _run_scripts_invoke_release_verify(verify_runs):
+            errors.append(
+                f"verify-wheels job in {label} must invoke "
+                "tools/verify_wheels.py --release"
+            )
+
+    for job_name in WHEEL_RELEASE_PUBLISH_JOBS:
+        if job_name not in jobs:
+            errors.append(f"missing release/publish job {job_name!r} in {label}")
+            continue
+        job_if, _ = jobs[job_name]
+        if not job_if or "refs/tags/v" not in job_if:
+            errors.append(
+                f"release/publish job {job_name!r} in {label} must guard execution "
+                f"on refs/tags/v (got if={job_if!r})"
+            )
+
+    return errors
+
+
+def scan_wheel_workflow_verification(root: pathlib.Path) -> list[str]:
+    """Fail if build-wheels.yml restricts verify-wheels to tags, drops --release, or unguards publish jobs."""
+    workflow_path = root / ".github" / "workflows" / "build-wheels.yml"
+    if not workflow_path.is_file():
+        return []
+    rel = workflow_path.relative_to(root).as_posix()
+    return check_wheel_workflow_verification_source(
+        workflow_path.read_text(encoding="utf-8"), rel
+    )
+
+
+TOOL_VERSION_PARITY_REQ_FILES = (
+    ".github/requirements/type-check.txt",
+    ".github/requirements/test-constraints.txt",
+)
+RUFF_ACTION_USES_RE = re.compile(r"^astral-sh/ruff-action(?:@|$)")
+REQ_NAME_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?(.*)$")
+REQ_EXACT_PIN_RE = re.compile(r"^\s*==\s*([^\s,;#]+)\s*$")
+TOML_SECTION_HEADER_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+TOML_DEV_KEY_RE = re.compile(r"^\s*dev\s*=\s*\[(.*)$")
+TOML_ARRAY_TOKEN_RE = re.compile(r'"([^"]*)"|\'([^\']*)\'|(#)|(])')
+
+
+def _strip_yaml_scalar_value(raw: str) -> str:
+    """Strip inline comments and surrounding quotes from a single-line YAML scalar."""
+    value = raw.strip()
+    if not value:
+        return ""
+    if value[0] in ("'", '"'):
+        quote = value[0]
+        end = value.find(quote, 1)
+        if end != -1:
+            return value[1:end].strip()
+        return value[1:].strip()
+    return re.sub(r"\s+#.*$", "", value).strip()
+
+
+def _extract_pyproject_dev_deps_toml(source: str) -> list[str] | None:
+    """Extract `[project.optional-dependencies].dev` via `tomllib`, or None if unavailable."""
+    if tomllib is None:
+        return None
+    try:
+        data = tomllib.loads(source)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    project = data.get("project")
+    if not isinstance(project, dict):
+        return []
+    opt_deps = project.get("optional-dependencies")
+    if not isinstance(opt_deps, dict):
+        return []
+    dev_deps = opt_deps.get("dev")
+    if not isinstance(dev_deps, list):
+        return []
+    return [item for item in dev_deps if isinstance(item, str)]
+
+
+def _extract_pyproject_dev_deps_fallback(source: str) -> list[str]:
+    """Line-based fallback extractor for `[project.optional-dependencies].dev`."""
+    deps: list[str] = []
+    in_opt_deps = False
+    in_dev_array = False
+
+    for line in source.splitlines():
+        if not in_dev_array:
+            header_match = TOML_SECTION_HEADER_RE.match(line)
+            if header_match:
+                in_opt_deps = (
+                    header_match.group(1).strip() == "project.optional-dependencies"
+                )
+                continue
+            if not in_opt_deps:
+                continue
+            dev_match = TOML_DEV_KEY_RE.match(line)
+            if not dev_match:
+                continue
+            in_dev_array = True
+            scan_segment = dev_match.group(1)
+        else:
+            scan_segment = line
+
+        for match in TOML_ARRAY_TOKEN_RE.finditer(scan_segment):
+            if match.group(3):  # '#' outside quotes starts a comment
+                break
+            if match.group(4):  # ']' closes the dev array
+                return deps
+            quoted = match.group(1) if match.group(1) is not None else match.group(2)
+            if quoted is not None:
+                deps.append(quoted)
+
+    return deps
+
+
+def _parse_exact_requirement_pins(
+    specs: list[str], package_name: str
+) -> tuple[list[str], list[str]]:
+    """Return `(exact_versions, non_exact_specs)` for `package_name` in requirement specs."""
+    target = package_name.lower()
+    exact_versions: list[str] = []
+    non_exact_specs: list[str] = []
+
+    for raw in specs:
+        cleaned = raw.split("#", 1)[0].split(";", 1)[0].strip()
+        if not cleaned or cleaned.startswith("-"):
+            continue
+        name_match = REQ_NAME_RE.match(cleaned)
+        if not name_match:
+            continue
+        if name_match.group(1).lower() != target:
+            continue
+        remainder = name_match.group(2)
+        pin_match = REQ_EXACT_PIN_RE.match(remainder)
+        if pin_match:
+            exact_versions.append(pin_match.group(1))
+        else:
+            non_exact_specs.append(cleaned)
+
+    return exact_versions, non_exact_specs
+
+
+def _extract_ruff_action_steps_yaml(
+    source: str,
+) -> list[tuple[str, str, str | None]] | None:
+    """Extract `(job_name, step_label, version)` for `astral-sh/ruff-action` steps via PyYAML."""
+    if yaml is None:
+        return None
+    try:
+        data = yaml.safe_load(source)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_jobs = data.get("jobs")
+    if not isinstance(raw_jobs, dict):
+        return []
+
+    matches: list[tuple[str, str, str | None]] = []
+    for job_name, job_cfg in raw_jobs.items():
+        if not isinstance(job_cfg, dict):
+            continue
+        raw_steps = job_cfg.get("steps")
+        if not isinstance(raw_steps, list):
+            continue
+        for idx, step in enumerate(raw_steps, start=1):
+            if not isinstance(step, dict):
+                continue
+            uses = step.get("uses")
+            if not isinstance(uses, str) or not RUFF_ACTION_USES_RE.match(uses.strip()):
+                continue
+            step_name = step.get("name")
+            label = (
+                step_name.strip()
+                if isinstance(step_name, str) and step_name.strip()
+                else f"step #{idx}"
+            )
+            version: str | None = None
+            with_cfg = step.get("with")
+            if isinstance(with_cfg, dict):
+                raw_ver = with_cfg.get("version")
+                if raw_ver is not None and not isinstance(raw_ver, (bool, dict, list)):
+                    ver_str = str(raw_ver).strip()
+                    if ver_str:
+                        version = ver_str
+            matches.append((str(job_name), label, version))
+    return matches
+
+
+def _extract_ruff_action_steps_fallback(
+    source: str,
+) -> list[tuple[str, str, str | None]]:
+    """Indentation-based fallback extractor for `astral-sh/ruff-action` steps and `with.version`."""
+    matches: list[tuple[str, str, str | None]] = []
+    in_jobs = False
+    job_indent: int | None = None
+    current_job: str | None = None
+    job_prop_indent: int | None = None
+    in_steps = False
+    steps_indent: int | None = None
+    step_indent: int | None = None
+    step_idx = 0
+    step_name: str | None = None
+    step_uses: str | None = None
+    step_version: str | None = None
+    in_step = False
+    with_indent: int | None = None
+    block_scalar_indent: int | None = None
+
+    def _flush_step() -> None:
+        nonlocal in_step, step_name, step_uses, step_version, with_indent
+        if (
+            in_step
+            and current_job is not None
+            and step_uses is not None
+            and RUFF_ACTION_USES_RE.match(step_uses)
+        ):
+            label = step_name if step_name else f"step #{step_idx}"
+            matches.append((current_job, label, step_version))
+        in_step = False
+        step_name = None
+        step_uses = None
+        step_version = None
+        with_indent = None
+
+    def _consume_step_kv(key: str, raw_val: str, key_indent: int) -> None:
+        nonlocal step_name, step_uses, with_indent, block_scalar_indent
+        val = raw_val.strip()
+        if WORKFLOW_BLOCK_SCALAR_RE.match(val):
+            block_scalar_indent = key_indent
+            return
+        if key == "name":
+            parsed = _strip_yaml_scalar_value(val)
+            if parsed:
+                step_name = parsed
+        elif key == "uses":
+            parsed = _strip_yaml_scalar_value(val)
+            if parsed:
+                step_uses = parsed
+        elif key == "with":
+            with_indent = key_indent
+
+    for line in source.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+
+        if block_scalar_indent is not None:
+            if not stripped or indent > block_scalar_indent:
+                continue
+            block_scalar_indent = None
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if not in_jobs:
+            if indent == 0 and re.match(r"^jobs:\s*(?:#.*)?$", stripped):
+                in_jobs = True
+            continue
+
+        if indent == 0:
+            _flush_step()
+            break
+
+        if job_indent is None:
+            job_indent = indent
+
+        if indent == job_indent:
+            _flush_step()
+            job_match = re.match(r"^([A-Za-z0-9_-]+):\s*(?:#.*)?$", stripped)
+            if job_match:
+                current_job = job_match.group(1)
+                job_prop_indent = None
+                in_steps = False
+                steps_indent = None
+                step_indent = None
+                step_idx = 0
+            continue
+
+        if current_job is None or indent < job_indent:
+            continue
+
+        if job_prop_indent is None:
+            job_prop_indent = indent
+
+        if indent == job_prop_indent:
+            _flush_step()
+            in_steps = False
+            steps_indent = None
+            step_indent = None
+            if re.match(r"^steps:\s*(?:#.*)?$", stripped):
+                in_steps = True
+                steps_indent = indent
+                step_idx = 0
+            continue
+
+        if not (in_steps and steps_indent is not None and indent > steps_indent):
+            continue
+
+        if step_indent is None and stripped.startswith("-"):
+            step_indent = indent
+
+        if (
+            step_indent is not None
+            and indent == step_indent
+            and stripped.startswith("-")
+        ):
+            _flush_step()
+            in_step = True
+            step_idx += 1
+            after_dash = stripped[1:].lstrip()
+            kv_match = re.match(r"^([A-Za-z0-9_-]+):(.*)$", after_dash)
+            if kv_match:
+                key_indent = indent + (len(stripped) - len(after_dash))
+                _consume_step_kv(kv_match.group(1), kv_match.group(2), key_indent)
+            continue
+
+        if not in_step:
+            continue
+
+        if with_indent is not None:
+            if indent > with_indent:
+                kv_match = re.match(r"^([A-Za-z0-9_-]+):(.*)$", stripped)
+                if kv_match:
+                    key, val = kv_match.group(1), kv_match.group(2).strip()
+                    if WORKFLOW_BLOCK_SCALAR_RE.match(val):
+                        block_scalar_indent = indent
+                    elif key == "version":
+                        parsed = _strip_yaml_scalar_value(val)
+                        if parsed:
+                            step_version = parsed
+                continue
+            with_indent = None
+
+        kv_match = re.match(r"^([A-Za-z0-9_-]+):(.*)$", stripped)
+        if kv_match:
+            _consume_step_kv(kv_match.group(1), kv_match.group(2), indent)
+
+    _flush_step()
+    return matches
+
+
+def scan_tool_version_parity(root: pathlib.Path) -> list[str]:
+    """Fail if ruff or mypy pins diverge across pyproject.toml, ci.yml, and .github/requirements/."""
+    errors: list[str] = []
+
+    pyproject_path = root / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return ["missing pyproject.toml for tool version parity check"]
+
+    pyproject_source = pyproject_path.read_text(encoding="utf-8")
+    dev_deps = _extract_pyproject_dev_deps_toml(pyproject_source)
+    if dev_deps is None:
+        dev_deps = _extract_pyproject_dev_deps_fallback(pyproject_source)
+
+    expected_pins: dict[str, str] = {}
+    for tool in ("ruff", "mypy"):
+        exact, non_exact = _parse_exact_requirement_pins(dev_deps, tool)
+        unique_exact = list(dict.fromkeys(exact))
+        if len(unique_exact) == 1 and not non_exact:
+            expected_pins[tool] = unique_exact[0]
+        elif len(unique_exact) > 1:
+            errors.append(
+                f"conflicting {tool}== pins in pyproject.toml [project.optional-dependencies].dev: "
+                f"{', '.join(unique_exact)}"
+            )
+        elif non_exact:
+            errors.append(
+                f"non-exact {tool} pin in pyproject.toml [project.optional-dependencies].dev: "
+                f"{non_exact[0]!r} (expected '{tool}==<version>')"
+            )
+        else:
+            errors.append(
+                f"missing exact '{tool}==<version>' pin in pyproject.toml "
+                "[project.optional-dependencies].dev"
+            )
+
+    expected_ruff = expected_pins.get("ruff")
+    ci_workflow_path = root / ".github" / "workflows" / "ci.yml"
+    if not ci_workflow_path.is_file():
+        errors.append("missing .github/workflows/ci.yml for ruff version parity check")
+    elif expected_ruff is not None:
+        ci_source = ci_workflow_path.read_text(encoding="utf-8")
+        ruff_steps = _extract_ruff_action_steps_yaml(ci_source)
+        if ruff_steps is None:
+            ruff_steps = _extract_ruff_action_steps_fallback(ci_source)
+        if not ruff_steps:
+            errors.append(
+                "missing astral-sh/ruff-action step in .github/workflows/ci.yml "
+                f"(expected version {expected_ruff!r} from pyproject.toml)"
+            )
+        for job_name, step_label, actual_version in ruff_steps:
+            if actual_version is None:
+                errors.append(
+                    f"missing 'with.version' input on astral-sh/ruff-action step "
+                    f"{step_label!r} (job {job_name!r}) in .github/workflows/ci.yml "
+                    f"(expected {expected_ruff!r} from pyproject.toml)"
+                )
+            elif actual_version != expected_ruff:
+                errors.append(
+                    f"ruff version mismatch in .github/workflows/ci.yml "
+                    f"(job {job_name!r}, step {step_label!r}): "
+                    f"ruff-action pins {actual_version!r}, expected {expected_ruff!r} "
+                    "from pyproject.toml"
+                )
+
+    expected_mypy = expected_pins.get("mypy")
+    for rel_req in TOOL_VERSION_PARITY_REQ_FILES:
+        req_path = root / rel_req
+        if not req_path.is_file():
+            errors.append(f"missing {rel_req} for mypy version parity check")
+            continue
+        if expected_mypy is None:
+            continue
+        req_lines = req_path.read_text(encoding="utf-8").splitlines()
+        exact, non_exact = _parse_exact_requirement_pins(req_lines, "mypy")
+        for spec in non_exact:
+            errors.append(
+                f"non-exact mypy pin in {rel_req}: {spec!r} "
+                f"(expected 'mypy=={expected_mypy}' from pyproject.toml)"
+            )
+        if not exact and not non_exact:
+            errors.append(
+                f"missing 'mypy=={expected_mypy}' pin in {rel_req} "
+                "(expected from pyproject.toml)"
+            )
+        for actual_ver in exact:
+            if actual_ver != expected_mypy:
+                errors.append(
+                    f"mypy version mismatch in {rel_req}: "
+                    f"pins 'mypy=={actual_ver}', expected 'mypy=={expected_mypy}' "
+                    "from pyproject.toml"
+                )
+
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1814,7 +2732,10 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_roadmap_stage_filenames(root))
     errors.extend(scan_golden_fixtures(root))
     errors.extend(scan_workflow_supply_chain(root))
+    errors.extend(scan_wheel_workflow_verification(root))
     errors.extend(scan_dockerfile_supply_chain(root))
+    errors.extend(scan_local_tooling_portability(root))
+    errors.extend(scan_tool_version_parity(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
         errors.extend(scan_new_undocumented_exports(root, base_ref))

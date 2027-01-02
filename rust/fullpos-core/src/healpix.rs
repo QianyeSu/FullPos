@@ -18,6 +18,8 @@
 )]
 
 use core::f64::consts::PI;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::streaming::{par_chunks_mut, STREAM_TILE_COLS};
 
@@ -806,10 +808,202 @@ pub fn fij_corner_to_z_lon(nside: usize, face: usize, ix: usize, iy: usize) -> (
     (z.clamp(-1.0, 1.0), phi)
 }
 
+type HealpixLutKey = (usize, bool);
+
+struct HealpixLutEntry {
+    key: HealpixLutKey,
+    bytes: usize,
+    last_used: u64,
+    lut: Arc<Vec<u32>>,
+}
+
+#[derive(Default)]
+struct HealpixLutCacheInner {
+    entries: Vec<HealpixLutEntry>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+struct HealpixLutCache {
+    max_entries: AtomicUsize,
+    max_bytes: AtomicUsize,
+    inner: Mutex<HealpixLutCacheInner>,
+}
+
+impl HealpixLutCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: AtomicUsize::new(max_entries.max(1)),
+            max_bytes: AtomicUsize::new(max_bytes.max(1)),
+            inner: Mutex::new(HealpixLutCacheInner::default()),
+        }
+    }
+
+    fn evict_one_lru(guard: &mut HealpixLutCacheInner, evicted: &mut Vec<Arc<Vec<u32>>>) -> bool {
+        if let Some((evict_idx, _)) = guard
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.last_used)
+        {
+            let removed = guard.entries.swap_remove(evict_idx);
+            guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes);
+            evicted.push(removed.lut);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn evict_excess(
+        guard: &mut HealpixLutCacheInner,
+        max_entries: usize,
+        max_bytes: usize,
+        evicted: &mut Vec<Arc<Vec<u32>>>,
+    ) {
+        while guard.entries.len() > max_entries {
+            if !Self::evict_one_lru(guard, evicted) {
+                break;
+            }
+        }
+        while guard.entries.len() > 1 && guard.total_bytes > max_bytes {
+            if !Self::evict_one_lru(guard, evicted) {
+                break;
+            }
+        }
+    }
+
+    fn get(&self, key: HealpixLutKey) -> Option<Arc<Vec<u32>>> {
+        let mut guard = self.inner.lock().ok()?;
+        let next_tick = guard.clock.wrapping_add(1);
+        let mut hit = None;
+        for entry in &mut guard.entries {
+            if entry.key == key {
+                entry.last_used = next_tick;
+                hit = Some(Arc::clone(&entry.lut));
+                break;
+            }
+        }
+        if hit.is_some() {
+            guard.clock = next_tick;
+        }
+        hit
+    }
+
+    fn insert_or_get(&self, key: HealpixLutKey, lut: Arc<Vec<u32>>, bytes: usize) -> Arc<Vec<u32>> {
+        let mut evicted = Vec::new();
+        let result = if let Ok(mut guard) = self.inner.lock() {
+            guard.clock = guard.clock.wrapping_add(1);
+            let tick = guard.clock;
+            if let Some(existing) = guard.entries.iter_mut().find(|e| e.key == key) {
+                existing.last_used = tick;
+                Arc::clone(&existing.lut)
+            } else {
+                let cap = self.max_entries.load(Ordering::Relaxed).max(1);
+                let byte_cap = self.max_bytes.load(Ordering::Relaxed).max(1);
+                while guard.entries.len() >= cap {
+                    if !Self::evict_one_lru(&mut guard, &mut evicted) {
+                        break;
+                    }
+                }
+                guard.total_bytes = guard.total_bytes.saturating_add(bytes);
+                guard.entries.push(HealpixLutEntry {
+                    key,
+                    bytes,
+                    last_used: tick,
+                    lut: Arc::clone(&lut),
+                });
+                while guard.entries.len() > 1 && guard.total_bytes > byte_cap {
+                    if !Self::evict_one_lru(&mut guard, &mut evicted) {
+                        break;
+                    }
+                }
+                lut
+            }
+        } else {
+            lut
+        };
+        drop(evicted);
+        result
+    }
+
+    fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        let cap = max_entries.max(1);
+        let byte_cap = max_bytes.max(1);
+        self.max_entries.store(cap, Ordering::Relaxed);
+        self.max_bytes.store(byte_cap, Ordering::Relaxed);
+        let mut evicted = Vec::new();
+        if let Ok(mut guard) = self.inner.lock() {
+            Self::evict_excess(&mut guard, cap, byte_cap, &mut evicted);
+        }
+        drop(evicted);
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.inner.lock().map_or(0, |g| g.total_bytes)
+    }
+
+    fn clear(&self) {
+        let mut evicted = Vec::new();
+        if let Ok(mut guard) = self.inner.lock() {
+            evicted.extend(guard.entries.drain(..).map(|e| e.lut));
+            guard.total_bytes = 0;
+        }
+        drop(evicted);
+    }
+}
+
+static GLOBAL_HEALPIX_LUT_CACHE: OnceLock<HealpixLutCache> = OnceLock::new();
+
+fn global_healpix_lut_cache() -> &'static HealpixLutCache {
+    GLOBAL_HEALPIX_LUT_CACHE.get_or_init(|| {
+        HealpixLutCache::new(
+            crate::runtime_config::healpix_coord_cache_size(),
+            crate::runtime_config::horizontal_cache_max_bytes(),
+        )
+    })
+}
+
+/// Clear all cached HEALPix ring/nested reorder lookup tables.
+pub fn clear_healpix_lut_cache() {
+    if let Some(cache) = GLOBAL_HEALPIX_LUT_CACHE.get() {
+        cache.clear();
+    }
+}
+
+/// Return the estimated memory footprint (in bytes) of cached HEALPix reorder lookup tables.
+#[inline]
+pub fn cached_healpix_lut_bytes() -> usize {
+    GLOBAL_HEALPIX_LUT_CACHE
+        .get()
+        .map_or(0, HealpixLutCache::total_bytes)
+}
+
+/// Synchronize the HEALPix LUT cache entry and byte limits from [`crate::runtime_config`].
+pub fn sync_healpix_lut_cache_limit() {
+    if let Some(cache) = GLOBAL_HEALPIX_LUT_CACHE.get() {
+        cache.set_limits(
+            crate::runtime_config::healpix_coord_cache_size(),
+            crate::runtime_config::horizontal_cache_max_bytes(),
+        );
+    }
+}
+
+fn get_or_build_healpix_lut(spec: HealpixGridSpec, ring_to_nested: bool) -> Arc<Vec<u32>> {
+    let key = (spec.nside, ring_to_nested);
+    let cache = global_healpix_lut_cache();
+    if let Some(hit) = cache.get(key) {
+        return hit;
+    }
+    let lut = Arc::new(build_healpix_lut(spec, ring_to_nested));
+    let bytes = lut.capacity().saturating_mul(core::mem::size_of::<u32>());
+    cache.insert_or_get(key, lut, bytes)
+}
+
 struct HealpixReorderPlan {
     ring_to_nested: bool,
     par: bool,
-    lut: Option<Vec<u32>>,
+    lut: Option<Arc<Vec<u32>>>,
 }
 
 #[inline(never)]
@@ -820,19 +1014,28 @@ struct HealpixReorderPlan {
 fn build_healpix_lut(spec: HealpixGridSpec, ring_to_nested: bool) -> Vec<u32> {
     let np = spec.npoints;
     let par = crate::streaming::should_parallelize(np);
-    let mut lut = vec![0_u32; np];
-    if ring_to_nested {
-        par_chunks_mut(&mut lut, STREAM_TILE_COLS * 4, par, |start, chunk| {
-            for (k, dst) in chunk.iter_mut().enumerate() {
-                *dst = spec.nest_to_ring(start.saturating_add(k)) as u32;
-            }
-        });
-    } else {
-        par_chunks_mut(&mut lut, STREAM_TILE_COLS * 4, par, |start, chunk| {
-            for (k, dst) in chunk.iter_mut().enumerate() {
-                *dst = spec.ring_to_nest(start.saturating_add(k)) as u32;
-            }
-        });
+    let tile = STREAM_TILE_COLS.saturating_mul(4);
+    let mut lut = Vec::with_capacity(np);
+    {
+        let spare = &mut lut.spare_capacity_mut()[..np];
+        if ring_to_nested {
+            par_chunks_mut(spare, tile, par, |start, chunk| {
+                for (k, dst) in chunk.iter_mut().enumerate() {
+                    dst.write(spec.nest_to_ring(start.saturating_add(k)) as u32);
+                }
+            });
+        } else {
+            par_chunks_mut(spare, tile, par, |start, chunk| {
+                for (k, dst) in chunk.iter_mut().enumerate() {
+                    dst.write(spec.ring_to_nest(start.saturating_add(k)) as u32);
+                }
+            });
+        }
+    }
+    // SAFETY: `par_chunks_mut` partitions `spare[..np]` into disjoint contiguous chunks
+    // covering every index `0..np`, and every slot is initialized via `MaybeUninit::write`.
+    unsafe {
+        lut.set_len(np);
     }
     lut
 }
@@ -868,8 +1071,8 @@ fn prepare_healpix_reorder(
         (HealpixOrder::Ring, HealpixOrder::Nested)
     );
     let par = crate::streaming::should_parallelize(expected);
-    let lut = if nfields > 1 && u32::try_from(np).is_ok() {
-        Some(build_healpix_lut(spec, ring_to_nested))
+    let lut = if u32::try_from(np).is_ok() {
+        Some(get_or_build_healpix_lut(spec, ring_to_nested))
     } else {
         None
     };
@@ -887,85 +1090,67 @@ fn prepare_healpix_reorder(
 )]
 fn reorder_width<W: Copy + Send + Sync>(
     values: &[W],
-    nfields: usize,
     spec: HealpixGridSpec,
     plan: &HealpixReorderPlan,
 ) -> Vec<W> {
     let np = spec.npoints;
     let expected = values.len();
+    let tile = STREAM_TILE_COLS * 4;
 
-    // Single-field fast path: 0-byte LUT allocation, single direct write pass.
-    if nfields == 1 {
-        let Some(&first) = values.first() else {
-            return Vec::new();
-        };
-        let mut out = vec![first; np];
-        if plan.ring_to_nested {
-            par_chunks_mut(&mut out, STREAM_TILE_COLS * 4, plan.par, |start, chunk| {
-                for (k, dst) in chunk.iter_mut().enumerate() {
-                    *dst = values[spec.nest_to_ring(start + k)];
-                }
-            });
-        } else {
-            par_chunks_mut(&mut out, STREAM_TILE_COLS * 4, plan.par, |start, chunk| {
-                for (k, dst) in chunk.iter_mut().enumerate() {
-                    *dst = values[spec.ring_to_nest(start + k)];
-                }
-            });
-        }
-        return out;
-    }
-
-    // Multi-field path with precomputed `u32` LUT.
+    // Cached `u32` LUT path (`np <= u32::MAX`): field-tiled parallel writes with zero per-pixel division.
     if let Some(lut) = plan.lut.as_deref() {
-        if plan.par {
-            let Some(&first) = values.first() else {
-                return Vec::new();
-            };
-            let mut out = vec![first; expected];
-            par_chunks_mut(&mut out, STREAM_TILE_COLS * 4, true, |start, chunk| {
-                for (k, dst) in chunk.iter_mut().enumerate() {
-                    let idx = start + k;
-                    let f = idx / np;
-                    let i = idx - f * np;
-                    *dst = values[f * np + lut[i] as usize];
-                }
-            });
-            return out;
-        }
+        let lut_slice = lut.as_slice();
         let mut out = Vec::with_capacity(expected);
-        for f in 0..nfields {
-            let src = &values[f * np..(f + 1) * np];
-            out.extend(lut.iter().map(|&src_idx| src[src_idx as usize]));
+        {
+            let spare = &mut out.spare_capacity_mut()[..expected];
+            par_chunks_mut(spare, np, plan.par, |field_start, field_out| {
+                let src = &values[field_start..field_start + np];
+                par_chunks_mut(field_out, tile, plan.par, |pix_start, chunk| {
+                    let lut_chunk = &lut_slice[pix_start..pix_start + chunk.len()];
+                    for (dst, &src_idx) in chunk.iter_mut().zip(lut_chunk.iter()) {
+                        dst.write(src[src_idx as usize]);
+                    }
+                });
+            });
+        }
+        // SAFETY: outer `par_chunks_mut` covers all `nfields` fields of length `np` disjointly
+        // (`nfields * np == expected`), and inner `par_chunks_mut` initializes every slot via `MaybeUninit::write`.
+        unsafe {
+            out.set_len(expected);
         }
         return out;
     }
 
-    // Ultra-large grid fallback (`np > u32::MAX`): compute index on the fly with zero LUT RAM.
-    let map_idx = |idx: usize| {
-        let f = idx / np;
-        let i = idx - f * np;
-        let src_idx = if plan.ring_to_nested {
-            spec.nest_to_ring(i)
+    // Ultra-large grid fallback (`np > u32::MAX`): compute index on the fly with zero LUT RAM and zero division.
+    let mut out = Vec::with_capacity(expected);
+    {
+        let spare = &mut out.spare_capacity_mut()[..expected];
+        if plan.ring_to_nested {
+            par_chunks_mut(spare, np, plan.par, |field_start, field_out| {
+                let src = &values[field_start..field_start + np];
+                par_chunks_mut(field_out, tile, plan.par, |pix_start, chunk| {
+                    for (k, dst) in chunk.iter_mut().enumerate() {
+                        dst.write(src[spec.nest_to_ring(pix_start + k)]);
+                    }
+                });
+            });
         } else {
-            spec.ring_to_nest(i)
-        };
-        values[f * np + src_idx]
-    };
-    if plan.par {
-        let Some(&first) = values.first() else {
-            return Vec::new();
-        };
-        let mut out = vec![first; expected];
-        par_chunks_mut(&mut out, STREAM_TILE_COLS * 4, true, |start, chunk| {
-            for (k, dst) in chunk.iter_mut().enumerate() {
-                *dst = map_idx(start + k);
-            }
-        });
-        out
-    } else {
-        (0..expected).map(map_idx).collect()
+            par_chunks_mut(spare, np, plan.par, |field_start, field_out| {
+                let src = &values[field_start..field_start + np];
+                par_chunks_mut(field_out, tile, plan.par, |pix_start, chunk| {
+                    for (k, dst) in chunk.iter_mut().enumerate() {
+                        dst.write(src[spec.ring_to_nest(pix_start + k)]);
+                    }
+                });
+            });
+        }
     }
+    // SAFETY: outer and inner `par_chunks_mut` partition `spare[..expected]` disjointly and
+    // initialize every slot via `MaybeUninit::write`.
+    unsafe {
+        out.set_len(expected);
+    }
+    out
 }
 
 /// Permute a batch `(nfields, npix)` of HEALPix fields between `Ring` and `Nested` ordering.
@@ -994,7 +1179,7 @@ pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
         // `reorder_width` returns a `Vec<Raw4>` matching `Vec<T>`'s allocator layout.
         let src =
             unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<Raw4>(), values.len()) };
-        let mut out = std::mem::ManuallyDrop::new(reorder_width(src, nfields, spec, &plan));
+        let mut out = std::mem::ManuallyDrop::new(reorder_width(src, spec, &plan));
         // SAFETY: `out` has identical 4-byte size, alignment, and non-drop layout as `T`,
         // and ownership was transferred into `ManuallyDrop` to prevent double-free.
         return Ok(unsafe {
@@ -1007,14 +1192,14 @@ pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
         // `reorder_width` returns a `Vec<Raw8>` matching `Vec<T>`'s allocator layout.
         let src =
             unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<Raw8>(), values.len()) };
-        let mut out = std::mem::ManuallyDrop::new(reorder_width(src, nfields, spec, &plan));
+        let mut out = std::mem::ManuallyDrop::new(reorder_width(src, spec, &plan));
         // SAFETY: `out` has identical 8-byte size, alignment, and non-drop layout as `T`,
         // and ownership was transferred into `ManuallyDrop` to prevent double-free.
         return Ok(unsafe {
             Vec::from_raw_parts(out.as_mut_ptr().cast::<T>(), out.len(), out.capacity())
         });
     }
-    Ok(reorder_width(values, nfields, spec, &plan))
+    Ok(reorder_width(values, spec, &plan))
 }
 
 const PLL: [usize; 12] = [1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7];
@@ -1560,5 +1745,212 @@ mod tests {
     fn ring_to_nest_oob_panics_cleanly_without_underflow_loop() {
         let g = HealpixGridSpec::new(2, HealpixOrder::Nested).unwrap();
         let _ = g.ring_to_nest(g.npoints + 3);
+    }
+
+    #[test]
+    fn healpix_reorder_bit_exact_special_floats_f32_and_f64() {
+        // Test both serial (H8) and parallel (H64) sizes, single-field and multi-field,
+        // and both directions for strict 0.0 ULP bit-exact preservation including custom
+        // NaN payloads, -0.0, +/-INFINITY, and subnormals.
+        let special_f32: [f32; 8] = [
+            f32::from_bits(0x7fc0_1234), // custom quiet NaN payload
+            f32::from_bits(0x7f80_0001), // signaling-bit NaN payload
+            f32::from_bits(0xffc0_cafe), // negative custom NaN payload
+            -0.0_f32,
+            0.0_f32,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x0000_0001), // smallest positive subnormal
+        ];
+        let special_f64: [f64; 8] = [
+            f64::from_bits(0x7ff8_0000_0000_1234), // custom quiet NaN payload
+            f64::from_bits(0x7ff0_0000_0000_0001), // signaling-bit NaN payload
+            f64::from_bits(0xfff8_dead_beef_cafe), // negative custom NaN payload
+            -0.0_f64,
+            0.0_f64,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(0x0000_0000_0000_0001), // smallest positive subnormal
+        ];
+
+        for nside in [8usize, 64usize] {
+            let ring = HealpixGridSpec::new(nside, HealpixOrder::Ring).unwrap();
+            let nest = HealpixGridSpec::new(nside, HealpixOrder::Nested).unwrap();
+            let np = ring.npoints;
+
+            for nfields in [1usize, 3usize] {
+                let vals32: Vec<f32> = (0..nfields * np)
+                    .map(|idx| {
+                        if idx % 7 == 0 {
+                            special_f32[(idx / 7) % special_f32.len()]
+                        } else {
+                            (idx as f32) * 0.125 - 10.0
+                        }
+                    })
+                    .collect();
+
+                let n32 =
+                    healpix_reorder_batch(&vals32, nfields, ring, HealpixOrder::Nested).unwrap();
+                for f in 0..nfields {
+                    for i in 0..np {
+                        let got = n32[f * np + i].to_bits();
+                        let exp = vals32[f * np + nest.nest_to_ring(i)].to_bits();
+                        assert_eq!(got, exp, "f32 r->n bit mismatch nside={nside} f={f} i={i}");
+                    }
+                }
+                let r32 = healpix_reorder_batch(&n32, nfields, nest, HealpixOrder::Ring).unwrap();
+                for idx in 0..vals32.len() {
+                    assert_eq!(
+                        r32[idx].to_bits(),
+                        vals32[idx].to_bits(),
+                        "f32 roundtrip bit mismatch nside={nside} nfields={nfields} idx={idx}"
+                    );
+                }
+
+                let vals64: Vec<f64> = (0..nfields * np)
+                    .map(|idx| {
+                        if idx % 7 == 0 {
+                            special_f64[(idx / 7) % special_f64.len()]
+                        } else {
+                            (idx as f64) * 0.0625 - 25.0
+                        }
+                    })
+                    .collect();
+
+                let n64 =
+                    healpix_reorder_batch(&vals64, nfields, ring, HealpixOrder::Nested).unwrap();
+                for f in 0..nfields {
+                    for i in 0..np {
+                        let got = n64[f * np + i].to_bits();
+                        let exp = vals64[f * np + nest.nest_to_ring(i)].to_bits();
+                        assert_eq!(got, exp, "f64 r->n bit mismatch nside={nside} f={f} i={i}");
+                    }
+                }
+                let r64 = healpix_reorder_batch(&n64, nfields, nest, HealpixOrder::Ring).unwrap();
+                for idx in 0..vals64.len() {
+                    assert_eq!(
+                        r64[idx].to_bits(),
+                        vals64[idx].to_bits(),
+                        "f64 roundtrip bit mismatch nside={nside} nfields={nfields} idx={idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn healpix_reorder_fallback_no_lut_matches_reference() {
+        let ring = HealpixGridSpec::new(64, HealpixOrder::Ring).unwrap();
+        let nest = HealpixGridSpec::new(64, HealpixOrder::Nested).unwrap();
+        let np = ring.npoints;
+        let nfields = 3usize;
+        let vals: Vec<f64> = (0..nfields * np).map(|i| i as f64).collect();
+
+        for par in [false, true] {
+            let plan_r2n = HealpixReorderPlan {
+                ring_to_nested: true,
+                par,
+                lut: None,
+            };
+            let n_out = reorder_width(&vals, ring, &plan_r2n);
+            for f in 0..nfields {
+                for i in 0..np {
+                    assert_eq!(
+                        n_out[f * np + i].to_bits(),
+                        vals[f * np + nest.nest_to_ring(i)].to_bits()
+                    );
+                }
+            }
+
+            let plan_n2r = HealpixReorderPlan {
+                ring_to_nested: false,
+                par,
+                lut: None,
+            };
+            let r_out = reorder_width(&n_out, nest, &plan_n2r);
+            assert_eq!(r_out, vals);
+        }
+    }
+
+    #[test]
+    fn healpix_lut_cache_lru_entry_and_byte_eviction() {
+        let cache = HealpixLutCache::new(2, 1024);
+        assert_eq!(cache.total_bytes(), 0);
+
+        let a = Arc::new(vec![1_u32; 64]); // 256 bytes
+        let b = Arc::new(vec![2_u32; 64]); // 256 bytes
+        let c = Arc::new(vec![3_u32; 64]); // 256 bytes
+
+        let a_ref = cache.insert_or_get((4, true), Arc::clone(&a), 256);
+        assert!(Arc::ptr_eq(&a_ref, &a));
+        assert_eq!(cache.total_bytes(), 256);
+
+        let _ = cache.insert_or_get((8, true), Arc::clone(&b), 256);
+        assert_eq!(cache.total_bytes(), 512);
+
+        // Touch (4, true) so (8, true) becomes LRU.
+        let hit = cache.get((4, true)).unwrap();
+        assert!(Arc::ptr_eq(&hit, &a));
+
+        // Insert (16, true) -> evicts (8, true) due to max_entries=2.
+        let _ = cache.insert_or_get((16, true), Arc::clone(&c), 256);
+        assert_eq!(cache.total_bytes(), 512);
+        assert!(cache.get((4, true)).is_some());
+        assert!(cache.get((16, true)).is_some());
+        assert!(cache.get((8, true)).is_none());
+
+        // Lower byte budget to 300 bytes -> evicts oldest entry, leaving only latest.
+        cache.set_limits(2, 300);
+        assert_eq!(cache.total_bytes(), 256);
+        assert!(cache.get((16, true)).is_some());
+        assert!(cache.get((4, true)).is_none());
+
+        // Clear resets to 0.
+        cache.clear();
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(cache.get((16, true)).is_none());
+    }
+
+    #[test]
+    fn healpix_reorder_edge_cases_and_errors() {
+        let ring4 = HealpixGridSpec::new(4, HealpixOrder::Ring).unwrap();
+        let nest4 = HealpixGridSpec::new(4, HealpixOrder::Nested).unwrap();
+        let np = ring4.npoints;
+
+        // nfields == 0 returns empty Vec.
+        let empty: Vec<f64> = Vec::new();
+        assert_eq!(
+            healpix_reorder_batch(&empty, 0, ring4, HealpixOrder::Nested).unwrap(),
+            empty
+        );
+
+        // spec.order == to_order returns identical copy.
+        let vals: Vec<f64> = (0..np).map(|i| i as f64).collect();
+        assert_eq!(
+            healpix_reorder_batch(&vals, 1, ring4, HealpixOrder::Ring).unwrap(),
+            vals
+        );
+        assert_eq!(
+            healpix_reorder_batch(&vals, 1, nest4, HealpixOrder::Nested).unwrap(),
+            vals
+        );
+
+        // Non-power-of-two nside errors on ring <-> nested reorder.
+        let ring3 = HealpixGridSpec::new(3, HealpixOrder::Ring).unwrap();
+        let vals3 = vec![0.0_f64; ring3.npoints];
+        assert!(matches!(
+            healpix_reorder_batch(&vals3, 1, ring3, HealpixOrder::Nested),
+            Err(FullposError::InvalidGrid(_))
+        ));
+
+        // Dimension mismatch errors.
+        assert!(matches!(
+            healpix_reorder_batch(&vals[..np - 1], 1, ring4, HealpixOrder::Nested),
+            Err(FullposError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            healpix_reorder_batch(&vals, 2, ring4, HealpixOrder::Nested),
+            Err(FullposError::DimensionMismatch { .. })
+        ));
     }
 }

@@ -1983,6 +1983,12 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
 
     /// Set or replace convective cloud base height \[m\].
     pub fn set_convective_base(&mut self, cbase_conv_m: &[T]) -> Result<()> {
+        ensure_not_consumed(self.tracker.consumed)?;
+        if self.tracker.next_k != self.tracker.nlev {
+            return Err(FullposError::InvalidArgument(
+                "StreamingCloudBaseAccumulator::set_convective_base must be called before feeding chunks or after reset()".to_string(),
+            ));
+        }
         verify_len("cbase_conv_m", cbase_conv_m, self.tracker.ncol)?;
         self.cbase_conv_m = opt_to_f64_vec(Some(cbase_conv_m));
         Ok(())

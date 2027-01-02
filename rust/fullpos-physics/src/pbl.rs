@@ -1646,6 +1646,12 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
 
     /// Set or replace precomputed lifting condensation level heights `lcl` \[m\].
     pub fn set_lcl(&mut self, lcl: &[T]) -> Result<()> {
+        ensure_not_consumed(self.tracker.consumed)?;
+        if self.tracker.expected_k_stop != self.tracker.nlev {
+            return Err(FullposError::InvalidArgument(
+                "StreamingInversionAccumulator::set_lcl must be called before feeding chunks or after reset()".to_string(),
+            ));
+        }
         check_len("lcl", lcl, self.tracker.ncol)?;
         self.lcl = Some(lcl.iter().map(|v| v.to_f64()).collect());
         Ok(())

@@ -64,6 +64,7 @@ from ._stream_dispatch import (
     parse_chunks_arg,
     pressure_coord_in_pa as _pressure_coord_in_pa,
     resolve_leading_chunks_arg,
+    resolve_leading_slab_chunks,
     resolve_numpy_column_slab_size,
     resolve_vertical_dataset_selection,
     slice_aligned as _slice_aligned,
@@ -1040,6 +1041,7 @@ def _auto_lead_chunks_for_budget(
     explicit_chunks: dict[str, int] | None = None,
     exclude_dims: tuple[str, ...] = (),
     raw_chunks: Any = None,
+    auto_stream: bool | None = None,
 ) -> dict[str, int] | None:
     """Choose leading-dimension chunks under tight ``max_mem`` or lazy Dask leading chunks."""
     excl = set(exclude_dims)
@@ -1065,35 +1067,28 @@ def _auto_lead_chunks_for_budget(
         for k, v in dask_lc.items():
             merged[k] = min(merged[k], v) if k in merged else v
 
-    nlev = max(1, int(da.sizes[vdim])) if (vdim is not None and vdim in da.dims) else 1
-    ncol = max(1, int(da.size) // nlev) if da.size > 0 else 0
-    if ncol > 1:
-        itemsize = max(1, int(getattr(getattr(da, "dtype", None), "itemsize", 8)))
-        n_fields = max(1, int(n_3d_fields)) + int(include_output_3d)
-        target_cols = _resolve_col_batch_size(
-            ncol,
-            nlev,
-            itemsize,
-            name=name,
-            n_fields=n_fields,
-        )
-        if target_cols < ncol:
-            remaining_inner = 1
-            for d_str in reversed(da.dims):
-                if d_str == vdim:
-                    continue
-                sz = int(da.sizes[d_str])
-                if str(d_str) in excl:
-                    remaining_inner *= sz
-                    continue
-                if sz * remaining_inner <= target_cols:
-                    remaining_inner *= sz
-                else:
-                    step = max(1, target_cols // remaining_inner)
-                    merged[str(d_str)] = (
-                        min(merged[str(d_str)], step) if str(d_str) in merged else step
-                    )
-                    remaining_inner *= step
+    if auto_stream is False:
+        return merged or None
+
+    all_exclude = (
+        (*exclude_dims, vdim)
+        if vdim is not None and vdim not in excl
+        else tuple(exclude_dims)
+    )
+    itemsize = max(1, int(getattr(getattr(da, "dtype", None), "itemsize", 8)))
+    n_fields = max(1, int(n_3d_fields)) + int(include_output_3d)
+    budget_lc = resolve_leading_slab_chunks(
+        da,
+        exclude_dims=all_exclude,
+        vdim=vdim,
+        n_fields=n_fields,
+        itemsize=itemsize,
+        vertical_streaming_supported=False,
+        force_stream=(auto_stream is True and not merged),
+    )
+    if budget_lc:
+        for k, v in budget_lc.items():
+            merged[k] = min(merged[k], v) if k in merged else v
     return merged or None
 
 
@@ -1483,6 +1478,7 @@ def _run_column_integral_da_values(
             name="column_integral",
             explicit_chunks=lead_chunks,
             raw_chunks=chunks,
+            auto_stream=auto_stream,
         )
     selections = list(
         _leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=lead_chunks)
@@ -2576,6 +2572,7 @@ def diagnose_ivt(
                     name="diagnose_ivt",
                     explicit_chunks=lead_chunks,
                     raw_chunks=chunks,
+                    auto_stream=auto_stream,
                 )
             selections = list(
                 _leading_chunk_selections(q_da, vertical_dim=vdim, chunks=lead_chunks)
@@ -2986,6 +2983,7 @@ def diagnose_column_energy(
                     name="diagnose_column_energy",
                     explicit_chunks=lead_chunks,
                     raw_chunks=chunks,
+                    auto_stream=auto_stream,
                 )
             selections = list(
                 _leading_chunk_selections(t_da, vertical_dim=vdim, chunks=lead_chunks)

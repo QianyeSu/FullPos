@@ -28,12 +28,16 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 import numpy as np
 
 from ._grid_utils import (
+    _IDENTITY_ORIENT,
+    RegularGridOrient,
     _chunk_slices,
+    _extract_numeric_1d_coord,
     _horizontal_shape,
     _leading_coords,
     _move_horizontal_axes_to_end,
     _move_horizontal_from_end,
     _native_pl,
+    _resolve_regular_grid_orient,
 )
 from ._resource_budget import (
     OperatorCostProfile,
@@ -387,6 +391,7 @@ def _prepare_grid_view(
     tuple[int, ...],
     Any | None,
     bool,
+    RegularGridOrient,
 ]:
     da = values if is_dataarray(values) else None
     raw = da.data if da is not None else values
@@ -403,6 +408,11 @@ def _prepare_grid_view(
     work_dtype = (
         np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
     )
+    if da is not None and not grid.is_reduced and len(orig_axes) == 2:
+        hdims = (str(da.dims[orig_axes[0]]), str(da.dims[orig_axes[1]]))
+        orient = _resolve_regular_grid_orient(da, hdims, grid)
+    else:
+        orient = _IDENTITY_ORIENT
     return (
         moved,
         leading_shape,
@@ -412,14 +422,27 @@ def _prepare_grid_view(
         expected_shape,
         da,
         is_dask,
+        orient,
     )
 
 
 def _align_wind_dataarrays(u: Any, v: Any) -> tuple[Any, Any]:
-    if is_dataarray(u) and is_dataarray(v) and u.dims != v.dims:
-        if set(u.dims) != set(v.dims):
-            raise ValueError(f"u dims {u.dims!r} do not match v dims {v.dims!r}")
-        v = v.transpose(*u.dims)
+    if is_dataarray(u) and is_dataarray(v):
+        if u.dims != v.dims:
+            if set(u.dims) != set(v.dims):
+                raise ValueError(f"u dims {u.dims!r} do not match v dims {v.dims!r}")
+            v = v.transpose(*u.dims)
+        for dim in u.dims:
+            dim_s = str(dim)
+            u_vals = _extract_numeric_1d_coord(u, dim_s)
+            v_vals = _extract_numeric_1d_coord(v, dim_s)
+            if u_vals is not None and v_vals is not None:
+                if u_vals.shape != v_vals.shape or not np.allclose(
+                    u_vals, v_vals, rtol=1.0e-6, atol=1.0e-6
+                ):
+                    raise ValueError(
+                        f"u and v have mismatched {dim_s!r} coordinates/orientation"
+                    )
     return u, v
 
 
@@ -731,6 +754,7 @@ def _build_schmidt_target_da(
     lat_p: float,
     history_msg: str,
     name_suffix: str = "",
+    preserve_horiz_coords: bool = False,
 ) -> xr.DataArray:
     xr = import_xarray()
     target_shape = _horizontal_shape(target_grid)
@@ -770,11 +794,27 @@ def _build_schmidt_target_da(
         coords["latitude"] = ((pdim,), lat_geo, dict(_LAT_ATTRS))
         coords["longitude"] = ((pdim,), lon_geo, dict(_LON_ATTRS))
     elif untilted:
-        target_dims = ("latitude", "longitude")
-        lat_1d = lat_geo.reshape(target_grid.nlat, target_grid.work_nlon)[:, 0].copy()
-        lon_1d = lon_geo.reshape(target_grid.nlat, target_grid.work_nlon)[0, :].copy()
-        coords["latitude"] = (("latitude",), lat_1d, dict(_LAT_ATTRS))
-        coords["longitude"] = (("longitude",), lon_1d, dict(_LON_ATTRS))
+        src_hdims = tuple(src_dims[ax] for ax in orig_axes)
+        if (
+            preserve_horiz_coords
+            and len(src_hdims) == 2
+            and all(d in template.coords for d in src_hdims)
+        ):
+            target_dims = src_hdims
+            hdim_set = set(src_hdims)
+            for cname, coord in template.coords.items():
+                if coord.dims and set(coord.dims).issubset(hdim_set):
+                    coords[cname] = coord
+        else:
+            target_dims = ("latitude", "longitude")
+            lat_1d = lat_geo.reshape(target_grid.nlat, target_grid.work_nlon)[
+                :, 0
+            ].copy()
+            lon_1d = lon_geo.reshape(target_grid.nlat, target_grid.work_nlon)[
+                0, :
+            ].copy()
+            coords["latitude"] = (("latitude",), lat_1d, dict(_LAT_ATTRS))
+            coords["longitude"] = (("longitude",), lon_1d, dict(_LON_ATTRS))
     else:
         target_dims = ("y", "x")
         lat_comp = (
@@ -1080,15 +1120,35 @@ def schmidt_rotate_winds(
         if lon is not None or lat is not None:
             raise ValueError("specify either grid or (lon, lat), not both")
         g = _ensure_grid(grid)
-        u_moved, u_lead, u_axes, u_inv_perm, u_dt, u_hshape, u_da, u_is_dask = (
-            _prepare_grid_view(u, g, axis=axis)
-        )
-        v_moved, v_lead, v_axes, v_inv_perm, v_dt, _, v_da, v_is_dask = (
-            _prepare_grid_view(v, g, axis=axis)
-        )
+        (
+            u_moved,
+            u_lead,
+            u_axes,
+            u_inv_perm,
+            u_dt,
+            u_hshape,
+            u_da,
+            u_is_dask,
+            u_orient,
+        ) = _prepare_grid_view(u, g, axis=axis)
+        (
+            v_moved,
+            v_lead,
+            v_axes,
+            v_inv_perm,
+            v_dt,
+            _,
+            v_da,
+            v_is_dask,
+            v_orient,
+        ) = _prepare_grid_view(v, g, axis=axis)
         if u_lead != v_lead or u_axes != v_axes:
             raise ValueError(
                 f"u leading shape {u_lead} does not match v leading shape {v_lead}"
+            )
+        if u_orient != v_orient:
+            raise ValueError(
+                "u and v have mismatched regular horizontal coordinate orientation"
             )
         work_dtype = (
             np.dtype(np.float32)
@@ -1114,8 +1174,8 @@ def schmidt_rotate_winds(
 
             def _rot_grid_blk(ub: np.ndarray, vb: np.ndarray) -> np.ndarray:
                 uo_b, vo_b = schmidt_rotate_winds(
-                    np.asarray(ub),
-                    np.asarray(vb),
+                    u_orient.to_canonical(np.asarray(ub)),
+                    u_orient.to_canonical(np.asarray(vb)),
                     grid=g,
                     rstret=c,
                     lon_p=lp,
@@ -1125,7 +1185,10 @@ def schmidt_rotate_winds(
                     chunk_size=chunk_size,
                     num_threads=num_threads,
                 )
-                return np.stack([uo_b, vo_b], axis=0)
+                return np.stack(
+                    [u_orient.from_canonical(uo_b), u_orient.from_canonical(vo_b)],
+                    axis=0,
+                )
 
             uo_end, vo_end = _map_blocks_schmidt_pair(
                 u_moved,
@@ -1146,8 +1209,8 @@ def schmidt_rotate_winds(
             fn = _load_native_fn("schmidt_rotate_winds")
             pl = _native_pl(g)
             uo_end, vo_end = _run_slabbed_pair(
-                u_moved,
-                v_moved,
+                u_orient.to_canonical(u_moved),
+                u_orient.to_canonical(v_moved),
                 u_lead,
                 g.size,
                 g.size,
@@ -1166,8 +1229,8 @@ def schmidt_rotate_winds(
                     scale_by_map_factor=bool(scale_by_map_factor),
                 ),
             )
-            uo = uo_end.reshape(u_lead + u_hshape)
-            vo = vo_end.reshape(u_lead + u_hshape)
+            uo = u_orient.from_canonical(uo_end.reshape(u_lead + u_hshape))
+            vo = u_orient.from_canonical(vo_end.reshape(u_lead + u_hshape))
             uo_restored = uo if u_inv_perm is None else uo.transpose(*u_inv_perm)
             vo_restored = vo if v_inv_perm is None else vo.transpose(*v_inv_perm)
 
@@ -1410,7 +1473,7 @@ def schmidt_spectral_fit(
     if abs(p_pow) > 127:
         raise ValueError(f"map_factor_power out of range: {map_factor_power}")
 
-    moved, leading_shape, orig_axes, _, work_dtype, hshape, da, is_dask = (
+    moved, leading_shape, orig_axes, _, work_dtype, hshape, da, is_dask, orient = (
         _prepare_grid_view(values, g, axis=axis)
     )
     eff_chunk = _resolve_view_chunk_size(
@@ -1433,7 +1496,7 @@ def schmidt_spectral_fit(
             out_dtype=work_dtype,
             eff_chunk=eff_chunk,
             blk_fn=lambda blk: schmidt_spectral_fit(
-                np.asarray(blk),
+                orient.to_canonical(np.asarray(blk)),
                 grid=g,
                 ntrunc=trunc,
                 rstret=c,
@@ -1449,7 +1512,7 @@ def schmidt_spectral_fit(
         fn = _load_native_fn("schmidt_spectral_fit")
         pl = _native_pl(g)
         out_nd = _run_slabbed_single(
-            moved,
+            orient.to_canonical(moved),
             leading_shape,
             g.size,
             nspec2,
@@ -1713,8 +1776,16 @@ def schmidt_spectral_regrid(
     same_cfg = _is_same_schmidt(c1, lp1, latp1, c2, lp2, latp2)
     trunc = _resolve_regrid_ntrunc(src_g, tgt_g, ntrunc, same_cfg=same_cfg)
 
-    moved, lead_shape, orig_axes, _, work_dtype, src_hshape, da, is_dask = (
+    moved, lead_shape, orig_axes, _, work_dtype, src_hshape, da, is_dask, orient = (
         _prepare_grid_view(values, src_g, axis=axis)
+    )
+    preserve_orient = (
+        da is not None
+        and same_cfg
+        and src_g == tgt_g
+        and not tgt_g.is_reduced
+        and c2 == 1.0
+        and _is_untilted_zero_lon(lp2, latp2)
     )
     tgt_hshape = _horizontal_shape(tgt_g)
     eff_chunk = _resolve_view_chunk_size(
@@ -1732,14 +1803,10 @@ def schmidt_spectral_regrid(
     )
 
     if is_dask:
-        out_nd = _map_blocks_schmidt_single(
-            moved,
-            src_hndim=len(src_hshape),
-            out_cols=tgt_hshape,
-            out_dtype=work_dtype,
-            eff_chunk=eff_chunk,
-            blk_fn=lambda blk: schmidt_spectral_regrid(
-                np.asarray(blk),
+
+        def _regrid_blk(blk: np.ndarray) -> np.ndarray:
+            out_b = schmidt_spectral_regrid(
+                orient.to_canonical(np.asarray(blk)),
                 source_grid=src_g,
                 target_grid=tgt_g,
                 src_rstret=c1,
@@ -1752,14 +1819,23 @@ def schmidt_spectral_regrid(
                 missing_policy=missing_policy,
                 chunk_size=chunk_size,
                 num_threads=num_threads,
-            ),
+            )
+            return orient.from_canonical(out_b) if preserve_orient else out_b
+
+        out_nd = _map_blocks_schmidt_single(
+            moved,
+            src_hndim=len(src_hshape),
+            out_cols=tgt_hshape,
+            out_dtype=work_dtype,
+            eff_chunk=eff_chunk,
+            blk_fn=_regrid_blk,
         )
     else:
         fn = _load_native_fn("schmidt_spectral_regrid")
         src_pl = _native_pl(src_g)
         tgt_pl = _native_pl(tgt_g)
         out_end = _run_slabbed_single(
-            moved,
+            orient.to_canonical(moved),
             lead_shape,
             src_g.size,
             tgt_g.size,
@@ -1781,6 +1857,8 @@ def schmidt_spectral_regrid(
             ),
         )
         out_nd = out_end.reshape(lead_shape + tgt_hshape)
+        if preserve_orient:
+            out_nd = orient.from_canonical(out_nd)
 
     if da is None:
         return _move_horizontal_from_end(out_nd, tgt_hshape, orig_axes, len(src_hshape))
@@ -1798,6 +1876,7 @@ def schmidt_spectral_regrid(
             f"schmidt_spectral_regrid({src_g.name}[c={c1},lon_p={lp1},lat_p={latp1}] -> "
             f"{tgt_g.name}[c={c2},lon_p={lp2},lat_p={latp2}], ntrunc={trunc})"
         ),
+        preserve_horiz_coords=preserve_orient,
     )
 
 
@@ -1887,16 +1966,29 @@ def schmidt_spectral_regrid_vector(
     trunc = _resolve_regrid_ntrunc(src_g, tgt_g, ntrunc, same_cfg=same_cfg)
 
     u, v = _align_wind_dataarrays(u, v)
-    u_moved, u_lead, u_axes, _, u_dt, u_hshape, u_da, u_is_dask = _prepare_grid_view(
-        u, src_g, axis=axis
+    u_moved, u_lead, u_axes, _, u_dt, u_hshape, u_da, u_is_dask, u_orient = (
+        _prepare_grid_view(u, src_g, axis=axis)
     )
-    v_moved, v_lead, v_axes, _, v_dt, _, v_da, v_is_dask = _prepare_grid_view(
+    v_moved, v_lead, v_axes, _, v_dt, _, v_da, v_is_dask, v_orient = _prepare_grid_view(
         v, src_g, axis=axis
     )
     if u_lead != v_lead or u_axes != v_axes:
         raise ValueError(
             f"u leading shape {u_lead} does not match v leading shape {v_lead}"
         )
+    if u_orient != v_orient:
+        raise ValueError(
+            "u and v have mismatched regular horizontal coordinate orientation"
+        )
+    preserve_orient = (
+        u_da is not None
+        and v_da is not None
+        and same_cfg
+        and src_g == tgt_g
+        and not tgt_g.is_reduced
+        and c2 == 1.0
+        and _is_untilted_zero_lon(lp2, latp2)
+    )
     work_dtype = (
         np.dtype(np.float32)
         if (u_dt == np.float32 and v_dt == np.float32)
@@ -1926,8 +2018,8 @@ def schmidt_spectral_regrid_vector(
 
         def _vec_blk(ub: np.ndarray, vb: np.ndarray) -> np.ndarray:
             uo_b, vo_b = schmidt_spectral_regrid_vector(
-                np.asarray(ub),
-                np.asarray(vb),
+                u_orient.to_canonical(np.asarray(ub)),
+                u_orient.to_canonical(np.asarray(vb)),
                 source_grid=src_g,
                 target_grid=tgt_g,
                 src_rstret=c1,
@@ -1943,6 +2035,9 @@ def schmidt_spectral_regrid_vector(
                 chunk_size=chunk_size,
                 num_threads=num_threads,
             )
+            if preserve_orient:
+                uo_b = u_orient.from_canonical(uo_b)
+                vo_b = u_orient.from_canonical(vo_b)
             return np.stack([uo_b, vo_b], axis=0)
 
         uo_nd, vo_nd = _map_blocks_schmidt_pair(
@@ -1959,8 +2054,8 @@ def schmidt_spectral_regrid_vector(
         src_pl = _native_pl(src_g)
         tgt_pl = _native_pl(tgt_g)
         uo_end, vo_end = _run_slabbed_pair(
-            u_moved,
-            v_moved,
+            u_orient.to_canonical(u_moved),
+            u_orient.to_canonical(v_moved),
             u_lead,
             src_g.size,
             tgt_g.size,
@@ -1986,6 +2081,9 @@ def schmidt_spectral_regrid_vector(
         )
         uo_nd = uo_end.reshape(u_lead + tgt_hshape)
         vo_nd = vo_end.reshape(u_lead + tgt_hshape)
+        if preserve_orient:
+            uo_nd = u_orient.from_canonical(uo_nd)
+            vo_nd = u_orient.from_canonical(vo_nd)
 
     if u_da is None or v_da is None:
         return (
@@ -2009,6 +2107,7 @@ def schmidt_spectral_regrid_vector(
             lon_p=lp2,
             lat_p=latp2,
             history_msg=hist,
+            preserve_horiz_coords=preserve_orient,
         ),
         _build_schmidt_target_da(
             vo_nd,
@@ -2020,6 +2119,7 @@ def schmidt_spectral_regrid_vector(
             lon_p=lp2,
             lat_p=latp2,
             history_msg=hist,
+            preserve_horiz_coords=preserve_orient,
         ),
     )
 

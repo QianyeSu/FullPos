@@ -122,15 +122,17 @@ fn apply_conservative_fct_batch<'py>(
     values: &Bound<'py, PyAny>,
     source_grid: &Bound<'py, PyAny>,
     target_grid: &Bound<'py, PyAny>,
-    order: u8,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u8)] order: u8,
     limiter: &str,
     property_preservation: Option<&str>,
     bounds: &str,
-    min_val: Option<f64>,
-    max_val: Option<f64>,
+    min_val: Option<crate::ffi::StrictF64>,
+    max_val: Option<crate::ffi::StrictF64>,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let min_val = min_val.map(|v| v.0);
+    let max_val = max_val.map(|v| v.0);
     let lim_enum = SlopeLimiter::parse(limiter).map_err(error_to_py)?;
     let miss_enum = parse_missing_mode(missing_mode)?;
     let opts = parse_pp_options(property_preservation, bounds, min_val, max_val)?;
@@ -204,20 +206,22 @@ fn conservative_mass_weighted_fct_batch<'py>(
     sp: Option<&Bound<'py, PyAny>>,
     da: Option<&Bound<'py, PyAny>>,
     db: Option<&Bound<'py, PyAny>>,
-    nlev: usize,
-    inner_stride: usize,
-    order: u8,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] nlev: usize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] inner_stride: usize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u8)] order: u8,
     limiter: &str,
     property_preservation: Option<&str>,
     bounds: &str,
-    min_val: Option<f64>,
-    max_val: Option<f64>,
+    min_val: Option<crate::ffi::StrictF64>,
+    max_val: Option<crate::ffi::StrictF64>,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
     empty_error: bool,
-    empty_fill: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] empty_fill: f64,
     return_dp: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let min_val = min_val.map(|v| v.0);
+    let max_val = max_val.map(|v| v.0);
     let lim_enum = SlopeLimiter::parse(limiter).map_err(error_to_py)?;
     let miss_enum = parse_missing_mode(missing_mode)?;
     let opts = parse_pp_options(property_preservation, bounds, min_val, max_val)?;
@@ -444,11 +448,13 @@ fn caas_filter_batch<'py>(
     values: &Bound<'py, PyAny>,
     weights: Option<&Bound<'py, PyAny>>,
     bounds: Option<&str>,
-    min_val: Option<f64>,
-    max_val: Option<f64>,
+    min_val: Option<crate::ffi::StrictF64>,
+    max_val: Option<crate::ffi::StrictF64>,
     lo: Option<&Bound<'py, PyAny>>,
     hi: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let min_val = min_val.map(|v| v.0);
+    let max_val = max_val.map(|v| v.0);
     let use_global = match bounds {
         None => false,
         Some(s) => match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {

@@ -150,7 +150,7 @@ fn run_mcica_py<'py>(
     items_2d: &[(&str, &Bound<'py, PyAny>)],
     pglat: &Bound<'py, PyAny>,
     pglon: &Bound<'py, PyAny>,
-    nx_loc: i64,
+    nx_loc: crate::ffi::StrictI64,
     ldpph: bool,
     ldmaxran: bool,
     xcw: Option<&Bound<'py, PyAny>>,
@@ -364,7 +364,7 @@ fn physics_diagnose_ac_cloud_model<'py>(
     pr: &Bound<'py, PyAny>,
     paprsf: &Bound<'py, PyAny>,
     pt: &Bound<'py, PyAny>,
-    pepsneb: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] pepsneb: f64,
     constants: Option<&Bound<'py, PyAny>>,
     optics_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -532,12 +532,12 @@ fn physics_diagnose_ac_cloud_model2<'py>(
 #[inline(never)]
 fn physics_tabulate_mcica_xcw<'py>(
     py: Python<'py>,
-    nmci1: i64,
-    nmci2: i64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i64)] nmci1: i64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i64)] nmci2: i64,
     mcica_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let n1 = parse_nonneg_usize(nmci1, "nmci1")?;
-    let n2 = parse_nonneg_usize(nmci2, "nmci2")?;
+    let n1 = parse_nonneg_usize(crate::ffi::StrictI64(nmci1), "nmci1")?;
+    let n2 = parse_nonneg_usize(crate::ffi::StrictI64(nmci2), "nmci2")?;
     let mc = extract_mcica_constants(py, mcica_constants)?.unwrap_or_default();
     let tbl = detach_scoped(py, || tabulate_mcica_xcw_with_constants(n1, n2, &mc))
         .map_err(error_to_py)?;
@@ -571,7 +571,7 @@ fn physics_diagnose_mcica_clouds<'py>(
     psigma_qcw: &Bound<'py, PyAny>,
     pt: &Bound<'py, PyAny>,
     pap: &Bound<'py, PyAny>,
-    nx_loc: i64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i64)] nx_loc: i64,
     ldpph: bool,
     ldmaxran: bool,
     xcw: Option<&Bound<'py, PyAny>>,
@@ -593,7 +593,7 @@ fn physics_diagnose_mcica_clouds<'py>(
         ],
         pglat,
         pglon,
-        nx_loc,
+        crate::ffi::StrictI64(nx_loc),
         ldpph,
         ldmaxran,
         xcw,
@@ -628,7 +628,7 @@ fn physics_diagnose_mcica_generator<'py>(
     prlc_cf: &Bound<'py, PyAny>,
     prlc_cw: &Bound<'py, PyAny>,
     psigma_qcw: &Bound<'py, PyAny>,
-    nx_loc: i64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i64)] nx_loc: i64,
     ldpph: bool,
     ldmaxran: bool,
     xcw: Option<&Bound<'py, PyAny>>,
@@ -648,7 +648,7 @@ fn physics_diagnose_mcica_generator<'py>(
         ],
         pglat,
         pglon,
-        nx_loc,
+        crate::ffi::StrictI64(nx_loc),
         ldpph,
         ldmaxran,
         xcw,
