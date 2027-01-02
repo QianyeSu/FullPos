@@ -16,8 +16,9 @@ use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
     build_1d_full_pressures, build_1d_half_pressures, ensure_not_consumed, eval_gphpre_layer_fast,
     fmax_fast, fmin_fast, layer_overlap, reset_vec_with, validate_bound_pair,
-    validate_surface_pressures, ChunkSeamState, FloatSlice, FloatSliceIn, HydrostaticStreamState,
-    MergeableAccumulator, RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    validate_surface_pressures, ChunkSeamState, FloatSlice, FloatSliceIn, HalfPressureSeamTracker,
+    HydrostaticStreamState, MergeableAccumulator, RowBuf, StreamDirection, StreamingAccumulator,
+    StreamingMemoryEstimate,
 };
 use crate::streaming_budget::{
     hydro_states_match, slices_match_f64, step_hydrostatic_phi_direct,
@@ -88,6 +89,10 @@ pub enum StreamingColumnIntegralOutput {
 const COL_FLAG_ANY_W: u8 = 1 << 0;
 const COL_FLAG_ANY_VALID_P: u8 = 1 << 1;
 
+const FULL_P_DIR_UNKNOWN: u8 = 0;
+const FULL_P_DIR_ASC: u8 = 1;
+const FULL_P_DIR_DESC: u8 = 2;
+
 #[derive(Debug, Clone)]
 enum ColCoordKind {
     Hybrid {
@@ -103,6 +108,7 @@ enum ColCoordKind {
     HalfPressuresChunked {
         reversed: bool,
         hydro: Option<HydrostaticStreamState>,
+        seams: HalfPressureSeamTracker,
     },
     FullPressures1D {
         p_lo: Vec<f64>,
@@ -115,6 +121,11 @@ enum ColCoordKind {
         seam: ChunkSeamState,
         hydro: Option<HydrostaticStreamState>,
         col_state: Vec<u8>,
+        col_dir: Vec<u8>,
+        col_last_p: Vec<f64>,
+        p1d_last_p: f64,
+        p1d_dir: u8,
+        p1d_only: bool,
     },
 }
 
@@ -237,10 +248,12 @@ fn coords_match(a: &ColCoordKind, b: &ColCoordKind) -> bool {
             ColCoordKind::HalfPressuresChunked {
                 reversed: arev,
                 hydro: ah,
+                ..
             },
             ColCoordKind::HalfPressuresChunked {
                 reversed: brev,
                 hydro: bh,
+                ..
             },
         ) => arev == brev && opt_hydro_match(ah, bh),
         (
@@ -402,7 +415,11 @@ impl StreamingColumnIntegralAccumulator {
             ncol,
             nlev,
             mode,
-            ColCoordKind::HalfPressuresChunked { reversed, hydro },
+            ColCoordKind::HalfPressuresChunked {
+                reversed,
+                hydro,
+                seams: HalfPressureSeamTracker::new(ncol, reversed),
+            },
             constants,
             p_top,
             p_bottom,
@@ -500,6 +517,11 @@ impl StreamingColumnIntegralAccumulator {
                 seam,
                 hydro,
                 col_state: vec![0_u8; ncol],
+                col_dir: vec![FULL_P_DIR_UNKNOWN; ncol],
+                col_last_p: vec![f64::NAN; ncol],
+                p1d_last_p: f64::NAN,
+                p1d_dir: FULL_P_DIR_UNKNOWN,
+                p1d_only: true,
             },
             constants,
             p_top,
@@ -983,7 +1005,12 @@ impl StreamingColumnIntegralAccumulator {
             return Ok(());
         }
 
-        if let ColCoordKind::HalfPressuresChunked { reversed, .. } = self.coord {
+        let incoming_half_span = if let ColCoordKind::HalfPressuresChunked {
+            reversed,
+            ref seams,
+            ..
+        } = self.coord
+        {
             let p_s = self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
             validate_chunked_half_pressures(
                 p_s,
@@ -993,9 +1020,21 @@ impl StreamingColumnIntegralAccumulator {
                 n_inner,
                 reversed,
             )?;
-        }
+            let span = HalfPressureSeamTracker::extract_span(
+                k_start, k_stop, p_s, p_is_1d, n_outer, n_inner,
+            );
+            seams.validate_span(&span)?;
+            Some(span)
+        } else {
+            None
+        };
 
         if self.ncol == 0 {
+            if let (Some(span), ColCoordKind::HalfPressuresChunked { ref mut seams, .. }) =
+                (incoming_half_span, &mut self.coord)
+            {
+                seams.commit_span(span);
+            }
             self.level_mask.commit_range(k_start, k_stop);
             self.levels_accumulated += chunk_levels;
             return Ok(());
@@ -1090,6 +1129,11 @@ impl StreamingColumnIntegralAccumulator {
                 run_scalar_tile_strided(s, t, &ctx)
             });
         }
+        if let (Some(span), ColCoordKind::HalfPressuresChunked { ref mut seams, .. }) =
+            (incoming_half_span, &mut self.coord)
+        {
+            seams.commit_span(span);
+        }
         self.level_mask.commit_range(k_start, k_stop);
         self.levels_accumulated += chunk_levels;
         Ok(())
@@ -1127,12 +1171,49 @@ impl StreamingColumnIntegralAccumulator {
         if let ColCoordKind::FullPressuresChunked {
             ref mut seam,
             ref mut col_state,
+            ref mut col_dir,
+            ref mut col_last_p,
+            ref mut p1d_last_p,
+            ref mut p1d_dir,
+            ref mut p1d_only,
             ..
         } = coord
         {
             seam.validate_chunk_range(k_start, k_stop)?;
             let direction = seam.direction;
+            let mut p1d_scratch = RowBuf::new();
+            let p1d_slice: &[f64] = if p_is_1d {
+                p_chunk.read_slice_f64(0, p_chunk.len(), &mut p1d_scratch)
+            } else {
+                &[]
+            };
+
+            let next_p1d_state = validate_full_pressure_chunk(
+                &FullPressureValCtx {
+                    k_start,
+                    chunk_levels,
+                    n_outer,
+                    n_inner,
+                    direction,
+                    p_is_1d,
+                    p_chunk,
+                    p1d_slice,
+                },
+                col_last_p,
+                col_dir,
+                *p1d_last_p,
+                *p1d_dir,
+                *p1d_only,
+            )?;
+
             if ncol == 0 {
+                if let Some((lp, ld)) = next_p1d_state {
+                    *p1d_last_p = lp;
+                    *p1d_dir = ld;
+                }
+                if !p_is_1d {
+                    *p1d_only = false;
+                }
                 seam.commit_chunk_range(k_start, k_stop, 2)?;
                 return Ok(());
             }
@@ -1140,12 +1221,6 @@ impl StreamingColumnIntegralAccumulator {
             let stream_tile = fullpos_core::runtime_config::stream_tile_cols();
             let parallelize = should_parallelize(ncol * chunk_levels);
             let ps_opt = ps_optional.as_deref();
-            let mut p1d_scratch = RowBuf::new();
-            let p1d_slice: &[f64] = if p_is_1d {
-                p_chunk.read_slice_f64(0, p_chunk.len(), &mut p1d_scratch)
-            } else {
-                &[]
-            };
             let sm = seam.split_mut();
             let (p_prev_buf, rest_coord) = sm.coord_seam.split_at_mut(ncol);
             let (p_curr_buf, _) = rest_coord.split_at_mut(ncol);
@@ -1172,6 +1247,8 @@ impl StreamingColumnIntegralAccumulator {
                     nan0,
                     col_flags,
                     col_state,
+                    col_dir,
+                    col_last_p,
                     p_prev_buf,
                     p_curr_buf,
                     v_curr_buf,
@@ -1187,6 +1264,8 @@ impl StreamingColumnIntegralAccumulator {
                     nan0,
                     col_flags,
                     col_state,
+                    col_dir,
+                    col_last_p,
                     p_prev_buf,
                     p_curr_buf,
                     v_curr_buf,
@@ -1199,10 +1278,20 @@ impl StreamingColumnIntegralAccumulator {
                 });
             }
 
+            if let Some((lp, ld)) = next_p1d_state {
+                *p1d_last_p = lp;
+                *p1d_dir = ld;
+            }
+            if !p_is_1d {
+                *p1d_only = false;
+            }
             let pop = (self.levels_accumulated + chunk_levels).min(2);
             seam.commit_chunk_range(k_start, k_stop, pop)?;
         } else {
-            unreachable!();
+            return Err(FullposError::InvalidArgument(
+                "step_full_pressure_chunked_scalar requires FullPressuresChunked coordinate"
+                    .to_string(),
+            ));
         }
         Ok(())
     }
@@ -1224,8 +1313,10 @@ impl StreamingColumnIntegralAccumulator {
     ) -> Result<()> {
         let skipna = self.mode.skipna();
 
-        match &self.coord {
-            ColCoordKind::HalfPressuresChunked { reversed, .. } => {
+        let incoming_half_span = match &self.coord {
+            ColCoordKind::HalfPressuresChunked {
+                reversed, seams, ..
+            } => {
                 let reversed = *reversed;
                 let p_s = self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
                 validate_chunked_half_pressures(
@@ -1236,6 +1327,11 @@ impl StreamingColumnIntegralAccumulator {
                     n_inner,
                     reversed,
                 )?;
+                let span = HalfPressureSeamTracker::extract_span(
+                    k_start, k_stop, p_s, p_is_1d, n_outer, n_inner,
+                );
+                seams.validate_span(&span)?;
+                Some(span)
             }
             ColCoordKind::FullPressuresChunked { .. } => {
                 return Err(FullposError::NotImplemented {
@@ -1243,10 +1339,15 @@ impl StreamingColumnIntegralAccumulator {
                     detail: "use FullPressures1D or HalfPressures for chunked IVT",
                 });
             }
-            _ => {}
-        }
+            _ => None,
+        };
 
         if self.ncol == 0 {
+            if let (Some(span), ColCoordKind::HalfPressuresChunked { ref mut seams, .. }) =
+                (incoming_half_span, &mut self.coord)
+            {
+                seams.commit_span(span);
+            }
             self.level_mask.commit_range(k_start, k_stop);
             self.levels_accumulated += chunk_levels;
             return Ok(());
@@ -1335,6 +1436,11 @@ impl StreamingColumnIntegralAccumulator {
                 run_ivt_tile_strided(s, t, &ctx)
             })?;
         }
+        if let (Some(span), ColCoordKind::HalfPressuresChunked { ref mut seams, .. }) =
+            (incoming_half_span, &mut self.coord)
+        {
+            seams.commit_span(span);
+        }
         self.level_mask.commit_range(k_start, k_stop);
         self.levels_accumulated += chunk_levels;
         Ok(())
@@ -1360,8 +1466,10 @@ impl StreamingColumnIntegralAccumulator {
     ) -> Result<()> {
         let skipna = self.mode.skipna();
 
-        match &self.coord {
-            ColCoordKind::HalfPressuresChunked { reversed, .. } => {
+        let incoming_half_span = match &self.coord {
+            ColCoordKind::HalfPressuresChunked {
+                reversed, seams, ..
+            } => {
                 let reversed = *reversed;
                 let p_s = self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
                 validate_chunked_half_pressures(
@@ -1372,6 +1480,11 @@ impl StreamingColumnIntegralAccumulator {
                     n_inner,
                     reversed,
                 )?;
+                let span = HalfPressureSeamTracker::extract_span(
+                    k_start, k_stop, p_s, p_is_1d, n_outer, n_inner,
+                );
+                seams.validate_span(&span)?;
+                Some(span)
             }
             ColCoordKind::FullPressuresChunked { .. } => {
                 return Err(FullposError::NotImplemented {
@@ -1379,8 +1492,8 @@ impl StreamingColumnIntegralAccumulator {
                     detail: "use FullPressures1D or HalfPressures for chunked ColumnEnergy",
                 });
             }
-            _ => {}
-        }
+            _ => None,
+        };
 
         // Validate bottom-up hydrostatic order when `phi_chunk` is omitted.
         if phi_chunk.is_none() {
@@ -1418,6 +1531,11 @@ impl StreamingColumnIntegralAccumulator {
                     }
                     ColCoordKind::FullPressuresChunked { .. } => unreachable!(),
                 }
+            }
+            if let (Some(span), ColCoordKind::HalfPressuresChunked { ref mut seams, .. }) =
+                (incoming_half_span, &mut self.coord)
+            {
+                seams.commit_span(span);
             }
             self.has_explicit_phi = phi_chunk.is_some();
             self.level_mask.commit_range(k_start, k_stop);
@@ -1514,7 +1632,9 @@ impl StreamingColumnIntegralAccumulator {
                         None
                     },
                 ),
-                ColCoordKind::HalfPressuresChunked { reversed, hydro } => {
+                ColCoordKind::HalfPressuresChunked {
+                    reversed, hydro, ..
+                } => {
                     let p_src = ChunkedHalfSource::from_parts(p_1d_slice, p_nd_chunk, p_is_1d)?;
                     (
                         ColCoordView::ChunkedHalf {
@@ -1611,6 +1731,11 @@ impl StreamingColumnIntegralAccumulator {
                 }
                 ColCoordKind::FullPressuresChunked { .. } => unreachable!(),
             }
+        }
+        if let (Some(span), ColCoordKind::HalfPressuresChunked { ref mut seams, .. }) =
+            (incoming_half_span, &mut self.coord)
+        {
+            seams.commit_span(span);
         }
         self.has_explicit_phi = phi_chunk.is_some();
         self.level_mask.commit_range(k_start, k_stop);
@@ -1771,7 +1896,8 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                     state_bytes += h.memory_bytes();
                 }
             }
-            ColCoordKind::HalfPressuresChunked { hydro, .. } => {
+            ColCoordKind::HalfPressuresChunked { hydro, seams, .. } => {
+                state_bytes += seams.memory_bytes();
                 if let Some(h) = hydro {
                     state_bytes += h.memory_bytes();
                 }
@@ -1780,8 +1906,14 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                 seam,
                 hydro,
                 col_state,
+                col_dir,
+                col_last_p,
+                ..
             } => {
-                state_bytes += seam.memory_bytes() + col_state.len() as u64;
+                state_bytes += seam.memory_bytes()
+                    + col_state.len() as u64
+                    + col_dir.len() as u64
+                    + (col_last_p.len() as u64).saturating_mul(8);
                 if let Some(h) = hydro {
                     state_bytes += h.memory_bytes();
                 }
@@ -1856,8 +1988,13 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         match &mut self.coord {
             ColCoordKind::Hybrid { hydro } => hydro.reset(),
             ColCoordKind::HalfPressures1D { hydro, .. }
-            | ColCoordKind::HalfPressuresChunked { hydro, .. }
             | ColCoordKind::FullPressures1D { hydro, .. } => {
+                if let Some(h) = hydro {
+                    h.reset();
+                }
+            }
+            ColCoordKind::HalfPressuresChunked { hydro, seams, .. } => {
+                seams.reset();
                 if let Some(h) = hydro {
                     h.reset();
                 }
@@ -1866,12 +2003,22 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                 seam,
                 hydro,
                 col_state,
+                col_dir,
+                col_last_p,
+                p1d_last_p,
+                p1d_dir,
+                p1d_only,
             } => {
                 seam.reset();
                 if let Some(h) = hydro {
                     h.reset();
                 }
                 reset_vec_with(col_state, self.ncol, 0);
+                reset_vec_with(col_dir, self.ncol, FULL_P_DIR_UNKNOWN);
+                reset_vec_with(col_last_p, self.ncol, f64::NAN);
+                *p1d_last_p = f64::NAN;
+                *p1d_dir = FULL_P_DIR_UNKNOWN;
+                *p1d_only = true;
             }
         }
     }
@@ -2039,19 +2186,30 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         match &mut self.coord {
             ColCoordKind::Hybrid { hydro } => hydro.release_working_buffers(),
             ColCoordKind::HalfPressures1D { hydro, .. }
-            | ColCoordKind::HalfPressuresChunked { hydro, .. }
             | ColCoordKind::FullPressures1D { hydro, .. } => {
                 if let Some(h) = hydro {
                     h.release_working_buffers();
                 }
             }
+            ColCoordKind::HalfPressuresChunked { hydro, seams, .. } => {
+                if let Some(h) = hydro {
+                    h.release_working_buffers();
+                }
+                seams.release_working_buffers();
+            }
             ColCoordKind::FullPressuresChunked {
-                hydro, col_state, ..
+                hydro,
+                col_state,
+                col_dir,
+                col_last_p,
+                ..
             } => {
                 if let Some(h) = hydro {
                     h.release_working_buffers();
                 }
                 *col_state = Vec::new();
+                *col_dir = Vec::new();
+                *col_last_p = Vec::new();
             }
         }
         self.consumed = true;
@@ -2266,6 +2424,8 @@ struct SeamScalarTile<'a> {
     nan0: &'a mut [u8],
     col_flags: &'a mut [u8],
     col_state: &'a mut [u8],
+    col_dir: &'a mut [u8],
+    col_last_p: &'a mut [f64],
     p_prev: &'a mut [f64],
     p_curr: &'a mut [f64],
     v_curr: &'a mut [f64],
@@ -2407,6 +2567,8 @@ fn collect_seam_tiles_1d<'a>(
     nan0: &'a mut [u8],
     col_flags: &'a mut [u8],
     col_state: &'a mut [u8],
+    col_dir: &'a mut [u8],
+    col_last_p: &'a mut [f64],
     p_prev: &'a mut [f64],
     p_curr: &'a mut [f64],
     v_curr: &'a mut [f64],
@@ -2418,16 +2580,31 @@ fn collect_seam_tiles_1d<'a>(
     let mut it_n0 = nan0.chunks_mut(tile_w);
     let mut it_cf = col_flags.chunks_mut(tile_w);
     let mut it_cs = col_state.chunks_mut(tile_w);
+    let mut it_cd = col_dir.chunks_mut(tile_w);
+    let mut it_cl = col_last_p.chunks_mut(tile_w);
     let mut it_pp = p_prev.chunks_mut(tile_w);
     let mut it_pc = p_curr.chunks_mut(tile_w);
     let mut it_vc = v_curr.chunks_mut(tile_w);
     let mut col_start = 0;
-    while let (Some(a0), Some(y0), Some(n0), Some(cf), Some(cs), Some(pp), Some(pc), Some(vc)) = (
+    while let (
+        Some(a0),
+        Some(y0),
+        Some(n0),
+        Some(cf),
+        Some(cs),
+        Some(cd),
+        Some(cl),
+        Some(pp),
+        Some(pc),
+        Some(vc),
+    ) = (
         it_a0.next(),
         it_y0.next(),
         it_n0.next(),
         it_cf.next(),
         it_cs.next(),
+        it_cd.next(),
+        it_cl.next(),
         it_pp.next(),
         it_pc.next(),
         it_vc.next(),
@@ -2441,6 +2618,8 @@ fn collect_seam_tiles_1d<'a>(
                 nan0: n0,
                 col_flags: cf,
                 col_state: cs,
+                col_dir: cd,
+                col_last_p: cl,
                 p_prev: pp,
                 p_curr: pc,
                 v_curr: vc,
@@ -2458,6 +2637,8 @@ fn collect_seam_tiles_strided<'a>(
     nan0: &'a mut [u8],
     col_flags: &'a mut [u8],
     col_state: &'a mut [u8],
+    col_dir: &'a mut [u8],
+    col_last_p: &'a mut [f64],
     p_prev: &'a mut [f64],
     p_curr: &'a mut [f64],
     v_curr: &'a mut [f64],
@@ -2472,16 +2653,31 @@ fn collect_seam_tiles_strided<'a>(
     let mut r_n0 = nan0.chunks_exact_mut(n_inner);
     let mut r_cf = col_flags.chunks_exact_mut(n_inner);
     let mut r_cs = col_state.chunks_exact_mut(n_inner);
+    let mut r_cd = col_dir.chunks_exact_mut(n_inner);
+    let mut r_cl = col_last_p.chunks_exact_mut(n_inner);
     let mut r_pp = p_prev.chunks_exact_mut(n_inner);
     let mut r_pc = p_curr.chunks_exact_mut(n_inner);
     let mut r_vc = v_curr.chunks_exact_mut(n_inner);
     let mut o = 0usize;
-    while let (Some(a0), Some(y0), Some(n0), Some(cf), Some(cs), Some(pp), Some(pc), Some(vc)) = (
+    while let (
+        Some(a0),
+        Some(y0),
+        Some(n0),
+        Some(cf),
+        Some(cs),
+        Some(cd),
+        Some(cl),
+        Some(pp),
+        Some(pc),
+        Some(vc),
+    ) = (
         r_a0.next(),
         r_y0.next(),
         r_n0.next(),
         r_cf.next(),
         r_cs.next(),
+        r_cd.next(),
+        r_cl.next(),
         r_pp.next(),
         r_pc.next(),
         r_vc.next(),
@@ -2489,7 +2685,7 @@ fn collect_seam_tiles_strided<'a>(
         if o >= n_outer {
             break;
         }
-        let row_tiles = collect_seam_tiles_1d(a0, y0, n0, cf, cs, pp, pc, vc, tile_w);
+        let row_tiles = collect_seam_tiles_1d(a0, y0, n0, cf, cs, cd, cl, pp, pc, vc, tile_w);
         for (col_start, tile) in row_tiles {
             out.push((o, col_start, tile));
         }
@@ -2642,6 +2838,157 @@ pub(crate) fn validate_chunked_half_pressures(
             validate_half_pressures_typed(s, p_is_1d, n_half, n_outer, n_inner, reversed)
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn neg_full_p_err(v: f64, k: usize) -> FullposError {
+    FullposError::InvalidArgument(format!(
+        "p_full: pressure must be non-negative, got {v} at index {k}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn nonmono_full_p_err(k: usize, prev: f64, v: f64) -> FullposError {
+    FullposError::InvalidArgument(format!(
+        "p_full: full-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
+    ))
+}
+
+#[inline(always)]
+fn check_full_p_step(v: f64, k_glob: usize, last_p: &mut f64, dir: &mut u8) -> Result<()> {
+    if !v.is_finite() {
+        return Ok(());
+    }
+    if v < 0.0 {
+        return Err(neg_full_p_err(v, k_glob));
+    }
+    let prev = *last_p;
+    if prev.is_finite() {
+        if v == prev {
+            return Err(nonmono_full_p_err(k_glob, prev, v));
+        }
+        let step_dir = if v > prev {
+            FULL_P_DIR_ASC
+        } else {
+            FULL_P_DIR_DESC
+        };
+        if *dir != FULL_P_DIR_UNKNOWN && *dir != step_dir {
+            return Err(nonmono_full_p_err(k_glob, prev, v));
+        }
+        *dir = step_dir;
+    }
+    *last_p = v;
+    Ok(())
+}
+
+struct FullPressureValCtx<'a> {
+    k_start: usize,
+    chunk_levels: usize,
+    n_outer: usize,
+    n_inner: usize,
+    direction: StreamDirection,
+    p_is_1d: bool,
+    p_chunk: FloatSlice<'a>,
+    p1d_slice: &'a [f64],
+}
+
+fn validate_full_pressure_chunk(
+    ctx: &FullPressureValCtx<'_>,
+    col_last_p: &[f64],
+    col_dir: &[u8],
+    p1d_last_p: f64,
+    p1d_dir: u8,
+    p1d_only: bool,
+) -> Result<Option<(f64, u8)>> {
+    if ctx.chunk_levels == 0 {
+        return Ok(None);
+    }
+    let ncol = ctx.n_outer.saturating_mul(ctx.n_inner);
+    if ctx.p_is_1d && p1d_only {
+        let mut last_p = p1d_last_p;
+        let mut dir = p1d_dir;
+        for step_i in 0..ctx.chunk_levels {
+            let lk = match ctx.direction {
+                StreamDirection::TopDown => step_i,
+                StreamDirection::BottomUp => ctx.chunk_levels - 1 - step_i,
+            };
+            check_full_p_step(ctx.p1d_slice[lk], ctx.k_start + lk, &mut last_p, &mut dir)?;
+        }
+        return Ok(Some((last_p, dir)));
+    }
+    if ncol == 0 {
+        return Ok(None);
+    }
+
+    let parallelize = should_parallelize(ncol.saturating_mul(ctx.chunk_levels));
+    if ctx.p_is_1d {
+        try_par_for_each_range_dyn(ncol, 64, parallelize, &|start, end| {
+            for j in start..end {
+                let mut last_p = col_last_p[j];
+                let mut dir = col_dir[j];
+                for step_i in 0..ctx.chunk_levels {
+                    let lk = match ctx.direction {
+                        StreamDirection::TopDown => step_i,
+                        StreamDirection::BottomUp => ctx.chunk_levels - 1 - step_i,
+                    };
+                    check_full_p_step(ctx.p1d_slice[lk], ctx.k_start + lk, &mut last_p, &mut dir)?;
+                }
+            }
+            Ok(())
+        })?;
+        return Ok(None);
+    }
+
+    if ctx.n_inner == 1 {
+        try_par_for_each_range_dyn(ncol, 64, parallelize, &|start, end| {
+            for j in start..end {
+                let base = j * ctx.chunk_levels;
+                let mut last_p = col_last_p[j];
+                let mut dir = col_dir[j];
+                for step_i in 0..ctx.chunk_levels {
+                    let lk = match ctx.direction {
+                        StreamDirection::TopDown => step_i,
+                        StreamDirection::BottomUp => ctx.chunk_levels - 1 - step_i,
+                    };
+                    let v = ctx.p_chunk.get_f64(base + lk);
+                    check_full_p_step(v, ctx.k_start + lk, &mut last_p, &mut dir)?;
+                }
+            }
+            Ok(())
+        })?;
+    } else {
+        let n_inner_tiles = ctx.n_inner.div_ceil(VALIDATE_HALF_P_TILE_COLS);
+        let total_tiles = ctx.n_outer.saturating_mul(n_inner_tiles);
+        try_par_for_each_range_dyn(total_tiles, 1, parallelize, &|start, end| {
+            let mut tile_last = [f64::NAN; VALIDATE_HALF_P_TILE_COLS];
+            let mut tile_dir = [FULL_P_DIR_UNKNOWN; VALIDATE_HALF_P_TILE_COLS];
+            for tile_id in start..end {
+                let o = tile_id / n_inner_tiles;
+                let col_start = (tile_id % n_inner_tiles) * VALIDATE_HALF_P_TILE_COLS;
+                let w = (ctx.n_inner - col_start).min(VALIDATE_HALF_P_TILE_COLS);
+                let col_base = o * ctx.n_inner + col_start;
+                tile_last[..w].copy_from_slice(&col_last_p[col_base..col_base + w]);
+                tile_dir[..w].copy_from_slice(&col_dir[col_base..col_base + w]);
+                let p_base = o * ctx.chunk_levels * ctx.n_inner + col_start;
+                for step_i in 0..ctx.chunk_levels {
+                    let lk = match ctx.direction {
+                        StreamDirection::TopDown => step_i,
+                        StreamDirection::BottomUp => ctx.chunk_levels - 1 - step_i,
+                    };
+                    let row_off = p_base + lk * ctx.n_inner;
+                    let k_glob = ctx.k_start + lk;
+                    for lj in 0..w {
+                        let v = ctx.p_chunk.get_f64(row_off + lj);
+                        check_full_p_step(v, k_glob, &mut tile_last[lj], &mut tile_dir[lj])?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(None)
 }
 
 #[cold]
@@ -3788,6 +4135,8 @@ fn run_seam_scalar_tile_1d(
                 .read_slice_f64(off, ctx.chunk_levels, &mut scratch.p0)
         };
         let mut col_st = tile.col_state[lj];
+        let mut col_d = tile.col_dir[lj];
+        let mut col_lp = tile.col_last_p[lj];
         let mut p_prev = tile.p_prev[lj];
         let mut p_curr = tile.p_curr[lj];
         let mut v_curr = tile.v_curr[lj];
@@ -3808,6 +4157,8 @@ fn run_seam_scalar_tile_1d(
                 &mut p_curr,
                 &mut v_curr,
                 &mut col_st,
+                &mut col_d,
+                &mut col_lp,
                 bounds,
                 lj,
                 ctx.skipna,
@@ -3818,6 +4169,8 @@ fn run_seam_scalar_tile_1d(
             );
         }
         tile.col_state[lj] = col_st;
+        tile.col_dir[lj] = col_d;
+        tile.col_last_p[lj] = col_lp;
         tile.p_prev[lj] = p_prev;
         tile.p_curr[lj] = p_curr;
         tile.v_curr[lj] = v_curr;
@@ -3874,6 +4227,8 @@ fn run_seam_scalar_tile_strided(
                 &mut tile.p_curr[lj],
                 &mut tile.v_curr[lj],
                 &mut tile.col_state[lj],
+                &mut tile.col_dir[lj],
+                &mut tile.col_last_p[lj],
                 bounds,
                 lj,
                 ctx.skipna,
@@ -4336,6 +4691,8 @@ fn step_full_pressure_col(
     p_curr: &mut f64,
     v_curr: &mut f64,
     col_state: &mut u8,
+    col_dir: &mut u8,
+    col_last_p: &mut f64,
     bounds: TileBounds<'_>,
     lj: usize,
     skipna: bool,
@@ -4344,6 +4701,16 @@ fn step_full_pressure_col(
     nan0: &mut u8,
     col_flags: &mut u8,
 ) {
+    if p_next.is_finite() {
+        if col_last_p.is_finite() && *col_dir == FULL_P_DIR_UNKNOWN {
+            *col_dir = if p_next > *col_last_p {
+                FULL_P_DIR_ASC
+            } else {
+                FULL_P_DIR_DESC
+            };
+        }
+        *col_last_p = p_next;
+    }
     if !skipna && *nan0 != 0 {
         return;
     }
@@ -4362,18 +4729,19 @@ fn step_full_pressure_col(
         state => {
             let is_first_deferred = state == 1;
             let pc = *p_curr;
+            let is_asc = *col_dir == FULL_P_DIR_ASC;
             let (e0, e1, is_bottom_layer) = if is_first_deferred {
                 let step_half = 0.5 * (p_next - pc);
-                let e_outer = if p_next > pc {
+                let e_outer = if is_asc {
                     fmax_fast(0.0, pc - step_half)
                 } else {
                     pc - step_half
                 };
-                (e_outer, 0.5 * (pc + p_next), p_next < pc)
+                (e_outer, 0.5 * (pc + p_next), !is_asc)
             } else {
                 (0.5 * (*p_prev + pc), 0.5 * (pc + p_next), false)
             };
-            let (lo, hi) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
+            let (lo, hi) = if is_asc { (e0, e1) } else { (e1, e0) };
             let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, true, is_bottom_layer)
             else {
                 *nan0 = 1;
@@ -4559,6 +4927,13 @@ impl MergeableAccumulator for StreamingColumnIntegralAccumulator {
                 self.nlev
             )));
         }
+        let merged_half_seams = match (&self.coord, &other.coord) {
+            (
+                ColCoordKind::HalfPressuresChunked { seams: sa, .. },
+                ColCoordKind::HalfPressuresChunked { seams: sb, .. },
+            ) => Some(sa.try_merged(sb)?),
+            _ => None,
+        };
         if adopting_empty && matches!(self.mode, StreamingColumnIntegralMode::ColumnEnergy { .. }) {
             if other.has_explicit_phi {
                 self.has_explicit_phi = true;
@@ -4567,6 +4942,11 @@ impl MergeableAccumulator for StreamingColumnIntegralAccumulator {
                 self.last_t = other.last_t.clone();
                 self.has_explicit_phi = false;
             }
+        }
+        if let (Some(merged), ColCoordKind::HalfPressuresChunked { ref mut seams, .. }) =
+            (merged_half_seams, &mut self.coord)
+        {
+            *seams = merged;
         }
         merge_channel(
             &mut self.acc0,
@@ -6407,6 +6787,736 @@ mod tests {
                 validate_half_pressures_typed(&flat_inv, false, n_half, n_inner, 1, reversed),
                 Err(FullposError::InvalidArgument(_))
             ));
+        }
+    }
+
+    #[test]
+    fn test_full_pressure_chunked_rejects_negative_nonmonotonic_and_cross_chunk_inversions() {
+        let tc = ThermodynamicConstants::default();
+        let mode = StreamingColumnIntegralMode::Generic {
+            divide_by_g: false,
+            skipna: false,
+        };
+
+        for direction in [StreamDirection::TopDown, StreamDirection::BottomUp] {
+            for &p_is_1d in &[true, false] {
+                // 1. Negative pressure rejected atomically
+                let mut acc_neg = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+                    mode,
+                    1,
+                    4,
+                    direction,
+                    None,
+                    None,
+                    BoundSpec::None,
+                    BoundSpec::None,
+                    tc,
+                    8,
+                )
+                .unwrap();
+                let (k0, k1) = match direction {
+                    StreamDirection::TopDown => (0, 2),
+                    StreamDirection::BottomUp => (2, 4),
+                };
+                let v2 = [1.0_f64, 1.0];
+                let p_neg = [-50.0_f64, 20_000.0];
+                assert!(matches!(
+                    acc_neg.update_scalar_chunk(k0, k1, &v2, Some(&p_neg), p_is_1d, 1, 1),
+                    Err(FullposError::InvalidArgument(_))
+                ));
+                assert_eq!(acc_neg.levels_accumulated(), 0);
+
+                // 2. Intra-chunk non-monotonic & duplicate pressures rejected atomically
+                let mut acc_intra = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+                    mode,
+                    1,
+                    4,
+                    direction,
+                    None,
+                    None,
+                    BoundSpec::None,
+                    BoundSpec::None,
+                    tc,
+                    8,
+                )
+                .unwrap();
+                let v3 = [1.0_f64, 1.0, 1.0];
+                let p_zigzag = [10_000.0_f64, 50_000.0, 30_000.0];
+                let p_dup = [10_000.0_f64, 50_000.0, 50_000.0];
+                let (ka, kb) = match direction {
+                    StreamDirection::TopDown => (0, 3),
+                    StreamDirection::BottomUp => (1, 4),
+                };
+                assert!(matches!(
+                    acc_intra.update_scalar_chunk(ka, kb, &v3, Some(&p_zigzag), p_is_1d, 1, 1),
+                    Err(FullposError::InvalidArgument(_))
+                ));
+                assert!(matches!(
+                    acc_intra.update_scalar_chunk(ka, kb, &v3, Some(&p_dup), p_is_1d, 1, 1),
+                    Err(FullposError::InvalidArgument(_))
+                ));
+                assert_eq!(acc_intra.levels_accumulated(), 0);
+
+                // 3. Cross-chunk inversion rejected atomically; valid chunk afterward succeeds
+                let mut acc_cross = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+                    mode,
+                    1,
+                    4,
+                    direction,
+                    None,
+                    None,
+                    BoundSpec::None,
+                    BoundSpec::None,
+                    tc,
+                    8,
+                )
+                .unwrap();
+                let mut acc_ref = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+                    mode,
+                    1,
+                    4,
+                    direction,
+                    None,
+                    None,
+                    BoundSpec::None,
+                    BoundSpec::None,
+                    tc,
+                    8,
+                )
+                .unwrap();
+                let p_full = [10_000.0_f64, 30_000.0, 60_000.0, 90_000.0];
+                let v_full = [2.0_f64, 3.0, 4.0, 5.0];
+                acc_ref
+                    .update_scalar_chunk(0, 4, &v_full, Some(&p_full), p_is_1d, 1, 1)
+                    .unwrap();
+
+                let (c1, c2, p_bad_c2) = match direction {
+                    StreamDirection::TopDown => ((0, 2), (2, 4), [20_000.0_f64, 80_000.0]),
+                    StreamDirection::BottomUp => ((2, 4), (0, 2), [10_000.0_f64, 70_000.0]),
+                };
+                acc_cross
+                    .update_scalar_chunk(
+                        c1.0,
+                        c1.1,
+                        &v_full[c1.0..c1.1],
+                        Some(&p_full[c1.0..c1.1]),
+                        p_is_1d,
+                        1,
+                        1,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    acc_cross.update_scalar_chunk(
+                        c2.0,
+                        c2.1,
+                        &v_full[c2.0..c2.1],
+                        Some(&p_bad_c2),
+                        p_is_1d,
+                        1,
+                        1,
+                    ),
+                    Err(FullposError::InvalidArgument(_))
+                ));
+                assert_eq!(acc_cross.levels_accumulated(), 2);
+
+                // Valid second chunk still succeeds and matches monolithic reference
+                acc_cross
+                    .update_scalar_chunk(
+                        c2.0,
+                        c2.1,
+                        &v_full[c2.0..c2.1],
+                        Some(&p_full[c2.0..c2.1]),
+                        p_is_1d,
+                        1,
+                        1,
+                    )
+                    .unwrap();
+                let StreamingColumnIntegralOutput::Generic(got) = acc_cross.finalize().unwrap()
+                else {
+                    panic!("expected Generic");
+                };
+                let StreamingColumnIntegralOutput::Generic(expected) = acc_ref.finalize().unwrap()
+                else {
+                    panic!("expected Generic");
+                };
+                assert!((got[0] - expected[0]).abs() < 1e-10);
+            }
+        }
+
+        // 4. Strided 3D f32 + NaN-poisoned (!skipna) column still rejects cross-chunk inversion
+        let mut acc_strided = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+            mode,
+            4,
+            4,
+            StreamDirection::TopDown,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            4,
+        )
+        .unwrap();
+        // Shape (n_outer=2, chunk_levels=2, n_inner=2)
+        let v_c1 = [1.0_f32, f32::NAN, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let p_c1 = [
+            10_000.0_f32,
+            10_000.0,
+            20_000.0,
+            20_000.0,
+            10_000.0,
+            10_000.0,
+            20_000.0,
+            20_000.0,
+        ];
+        acc_strided
+            .update_scalar_chunk(0, 2, &v_c1, Some(&p_c1), false, 2, 2)
+            .unwrap();
+        // Column 1 (which hit NaN in values during chunk 1) inverts across seam: 20_000 -> 15_000
+        let v_c2 = [1.0_f32; 8];
+        let p_c2_bad = [
+            30_000.0_f32,
+            15_000.0,
+            40_000.0,
+            40_000.0,
+            30_000.0,
+            30_000.0,
+            40_000.0,
+            40_000.0,
+        ];
+        assert!(matches!(
+            acc_strided.update_scalar_chunk(2, 4, &v_c2, Some(&p_c2_bad), false, 2, 2),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert_eq!(acc_strided.levels_accumulated(), 2);
+
+        // 5. NaN-gapped skipna column rejects inversion across NaN gap
+        let mut acc_gap = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+            StreamingColumnIntegralMode::Generic {
+                divide_by_g: false,
+                skipna: true,
+            },
+            1,
+            4,
+            StreamDirection::TopDown,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        acc_gap
+            .update_scalar_chunk(
+                0,
+                2,
+                &[1.0_f64, 1.0],
+                Some(&[10_000.0_f64, 30_000.0]),
+                false,
+                1,
+                1,
+            )
+            .unwrap();
+        assert!(matches!(
+            acc_gap.update_scalar_chunk(
+                2,
+                4,
+                &[1.0_f64, 1.0],
+                Some(&[f64::NAN, 25_000.0]),
+                false,
+                1,
+                1
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        // 6. ncol == 0 with 1D p_full still validates across chunks, and reset() clears state
+        let mut acc_empty = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+            mode,
+            0,
+            4,
+            StreamDirection::TopDown,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        acc_empty
+            .update_scalar_chunk(
+                0,
+                2,
+                &[] as &[f64],
+                Some(&[10_000.0_f64, 30_000.0]),
+                true,
+                0,
+                1,
+            )
+            .unwrap();
+        assert!(matches!(
+            acc_empty.update_scalar_chunk(
+                2,
+                4,
+                &[] as &[f64],
+                Some(&[20_000.0_f64, 40_000.0]),
+                true,
+                0,
+                1
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        acc_empty.reset();
+        // After reset, descending profile is valid
+        acc_empty
+            .update_scalar_chunk(
+                0,
+                2,
+                &[] as &[f64],
+                Some(&[90_000.0_f64, 60_000.0]),
+                true,
+                0,
+                1,
+            )
+            .unwrap();
+        acc_empty
+            .update_scalar_chunk(
+                2,
+                4,
+                &[] as &[f64],
+                Some(&[30_000.0_f64, 10_000.0]),
+                true,
+                0,
+                1,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_half_pressure_chunked_seam_validation_modes_layouts_and_memory() {
+        let tc = ThermodynamicConstants::default();
+
+        // 1. Scalar mode: 1D & 3D strided, ascending & reversed, cross-chunk inversion + atomicity
+        for &reversed in &[false, true] {
+            for &p_is_1d in &[true, false] {
+                let mut acc = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                    StreamingColumnIntegralMode::Generic {
+                        divide_by_g: false,
+                        skipna: false,
+                    },
+                    2,
+                    4,
+                    reversed,
+                    None,
+                    None,
+                    BoundSpec::None,
+                    BoundSpec::None,
+                    tc,
+                    8,
+                )
+                .unwrap();
+                let mem_init = acc.estimate_memory_bytes(2).unwrap().state_bytes;
+
+                let (p_c1_1d, p_c2_bad_1d, p_c2_ok_1d) = if !reversed {
+                    (
+                        [0.0_f64, 25_000.0, 50_000.0],
+                        [40_000.0_f64, 70_000.0, 100_000.0],
+                        [50_000.0_f64, 75_000.0, 100_000.0],
+                    )
+                } else {
+                    (
+                        [100_000.0_f64, 75_000.0, 50_000.0],
+                        [60_000.0_f64, 30_000.0, 0.0],
+                        [50_000.0_f64, 25_000.0, 0.0],
+                    )
+                };
+                let expand_strided = |p1d: &[f64; 3]| -> Vec<f64> {
+                    if p_is_1d {
+                        p1d.to_vec()
+                    } else {
+                        // (n_outer=1, n_half=3, n_inner=2)
+                        vec![p1d[0], p1d[0], p1d[1], p1d[1], p1d[2], p1d[2]]
+                    }
+                };
+                let v_c = [1.0_f64; 4]; // (1, 2, 2)
+                acc.update_scalar_chunk(0, 2, &v_c, Some(&expand_strided(&p_c1_1d)), p_is_1d, 1, 2)
+                    .unwrap();
+                let mem_one_span = acc.estimate_memory_bytes(2).unwrap().state_bytes;
+                assert!(mem_one_span > mem_init);
+
+                // Inverted second chunk must fail atomically
+                assert!(matches!(
+                    acc.update_scalar_chunk(
+                        2,
+                        4,
+                        &v_c,
+                        Some(&expand_strided(&p_c2_bad_1d)),
+                        p_is_1d,
+                        1,
+                        2
+                    ),
+                    Err(FullposError::InvalidArgument(_))
+                ));
+                assert_eq!(acc.levels_accumulated(), 2);
+
+                // Valid second chunk succeeds and coalesces to 1 span
+                acc.update_scalar_chunk(
+                    2,
+                    4,
+                    &v_c,
+                    Some(&expand_strided(&p_c2_ok_1d)),
+                    p_is_1d,
+                    1,
+                    2,
+                )
+                .unwrap();
+                assert_eq!(
+                    acc.estimate_memory_bytes(2).unwrap().state_bytes,
+                    mem_one_span
+                );
+                let StreamingColumnIntegralOutput::Generic(got) = acc.finalize().unwrap() else {
+                    panic!("expected Generic");
+                };
+                assert!((got[0] - 100_000.0).abs() < 1e-9);
+
+                acc.reset();
+                assert_eq!(acc.estimate_memory_bytes(2).unwrap().state_bytes, mem_init);
+            }
+        }
+
+        // 2. Out-of-order separated spans: equal boundary rejected, strictly increasing accepted,
+        //    middle fill coalesces and reduces memory back to 1 span.
+        let mut acc_ooo = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+            StreamingColumnIntegralMode::Generic {
+                divide_by_g: false,
+                skipna: false,
+            },
+            2,
+            6,
+            false,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        let v2 = [1.0_f64; 4];
+        let p_top = [0.0_f64, 0.0, 10_000.0, 10_000.0, 20_000.0, 20_000.0];
+        acc_ooo
+            .update_scalar_chunk(0, 2, &v2, Some(&p_top), false, 1, 2)
+            .unwrap();
+        let mem_1span = acc_ooo.estimate_memory_bytes(2).unwrap().state_bytes;
+
+        // Separated span [4, 6) with left_hi == right_lo (20_000 == 20_000) must be rejected
+        let p_bot_eq = [
+            20_000.0_f64,
+            20_000.0,
+            60_000.0,
+            60_000.0,
+            100_000.0,
+            100_000.0,
+        ];
+        assert!(matches!(
+            acc_ooo.update_scalar_chunk(4, 6, &v2, Some(&p_bot_eq), false, 1, 2),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        // Strictly separated [4, 6) accepted (now 2 uncoalesced spans)
+        let p_bot_ok = [
+            60_000.0_f64,
+            60_000.0,
+            80_000.0,
+            80_000.0,
+            100_000.0,
+            100_000.0,
+        ];
+        acc_ooo
+            .update_scalar_chunk(4, 6, &v2, Some(&p_bot_ok), false, 1, 2)
+            .unwrap();
+        let mem_2spans = acc_ooo.estimate_memory_bytes(2).unwrap().state_bytes;
+        assert!(mem_2spans > mem_1span);
+
+        // Middle span [2, 4) with right seam inversion rejected
+        let p_mid_bad = [
+            20_000.0_f64,
+            20_000.0,
+            40_000.0,
+            40_000.0,
+            70_000.0,
+            70_000.0,
+        ];
+        assert!(matches!(
+            acc_ooo.update_scalar_chunk(2, 4, &v2, Some(&p_mid_bad), false, 1, 2),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        // Valid middle span [2, 4) coalesces all 3 into 1 span
+        let p_mid_ok = [
+            20_000.0_f64,
+            20_000.0,
+            40_000.0,
+            40_000.0,
+            60_000.0,
+            60_000.0,
+        ];
+        acc_ooo
+            .update_scalar_chunk(2, 4, &v2, Some(&p_mid_ok), false, 1, 2)
+            .unwrap();
+        assert_eq!(
+            acc_ooo.estimate_memory_bytes(2).unwrap().state_bytes,
+            mem_1span
+        );
+
+        // 3. IVT and ColumnEnergy (f32 1D & 3D) reject cross-chunk p_half seam inversions
+        let mut acc_ivt = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+            StreamingColumnIntegralMode::Ivt { skipna: false },
+            2,
+            4,
+            false,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            4,
+        )
+        .unwrap();
+        let q32 = [0.005_f32; 4];
+        let u32 = [10.0_f32; 4];
+        let v32 = [5.0_f32; 4];
+        acc_ivt
+            .update_ivt_chunk(
+                0,
+                2,
+                &q32,
+                &u32,
+                &v32,
+                Some(&[0.0_f32, 25_000.0, 50_000.0]),
+                true,
+                1,
+                2,
+            )
+            .unwrap();
+        assert!(matches!(
+            acc_ivt.update_ivt_chunk(
+                2,
+                4,
+                &q32,
+                &u32,
+                &v32,
+                Some(&[45_000.0_f32, 75_000.0, 100_000.0]),
+                true,
+                1,
+                2,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        let mut acc_ce = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+            StreamingColumnIntegralMode::ColumnEnergy {
+                has_q: true,
+                has_ke: false,
+                skipna: false,
+            },
+            2,
+            4,
+            false,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        let t64 = [260.0_f64; 4];
+        let q64 = [0.004_f64; 4];
+        let phi64 = [50_000.0_f64; 4];
+        let p_c1_3d = [0.0_f64, 0.0, 25_000.0, 25_000.0, 50_000.0, 50_000.0];
+        let p_c2_3d_bad = [
+            50_000.0_f64,
+            40_000.0,
+            75_000.0,
+            75_000.0,
+            100_000.0,
+            100_000.0,
+        ];
+        acc_ce
+            .update_energy_chunk::<f64, f64, f64>(
+                0,
+                2,
+                &t64,
+                Some(&q64),
+                Some(&phi64),
+                None,
+                None,
+                Some(&p_c1_3d),
+                false,
+                1,
+                2,
+            )
+            .unwrap();
+        assert!(matches!(
+            acc_ce.update_energy_chunk::<f64, f64, f64>(
+                2,
+                4,
+                &t64,
+                Some(&q64),
+                Some(&phi64),
+                None,
+                None,
+                Some(&p_c2_3d_bad),
+                false,
+                1,
+                2,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert_eq!(acc_ce.levels_accumulated(), 2);
+
+        // 4. All-NaN intermediate chunk preserves boundary across coalesced span
+        let mut acc_nan = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+            StreamingColumnIntegralMode::Generic {
+                divide_by_g: false,
+                skipna: true,
+            },
+            1,
+            6,
+            false,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        acc_nan
+            .update_scalar_chunk(
+                0,
+                2,
+                &[1.0_f64, 1.0],
+                Some(&[10_000.0_f64, 20_000.0, 30_000.0]),
+                false,
+                1,
+                1,
+            )
+            .unwrap();
+        acc_nan
+            .update_scalar_chunk(
+                2,
+                4,
+                &[1.0_f64, 1.0],
+                Some(&[f64::NAN, f64::NAN, f64::NAN]),
+                false,
+                1,
+                1,
+            )
+            .unwrap();
+        assert!(matches!(
+            acc_nan.update_scalar_chunk(
+                4,
+                6,
+                &[1.0_f64, 1.0],
+                Some(&[25_000.0_f64, 50_000.0, 80_000.0]),
+                false,
+                1,
+                1,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn test_half_pressure_chunked_merge_seam_validation_and_atomicity() {
+        let tc = ThermodynamicConstants::default();
+        let mode = StreamingColumnIntegralMode::Generic {
+            divide_by_g: false,
+            skipna: false,
+        };
+        let v = [1.0_f64; 2];
+
+        for &reversed in &[false, true] {
+            let mut a = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                mode,
+                1,
+                4,
+                reversed,
+                None,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut b_bad = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                mode,
+                1,
+                4,
+                reversed,
+                None,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            let mut b_ok = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                mode,
+                1,
+                4,
+                reversed,
+                None,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+
+            let (p_a, p_bad, p_ok) = if !reversed {
+                (
+                    [0.0_f64, 25_000.0, 50_000.0],
+                    [40_000.0_f64, 70_000.0, 100_000.0],
+                    [50_000.0_f64, 75_000.0, 100_000.0],
+                )
+            } else {
+                (
+                    [100_000.0_f64, 75_000.0, 50_000.0],
+                    [60_000.0_f64, 30_000.0, 0.0],
+                    [50_000.0_f64, 25_000.0, 0.0],
+                )
+            };
+
+            a.update_scalar_chunk(0, 2, &v, Some(&p_a), false, 1, 1)
+                .unwrap();
+            b_bad
+                .update_scalar_chunk(2, 4, &v, Some(&p_bad), false, 1, 1)
+                .unwrap();
+            b_ok.update_scalar_chunk(2, 4, &v, Some(&p_ok), false, 1, 1)
+                .unwrap();
+
+            // Inverted merge fails atomically
+            assert!(matches!(
+                a.merge(&b_bad),
+                Err(FullposError::InvalidArgument(_))
+            ));
+            assert_eq!(a.levels_accumulated(), 2);
+
+            // Valid merge succeeds afterward
+            a.merge(&b_ok).unwrap();
+            assert_eq!(a.levels_accumulated(), 4);
+            let StreamingColumnIntegralOutput::Generic(got) = a.finalize().unwrap() else {
+                panic!("expected Generic");
+            };
+            assert!((got[0] - 100_000.0).abs() < 1e-9);
         }
     }
 }
