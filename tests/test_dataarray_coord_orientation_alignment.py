@@ -821,3 +821,584 @@ def test_mass_weighted_conservative_raw_dask_rejects_lazy_sp_dp_mask_without_com
             )
 
     assert calls["n"] == 0
+
+
+def _f16_canonical_coords() -> tuple[np.ndarray, np.ndarray]:
+    grid = parse_grid("F16")
+    assert isinstance(grid, GaussianGrid)
+    lats = np.asarray(_gaussian_latitudes_ecmwf_ro(grid.nlat), dtype=np.float64)
+    lons = np.arange(grid.work_nlon, dtype=np.float64) * (360.0 / grid.work_nlon)
+    return lats, lons
+
+
+def _reorient_regular_da(obj: xr.DataArray, variant: str) -> xr.DataArray:
+    out = obj
+    if "asc_lat" in variant:
+        out = out.isel(latitude=slice(None, None, -1))
+    if "lon_180" in variant:
+        nlon = out.sizes["longitude"]
+        half = nlon // 2
+        out = out.roll(longitude=half, roll_coords=True)
+        lons = np.asarray(out.coords["longitude"].values, dtype=np.float64)
+        lons = np.where(lons >= 180.0, lons - 360.0, lons)
+        out = out.assign_coords(longitude=lons)
+    return out
+
+
+def _align_to_canonical(obj: xr.DataArray, variant: str) -> xr.DataArray:
+    out = obj
+    if "lon_180" in variant:
+        nlon = out.sizes["longitude"]
+        half = nlon // 2
+        out = out.roll(longitude=-half, roll_coords=True)
+        lons = np.asarray(out.coords["longitude"].values, dtype=np.float64)
+        lons = np.mod(lons, 360.0)
+        out = out.assign_coords(longitude=lons)
+    if "asc_lat" in variant:
+        out = out.isel(latitude=slice(None, None, -1))
+    return out
+
+
+def _smooth_f16_scalar_and_wind() -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
+    lats, lons = _f16_canonical_coords()
+    lat2, lon2 = np.meshgrid(np.deg2rad(lats), np.deg2rad(lons), indexing="ij")
+    scalar = (
+        280.0
+        + 15.0 * np.sin(lat2)
+        + 8.0 * np.cos(lat2) * np.cos(lon2)
+        + 4.0 * np.sin(2.0 * lat2) * np.sin(lon2)
+    )
+    u = 12.0 * np.cos(lat2) + 5.0 * np.cos(lat2) * np.sin(lon2)
+    v = 6.0 * np.sin(2.0 * lat2) * np.cos(lon2) - 4.0 * np.cos(lat2) * np.sin(lat2)
+    coords = {"latitude": lats, "longitude": lons}
+    s_da = xr.DataArray(scalar, dims=("latitude", "longitude"), coords=coords, name="t")
+    u_da = xr.DataArray(u, dims=("latitude", "longitude"), coords=coords, name="u")
+    v_da = xr.DataArray(v, dims=("latitude", "longitude"), coords=coords, name="v")
+    return s_da, u_da, v_da
+
+
+def test_regular_grid_orient_zero_copy_fast_path_and_roundtrip() -> None:
+    """RegularGridOrient is zero-copy for canonical inputs and exactly invertible otherwise."""
+    from fullpos._grid_utils import RegularGridOrient
+
+    ident = RegularGridOrient()
+    assert ident.is_identity
+    arr = np.arange(32, dtype=np.float64).reshape(4, 8)
+    assert ident.to_canonical(arr) is arr
+    assert ident.from_canonical(arr) is arr
+
+    rng = np.random.default_rng(11)
+    base = rng.normal(size=(2, 4, 8))
+    base_seam = np.concatenate([base, base[..., :, :1]], axis=-1)
+    for orient, sample in [
+        (RegularGridOrient(flip_lat=True), base),
+        (RegularGridOrient(flip_lon=True), base),
+        (RegularGridOrient(lon_shift=3), base),
+        (RegularGridOrient(flip_lat=True, flip_lon=True, lon_shift=5), base),
+        (
+            RegularGridOrient(flip_lat=True, drop_seam=True, lon_shift=4),
+            base_seam,
+        ),
+    ]:
+        canon = orient.to_canonical(sample)
+        restored = orient.from_canonical(canon)
+        np.testing.assert_array_equal(restored, sample)
+
+
+@pytest.mark.parametrize("variant", ["asc_lat", "lon_180", "asc_lat_lon_180"])
+def test_spectral_filter_regular_gaussian_orientation_and_dask_laziness(
+    variant: str,
+) -> None:
+    """spectral_filter, level_specific, cesaro, and bandpass preserve input orientation & Dask laziness."""
+    dask = pytest.importorskip("dask")
+    s_canon, _, _ = _smooth_f16_scalar_and_wind()
+    s_var = _reorient_regular_da(s_canon, variant)
+
+    ref = fp.spectral_filter(s_canon, grid="F16", ntrunc=12)
+    got = fp.spectral_filter(s_var, grid="F16", ntrunc=12)
+    np.testing.assert_allclose(
+        got.coords["latitude"].values, s_var.coords["latitude"].values
+    )
+    np.testing.assert_allclose(
+        got.coords["longitude"].values, s_var.coords["longitude"].values
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(got, variant).values, ref.values, rtol=1e-11, atol=1e-11
+    )
+
+    ref_ces = fp.cesaro_summation_filter(s_canon, grid="F16", ntrunc=12)
+    got_ces = fp.cesaro_summation_filter(s_var, grid="F16", ntrunc=12)
+    np.testing.assert_allclose(
+        _align_to_canonical(got_ces, variant).values,
+        ref_ces.values,
+        rtol=1e-11,
+        atol=1e-11,
+    )
+
+    ref_bp = fp.bandpass_spectral_filter(
+        s_canon, grid="F16", ntrunc=12, min_n=1, max_n=8
+    )
+    got_bp = fp.bandpass_spectral_filter(s_var, grid="F16", ntrunc=12, min_n=1, max_n=8)
+    np.testing.assert_allclose(
+        _align_to_canonical(got_bp, variant).values,
+        ref_bp.values,
+        rtol=1e-11,
+        atol=1e-11,
+    )
+
+    # Multi-level level_specific_spectral_filter + Dask laziness check
+    s3_canon = xr.concat([s_canon, 0.8 * s_canon + 5.0], dim="level").assign_coords(
+        level=[0, 1]
+    )
+    s3_var = _reorient_regular_da(s3_canon, variant)
+    ref_lvl = fp.level_specific_spectral_filter(
+        s3_canon, grid="F16", ntrunc=12, cutoffs=[8, 10], level_axis="level"
+    )
+    got_lvl = fp.level_specific_spectral_filter(
+        s3_var, grid="F16", ntrunc=12, cutoffs=[8, 10], level_axis="level"
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(got_lvl, variant).values,
+        ref_lvl.values,
+        rtol=1e-11,
+        atol=1e-11,
+    )
+
+    calls = {"n": 0}
+
+    def _load_slice(idx: int) -> np.ndarray:
+        calls["n"] += 1
+        return np.asarray(s3_var.isel(level=idx).values, dtype=np.float64)
+
+    d_blocks = [
+        da.from_delayed(
+            dask.delayed(_load_slice)(i), shape=s_var.shape, dtype=np.float64
+        )[None, :, :]
+        for i in range(2)
+    ]
+    s3_dask = xr.DataArray(
+        da.concatenate(d_blocks, axis=0),
+        dims=s3_var.dims,
+        coords=s3_var.coords,
+    )
+    lazy_out = fp.spectral_filter(s3_dask, grid="F16", ntrunc=12)
+    assert hasattr(lazy_out.data, "chunks")
+    assert calls["n"] == 0
+    comp = lazy_out.compute()
+    assert calls["n"] == 2
+    ref3 = fp.spectral_filter(s3_canon, grid="F16", ntrunc=12)
+    np.testing.assert_allclose(
+        _align_to_canonical(comp, variant).values, ref3.values, rtol=1e-11, atol=1e-11
+    )
+
+
+@pytest.mark.parametrize("variant", ["asc_lat", "lon_180", "asc_lat_lon_180"])
+def test_diagnose_potential_vorticity_regular_orientation_and_coriolis(
+    variant: str,
+) -> None:
+    """diagnose_potential_vorticity preserves positive NH PV sign and input coordinate order."""
+    lats, lons = _f16_canonical_coords()
+    lat2, lon2 = np.meshgrid(np.deg2rad(lats), np.deg2rad(lons), indexing="ij")
+    nlev = 4
+    ak = np.array([0.0, 10000.0, 15000.0, 5000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.1, 0.4, 0.75, 1.0], dtype=np.float64)
+    levs = np.arange(1, nlev + 1, dtype=np.int64)
+
+    t_prof = np.array([220.0, 245.0, 268.0, 288.0], dtype=np.float64)[:, None, None]
+    t_vals = t_prof + 5.0 * np.cos(lat2)[None, :, :] + 1.5 * np.sin(lon2)[None, :, :]
+    u_vals = (
+        np.array([20.0, 15.0, 8.0, 2.0], dtype=np.float64)[:, None, None]
+        * np.cos(lat2)[None, :, :]
+    )
+    v_vals = (
+        np.array([2.0, 1.5, 1.0, 0.5], dtype=np.float64)[:, None, None]
+        * np.sin(2.0 * lat2)[None, :, :]
+        * np.cos(lon2)[None, :, :]
+    )
+    q_vals = np.full((nlev, lats.size, lons.size), 1.0e-3, dtype=np.float64)
+    sp_vals = 101325.0 + 500.0 * np.cos(lat2) * np.cos(lon2)
+
+    coords_3d = {"hybrid": levs, "latitude": lats, "longitude": lons}
+    coords_2d = {"latitude": lats, "longitude": lons}
+    u_c = xr.DataArray(
+        u_vals, dims=("hybrid", "latitude", "longitude"), coords=coords_3d
+    )
+    v_c = xr.DataArray(
+        v_vals, dims=("hybrid", "latitude", "longitude"), coords=coords_3d
+    )
+    t_c = xr.DataArray(
+        t_vals, dims=("hybrid", "latitude", "longitude"), coords=coords_3d
+    )
+    q_c = xr.DataArray(
+        q_vals, dims=("hybrid", "latitude", "longitude"), coords=coords_3d
+    )
+    sp_c = xr.DataArray(sp_vals, dims=("latitude", "longitude"), coords=coords_2d)
+
+    ref = fp.diagnose_potential_vorticity(
+        u=u_c,
+        v=v_c,
+        temperature=t_c,
+        surface_pressure=sp_c,
+        hybrid_coefficients=(ak, bk),
+        specific_humidity=q_c,
+        source_grid="F16",
+    )
+
+    u_v = _reorient_regular_da(u_c, variant)
+    v_v = _reorient_regular_da(v_c, variant)
+    t_v = _reorient_regular_da(t_c, variant)
+    q_v = _reorient_regular_da(q_c, variant)
+    sp_v = _reorient_regular_da(sp_c, variant)
+
+    got = fp.diagnose_potential_vorticity(
+        u=u_v,
+        v=v_v,
+        temperature=t_v,
+        surface_pressure=sp_v,
+        hybrid_coefficients=(ak, bk),
+        specific_humidity=q_v,
+        source_grid="F16",
+    )
+
+    np.testing.assert_allclose(
+        got.potential_vorticity.coords["latitude"].values,
+        u_v.coords["latitude"].values,
+    )
+    np.testing.assert_allclose(
+        got.potential_vorticity.coords["longitude"].values,
+        u_v.coords["longitude"].values,
+    )
+    got_pv_aligned = _align_to_canonical(got.potential_vorticity, variant)
+    np.testing.assert_allclose(
+        got_pv_aligned.values,
+        ref.potential_vorticity.values,
+        rtol=1e-11,
+        atol=1e-14,
+    )
+    # Verify physical NH positive / SH negative sign
+    nh_mean = float(
+        got.potential_vorticity.where(got.potential_vorticity.latitude > 20.0).mean()
+    )
+    sh_mean = float(
+        got.potential_vorticity.where(got.potential_vorticity.latitude < -20.0).mean()
+    )
+    assert nh_mean > 0.0
+    assert sh_mean < 0.0
+
+    # Mismatched u/v and mismatched surface_pressure must raise ValueError
+    with pytest.raises(ValueError, match="coordinate|orientation"):
+        fp.diagnose_potential_vorticity(
+            u=u_v,
+            v=v_c,
+            temperature=t_v,
+            surface_pressure=sp_v,
+            hybrid_coefficients=(ak, bk),
+            specific_humidity=q_v,
+            source_grid="F16",
+        )
+    with pytest.raises(ValueError, match="coordinate|orientation"):
+        fp.diagnose_potential_vorticity(
+            u=u_v,
+            v=v_v,
+            temperature=t_v,
+            surface_pressure=sp_c,
+            hybrid_coefficients=(ak, bk),
+            specific_humidity=q_v,
+            source_grid="F16",
+        )
+
+
+@pytest.mark.parametrize("variant", ["asc_lat", "lon_180", "asc_lat_lon_180"])
+def test_vertical_velocity_regular_orientation_and_mismatch(variant: str) -> None:
+    """vertical_velocity from (u, v) matches canonical reference and rejects mismatched inputs."""
+    _, u2, v2 = _smooth_f16_scalar_and_wind()
+    plevs = np.array([20000.0, 50000.0, 85000.0, 100000.0], dtype=np.float64)
+    scale = xr.DataArray(
+        np.array([1.2, 0.8, -0.5, -1.0], dtype=np.float64),
+        dims=("pressure",),
+        coords={"pressure": plevs},
+    )
+    u_c = u2 * scale
+    v_c = v2 * scale
+    u_v = _reorient_regular_da(u_c, variant)
+    v_v = _reorient_regular_da(v_c, variant)
+
+    ref = fp.vertical_velocity(u=u_c, v=v_c, grid="F16", pressure=plevs)
+    got = fp.vertical_velocity(u=u_v, v=v_v, grid="F16", pressure=plevs)
+
+    np.testing.assert_allclose(
+        got.coords["latitude"].values, u_v.coords["latitude"].values
+    )
+    np.testing.assert_allclose(
+        got.coords["longitude"].values, u_v.coords["longitude"].values
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(got, variant).values, ref.values, rtol=1e-11, atol=1e-12
+    )
+
+    with pytest.raises(ValueError, match="coordinate|orientation"):
+        fp.vertical_velocity(u=u_v, v=v_c, grid="F16", pressure=plevs)
+
+
+@pytest.mark.parametrize("variant", ["asc_lat", "lon_180", "asc_lat_lon_180"])
+def test_nabla_operators_regular_orientation_dask_laziness_and_mismatch(
+    variant: str,
+) -> None:
+    """nabla_divergence, nabla_gradient, nabla_curl, nabla_laplacian handle noncanonical coords & Dask lazily."""
+    dask = pytest.importorskip("dask")
+    s_c, u_c, v_c = _smooth_f16_scalar_and_wind()
+    s_v = _reorient_regular_da(s_c, variant)
+    u_v = _reorient_regular_da(u_c, variant)
+    v_v = _reorient_regular_da(v_c, variant)
+
+    ref_div = fp.nabla_divergence(u_c, v_c, grid="F16")
+    got_div = fp.nabla_divergence(u_v, v_v, grid="F16")
+    np.testing.assert_allclose(
+        got_div.coords["latitude"].values, u_v.coords["latitude"].values
+    )
+    np.testing.assert_allclose(
+        got_div.coords["longitude"].values, u_v.coords["longitude"].values
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(got_div, variant).values,
+        ref_div.values,
+        rtol=1e-11,
+        atol=1e-12,
+    )
+
+    ref_gx, ref_gy = fp.nabla_gradient(s_c, grid="F16")
+    got_gx, got_gy = fp.nabla_gradient(s_v, grid="F16")
+    np.testing.assert_allclose(
+        _align_to_canonical(got_gx, variant).values,
+        ref_gx.values,
+        rtol=1e-11,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(got_gy, variant).values,
+        ref_gy.values,
+        rtol=1e-11,
+        atol=1e-12,
+    )
+
+    ref_curl = fp.nabla_curl(u_c, v_c, grid="F16")
+    got_curl = fp.nabla_curl(u_v, v_v, grid="F16")
+    np.testing.assert_allclose(
+        _align_to_canonical(got_curl, variant).values,
+        ref_curl.values,
+        rtol=1e-11,
+        atol=1e-12,
+    )
+
+    ref_lap = fp.nabla_laplacian(s_c, grid="F16")
+    got_lap = fp.nabla_laplacian(s_v, grid="F16")
+    np.testing.assert_allclose(
+        _align_to_canonical(got_lap, variant).values,
+        ref_lap.values,
+        rtol=1e-11,
+        atol=1e-12,
+    )
+
+    # Dask laziness check
+    calls = {"n": 0}
+
+    def _load(arr: np.ndarray) -> np.ndarray:
+        calls["n"] += 1
+        return arr
+
+    u_d = xr.DataArray(
+        da.from_delayed(
+            dask.delayed(_load)(u_v.values), shape=u_v.shape, dtype=np.float64
+        ),
+        dims=u_v.dims,
+        coords=u_v.coords,
+    )
+    v_d = xr.DataArray(
+        da.from_delayed(
+            dask.delayed(_load)(v_v.values), shape=v_v.shape, dtype=np.float64
+        ),
+        dims=v_v.dims,
+        coords=v_v.coords,
+    )
+    lazy_div = fp.nabla_divergence(u_d, v_d, grid="F16")
+    assert hasattr(lazy_div.data, "chunks")
+    assert calls["n"] == 0
+    comp_div = lazy_div.compute()
+    assert calls["n"] == 2
+    np.testing.assert_allclose(
+        _align_to_canonical(comp_div, variant).values,
+        ref_div.values,
+        rtol=1e-11,
+        atol=1e-12,
+    )
+
+    with pytest.raises(ValueError, match="coordinate|orientation"):
+        fp.nabla_divergence(u_v, v_c, grid="F16")
+
+
+@pytest.mark.parametrize("variant", ["asc_lat", "lon_180", "asc_lat_lon_180"])
+def test_mass_correction_regular_orientation_dask_and_mismatch(variant: str) -> None:
+    """spectral_flux_divergence, solve_spherical_poisson, and diagnose_gpmasscor handle noncanonical coords."""
+    s_c, u_c, v_c = _smooth_f16_scalar_and_wind()
+    s_v = _reorient_regular_da(s_c, variant)
+    u_v = _reorient_regular_da(u_c, variant)
+    v_v = _reorient_regular_da(v_c, variant)
+
+    ref_fdiv = fp.spectral_flux_divergence(u_c, v_c, grid="F16")
+    got_fdiv = fp.spectral_flux_divergence(u_v, v_v, grid="F16")
+    np.testing.assert_allclose(
+        got_fdiv.coords["latitude"].values, u_v.coords["latitude"].values
+    )
+    np.testing.assert_allclose(
+        got_fdiv.coords["longitude"].values, u_v.coords["longitude"].values
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(got_fdiv, variant).values,
+        ref_fdiv.values,
+        rtol=1e-11,
+        atol=1e-12,
+    )
+
+    # Dask-backed spectral_flux_divergence remains lazy
+    u_d = u_v.expand_dims(time=[0, 1]).chunk({"time": 1})
+    v_d = v_v.expand_dims(time=[0, 1]).chunk({"time": 1})
+    lazy_fdiv = fp.spectral_flux_divergence(u_d, v_d, grid="F16")
+    assert hasattr(lazy_fdiv.data, "chunks")
+    comp_fdiv = lazy_fdiv.compute()
+    np.testing.assert_allclose(
+        _align_to_canonical(comp_fdiv.isel(time=0), variant).values,
+        ref_fdiv.values,
+        rtol=1e-11,
+        atol=1e-12,
+    )
+
+    # solve_spherical_poisson
+    ref_poi = fp.solve_spherical_poisson(s_c - float(s_c.mean()), grid="F16")
+    got_poi = fp.solve_spherical_poisson(s_v - float(s_v.mean()), grid="F16")
+    np.testing.assert_allclose(
+        _align_to_canonical(got_poi["grad_chi_u"], variant).values,
+        ref_poi["grad_chi_u"].values,
+        rtol=1e-11,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(got_poi["grad_chi_v"], variant).values,
+        ref_poi["grad_chi_v"].values,
+        rtol=1e-11,
+        atol=1e-12,
+    )
+
+    # diagnose_gpmasscor
+    lnsp_c = np.log(101325.0 + 100.0 * (s_c - 280.0)).rename("lnsp")
+    lnsp_v = _reorient_regular_da(lnsp_c, variant)
+    ref_mc = fp.diagnose_gpmasscor(lnsp_c, grid="F16", mass_target=101300.0)
+    got_mc = fp.diagnose_gpmasscor(lnsp_v, grid="F16", mass_target=101300.0)
+    np.testing.assert_allclose(
+        _align_to_canonical(got_mc["ps_corrected"], variant).values,
+        ref_mc["ps_corrected"].values,
+        rtol=1e-11,
+        atol=1e-10,
+    )
+
+    with pytest.raises(ValueError, match="coordinate|orientation"):
+        fp.spectral_flux_divergence(u_v, v_c, grid="F16")
+
+
+@pytest.mark.parametrize("variant", ["asc_lat", "lon_180", "asc_lat_lon_180"])
+def test_schmidt_transforms_regular_orientation_dask_laziness_and_mismatch(
+    variant: str,
+) -> None:
+    """schmidt_spectral_regrid, vector regrid, fit, and rotate_winds handle noncanonical coords & Dask lazily."""
+    dask = pytest.importorskip("dask")
+    s_c, u_c, v_c = _smooth_f16_scalar_and_wind()
+    s_v = _reorient_regular_da(s_c, variant)
+    u_v = _reorient_regular_da(u_c, variant)
+    v_v = _reorient_regular_da(v_c, variant)
+
+    # Scalar regrid (target-grid / stretched keeps canonical target coordinates)
+    ref_regrid = fp.schmidt_spectral_regrid(
+        s_c, source_grid="F16", target_grid="F16", tgt_rstret=1.5
+    )
+    got_regrid = fp.schmidt_spectral_regrid(
+        s_v, source_grid="F16", target_grid="F16", tgt_rstret=1.5
+    )
+    np.testing.assert_allclose(
+        got_regrid.values, ref_regrid.values, rtol=1e-11, atol=1e-11
+    )
+    assert (
+        got_regrid.coords["latitude"].values[0]
+        > got_regrid.coords["latitude"].values[-1]
+    )
+
+    # Vector regrid
+    ref_u, ref_v = fp.schmidt_spectral_regrid_vector(
+        u_c, v_c, source_grid="F16", target_grid="F16", tgt_rstret=1.5
+    )
+    got_u, got_v = fp.schmidt_spectral_regrid_vector(
+        u_v, v_v, source_grid="F16", target_grid="F16", tgt_rstret=1.5
+    )
+    np.testing.assert_allclose(got_u.values, ref_u.values, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(got_v.values, ref_v.values, rtol=1e-11, atol=1e-11)
+
+    # Spectral fit
+    ref_fit = fp.schmidt_spectral_fit(s_c, grid="F16")
+    got_fit = fp.schmidt_spectral_fit(s_v, grid="F16")
+    np.testing.assert_allclose(got_fit.values, ref_fit.values, rtol=1e-11, atol=1e-11)
+
+    # Same-grid schmidt_rotate_winds preserves input orientation
+    ref_ru, ref_rv = fp.schmidt_rotate_winds(
+        u_c, v_c, grid="F16", rstret=1.5, lon_p=20.0, lat_p=45.0
+    )
+    got_ru, got_rv = fp.schmidt_rotate_winds(
+        u_v, v_v, grid="F16", rstret=1.5, lon_p=20.0, lat_p=45.0
+    )
+    np.testing.assert_allclose(
+        got_ru.coords["latitude"].values, u_v.coords["latitude"].values
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(got_ru, variant).values,
+        ref_ru.values,
+        rtol=1e-11,
+        atol=1e-11,
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(got_rv, variant).values,
+        ref_rv.values,
+        rtol=1e-11,
+        atol=1e-11,
+    )
+
+    # Dask laziness check on schmidt_spectral_regrid
+    calls = {"n": 0}
+
+    def _load(arr: np.ndarray) -> np.ndarray:
+        calls["n"] += 1
+        return arr
+
+    s_d = xr.DataArray(
+        da.from_delayed(
+            dask.delayed(_load)(s_v.values), shape=s_v.shape, dtype=np.float64
+        ),
+        dims=s_v.dims,
+        coords=s_v.coords,
+    )
+    lazy_regrid = fp.schmidt_spectral_regrid(
+        s_d, source_grid="F16", target_grid="F16", tgt_rstret=1.5
+    )
+    assert hasattr(lazy_regrid.data, "chunks")
+    assert calls["n"] == 0
+    comp_regrid = lazy_regrid.compute()
+    assert calls["n"] == 1
+    np.testing.assert_allclose(
+        comp_regrid.values, ref_regrid.values, rtol=1e-11, atol=1e-11
+    )
+
+    # Mismatched u/v must raise ValueError
+    with pytest.raises(ValueError, match="coordinate|orientation"):
+        fp.schmidt_spectral_regrid_vector(
+            u_v, v_c, source_grid="F16", target_grid="F16", tgt_rstret=1.5
+        )
+    with pytest.raises(ValueError, match="coordinate|orientation"):
+        fp.schmidt_rotate_winds(
+            u_v, v_c, grid="F16", rstret=1.5, lon_p=20.0, lat_p=45.0
+        )
