@@ -2216,6 +2216,68 @@ fn streaming_sea_fog_surface_context_lifecycle_guards() {
 }
 
 #[test]
+fn streaming_cloud_base_set_convective_base_lifecycle_guards() {
+    let nlev = 4usize;
+    let ncol = 1usize;
+    let p = [70_000.0_f64, 85_000.0, 95_000.0, 100_000.0];
+    let t = [270.0_f64, 276.0, 282.0, 288.0];
+    let q = [0.002_f64, 0.005, 0.008, 0.010];
+    let ql = [0.0_f64, 5.0e-4, 0.0, 0.0];
+    let qi = [0.0_f64; 4];
+    let cc = [0.0_f64, 0.8, 0.0, 0.0];
+    let geom = [3000.0 * RG, 1500.0 * RG, 500.0 * RG, 50.0 * RG];
+    let conv_init = [600.0_f64];
+    let conv_other = [300.0_f64];
+
+    let mut cb = StreamingCloudBaseAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+    assert!(cb.set_convective_base(&conv_init).is_ok());
+
+    cb.feed_chunk(
+        &p[2..4],
+        &t[2..4],
+        &q[2..4],
+        &ql[2..4],
+        &qi[2..4],
+        &cc[2..4],
+        &geom[2..4],
+        2,
+        4,
+    )
+    .unwrap();
+    assert!(matches!(
+        cb.set_convective_base(&conv_other),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    cb.feed_chunk(
+        &p[0..2],
+        &t[0..2],
+        &q[0..2],
+        &ql[0..2],
+        &qi[0..2],
+        &cc[0..2],
+        &geom[0..2],
+        0,
+        2,
+    )
+    .unwrap();
+    let res = cb.finalize_with_consume(true).unwrap();
+    assert!((res.cbase_m[0] - conv_init[0]).abs() < 1e-12);
+
+    assert!(matches!(
+        cb.set_convective_base(&conv_other),
+        Err(FullposError::NumericalError(_))
+    ));
+
+    cb.reset();
+    assert!(cb.set_convective_base(&conv_other).is_ok());
+    cb.feed_chunk(&p, &t, &q, &ql, &qi, &cc, &geom, 0, nlev)
+        .unwrap();
+    let res_after_reset = cb.finalize_with_consume(true).unwrap();
+    assert!((res_after_reset.cbase_m[0] - conv_other[0]).abs() < 1e-12);
+}
+
+#[test]
 fn sea_fog_half_p_rejects_interior_zero_and_poisons_negative_half_pressure() {
     let nlev = 3usize;
     let ncol = 1usize;
