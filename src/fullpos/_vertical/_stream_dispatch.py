@@ -568,6 +568,10 @@ def resolve_leading_slab_chunks(
 
     auto: dict[str, int] = {}
     remaining_inner = 1
+    for dim_str in obj.dims:
+        d_name = str(dim_str)
+        if d_name != vdim and d_name in excluded:
+            remaining_inner *= int(obj.sizes[dim_str])
     for dim_str in reversed(leading_dims):
         size = int(obj.sizes[dim_str])
         if size * remaining_inner <= target_cols:

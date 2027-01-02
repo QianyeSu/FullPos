@@ -541,3 +541,82 @@ def test_default_auto_stream_none_slabs_within_tight_budget_and_matches_monolith
     assert sel_rec[0][0] is not None and sel_rec[0][1] > 1
     assert sel_rec[1] == (None, 1)
     np.testing.assert_allclose(wg_auto.values, wg_mono.values, rtol=1e-12, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# 5. Excluded horizontal dims must count toward remaining_inner column budget
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_leading_slab_chunks_counts_excluded_horizontal_dims(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When size(time) <= target_cols < ncol, excluded lat/lon dims still force time slabbing."""
+    # Shape: (time=4, hybrid=8, latitude=16, longitude=32) -> ncol = 4 * 512 = 2048.
+    fx = _make_atmos_fixtures(nt=4, nlev=8, nlat=16, nlon=32, with_grid_attrs=True)
+    q = fx["q"]
+    # bytes_per_col = 8 * 8 * 3 = 192 B (n_fields=1, itemsize=8, full-column).
+    # With max_mem set so allowed_bytes gives target_cols = 1024:
+    # size(time) = 4 <= 1024 < ncol = 2048, and 4 * (16 * 32) = 2048 > 1024 -> {"time": 2}.
+    allowed_target_cols = 1024
+    bytes_per_col = 8 * 8 * 3
+    # Default slab_budget_fraction is 0.25, so max_mem = target_cols * bytes_per_col * 4
+    # yields allowed_bytes giving target_cols = 1024 (nt = 4 <= 1024 < ncol = 2048).
+    # With remaining_inner = 16 * 32 = 512, 4 * 512 = 2048 > 1024 -> {"time": 2}.
+    allowed_target_cols = 1024
+    bytes_per_col = 8 * 8 * 3
+    tight_mem = allowed_target_cols * bytes_per_col * 4
+    with resource_budget(max_mem=tight_mem):
+        direct = sd.resolve_leading_slab_chunks(
+            q,
+            exclude_dims=("hybrid", "latitude", "longitude"),
+            vdim="hybrid",
+            n_fields=1,
+            itemsize=8,
+            vertical_streaming_supported=False,
+        )
+        via_ci = ci_mod._auto_lead_chunks_for_budget(
+            q,
+            vdim="hybrid",
+            exclude_dims=("latitude", "longitude"),
+            n_3d_fields=1,
+            include_output_3d=False,
+            name="remap_model_levels_3d",
+        )
+    assert direct == {"time": 2}
+    assert via_ci == {"time": 2}
+
+    # Also verify diagnose_potential_vorticity(needs_ectrans=True) actually slabs on time.
+    # For n_fields=8, itemsize=8, nlev=8 -> bytes_per_col = 8 * 8 * 8 = 512 B.
+    # With 4 * 512 = 2048 columns and target_cols = 1024 -> {"time": 2}.
+    sel_rec = _spy_leading_selections(monkeypatch, diag_mod, "leading_chunk_selections")
+    pv_tight_mem = 1024 * 512 * 4
+    with resource_budget(max_mem=pv_tight_mem):
+        pv_budget = fp.diagnose_potential_vorticity(
+            u=fx["u"],
+            v=fx["v"],
+            temperature=fx["t"],
+            surface_pressure=fx["sp"],
+            specific_humidity=fx["q"],
+            coriolis=fx["coriolis"],
+            hybrid_coefficients=(fx["ak"], fx["bk"]),
+        )
+    pv_mono = fp.diagnose_potential_vorticity(
+        u=fx["u"],
+        v=fx["v"],
+        temperature=fx["t"],
+        surface_pressure=fx["sp"],
+        specific_humidity=fx["q"],
+        coriolis=fx["coriolis"],
+        hybrid_coefficients=(fx["ak"], fx["bk"]),
+        auto_stream=False,
+    )
+    assert sel_rec[0] == ({"time": 2}, 2)
+    assert sel_rec[1] == (None, 1)
+    np.testing.assert_allclose(
+        pv_budget.potential_vorticity.values,
+        pv_mono.potential_vorticity.values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
