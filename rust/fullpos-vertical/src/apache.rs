@@ -19,7 +19,7 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::column_integral::ZeroAllocFloat;
 use crate::constants::{
-    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use crate::fast_math::{fast_exp_f64, fast_ln_f64};
 use crate::hydrostatic::{
@@ -160,35 +160,20 @@ pub fn fpps_terrain_ps_strided_with_constants<T: FullposFloat>(
     target_orography: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if use_default_thermo(Some(constants)) {
-        fpps_terrain_ps_strided_impl(
-            t,
-            q,
-            n_outer,
-            nlev,
-            n_inner,
-            ak,
-            bk,
-            ps,
-            source_orography,
-            target_orography,
-            DefaultThermo,
-        )
-    } else {
-        fpps_terrain_ps_strided_impl(
-            t,
-            q,
-            n_outer,
-            nlev,
-            n_inner,
-            ak,
-            bk,
-            ps,
-            source_orography,
-            target_orography,
-            constants.into_effective_custom()?,
-        )
-    }
+    let thermo = resolve_custom_thermo(Some(constants))?;
+    fpps_terrain_ps_strided_impl(
+        t,
+        q,
+        n_outer,
+        nlev,
+        n_inner,
+        ak,
+        bk,
+        ps,
+        source_orography,
+        target_orography,
+        &thermo,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -242,10 +227,10 @@ fn is_invalid_ps(p: f64) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn run_apache_strided_solve_tile<C: ThermoConstSource>(
+fn run_apache_strided_solve_tile(
     ctx: &ApacheCtx<'_>,
     s: &mut ApacheScratch,
-    thermo: C,
+    thermo: &CustomThermo,
     o: usize,
     col_start: usize,
     tile_cols: usize,
@@ -318,7 +303,7 @@ fn run_apache_strided_solve_tile<C: ThermoConstSource>(
 }
 
 /// Interpolate a strided `(n_outer, nlev, n_inner)` column slab in `fpps` terrain-ps.
-fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
+fn fpps_terrain_ps_strided_impl<T: FullposFloat>(
     t: &[T],
     q: Option<&[T]>,
     n_outer: usize,
@@ -329,7 +314,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
     ps: &[f64],
     source_orography: &[f64],
     target_orography: &[f64],
-    thermo: C,
+    thermo: &CustomThermo,
 ) -> Result<Vec<f64>> {
     if nlev <= 1 {
         return Err(FullposError::InvalidArgument(format!(
@@ -481,7 +466,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             if q.is_some() {
                 let q_slice = &s.tile_q[lj * nlev..(lj + 1) * nlev];
                 for k in 0..nlev {
-                    s.rgas[k] = gprcp_point_with(q_slice[k], thermo).0;
+                    s.rgas[k] = gprcp_point_with(q_slice[k], *thermo).0;
                 }
             }
         } else {
@@ -494,7 +479,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             }
             if let Some(q_s) = q {
                 for k in 0..nlev {
-                    s.rgas[k] = gprcp_point_with(q_s[base + k].to_f64(), thermo).0;
+                    s.rgas[k] = gprcp_point_with(q_s[base + k].to_f64(), *thermo).0;
                 }
                 if src_reversed {
                     s.rgas.reverse();
@@ -511,7 +496,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             &mut s.geopf,
         );
         let (ptstar, _) =
-            ctstar_point_with_tc(s.t_col[nlev - 1], ps_j, s.presf[nlev - 1], o1, thermo);
+            ctstar_point_with_tc(s.t_col[nlev - 1], ps_j, s.presf[nlev - 1], o1, *thermo);
         let mut p_out = [0.0_f64; 1];
         fpps_col_with_tc(
             &s.geoph,
@@ -524,7 +509,17 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             thermo,
             &crate::pp_chain::PpExtrapConfig::default(),
         );
+        if o1 > o2 && ptstar.is_nan() {
+            return Ok(f64::NAN);
+        }
         if !p_out[0].is_finite() || p_out[0] <= 0.0 {
+            if o1 < o2
+                && p_out[0].is_nan()
+                && (s.t_col.iter().any(|v| v.is_nan())
+                    || (q.is_some() && s.rgas.iter().any(|v| v.is_nan())))
+            {
+                return Ok(f64::NAN);
+            }
             return Err(FullposError::NumericalError(format!(
                 "fpps_terrain_ps: non-positive target surface pressure {} at col {j}",
                 p_out[0]
@@ -669,7 +664,7 @@ struct ApacheScratch {
 
 impl ApacheScratch {
     #[allow(clippy::too_many_arguments)]
-    fn new<C: ThermoConstSource>(
+    fn new(
         nlev: usize,
         nout: usize,
         has_uv: bool,
@@ -679,7 +674,7 @@ impl ApacheScratch {
         is_strided: bool,
         per_col_targets: bool,
         strided_tile: usize,
-        thermo: C,
+        thermo: &CustomThermo,
     ) -> Self {
         let has_tracers = num_tracers > 0;
         Self {
@@ -862,11 +857,11 @@ struct ApacheCtx<'a> {
 /// Returns `(run_escale, is_identity_col, k_src_start_escale)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn prepare_and_run_core_col<C: ThermoConstSource>(
+fn prepare_and_run_core_col(
     ctx: &ApacheCtx<'_>,
     s: &mut ApacheScratch,
     j: usize,
-    thermo: C,
+    thermo: &CustomThermo,
 ) -> Result<(bool, bool, usize)> {
     let nlev = ctx.nlev;
     let nout = ctx.nout;
@@ -888,7 +883,7 @@ fn prepare_and_run_core_col<C: ThermoConstSource>(
 
     if ctx.has_q {
         for k in 0..nlev {
-            let (r_moist, _, kap) = gprcp_point_with(s.q1_col[k], thermo);
+            let (r_moist, _, kap) = gprcp_point_with(s.q1_col[k], *thermo);
             s.pr1_col[k] = r_moist;
             s.pkap1_col[k] = kap;
         }
@@ -897,7 +892,7 @@ fn prepare_and_run_core_col<C: ThermoConstSource>(
     let rg = thermo.g();
     let (pts1, pts2, ztstar1, ztsea1) = if ctx.has_ctstar_inputs {
         let (ct_tstar1, _) =
-            ctstar_point_with_tc(s.t1_col[nlev - 1], ps1, s.pres1f[nlev - 1], poro1, thermo);
+            ctstar_point_with_tc(s.t1_col[nlev - 1], ps1, s.pres1f[nlev - 1], poro1, *thermo);
         let p1 = ctx.pts1_in.map_or(ct_tstar1, |a| a[j]);
         let p2 = ctx
             .pts2_in
@@ -993,7 +988,7 @@ fn prepare_and_run_core_col<C: ThermoConstSource>(
         &mut s.buf_a,
         &mut s.buf_b,
         ctx.icao_zp,
-        thermo,
+        *thermo,
     );
     if ctx.has_q {
         ppq_col(
@@ -1099,7 +1094,7 @@ fn prepare_and_run_core_col<C: ThermoConstSource>(
             &mut s.buf_a,
             &mut s.buf_b,
             ctx.icao_zp,
-            thermo,
+            *thermo,
         );
 
         if ctx.has_q {
@@ -1267,57 +1262,33 @@ pub fn apache_remap_927_strided_with_constants<T: ZeroAllocFloat>(
     config: ApacheConfig,
     constants: &ThermodynamicConstants,
 ) -> Result<Apache927Result<T>> {
-    if use_default_thermo(Some(constants)) {
-        apache_remap_927_strided_impl(
-            n_outer,
-            nlev,
-            n_inner,
-            nout,
-            t,
-            u,
-            v,
-            q,
-            tracers,
-            ak,
-            bk,
-            ps,
-            target,
-            target_ps,
-            source_orography,
-            target_orography,
-            pts1,
-            pts2,
-            config,
-            DefaultThermo,
-        )
-    } else {
-        apache_remap_927_strided_impl(
-            n_outer,
-            nlev,
-            n_inner,
-            nout,
-            t,
-            u,
-            v,
-            q,
-            tracers,
-            ak,
-            bk,
-            ps,
-            target,
-            target_ps,
-            source_orography,
-            target_orography,
-            pts1,
-            pts2,
-            config,
-            constants.into_effective_custom()?,
-        )
-    }
+    let thermo = resolve_custom_thermo(Some(constants))?;
+    apache_remap_927_strided_impl(
+        n_outer,
+        nlev,
+        n_inner,
+        nout,
+        t,
+        u,
+        v,
+        q,
+        tracers,
+        ak,
+        bk,
+        ps,
+        target,
+        target_ps,
+        source_orography,
+        target_orography,
+        pts1,
+        pts2,
+        config,
+        &thermo,
+    )
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
+fn apache_remap_927_strided_impl<T: ZeroAllocFloat>(
     n_outer: usize,
     nlev: usize,
     n_inner: usize,
@@ -1337,7 +1308,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
     pts1: Option<&[f64]>,
     pts2: Option<&[f64]>,
     config: ApacheConfig,
-    thermo: C,
+    thermo: &CustomThermo,
 ) -> Result<Apache927Result<T>> {
     if nlev <= 1 || nout == 0 {
         return Err(FullposError::InvalidArgument(format!(
@@ -2520,6 +2491,194 @@ mod tests {
             )
             .expect("all-masked fpps");
             assert!(out_all_bad.iter().all(|v| v.is_nan()));
+        }
+    }
+
+    #[test]
+    fn fpps_terrain_ps_propagates_nan_columns_and_rejects_finite_failures() {
+        let nlev = 6usize;
+        let ncol = 6usize;
+        let ps = [101_325.0_f64; 6];
+        let oro1_up = [1000.0_f64; 6];
+        let oro2_up = [2000.0, 2000.0, 2000.0, 2000.0, 2000.0, 1000.0];
+        let oro1_dn = [2000.0, 1000.0005, 2000.0, 2000.0, 2000.0, 1000.0];
+        let oro2_dn = [1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0];
+
+        for reversed in [false, true] {
+            let (ak, bk) = sample_hybrid_ab(nlev, reversed);
+            let bot_idx = if reversed { 0 } else { nlev - 1 };
+
+            let mut t_2d = vec![0.0_f64; ncol * nlev];
+            let mut q_2d = vec![0.0_f64; ncol * nlev];
+            for j in 0..ncol {
+                for k in 0..nlev {
+                    let frac = if reversed {
+                        ((nlev - 1 - k) as f64 + 0.5) / (nlev as f64)
+                    } else {
+                        (k as f64 + 0.5) / (nlev as f64)
+                    };
+                    t_2d[j * nlev + k] = 215.0 + 75.0 * frac + (j as f64) * 0.25;
+                    q_2d[j * nlev + k] = 0.01 * frac * frac;
+                }
+            }
+            // Col 1: all-NaN T; Col 2: bottom-level NaN T; Col 3: bottom-level NaN q;
+            // Col 4: NaN ps (valid T/q); Col 5: valid T/q with oro1 == oro2.
+            for k in 0..nlev {
+                t_2d[1 * nlev + k] = f64::NAN;
+            }
+            t_2d[2 * nlev + bot_idx] = f64::NAN;
+            q_2d[3 * nlev + bot_idx] = f64::NAN;
+            let mut ps_mix = ps;
+            ps_mix[4] = f64::NAN;
+
+            let (n_outer, n_inner) = (2usize, 3usize);
+            let mut t_strided = vec![0.0_f64; ncol * nlev];
+            let mut q_strided = vec![0.0_f64; ncol * nlev];
+            for o in 0..n_outer {
+                for k in 0..nlev {
+                    for i in 0..n_inner {
+                        let j = o * n_inner + i;
+                        t_strided[(o * nlev + k) * n_inner + i] = t_2d[j * nlev + k];
+                        q_strided[(o * nlev + k) * n_inner + i] = q_2d[j * nlev + k];
+                    }
+                }
+            }
+
+            for (upward, oro1, oro2) in [(true, &oro1_up, &oro2_up), (false, &oro1_dn, &oro2_dn)] {
+                let ref0 = fpps_terrain_ps_strided(
+                    &t_2d[..nlev],
+                    Some(&q_2d[..nlev]),
+                    1,
+                    nlev,
+                    1,
+                    &ak,
+                    &bk,
+                    &ps_mix[..1],
+                    &oro1[..1],
+                    &oro2[..1],
+                )
+                .expect("clean col 0");
+
+                let out_2d = fpps_terrain_ps_strided(
+                    &t_2d,
+                    Some(&q_2d),
+                    ncol,
+                    nlev,
+                    1,
+                    &ak,
+                    &bk,
+                    &ps_mix,
+                    oro1,
+                    oro2,
+                )
+                .expect("2d masked T/q should propagate NaN");
+                let out_strided = fpps_terrain_ps_strided(
+                    &t_strided,
+                    Some(&q_strided),
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    &ak,
+                    &bk,
+                    &ps_mix,
+                    oro1,
+                    oro2,
+                )
+                .expect("strided masked T/q should propagate NaN");
+
+                assert!((out_2d[0] - ref0[0]).abs() <= 1e-12);
+                assert!((out_strided[0] - ref0[0]).abs() <= 1e-12);
+                assert!(out_2d[1].is_nan() && out_strided[1].is_nan());
+                assert!(out_2d[2].is_nan() && out_strided[2].is_nan());
+                if upward {
+                    assert!(out_2d[3].is_nan() && out_strided[3].is_nan());
+                } else {
+                    assert!(out_2d[3].is_finite() && out_2d[3] > 0.0);
+                    assert!((out_strided[3] - out_2d[3]).abs() <= 1e-12);
+                }
+                assert!(out_2d[4].is_nan() && out_strided[4].is_nan());
+                assert_eq!(out_2d[5], ps_mix[5]);
+                assert_eq!(out_strided[5], ps_mix[5]);
+            }
+
+            // Invalid finite temperature (0.0 K column) must still return NumericalError.
+            let t_zero = vec![0.0_f64; nlev];
+            let err = fpps_terrain_ps_strided(
+                &t_zero,
+                Some(&q_2d[..nlev]),
+                1,
+                nlev,
+                1,
+                &ak,
+                &bk,
+                &ps[..1],
+                &oro1_up[..1],
+                &oro2_up[..1],
+            )
+            .expect_err("zero finite temperature must raise NumericalError");
+            assert!(matches!(err, FullposError::NumericalError(_)));
+
+            // Non-NaN infinity input producing non-finite output must still raise NumericalError.
+            let mut t_inf = t_2d[..nlev].to_vec();
+            t_inf[bot_idx] = f64::NEG_INFINITY;
+            let err_inf = fpps_terrain_ps_strided(
+                &t_inf,
+                Some(&q_2d[..nlev]),
+                1,
+                nlev,
+                1,
+                &ak,
+                &bk,
+                &ps[..1],
+                &oro1_dn[..1],
+                &oro2_dn[..1],
+            )
+            .expect_err("non-NaN infinite temperature must raise NumericalError");
+            assert!(matches!(err_inf, FullposError::NumericalError(_)));
+
+            // Downward extrapolation (`o1 > o2`) with `t_bot = +-inf` must still raise
+            // `NumericalError` even when unused upper `t` levels or `q` contain `NaN`.
+            let top_idx = if reversed { nlev - 1 } else { 0 };
+            for bad_t in [f64::INFINITY, f64::NEG_INFINITY] {
+                let mut t_inf_top_nan = t_2d[..nlev].to_vec();
+                t_inf_top_nan[top_idx] = f64::NAN;
+                t_inf_top_nan[bot_idx] = bad_t;
+                let err_top = fpps_terrain_ps_strided(
+                    &t_inf_top_nan,
+                    Some(&q_2d[..nlev]),
+                    1,
+                    nlev,
+                    1,
+                    &ak,
+                    &bk,
+                    &ps[..1],
+                    &oro1_dn[..1],
+                    &oro2_dn[..1],
+                )
+                .expect_err(
+                    "downward infinite t_bot alongside upper NaN must raise NumericalError",
+                );
+                assert!(matches!(err_top, FullposError::NumericalError(_)));
+
+                let mut t_inf_q_nan = t_2d[..nlev].to_vec();
+                t_inf_q_nan[bot_idx] = bad_t;
+                let mut q_bot_nan = q_2d[..nlev].to_vec();
+                q_bot_nan[bot_idx] = f64::NAN;
+                let err_q = fpps_terrain_ps_strided(
+                    &t_inf_q_nan,
+                    Some(&q_bot_nan),
+                    1,
+                    nlev,
+                    1,
+                    &ak,
+                    &bk,
+                    &ps[..1],
+                    &oro1_dn[..1],
+                    &oro2_dn[..1],
+                )
+                .expect_err("downward infinite t_bot alongside NaN q must raise NumericalError");
+                assert!(matches!(err_q, FullposError::NumericalError(_)));
+            }
         }
     }
 

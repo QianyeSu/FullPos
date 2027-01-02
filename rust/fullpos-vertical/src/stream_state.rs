@@ -24,7 +24,7 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::column_integral::BoundSpec;
 use crate::constants::{
-    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 
 #[cold]
@@ -1700,36 +1700,23 @@ impl HydrostaticStreamState {
             return Ok(());
         }
 
-        if use_default_thermo(Some(&self.constants)) {
-            self.advance_hybrid_chunk_impl(
-                k_start,
-                k_stop,
-                t_chunk,
-                q_chunk,
-                n_outer,
-                n_inner,
-                phi_full_out,
-                DefaultThermo,
-            );
-        } else {
-            let custom = self.constants.into_effective_custom()?;
-            self.advance_hybrid_chunk_impl(
-                k_start,
-                k_stop,
-                t_chunk,
-                q_chunk,
-                n_outer,
-                n_inner,
-                phi_full_out,
-                custom,
-            );
-        }
+        let thermo = resolve_custom_thermo(Some(&self.constants))?;
+        self.advance_hybrid_chunk_impl(
+            k_start,
+            k_stop,
+            t_chunk,
+            q_chunk,
+            n_outer,
+            n_inner,
+            phi_full_out,
+            &thermo,
+        );
         self.cursor_k = if self.reversed { k_stop } else { k_start };
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn advance_hybrid_chunk_impl<T: FullposFloat, C: ThermoConstSource>(
+    fn advance_hybrid_chunk_impl<T: FullposFloat>(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -1738,7 +1725,7 @@ impl HydrostaticStreamState {
         n_outer: usize,
         n_inner: usize,
         phi_full_out: Option<&mut [f64]>,
-        thermo: C,
+        thermo: &CustomThermo,
     ) {
         let chunk_levels = k_stop - k_start;
         let ak = &self.ak;
@@ -1925,40 +1912,25 @@ impl HydrostaticStreamState {
             return Ok(());
         }
 
-        if use_default_thermo(Some(&self.constants)) {
-            self.advance_pressure_chunk_impl(
-                k_start,
-                k_stop,
-                t_chunk,
-                q_chunk,
-                p_half_chunk,
-                p_is_1d,
-                n_outer,
-                n_inner,
-                phi_full_out,
-                DefaultThermo,
-            );
-        } else {
-            let custom = self.constants.into_effective_custom()?;
-            self.advance_pressure_chunk_impl(
-                k_start,
-                k_stop,
-                t_chunk,
-                q_chunk,
-                p_half_chunk,
-                p_is_1d,
-                n_outer,
-                n_inner,
-                phi_full_out,
-                custom,
-            );
-        }
+        let thermo = resolve_custom_thermo(Some(&self.constants))?;
+        self.advance_pressure_chunk_impl(
+            k_start,
+            k_stop,
+            t_chunk,
+            q_chunk,
+            p_half_chunk,
+            p_is_1d,
+            n_outer,
+            n_inner,
+            phi_full_out,
+            &thermo,
+        );
         self.cursor_k = if self.reversed { k_stop } else { k_start };
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn advance_pressure_chunk_impl<T: FullposFloat, P: FullposFloat, C: ThermoConstSource>(
+    fn advance_pressure_chunk_impl<T: FullposFloat, P: FullposFloat>(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -1969,7 +1941,7 @@ impl HydrostaticStreamState {
         n_outer: usize,
         n_inner: usize,
         phi_full_out: Option<&mut [f64]>,
-        thermo: C,
+        thermo: &CustomThermo,
     ) {
         let chunk_levels = k_stop - k_start;
         let nlev = self.nlev;
@@ -2119,7 +2091,7 @@ impl HydrostaticStreamState {
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn run_col_tile_1d<T: FullposFloat, C: ThermoConstSource, L>(
+fn run_col_tile_1d<T: FullposFloat, L>(
     col_start: usize,
     phi_tile: &mut [f64],
     mut out_tile: Option<&mut [f64]>,
@@ -2127,7 +2099,7 @@ fn run_col_tile_1d<T: FullposFloat, C: ThermoConstSource, L>(
     reversed: bool,
     t_chunk: &[T],
     q_chunk: Option<&[T]>,
-    thermo: &C,
+    thermo: &CustomThermo,
     layer_fn: L,
 ) where
     L: Fn(usize, usize) -> (f64, f64),

@@ -23,8 +23,7 @@ use fullpos_core::thermo_constants::{
 use fullpos_core::{FullposError, Result};
 
 use crate::moist_thermo::{
-    resolve_moist_with_thermo, MoistConstSource, MoistThermoConstants, R2ES, R3IES, R3LES, R4IES,
-    R4LES, R5IES, R5LES,
+    resolve_moist_with_thermo, MoistThermoConstants, R2ES, R3IES, R3LES, R4IES, R4LES, R5IES, R5LES,
 };
 
 pub use canopy::{

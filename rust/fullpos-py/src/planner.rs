@@ -414,6 +414,11 @@ fn plan_streaming_rechunk<'py>(
     d.set_item("total_io_ops", plan.total_io_ops)?;
     d.set_item("num_workers", plan.num_workers)?;
     d.set_item("rayon_threads_per_worker", plan.rayon_threads_per_worker)?;
+    d.set_item(
+        "single_process_rayon_threads",
+        plan.single_process_rayon_threads,
+    )?;
+    d.set_item("prefetch_buffers", plan.prefetch_buffers)?;
     d.set_item("extra_private_bytes", plan.extra_private_bytes)?;
     d.set_item("shared_mmap_bytes", plan.shared_mmap_bytes)?;
     d.set_item("vertical_chunk_levels", plan.vertical_chunk_levels)?;

@@ -373,12 +373,31 @@ def test_api_dataset_error_propagation_and_kwargs_and_dask_polar_parity() -> Non
         out_e.values, out_reg.values, rtol=1e-12, atol=1e-12, equal_nan=True
     )
 
-    # Unsupported horiz_pass_kwargs on Healpix must raise TypeError, never silently drop
+    # Non-HEALPix -> HEALPix with source_mask now routes through horizontal_interpolate
+    out_hp_da = regrid(var, target_grid="H8", method="bilinear", source_mask=mask)
+    out_hp_np = regrid_values(
+        arr, source_grid="F8", target_grid="H8", method="bilinear", source_mask=mask
+    )
+    ref_hp = fp.horizontal_interpolate(
+        arr, source_grid="F8", target_grid="H8", method="bilinear", source_mask=mask
+    )
+    np.testing.assert_allclose(
+        out_hp_da.values, ref_hp, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        out_hp_np, ref_hp, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # Unsupported kwargs on Healpix must still raise TypeError, never silently drop
     with pytest.raises(TypeError):
-        regrid(var, target_grid="H8", method="bilinear", source_mask=mask)
+        regrid(var, target_grid="H8", method="bilinear", unknown_kwarg=True)
     with pytest.raises(TypeError):
         regrid_values(
-            arr, source_grid="F8", target_grid="H8", method="bilinear", source_mask=mask
+            arr,
+            source_grid="F8",
+            target_grid="H8",
+            method="bilinear",
+            unknown_kwarg=True,
         )
 
     # 3. Dask polar promotion parity for F8/O16 -> LL10 (without mask)

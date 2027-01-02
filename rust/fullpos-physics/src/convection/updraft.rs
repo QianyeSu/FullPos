@@ -4,7 +4,7 @@
 
 use fullpos_core::fast_math::fast_exp_f64;
 use fullpos_core::streaming::{par_chunks_mut_3, par_for_each_vec_with_scratch};
-use fullpos_core::thermo_constants::ThermodynamicConstants;
+use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, gather_level_major_tile, gather_level_major_tile_f64,
     max_nan, min_nan, split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
@@ -13,7 +13,7 @@ use fullpos_core::{
 use super::{
     adaptive_tile_plan, compute_njkt_from_pressure, dispatch_conv, resolved_rlptrc_with,
     verify_all_lens, verify_len, verify_nlev_min, ConvectionConstSource, ConvectionConstants,
-    NO_LEVEL_U32,
+    CustomConvection, NO_LEVEL_U32,
 };
 use crate::execution::{validate_top_down_fields, VerticalOrder};
 use crate::moist_thermo::{cuadjtq_conv_point, foealfcu_with_span, CuadjtqMode, MoistThermoSource};
@@ -163,7 +163,7 @@ struct AscentColOut<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource>(
+fn cuascn_col(
     t_en: &[f64],
     q_en: &[f64],
     q_sen: &[f64],
@@ -184,8 +184,8 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource>(
     ldphylin: bool,
     njkt7: usize,
     nlev: usize,
-    tc: C,
-    cc: K,
+    tc: &CustomThermo,
+    cc: &CustomConvection,
     sc: &mut AscentColOut<'_>,
 ) -> AscentColSummary {
     let cpd = tc.cp_dry();
@@ -415,7 +415,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource>(
                     lscvflag,
                     rticecu_off,
                     inv_rticecu,
-                    tc,
+                    *tc,
                 );
                 sc.t_u[k] = t_adj;
                 sc.q_u[k] = q_adj;
