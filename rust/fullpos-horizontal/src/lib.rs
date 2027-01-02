@@ -118,7 +118,9 @@ pub use knn::{
 };
 pub use masked::{
     clear_masked_caches, global_masked_cache, horizontal_masked_kernel_batch_field_major_for_grid,
-    horizontal_masked_kernel_for_grid, MaskedApplyOptions, MaskedHorizontalPlan, MaskedPlanCache,
+    horizontal_masked_kernel_batch_field_major_for_grid_with_polar_mode,
+    horizontal_masked_kernel_for_grid, horizontal_masked_kernel_for_grid_with_polar_mode,
+    MaskedApplyOptions, MaskedHorizontalPlan, MaskedPlanCache,
 };
 pub use nabla::{
     clear_nabla_caches, global_nabla_cache, nabla_curl, nabla_divergence, nabla_gradient,

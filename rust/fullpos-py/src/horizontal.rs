@@ -46,8 +46,9 @@ use fullpos_horizontal::{
     healpix_interpolate_single as rs_healpix_interpolate_single,
     healpix_pixel_latlon_rad as rs_healpix_pixel_latlon_rad,
     healpix_to_healpix_batch as rs_healpix_to_healpix_batch, horizontal_halo_kernel_batch_for_grid,
-    horizontal_halo_kernel_for_grid, horizontal_masked_kernel_batch_field_major_for_grid,
-    horizontal_masked_kernel_for_grid,
+    horizontal_halo_kernel_for_grid,
+    horizontal_masked_kernel_batch_field_major_for_grid_with_polar_mode,
+    horizontal_masked_kernel_for_grid_with_polar_mode,
     horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode,
     horizontal_regular_kernel_batch_for_grid_with_polar_mode,
     horizontal_regular_kernel_for_grid_with_polar_mode,
@@ -1112,12 +1113,13 @@ fn run_horizontal_masked_regular_typed<'py, T: FfiFloat>(
     parsed_method: InterpolationMethod,
     mono: MonotonicMode,
     kslw: usize,
+    parsed_polar: PolarMode,
     opts: MaskedApplyOptions<'_>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let vals_b = borrow_1d::<T>(py, values, "array", T::DTYPE_NAME)?;
     let vals = vals_b.as_slice();
     let out = detach_scoped(py, move || {
-        horizontal_masked_kernel_for_grid(
+        horizontal_masked_kernel_for_grid_with_polar_mode(
             vals,
             grid,
             src_lats,
@@ -1126,6 +1128,7 @@ fn run_horizontal_masked_regular_typed<'py, T: FfiFloat>(
             parsed_method,
             mono,
             kslw,
+            parsed_polar,
             opts,
         )
     })
@@ -1134,7 +1137,8 @@ fn run_horizontal_masked_regular_typed<'py, T: FfiFloat>(
 }
 
 /// Call authentic OpenIFS CY49R1 mask-aware horizontal interpolation (`SUHOWLSM` / `FPINT4X` /
-/// `FPAVG` / `FPNEAR` with `SLEXTPOL` poles and optional nearest-valid fallback) for a single field.
+/// `FPAVG` / `FPNEAR` with `PolarMode::Legacy` polar guard or `SLEXTPOL` across-pole rows and
+/// optional nearest-valid fallback) for a single field.
 #[pyfunction]
 #[pyo3(signature = (
     values,
@@ -1150,7 +1154,8 @@ fn run_horizontal_masked_regular_typed<'py, T: FfiFloat>(
     missing_value=None,
     fallback_radius=0,
     fill_value=f64::NAN,
-    missing_mode="renormalize"
+    missing_mode="renormalize",
+    polar_mode="slextpol"
 ))]
 #[allow(clippy::too_many_arguments)]
 fn horizontal_masked_regular_kernel<'py>(
@@ -1169,9 +1174,11 @@ fn horizontal_masked_regular_kernel<'py>(
     #[pyo3(from_py_with = crate::ffi::extract_strict_i32)] fallback_radius: i32,
     #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] fill_value: f64,
     missing_mode: &str,
+    polar_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let missing_value = extract_opt_f64_allow_nonfinite(missing_value, "missing_value")?;
     let miss_enum = parse_missing_value_mode(missing_mode)?;
+    let parsed_polar = PolarMode::parse(polar_mode).map_err(error_to_py)?;
     let (parsed_method, mono, kslw, fb_rad) =
         parse_masked_options(method, monotonic, kslwide, fallback_radius)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
@@ -1204,6 +1211,7 @@ fn horizontal_masked_regular_kernel<'py>(
             parsed_method,
             mono,
             kslw,
+            parsed_polar,
             opts,
         )
     )
@@ -1220,6 +1228,7 @@ fn run_horizontal_masked_regular_batch_typed<'py, T: FfiFloat>(
     parsed_method: InterpolationMethod,
     mono: MonotonicMode,
     kslw: usize,
+    parsed_polar: PolarMode,
     source_mask: Option<&Bound<'py, PyAny>>,
     tgt_mask_slice: Option<&[bool]>,
     missing_value: Option<f64>,
@@ -1242,7 +1251,7 @@ fn run_horizontal_masked_regular_batch_typed<'py, T: FfiFloat>(
     };
     let vals = vals_b.as_slice();
     let out = detach_scoped(py, move || {
-        horizontal_masked_kernel_batch_field_major_for_grid(
+        horizontal_masked_kernel_batch_field_major_for_grid_with_polar_mode(
             vals,
             nfields,
             grid,
@@ -1252,6 +1261,7 @@ fn run_horizontal_masked_regular_batch_typed<'py, T: FfiFloat>(
             parsed_method,
             mono,
             kslw,
+            parsed_polar,
             opts,
         )
     })
@@ -1276,7 +1286,8 @@ fn run_horizontal_masked_regular_batch_typed<'py, T: FfiFloat>(
     missing_value=None,
     fallback_radius=0,
     fill_value=f64::NAN,
-    missing_mode="renormalize"
+    missing_mode="renormalize",
+    polar_mode="slextpol"
 ))]
 #[allow(clippy::too_many_arguments)]
 fn horizontal_masked_regular_kernel_batch<'py>(
@@ -1295,9 +1306,11 @@ fn horizontal_masked_regular_kernel_batch<'py>(
     #[pyo3(from_py_with = crate::ffi::extract_strict_i32)] fallback_radius: i32,
     #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] fill_value: f64,
     missing_mode: &str,
+    polar_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let missing_value = extract_opt_f64_allow_nonfinite(missing_value, "missing_value")?;
     let miss_enum = parse_missing_value_mode(missing_mode)?;
+    let parsed_polar = PolarMode::parse(polar_mode).map_err(error_to_py)?;
     let (parsed_method, mono, kslw, fb_rad) =
         parse_masked_options(method, monotonic, kslwide, fallback_radius)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
@@ -1320,6 +1333,7 @@ fn horizontal_masked_regular_kernel_batch<'py>(
             parsed_method,
             mono,
             kslw,
+            parsed_polar,
             source_mask,
             tgt_mask_b.as_ref().map(|m| m.as_slice()),
             missing_value,
