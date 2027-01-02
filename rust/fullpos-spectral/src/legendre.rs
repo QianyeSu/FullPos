@@ -15,17 +15,131 @@
 //! Memory efficiency:
 //! - Stores only the northern hemisphere (`ndgnh = nlat / 2`), and for reduced grids stores
 //!   only the active `ndglu[m]` rows starting at `lat_starts[m]` per zonal wavenumber `m`.
-//! - Evaluates northern-hemisphere latitudes in bounded tiles (`TILE_LATS = 32`) in parallel
-//!   via `rayon`, writing directly into preallocated `sym_blocks` / `asym_blocks` so peak
-//!   setup RSS never materializes a second full-hemisphere Legendre copy.
+//! - Evaluates latitudes in cache-resident rolling 3-row strips (`STRIP_LATS = 8`) in parallel
+//!   across disjoint row bands via `rayon`, writing contiguous column slices directly into
+//!   preallocated `faer::Mat<f64>` blocks without materializing full-triangle latitude tiles.
 
 use faer::linalg::matmul::matmul;
-use faer::{Accum, Mat, Par};
-use fullpos_core::streaming::{par_chunks_mut_2, par_chunks_mut_with_scratch, par_for_each_mut};
+use faer::{Accum, Mat, MatMut, Par};
+use fullpos_core::streaming::par_for_each_vec_with_scratch;
 use fullpos_core::{nspec2_for_truncation, FullposError, Result};
 
 use crate::gauss::GaussianQuadrature;
 use crate::geometry::SpectralGeometry;
+
+/// Fixed latitude strip width for the rolling 3-row Belousov evaluator (64 bytes = 1 cache line).
+const STRIP_LATS: usize = 8;
+
+/// Re-anchor stride for the angle-addition trigonometric recurrence (`k % 64 == 0`).
+const TRIG_REANCHOR_STRIDE: usize = 64;
+
+/// Populate `cos_k[k] = cos(k * theta)` and `sin_k[k] = sin(k * theta)` for `k = 0..=insmax`
+/// using a stride-64 angle-addition recurrence seeded from `theta.sin_cos()`.
+#[inline]
+fn fill_trig_table(theta: f64, insmax: usize, cos_k: &mut [f64], sin_k: &mut [f64]) {
+    cos_k[0] = 1.0_f64;
+    sin_k[0] = 0.0_f64;
+    if insmax == 0 {
+        return;
+    }
+    let (s1, c1) = theta.sin_cos();
+    sin_k[1] = s1;
+    cos_k[1] = c1;
+    let mut s = s1;
+    let mut c = c1;
+    for k in 2..=insmax {
+        if k.is_multiple_of(TRIG_REANCHOR_STRIDE) {
+            let (sk, ck) = ((k as f64) * theta).sin_cos();
+            s = sk;
+            c = ck;
+        } else {
+            let next_s = s * c1 + c * s1;
+            let next_c = c * c1 - s * s1;
+            s = next_s;
+            c = next_c;
+        }
+        sin_k[k] = s;
+        cos_k[k] = c;
+    }
+}
+
+/// Cache-resident per-worker scratch for rolling 3-row Belousov evaluation over a strip
+/// of up to [`STRIP_LATS`] latitudes in Structure-of-Arrays layout `[3][insmax + 1][STRIP_LATS]`.
+struct RollingStripScratch {
+    row_nm2: Vec<[f64; STRIP_LATS]>,
+    row_nm1: Vec<[f64; STRIP_LATS]>,
+    row_n: Vec<[f64; STRIP_LATS]>,
+    cos_k: Vec<[f64; STRIP_LATS]>,
+    sin_k: Vec<[f64; STRIP_LATS]>,
+}
+
+impl RollingStripScratch {
+    fn new(insmax: usize) -> Self {
+        let len = insmax + 1;
+        Self {
+            row_nm2: vec![[0.0_f64; STRIP_LATS]; len],
+            row_nm1: vec![[0.0_f64; STRIP_LATS]; len],
+            row_n: vec![[0.0_f64; STRIP_LATS]; len],
+            cos_k: vec![[0.0_f64; STRIP_LATS]; len],
+            sin_k: vec![[0.0_f64; STRIP_LATS]; len],
+        }
+    }
+
+    #[cfg(test)]
+    fn rolling_rows_bytes(insmax: usize) -> usize {
+        3 * (insmax + 1) * std::mem::size_of::<[f64; STRIP_LATS]>()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(insmax: usize) -> usize {
+        5 * (insmax + 1) * std::mem::size_of::<[f64; STRIP_LATS]>()
+    }
+}
+
+/// Copy a contiguous slice `src` into column `col` of a column-major `MatMut` starting at row
+/// `dst_start` via a direct contiguous slice write.
+#[inline]
+fn write_col_slice(mat: &mut MatMut<'_, f64>, col: usize, dst_start: usize, src: &[f64]) {
+    let mut col_view = mat.as_mut().col_mut(col);
+    if let Some(contig) = col_view.as_mut().try_as_col_major_mut() {
+        contig.as_slice_mut()[dst_start..dst_start + src.len()].copy_from_slice(src);
+    } else {
+        for (i, &val) in src.iter().enumerate() {
+            col_view[dst_start + i] = val;
+        }
+    }
+}
+
+/// Partition `0..nlat` into disjoint latitude bands for parallel or sequential evaluation.
+fn legendre_band_ranges(nlat: usize, use_par: bool) -> Vec<(usize, usize)> {
+    if nlat == 0 {
+        return Vec::new();
+    }
+    if !use_par {
+        return vec![(0, nlat)];
+    }
+    let threads = fullpos_core::thread_pool::active_rayon_threads().max(1);
+    let target_bands = threads.saturating_mul(4).max(1);
+    let config_tile = fullpos_core::runtime_config::legendre_setup_lat_tile().max(1);
+    let min_band_for_cap = nlat.div_ceil(target_bands);
+    let raw_band = config_tile.max(min_band_for_cap).min(nlat);
+    let band_size = if raw_band >= STRIP_LATS {
+        raw_band.div_ceil(STRIP_LATS).saturating_mul(STRIP_LATS)
+    } else {
+        raw_band
+    }
+    .min(nlat)
+    .max(1);
+
+    let mut ranges = Vec::with_capacity(nlat.div_ceil(band_size));
+    let mut start = 0_usize;
+    while start < nlat {
+        let end = (start + band_size).min(nlat);
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
 
 /// Triangular lower-packed index for `(n, m)` with `0 <= m <= n`.
 #[inline]
@@ -113,6 +227,7 @@ impl PolCoeffs {
 
     /// Evaluate `\bar{P}_n^m(mu)` for all `0 <= m <= n <= insmax` into a lower-packed triangle
     /// indexed by `tri_idx(n, m)`, matching `supol_mod.F90` verbatim.
+    #[cfg(test)]
     fn eval_triangle(&self, mu: f64, out_tri: &mut [f64], cos_k: &mut [f64], sin_k: &mut [f64]) {
         self.eval_triangle_with_sin(mu, None, out_tri, cos_k, sin_k);
     }
@@ -183,19 +298,14 @@ impl PolCoeffs {
             zdl1sita = 1.0_f64 / zdlsita;
         }
 
-        // Precompute sin(k * theta) and cos(k * theta) once for k = 0..=insmax.
+        // Precompute sin(k * theta) and cos(k * theta) once for k = 0..=insmax using
+        // stride-64 angle-addition recurrence seeded from zdlx1.sin_cos().
         let zdlx1 = if sin_theta.is_some() {
             zdlsita.atan2(zdlx)
         } else {
             zdlx.acos()
         };
-        cos_k[0] = 1.0_f64;
-        sin_k[0] = 0.0_f64;
-        for k in 1..=insmax {
-            let (s, c) = ((k as f64) * zdlx1).sin_cos();
-            sin_k[k] = s;
-            cos_k[k] = c;
-        }
+        fill_trig_table(zdlx1, insmax, cos_k, sin_k);
 
         out_tri[tri_idx(0, 0)] = 1.0_f64;
 
@@ -259,6 +369,200 @@ impl PolCoeffs {
                     - self.ddd[row_n + m] * out_tri[row_nm1 + (m - 2)] * zdlx
                     + self.dde[row_n + m] * out_tri[row_nm1 + m] * zdlx;
             }
+        }
+    }
+
+    /// Evaluate `\bar{P}_n^m(mu)` for a strip of `1..=STRIP_LATS` latitudes using a rolling
+    /// 3-row Belousov recurrence and invoke `emit_row(n, &row_n[..=n])` as each degree `n`
+    /// completes.
+    fn eval_strip_rows<F>(
+        &self,
+        mus_strip: &[f64],
+        scratch: &mut RollingStripScratch,
+        mut emit_row: F,
+    ) where
+        F: FnMut(usize, &[[f64; STRIP_LATS]]),
+    {
+        let count = mus_strip.len();
+        debug_assert!(count > 0 && count <= STRIP_LATS);
+        let insmax = self.insmax;
+        let pole_tol = f64::EPSILON.sqrt();
+
+        let mut zdlx = [0.0_f64; STRIP_LATS];
+        let mut zdlsita = [0.0_f64; STRIP_LATS];
+        let mut zdls = [0.0_f64; STRIP_LATS];
+        let mut is_pole = [false; STRIP_LATS];
+        let mut is_nan = [false; STRIP_LATS];
+        let mut any_special = false;
+
+        scratch.cos_k[0] = [1.0_f64; STRIP_LATS];
+        scratch.sin_k[0] = [0.0_f64; STRIP_LATS];
+        if count < STRIP_LATS {
+            for k in 1..=insmax {
+                for b in count..STRIP_LATS {
+                    scratch.cos_k[k][b] = 0.0_f64;
+                    scratch.sin_k[k][b] = 0.0_f64;
+                }
+            }
+        }
+
+        for (b, &mu) in mus_strip.iter().enumerate() {
+            if !mu.is_finite() {
+                is_nan[b] = true;
+                any_special = true;
+                for k in 1..=insmax {
+                    scratch.cos_k[k][b] = 0.0_f64;
+                    scratch.sin_k[k][b] = 0.0_f64;
+                }
+                continue;
+            }
+            let x = mu.clamp(-1.0_f64, 1.0_f64);
+            let sita = (1.0_f64 - x * x).max(0.0_f64).sqrt();
+            if sita.abs() <= pole_tol {
+                is_pole[b] = true;
+                any_special = true;
+                let sign = if x >= 0.0_f64 { 1.0_f64 } else { -1.0_f64 };
+                for k in 1..=insmax {
+                    scratch.sin_k[k][b] = 0.0_f64;
+                    scratch.cos_k[k][b] = if k.is_multiple_of(2) { 1.0_f64 } else { sign };
+                }
+            } else {
+                zdlx[b] = x;
+                zdlsita[b] = sita;
+                zdls[b] = (1.0_f64 / sita) * f64::MIN_POSITIVE;
+                if insmax >= 1 {
+                    let theta = x.acos();
+                    let (s1, c1) = theta.sin_cos();
+                    scratch.sin_k[1][b] = s1;
+                    scratch.cos_k[1][b] = c1;
+                    let mut s = s1;
+                    let mut c = c1;
+                    for k in 2..=insmax {
+                        if k.is_multiple_of(TRIG_REANCHOR_STRIDE) {
+                            let (sk, ck) = ((k as f64) * theta).sin_cos();
+                            s = sk;
+                            c = ck;
+                        } else {
+                            let next_s = s * c1 + c * s1;
+                            let next_c = c * c1 - s * s1;
+                            s = next_s;
+                            c = next_c;
+                        }
+                        scratch.sin_k[k][b] = s;
+                        scratch.cos_k[k][b] = c;
+                    }
+                }
+            }
+        }
+
+        // n = 0
+        scratch.row_n[0] = [1.0_f64; STRIP_LATS];
+        if any_special {
+            for b in 0..count {
+                if is_nan[b] {
+                    scratch.row_n[0][b] = f64::NAN;
+                }
+            }
+        }
+        emit_row(0, &scratch.row_n[..=0]);
+        std::mem::swap(&mut scratch.row_nm2, &mut scratch.row_nm1);
+        std::mem::swap(&mut scratch.row_nm1, &mut scratch.row_n);
+
+        for n in 1..=insmax {
+            let zfn_row = tri_idx(n, 0);
+            let dda_n = self.dda[n];
+
+            // Step 1: m = 0 and m = 1 from Fourier series expansion.
+            let mut zdlk;
+            let mut zdlldn = [0.0_f64; STRIP_LATS];
+            if n.is_multiple_of(2) {
+                let half_c0 = 0.5_f64 * self.zfn[zfn_row];
+                zdlk = [half_c0; STRIP_LATS];
+                let mut jk = 2_usize;
+                while jk <= n {
+                    let c = self.zfn[zfn_row + jk];
+                    let s_coeff = dda_n * c * (jk as f64);
+                    let ck = &scratch.cos_k[jk];
+                    let sk = &scratch.sin_k[jk];
+                    for b in 0..STRIP_LATS {
+                        zdlk[b] += c * ck[b];
+                        zdlldn[b] += s_coeff * sk[b];
+                    }
+                    jk += 2;
+                }
+            } else {
+                zdlk = [0.0_f64; STRIP_LATS];
+                let mut jk = 1_usize;
+                while jk <= n {
+                    let c = self.zfn[zfn_row + jk];
+                    let s_coeff = dda_n * c * (jk as f64);
+                    let ck = &scratch.cos_k[jk];
+                    let sk = &scratch.sin_k[jk];
+                    for b in 0..STRIP_LATS {
+                        zdlk[b] += c * ck[b];
+                        zdlldn[b] += s_coeff * sk[b];
+                    }
+                    jk += 2;
+                }
+            }
+            scratch.row_n[0] = zdlk;
+            scratch.row_n[1] = zdlldn;
+
+            // Step 2: General Belousov 4-point recurrence for 2 <= m < n.
+            if n >= 3 {
+                let ddc_row = &self.ddc[zfn_row..zfn_row + n];
+                let ddd_row = &self.ddd[zfn_row..zfn_row + n];
+                let dde_row = &self.dde[zfn_row..zfn_row + n];
+                let row_nm2 = &scratch.row_nm2;
+                let row_nm1 = &scratch.row_nm1;
+                let row_n = &mut scratch.row_n;
+                for m in 2..n {
+                    let c = ddc_row[m];
+                    let d = ddd_row[m];
+                    let e = dde_row[m];
+                    let pm2 = &row_nm2[m - 2];
+                    let pm1_l = &row_nm1[m - 2];
+                    let pm1_r = &row_nm1[m];
+                    let out = &mut row_n[m];
+                    for b in 0..STRIP_LATS {
+                        out[b] = c * pm2[b] - d * pm1_l[b] * zdlx[b] + e * pm1_r[b] * zdlx[b];
+                    }
+                }
+            }
+
+            // Step 3: Diagonal m = n (Belousov eq. 23) with underflow flush.
+            if n >= 2 {
+                let h = self.ddh[n];
+                let prev = &scratch.row_nm1[n - 1];
+                let out = &mut scratch.row_n[n];
+                for b in 0..STRIP_LATS {
+                    let mut val = prev[b] * zdlsita[b] * h;
+                    if val.abs() < zdls[b] {
+                        val = 0.0_f64;
+                    }
+                    out[b] = val;
+                }
+            }
+
+            // Exact pole zeroing (m >= 1) and NaN propagation for special lanes.
+            if any_special {
+                for b in 0..count {
+                    if is_nan[b] {
+                        for m in 0..=n {
+                            scratch.row_n[m][b] = f64::NAN;
+                        }
+                    } else if is_pole[b] {
+                        for m in 1..=n {
+                            scratch.row_n[m][b] = 0.0_f64;
+                        }
+                    }
+                }
+            }
+
+            emit_row(n, &scratch.row_n[..=n]);
+
+            std::mem::swap(&mut scratch.row_nm2, &mut scratch.row_nm1);
+            std::mem::swap(&mut scratch.row_nm1, &mut scratch.row_n);
         }
     }
 }
@@ -423,7 +727,7 @@ fn suleg_core(
         }
     }
 
-    let tri_len = checked_tri_len(insmax)?;
+    let _tri_len = checked_tri_len(insmax)?;
     let coeffs = PolCoeffs::build(insmax);
 
     // Preallocate exact-size sym/asym blocks once (for reduced grids, only active `ndglu[m]` rows!).
@@ -435,63 +739,105 @@ fn suleg_core(
         .collect();
 
     let use_par = crate::engine::should_parallelize(ndgnh.saturating_mul(insmax));
-    let tile_size = fullpos_core::runtime_config::legendre_setup_lat_tile().min(ndgnh.max(1));
+    let band_ranges = legendre_band_ranges(ndgnh, use_par);
 
-    // Reuse one small tile buffer across latitude tiles to keep peak RSS minimal.
-    let mut tile_tris: Vec<Vec<f64>> = (0..tile_size).map(|_| vec![0.0_f64; tri_len]).collect();
-
-    let mut lat0 = 0_usize;
-    while lat0 < ndgnh {
-        let lat1 = (lat0 + tile_size).min(ndgnh);
-        let count = lat1 - lat0;
-
-        // 1. Evaluate Belousov triangles for this tile of northern-hemisphere latitudes.
-        par_chunks_mut_with_scratch(
-            &mut tile_tris[..count],
-            1,
-            use_par,
-            || (vec![0.0_f64; insmax + 1], vec![0.0_f64; insmax + 1]),
-            |offset, chunk, (cos_k, sin_k)| {
-                coeffs.eval_triangle(quad.mu[lat0 + offset], &mut chunk[0], cos_k, sin_k);
-            },
-        );
-
-        // 2. Scatter tile rows into per-m symmetric and antisymmetric matrices in parallel over m.
-        let tris_slice = &tile_tris[..count];
-        let scatter_m = |(m, (sym, asym)): (usize, (&mut Mat<f64>, &mut Mat<f64>))| {
-            let isl = lat_starts[m];
-            let nrows = ndglu[m];
-            if nrows == 0 {
-                return;
-            }
-            let iend = isl + nrows;
-            let overlap_start = lat0.max(isl);
-            let overlap_end = lat1.min(iend);
-            if overlap_start >= overlap_end {
-                return;
-            }
-            let n_sym = sym.ncols();
-            let n_asym = asym.ncols();
-            for jgl in overlap_start..overlap_end {
-                let tri = &tris_slice[jgl - lat0];
-                let row = jgl - isl;
-                for k in 0..n_sym {
-                    let n = m + 2 * k;
-                    sym[(row, k)] = tri[tri_idx(n, m)];
-                }
-                for k in 0..n_asym {
-                    let n = m + 1 + 2 * k;
-                    asym[(row, k)] = tri[tri_idx(n, m)];
-                }
-            }
-        };
-
-        par_chunks_mut_2(&mut sym_blocks, &mut asym_blocks, 1, use_par, |m, s, a| {
-            scatter_m((m, (&mut s[0], &mut a[0])));
-        });
-
-        lat0 = lat1;
+    struct SulegBand<'a> {
+        lat0: usize,
+        lat1: usize,
+        sym: Vec<MatMut<'a, f64>>,
+        asym: Vec<MatMut<'a, f64>>,
     }
+
+    let mut bands: Vec<SulegBand<'_>> = band_ranges
+        .iter()
+        .map(|&(lat0, lat1)| SulegBand {
+            lat0,
+            lat1,
+            sym: Vec::with_capacity(trunc + 1),
+            asym: Vec::with_capacity(trunc + 1),
+        })
+        .collect();
+
+    for (m, (sym_mat, asym_mat)) in sym_blocks
+        .iter_mut()
+        .zip(asym_blocks.iter_mut())
+        .enumerate()
+    {
+        let isl = lat_starts[m];
+        let iend = isl + ndglu[m];
+        let mut rem_sym = sym_mat.as_mut();
+        let mut rem_asym = asym_mat.as_mut();
+        for band in &mut bands {
+            let ov0 = band.lat0.max(isl);
+            let ov1 = band.lat1.min(iend);
+            let ov_len = ov1.saturating_sub(ov0);
+            let (head_sym, tail_sym) = rem_sym.split_at_row_mut(ov_len);
+            let (head_asym, tail_asym) = rem_asym.split_at_row_mut(ov_len);
+            band.sym.push(head_sym);
+            band.asym.push(head_asym);
+            rem_sym = tail_sym;
+            rem_asym = tail_asym;
+        }
+        debug_assert_eq!(rem_sym.nrows(), 0);
+        debug_assert_eq!(rem_asym.nrows(), 0);
+    }
+
+    let lat_starts_ref = &lat_starts;
+    let mus_nh = &quad.mu[..ndgnh];
+    par_for_each_vec_with_scratch(
+        bands,
+        use_par,
+        || RollingStripScratch::new(insmax),
+        |mut band, scratch| {
+            let b0 = band.lat0;
+            let mut strip0 = b0;
+            while strip0 < band.lat1 {
+                let strip1 = (strip0 + STRIP_LATS).min(band.lat1);
+                coeffs.eval_strip_rows(&mus_nh[strip0..strip1], scratch, |n, row_n| {
+                    let max_m = n.min(trunc);
+                    // Symmetric: even (n - m), so m has same parity as n.
+                    let mut m = n & 1;
+                    while m <= max_m {
+                        let isl = lat_starts_ref[m];
+                        let iend = isl + ndglu[m];
+                        let s_ov0 = strip0.max(isl);
+                        let s_ov1 = strip1.min(iend);
+                        if s_ov0 < s_ov1 {
+                            let band_ov0 = b0.max(isl);
+                            let k = (n - m) >> 1;
+                            write_col_slice(
+                                &mut band.sym[m],
+                                k,
+                                s_ov0 - band_ov0,
+                                &row_n[m][(s_ov0 - strip0)..(s_ov1 - strip0)],
+                            );
+                        }
+                        m += 2;
+                    }
+                    // Antisymmetric: odd (n - m), so m has opposite parity to n.
+                    let mut m = (n & 1) ^ 1;
+                    while m <= max_m {
+                        let isl = lat_starts_ref[m];
+                        let iend = isl + ndglu[m];
+                        let s_ov0 = strip0.max(isl);
+                        let s_ov1 = strip1.min(iend);
+                        if s_ov0 < s_ov1 {
+                            let band_ov0 = b0.max(isl);
+                            let k = (n - m) >> 1;
+                            write_col_slice(
+                                &mut band.asym[m],
+                                k,
+                                s_ov0 - band_ov0,
+                                &row_n[m][(s_ov0 - strip0)..(s_ov1 - strip0)],
+                            );
+                        }
+                        m += 2;
+                    }
+                });
+                strip0 = strip1;
+            }
+        },
+    );
 
     Ok(LegendreTable {
         trunc,
@@ -555,40 +901,56 @@ pub(crate) fn eval_legendre_on_mus(mus: &[f64], max_m: usize, max_deg: usize) ->
         return blocks;
     }
 
-    let tile_cap = fullpos_core::runtime_config::legendre_setup_lat_tile().min(nlat);
-    let mut tile_tris: Vec<Vec<f64>> = (0..tile_cap).map(|_| vec![0.0_f64; tri_len]).collect();
     let use_par = crate::engine::should_parallelize(nlat.saturating_mul(tri_len));
+    let band_ranges = legendre_band_ranges(nlat, use_par);
 
-    let mut lat0 = 0_usize;
-    while lat0 < nlat {
-        let lat1 = (lat0 + tile_cap).min(nlat);
-        let count = lat1 - lat0;
-
-        par_chunks_mut_with_scratch(
-            &mut tile_tris[..count],
-            1,
-            use_par,
-            || (vec![0.0_f64; max_deg + 1], vec![0.0_f64; max_deg + 1]),
-            |offset, chunk, (cos_k, sin_k)| {
-                coeffs.eval_triangle(mus[lat0 + offset], &mut chunk[0], cos_k, sin_k);
-            },
-        );
-
-        let tris_slice = &tile_tris[..count];
-        let scatter_m = |(m, mat): (usize, &mut Mat<f64>)| {
-            let ncols = mat.ncols();
-            for (offset, tri) in tris_slice.iter().enumerate() {
-                let row = lat0 + offset;
-                for col in 0..ncols {
-                    mat[(row, col)] = tri[tri_idx(m + col, m)];
-                }
-            }
-        };
-
-        par_for_each_mut(&mut blocks, use_par, |m, mat| scatter_m((m, mat)));
-
-        lat0 = lat1;
+    struct FullBand<'a> {
+        lat0: usize,
+        lat1: usize,
+        blocks: Vec<MatMut<'a, f64>>,
     }
+
+    let mut bands: Vec<FullBand<'_>> = band_ranges
+        .iter()
+        .map(|&(lat0, lat1)| FullBand {
+            lat0,
+            lat1,
+            blocks: Vec::with_capacity(max_m + 1),
+        })
+        .collect();
+
+    for mat in &mut blocks {
+        let mut rem = mat.as_mut();
+        for band in &mut bands {
+            let len = band.lat1 - band.lat0;
+            let (head, tail) = rem.split_at_row_mut(len);
+            band.blocks.push(head);
+            rem = tail;
+        }
+        debug_assert_eq!(rem.nrows(), 0);
+    }
+
+    par_for_each_vec_with_scratch(
+        bands,
+        use_par,
+        || RollingStripScratch::new(max_deg),
+        |mut band, scratch| {
+            let b0 = band.lat0;
+            let mut strip0 = b0;
+            while strip0 < band.lat1 {
+                let strip1 = (strip0 + STRIP_LATS).min(band.lat1);
+                let count = strip1 - strip0;
+                let dst_off = strip0 - b0;
+                coeffs.eval_strip_rows(&mus[strip0..strip1], scratch, |n, row_n| {
+                    let m_lim = n.min(max_m);
+                    for m in 0..=m_lim {
+                        write_col_slice(&mut band.blocks[m], n - m, dst_off, &row_n[m][..count]);
+                    }
+                });
+                strip0 = strip1;
+            }
+        },
+    );
 
     blocks
 }
@@ -618,46 +980,74 @@ pub(crate) fn eval_legendre_split_nh(
         return (sym_blocks, asym_blocks);
     }
 
-    let tile_cap = fullpos_core::runtime_config::legendre_setup_lat_tile().min(ndgnh);
-    let mut tile_tris: Vec<Vec<f64>> = (0..tile_cap).map(|_| vec![0.0_f64; tri_len]).collect();
     let use_par = crate::engine::should_parallelize(ndgnh.saturating_mul(tri_len));
+    let band_ranges = legendre_band_ranges(ndgnh, use_par);
 
-    let mut lat0 = 0_usize;
-    while lat0 < ndgnh {
-        let lat1 = (lat0 + tile_cap).min(ndgnh);
-        let count = lat1 - lat0;
-
-        par_chunks_mut_with_scratch(
-            &mut tile_tris[..count],
-            1,
-            use_par,
-            || (vec![0.0_f64; max_deg + 1], vec![0.0_f64; max_deg + 1]),
-            |offset, chunk, (cos_k, sin_k)| {
-                coeffs.eval_triangle(mus_nh[lat0 + offset], &mut chunk[0], cos_k, sin_k);
-            },
-        );
-
-        let tris_slice = &tile_tris[..count];
-        let scatter_m = |(m, (sym, asym)): (usize, (&mut Mat<f64>, &mut Mat<f64>))| {
-            let n_sym = sym.ncols();
-            let n_asym = asym.ncols();
-            for (offset, tri) in tris_slice.iter().enumerate() {
-                let row = lat0 + offset;
-                for k in 0..n_sym {
-                    sym[(row, k)] = tri[tri_idx(m + 2 * k, m)];
-                }
-                for k in 0..n_asym {
-                    asym[(row, k)] = tri[tri_idx(m + 1 + 2 * k, m)];
-                }
-            }
-        };
-
-        par_chunks_mut_2(&mut sym_blocks, &mut asym_blocks, 1, use_par, |m, s, a| {
-            scatter_m((m, (&mut s[0], &mut a[0])));
-        });
-
-        lat0 = lat1;
+    struct SplitNhBand<'a> {
+        lat0: usize,
+        lat1: usize,
+        sym: Vec<MatMut<'a, f64>>,
+        asym: Vec<MatMut<'a, f64>>,
     }
+
+    let mut bands: Vec<SplitNhBand<'_>> = band_ranges
+        .iter()
+        .map(|&(lat0, lat1)| SplitNhBand {
+            lat0,
+            lat1,
+            sym: Vec::with_capacity(max_m + 1),
+            asym: Vec::with_capacity(max_m + 1),
+        })
+        .collect();
+
+    for (sym_mat, asym_mat) in sym_blocks.iter_mut().zip(asym_blocks.iter_mut()) {
+        let mut rem_sym = sym_mat.as_mut();
+        let mut rem_asym = asym_mat.as_mut();
+        for band in &mut bands {
+            let len = band.lat1 - band.lat0;
+            let (head_sym, tail_sym) = rem_sym.split_at_row_mut(len);
+            let (head_asym, tail_asym) = rem_asym.split_at_row_mut(len);
+            band.sym.push(head_sym);
+            band.asym.push(head_asym);
+            rem_sym = tail_sym;
+            rem_asym = tail_asym;
+        }
+        debug_assert_eq!(rem_sym.nrows(), 0);
+        debug_assert_eq!(rem_asym.nrows(), 0);
+    }
+
+    par_for_each_vec_with_scratch(
+        bands,
+        use_par,
+        || RollingStripScratch::new(max_deg),
+        |mut band, scratch| {
+            let b0 = band.lat0;
+            let mut strip0 = b0;
+            while strip0 < band.lat1 {
+                let strip1 = (strip0 + STRIP_LATS).min(band.lat1);
+                let count = strip1 - strip0;
+                let dst_off = strip0 - b0;
+                coeffs.eval_strip_rows(&mus_nh[strip0..strip1], scratch, |n, row_n| {
+                    let m_lim = n.min(max_m);
+                    // Symmetric: even (n - m), so m has same parity as n.
+                    let mut m = n & 1;
+                    while m <= m_lim {
+                        let k = (n - m) >> 1;
+                        write_col_slice(&mut band.sym[m], k, dst_off, &row_n[m][..count]);
+                        m += 2;
+                    }
+                    // Antisymmetric: odd (n - m), so m has opposite parity to n.
+                    let mut m = (n & 1) ^ 1;
+                    while m <= m_lim {
+                        let k = (n - m) >> 1;
+                        write_col_slice(&mut band.asym[m], k, dst_off, &row_n[m][..count]);
+                        m += 2;
+                    }
+                });
+                strip0 = strip1;
+            }
+        },
+    );
 
     (sym_blocks, asym_blocks)
 }
@@ -1049,5 +1439,381 @@ mod tests {
         bad_quad = sugaw(4).unwrap();
         bad_quad.mu.pop();
         assert!(suleg(3, &bad_quad).is_err());
+    }
+
+    /// Reference single-latitude Belousov evaluator using direct scalar `((k as f64) * theta).sin_cos()`.
+    fn reference_eval_triangle_scalar(
+        coeffs: &PolCoeffs,
+        mu: f64,
+        sin_theta: Option<f64>,
+    ) -> Vec<f64> {
+        let insmax = coeffs.insmax;
+        let tri_len = (insmax + 1) * (insmax + 2) / 2;
+        let mut out_tri = vec![0.0_f64; tri_len];
+        if !mu.is_finite() {
+            out_tri.fill(f64::NAN);
+            return out_tri;
+        }
+        let zdlx = mu.clamp(-1.0_f64, 1.0_f64);
+        let zdlsita = match sin_theta {
+            Some(s) => s.clamp(0.0_f64, 1.0_f64),
+            None => (1.0_f64 - zdlx * zdlx).max(0.0_f64).sqrt(),
+        };
+        let mut cos_k = vec![0.0_f64; insmax + 1];
+        let mut sin_k = vec![0.0_f64; insmax + 1];
+        if zdlsita.abs() <= f64::EPSILON.sqrt() {
+            let sign = if zdlx >= 0.0_f64 { 1.0_f64 } else { -1.0_f64 };
+            cos_k[0] = 1.0_f64;
+            for k in 1..=insmax {
+                cos_k[k] = if k.is_multiple_of(2) { 1.0_f64 } else { sign };
+            }
+            out_tri[tri_idx(0, 0)] = 1.0_f64;
+            let mut jn = 2_usize;
+            while jn <= insmax {
+                let zfn_row = tri_idx(jn, 0);
+                let mut zdlk = 0.5_f64 * coeffs.zfn[zfn_row];
+                let mut jk = 2_usize;
+                while jk <= jn {
+                    zdlk += coeffs.zfn[zfn_row + jk] * cos_k[jk];
+                    jk += 2;
+                }
+                out_tri[tri_idx(jn, 0)] = zdlk;
+                jn += 2;
+            }
+            let mut jn = 1_usize;
+            while jn <= insmax {
+                let zfn_row = tri_idx(jn, 0);
+                let mut zdlk = 0.0_f64;
+                let mut jk = 1_usize;
+                while jk <= jn {
+                    zdlk += coeffs.zfn[zfn_row + jk] * cos_k[jk];
+                    jk += 2;
+                }
+                out_tri[tri_idx(jn, 0)] = zdlk;
+                jn += 2;
+            }
+            return out_tri;
+        }
+
+        let zdl1sita = 1.0_f64 / zdlsita;
+        let zdlx1 = if sin_theta.is_some() {
+            zdlsita.atan2(zdlx)
+        } else {
+            zdlx.acos()
+        };
+        cos_k[0] = 1.0_f64;
+        for k in 1..=insmax {
+            let (s, c) = ((k as f64) * zdlx1).sin_cos();
+            sin_k[k] = s;
+            cos_k[k] = c;
+        }
+
+        out_tri[tri_idx(0, 0)] = 1.0_f64;
+        let mut jn = 2_usize;
+        while jn <= insmax {
+            let zfn_row = tri_idx(jn, 0);
+            let mut zdlk = 0.5_f64 * coeffs.zfn[zfn_row];
+            let mut zdlldn = 0.0_f64;
+            let dda_n = coeffs.dda[jn];
+            let mut jk = 2_usize;
+            while jk <= jn {
+                let c = coeffs.zfn[zfn_row + jk];
+                zdlk += c * cos_k[jk];
+                zdlldn += dda_n * c * (jk as f64) * sin_k[jk];
+                jk += 2;
+            }
+            let p_row = tri_idx(jn, 0);
+            out_tri[p_row] = zdlk;
+            out_tri[p_row + 1] = zdlldn;
+            jn += 2;
+        }
+        let mut jn = 1_usize;
+        while jn <= insmax {
+            let zfn_row = tri_idx(jn, 0);
+            let mut zdlk = 0.0_f64;
+            let mut zdlldn = 0.0_f64;
+            let dda_n = coeffs.dda[jn];
+            let mut jk = 1_usize;
+            while jk <= jn {
+                let c = coeffs.zfn[zfn_row + jk];
+                zdlk += c * cos_k[jk];
+                zdlldn += dda_n * c * (jk as f64) * sin_k[jk];
+                jk += 2;
+            }
+            let p_row = tri_idx(jn, 0);
+            out_tri[p_row] = zdlk;
+            out_tri[p_row + 1] = zdlldn;
+            jn += 2;
+        }
+
+        let zdls = zdl1sita * f64::MIN_POSITIVE;
+        for n in 2..=insmax {
+            let prev = out_tri[tri_idx(n - 1, n - 1)];
+            let mut val = prev * zdlsita * coeffs.ddh[n];
+            if val.abs() < zdls {
+                val = 0.0_f64;
+            }
+            out_tri[tri_idx(n, n)] = val;
+        }
+        for n in 3..=insmax {
+            let row_n = tri_idx(n, 0);
+            let row_nm1 = tri_idx(n - 1, 0);
+            let row_nm2 = tri_idx(n - 2, 0);
+            for m in 2..n {
+                out_tri[row_n + m] = coeffs.ddc[row_n + m] * out_tri[row_nm2 + (m - 2)]
+                    - coeffs.ddd[row_n + m] * out_tri[row_nm1 + (m - 2)] * zdlx
+                    + coeffs.dde[row_n + m] * out_tri[row_nm1 + m] * zdlx;
+            }
+        }
+        out_tri
+    }
+
+    fn assert_close_f64(actual: f64, expected: f64, ctx: &str) {
+        if actual.is_nan() && expected.is_nan() {
+            return;
+        }
+        let rtol = 1.0e-11_f64;
+        let atol = 1.0e-12_f64;
+        let diff = (actual - expected).abs();
+        let tol = atol + rtol * expected.abs();
+        assert!(
+            diff <= tol,
+            "parity mismatch ({ctx}): actual={actual:.17e}, expected={expected:.17e}, diff={diff:.3e}, tol={tol:.3e}"
+        );
+    }
+
+    #[test]
+    fn rolling_row_parity_across_all_setup_paths_and_edge_cases() {
+        use fullpos_core::GaussianGridSpec;
+
+        // 1. supol parity (including T0..T3, T31, T255, poles, near-poles)
+        for &trunc in &[0_usize, 1, 2, 3, 31, 255] {
+            let coeffs = PolCoeffs::build(trunc);
+            for &mu in &[1.0_f64, -1.0, 1.0 - 1.0e-15, 0.999_999, 0.37, 0.0, -0.83] {
+                let sin_t = (1.0_f64 - mu * mu).max(0.0).sqrt();
+                let actual = supol(trunc, mu, sin_t).unwrap();
+                let ref_tri = reference_eval_triangle_scalar(&coeffs, mu, Some(sin_t));
+                let mut idx = 0_usize;
+                for m in 0..=trunc {
+                    for n in m..=trunc {
+                        assert_close_f64(
+                            actual[idx],
+                            ref_tri[tri_idx(n, m)],
+                            &format!("supol T{trunc} mu={mu} m={m} n={n}"),
+                        );
+                        idx += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. suleg parity across small, non-multiple-of-8, and T255/N128 grids
+        for &(trunc, nlat) in &[(0_usize, 2_usize), (1, 4), (15, 18), (63, 64), (255, 256)] {
+            let quad = sugaw(nlat).unwrap();
+            let table = suleg(trunc, &quad).unwrap();
+            let coeffs = PolCoeffs::build(trunc + 1);
+            let ndgnh = nlat / 2;
+            for jgl in 0..ndgnh {
+                let ref_tri = reference_eval_triangle_scalar(&coeffs, quad.mu[jgl], None);
+                for m in 0..=trunc {
+                    let sym = &table.sym_blocks[m];
+                    for k in 0..sym.ncols() {
+                        assert_close_f64(
+                            sym[(jgl, k)],
+                            ref_tri[tri_idx(m + 2 * k, m)],
+                            &format!("suleg sym T{trunc}/nlat={nlat} jgl={jgl} m={m} k={k}"),
+                        );
+                    }
+                    let asym = &table.asym_blocks[m];
+                    for k in 0..asym.ncols() {
+                        assert_close_f64(
+                            asym[(jgl, k)],
+                            ref_tri[tri_idx(m + 1 + 2 * k, m)],
+                            &format!("suleg asym T{trunc}/nlat={nlat} jgl={jgl} m={m} k={k}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. suleg_for_geometry parity on reduced octahedral grids (respecting lat_starts & ndglu)
+        for &(trunc, nlat) in &[(15_usize, 32_usize), (47, 96), (127, 256)] {
+            let grid = GaussianGridSpec::octahedral(nlat).unwrap();
+            let quad = sugaw(nlat).unwrap();
+            let geom = SpectralGeometry::build_with_quad(grid, trunc, &quad).unwrap();
+            let table = suleg_for_geometry(&geom, &quad).unwrap();
+            let coeffs = PolCoeffs::build(trunc + 1);
+            let ndgnh = nlat / 2;
+            for jgl in 0..ndgnh {
+                let ref_tri = reference_eval_triangle_scalar(&coeffs, quad.mu[jgl], None);
+                for m in 0..=trunc {
+                    let isl = table.lat_starts[m];
+                    let nrows = table.sym_blocks[m].nrows();
+                    if jgl < isl || jgl >= isl + nrows {
+                        continue;
+                    }
+                    let row = jgl - isl;
+                    let sym = &table.sym_blocks[m];
+                    for k in 0..sym.ncols() {
+                        assert_close_f64(
+                            sym[(row, k)],
+                            ref_tri[tri_idx(m + 2 * k, m)],
+                            &format!(
+                                "suleg_geom sym T{trunc}/O{} jgl={jgl} m={m} k={k}",
+                                nlat / 2
+                            ),
+                        );
+                    }
+                    let asym = &table.asym_blocks[m];
+                    for k in 0..asym.ncols() {
+                        assert_close_f64(
+                            asym[(row, k)],
+                            ref_tri[tri_idx(m + 1 + 2 * k, m)],
+                            &format!(
+                                "suleg_geom asym T{trunc}/O{} jgl={jgl} m={m} k={k}",
+                                nlat / 2
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. eval_legendre_on_mus parity (including poles, near-poles, non-finite, non-multiple of 8)
+        let mixed_mus = [
+            1.0_f64,
+            1.0 - 1.0e-15,
+            0.999_99,
+            0.85,
+            0.61,
+            0.33,
+            0.12,
+            0.0,
+            f64::NAN,
+            -0.14,
+            -0.42,
+            -0.77,
+            -0.999_99,
+            -1.0 + 1.0e-15,
+            -1.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.5,
+            -0.5,
+        ];
+        assert!(eval_legendre_on_mus(&[], 4, 6)
+            .iter()
+            .all(|m| m.nrows() == 0));
+        for &(max_m, max_deg) in &[(0_usize, 0_usize), (15, 32), (63, 63)] {
+            let blocks = eval_legendre_on_mus(&mixed_mus, max_m, max_deg);
+            let coeffs = PolCoeffs::build(max_deg);
+            for (row, &mu) in mixed_mus.iter().enumerate() {
+                let ref_tri = reference_eval_triangle_scalar(&coeffs, mu, None);
+                for (m, mat) in blocks.iter().enumerate() {
+                    for col in 0..mat.ncols() {
+                        assert_close_f64(
+                            mat[(row, col)],
+                            ref_tri[tri_idx(m + col, m)],
+                            &format!("eval_on_mus max_m={max_m} max_deg={max_deg} row={row} mu={mu} m={m} col={col}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. eval_legendre_split_nh parity (including poles, non-finite, non-multiple of 8)
+        let (empty_s, empty_a) = eval_legendre_split_nh(&[], 4, 6);
+        assert!(empty_s.iter().all(|m| m.nrows() == 0));
+        assert!(empty_a.iter().all(|m| m.nrows() == 0));
+        let nh_mus = [
+            1.0_f64,
+            1.0 - 1.0e-15,
+            0.999_99,
+            0.91,
+            0.79,
+            0.65,
+            0.51,
+            0.37,
+            f64::NAN,
+            0.23,
+            0.11,
+            0.05,
+            0.0,
+            f64::INFINITY,
+            0.44,
+            0.88,
+            0.17,
+        ];
+        for &(max_m, max_deg) in &[(0_usize, 0_usize), (15, 32), (63, 64)] {
+            let (sym_blocks, asym_blocks) = eval_legendre_split_nh(&nh_mus, max_m, max_deg);
+            let coeffs = PolCoeffs::build(max_deg);
+            for (row, &mu) in nh_mus.iter().enumerate() {
+                let ref_tri = reference_eval_triangle_scalar(&coeffs, mu, None);
+                for m in 0..=max_m {
+                    for k in 0..sym_blocks[m].ncols() {
+                        assert_close_f64(
+                            sym_blocks[m][(row, k)],
+                            ref_tri[tri_idx(m + 2 * k, m)],
+                            &format!("eval_split_nh sym max_m={max_m} max_deg={max_deg} row={row} m={m} k={k}"),
+                        );
+                    }
+                    for k in 0..asym_blocks[m].ncols() {
+                        assert_close_f64(
+                            asym_blocks[m][(row, k)],
+                            ref_tri[tri_idx(m + 1 + 2 * k, m)],
+                            &format!("eval_split_nh asym max_m={max_m} max_deg={max_deg} row={row} m={m} k={k}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rolling_strip_scratch_allocation_is_bounded_and_over_99pct_smaller() {
+        let half_mb = 512 * 1024;
+        for &(trunc, legacy_tile_lats) in &[(639_usize, 32_usize), (1279, 32)] {
+            let insmax = trunc + 1;
+            let rolling_bytes = RollingStripScratch::rolling_rows_bytes(insmax);
+            let total_bytes = RollingStripScratch::total_bytes(insmax);
+            let tri_len = (insmax + 1) * (insmax + 2) / 2;
+            let legacy_tile_bytes = legacy_tile_lats * tri_len * std::mem::size_of::<f64>();
+
+            assert!(
+                total_bytes < half_mb,
+                "T{trunc} per-worker scratch ({total_bytes} B) must stay below 0.5 MiB ({half_mb} B)"
+            );
+            assert!(
+                rolling_bytes <= 256 * 1024,
+                "T{trunc} rolling 3-row buffer ({rolling_bytes} B) should fit in 256 KiB L2"
+            );
+            let reduction_pct = 100.0 * (1.0 - (total_bytes as f64) / (legacy_tile_bytes as f64));
+            assert!(
+                reduction_pct > 99.0,
+                "T{trunc} temp scratch reduction ({reduction_pct:.2}%) must exceed 99%"
+            );
+        }
+
+        // Verify actual allocated capacities match the formula.
+        let scratch = RollingStripScratch::new(1280);
+        let actual_bytes = (scratch.row_nm2.len()
+            + scratch.row_nm1.len()
+            + scratch.row_n.len()
+            + scratch.cos_k.len()
+            + scratch.sin_k.len())
+            * std::mem::size_of::<[f64; STRIP_LATS]>();
+        assert_eq!(actual_bytes, RollingStripScratch::total_bytes(1280));
+    }
+
+    #[test]
+    fn legendre_band_ranges_handles_extreme_tile_without_overflow() {
+        crate::with_runtime_config(
+            |cfg| cfg.legendre_setup_lat_tile = usize::MAX,
+            || {
+                assert_eq!(legendre_band_ranges(0, true), Vec::<(usize, usize)>::new());
+                assert_eq!(legendre_band_ranges(17, false), vec![(0, 17)]);
+                assert_eq!(legendre_band_ranges(17, true), vec![(0, 17)]);
+            },
+        );
     }
 }
