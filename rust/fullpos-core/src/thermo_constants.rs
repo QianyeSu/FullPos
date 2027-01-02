@@ -291,30 +291,29 @@ impl ThermodynamicConstants {
     /// Called automatically by [`ThermodynamicConstants::from_overrides`] and before kernel
     /// entry so invalid overrides fail early with `FullposError::InvalidArgument`.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("rd", self.rd),
-            ("rv", self.rv),
-            ("retv", self.retv),
-            ("g", self.g),
-            ("cp_dry", self.cp_dry),
-            ("cp_vapor", self.cp_vapor),
-            ("c_liquid", self.c_liquid),
-            ("lv", self.lv),
-            ("t_ref", self.t_ref),
-            ("top_pressure", self.top_pressure),
-            ("standard_surface_pressure", self.standard_surface_pressure),
-            ("es_triple_point", self.es_triple_point),
-            ("r3les", self.r3les),
-            ("r3ies", self.r3ies),
-            ("rtice_offset", self.rtice_offset),
-            ("bolton_lcl_denom", self.bolton_lcl_denom),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "ThermodynamicConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
+        crate::validate_const_fields!(
+            self,
+            "ThermodynamicConstants",
+            Positive: [
+                rd,
+                rv,
+                retv,
+                g,
+                cp_dry,
+                cp_vapor,
+                c_liquid,
+                lv,
+                t_ref,
+                top_pressure,
+                standard_surface_pressure,
+                es_triple_point,
+                r3les,
+                r3ies,
+                rtice_offset,
+                bolton_lcl_denom,
+            ],
+            Finite: [r4les, r4ies],
+        )?;
         if !self.bolton_lcl_t_offset.is_finite()
             || self.bolton_lcl_t_offset <= 0.0
             || self.bolton_lcl_t_offset >= self.t_ref
@@ -323,13 +322,6 @@ impl ThermodynamicConstants {
                 "ThermodynamicConstants.bolton_lcl_t_offset must be finite and in (0, t_ref={}), got {}",
                 self.t_ref, self.bolton_lcl_t_offset
             )));
-        }
-        for (name, val) in [("r4les", self.r4les), ("r4ies", self.r4ies)] {
-            if !val.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "ThermodynamicConstants.{name} must be finite, got {val}"
-                )));
-            }
         }
         if self.t_ref <= self.r4les + 1.0 {
             return Err(FullposError::InvalidArgument(format!(

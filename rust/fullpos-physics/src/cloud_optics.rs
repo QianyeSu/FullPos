@@ -19,9 +19,12 @@ use fullpos_core::{
     FullposError, FullposFloat, Result,
 };
 
+use fullpos_core::validate::{validate_array_fields, FieldBound};
+use fullpos_core::validate_const_fields;
+
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
 use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
-use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
+use crate::meteofrance_diag::check_pos;
 
 /// Default saturation optical depth floor `ZEPS` (`1.0e-12`, `ac_cloud_model.F90`).
 pub const DEFAULT_ACRANEB_EPS_TAU: f64 = 1.0e-12;
@@ -56,59 +59,37 @@ struct CloudFallbackOptics {
 }
 
 fn validate_fallback_optics(struct_name: &str, fb: &CloudFallbackOptics) -> Result<()> {
-    for (name, val) in [
-        ("eoasi", fb.eoasi),
-        ("eoasn", fb.eoasn),
-        ("eoati", fb.eoati),
-        ("eoatn", fb.eoatn),
-        ("eodsi", fb.eodsi),
-        ("eodsn", fb.eodsn),
-        ("eodti", fb.eodti),
-        ("eodtn", fb.eodtn),
-    ] {
-        check_nonneg(struct_name, name, val)?;
-    }
-    for (name, val) in [
-        ("bsfsi", fb.bsfsi),
-        ("bsfsn", fb.bsfsn),
-        ("bsfti", fb.bsfti),
-        ("bsftn", fb.bsftn),
-    ] {
-        if !val.is_finite() || val < 0.0 || val > 1.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "{struct_name}.{name} must be finite and in [0, 1], got {val}"
-            )));
-        }
-    }
-    for (name, val) in [
-        ("usai", fb.usai),
-        ("usan", fb.usan),
-        ("usbi", fb.usbi),
-        ("usbn", fb.usbn),
-    ] {
-        check_finite(struct_name, name, val)?;
-    }
-    Ok(())
+    validate_const_fields!(
+        fb,
+        struct_name,
+        NonNegative: [eoasi, eoasn, eoati, eoatn, eodsi, eodsn, eodti, eodtn],
+        UnitInterval: [bsfsi, bsfsn, bsfti, bsftn],
+        Finite: [usai, usan, usbi, usbn],
+    )
 }
 
 fn validate_pade_tables(
     struct_name: &str,
-    p_tables: &[(&str, &[[f64; 4]; 2])],
-    q_tables: &[(&str, &[[f64; 3]; 2])],
+    p_tables: &[(&'static str, &[[f64; 4]; 2])],
+    q_tables: &[(&'static str, &[[f64; 3]; 2])],
 ) -> Result<()> {
     for &(name, tbl) in p_tables {
-        for band in tbl {
-            for &v in band {
-                check_finite(struct_name, name, v)?;
-            }
-        }
+        validate_array_fields(
+            struct_name,
+            &[
+                (name, &tbl[0], FieldBound::Finite),
+                (name, &tbl[1], FieldBound::Finite),
+            ],
+        )?;
     }
     for &(name, tbl) in q_tables {
-        for band in tbl {
-            for &v in band {
-                check_finite(struct_name, name, v)?;
-            }
-        }
+        validate_array_fields(
+            struct_name,
+            &[
+                (name, &tbl[0], FieldBound::Finite),
+                (name, &tbl[1], FieldBound::Finite),
+            ],
+        )?;
     }
     Ok(())
 }
@@ -303,20 +284,21 @@ impl AcranebCloudOpticsConstants {
     /// Validate all ACRANEB cloud optical constants and bounds.
     pub fn validate(&self) -> Result<()> {
         validate_fallback_optics("AcranebCloudOpticsConstants", &self.fallback())?;
-        for (name, arr) in [
-            ("fcm_del_a", &self.fcm_del_a),
-            ("fcm_del_d", &self.fcm_del_d),
-            ("fcm_mu_a", &self.fcm_mu_a),
-            ("fcm_mu_d", &self.fcm_mu_d),
-        ] {
-            for &v in arr {
-                check_pos("AcranebCloudOpticsConstants", name, v)?;
-            }
-        }
-        check_nonneg("AcranebCloudOpticsConstants", "fcm_n_i", self.fcm_n_i)?;
-        check_nonneg("AcranebCloudOpticsConstants", "fcm_n_l", self.fcm_n_l)?;
-        check_nonneg("AcranebCloudOpticsConstants", "rexp_neb", self.rexp_neb)?;
-        check_pos("AcranebCloudOpticsConstants", "eps_tau", self.eps_tau)?;
+        validate_array_fields(
+            "AcranebCloudOpticsConstants",
+            &[
+                ("fcm_del_a", &self.fcm_del_a, FieldBound::Positive),
+                ("fcm_del_d", &self.fcm_del_d, FieldBound::Positive),
+                ("fcm_mu_a", &self.fcm_mu_a, FieldBound::Positive),
+                ("fcm_mu_d", &self.fcm_mu_d, FieldBound::Positive),
+            ],
+        )?;
+        validate_const_fields!(
+            self,
+            "AcranebCloudOpticsConstants",
+            NonNegative: [fcm_n_i, fcm_n_l, rexp_neb],
+            Positive: [eps_tau],
+        )?;
         validate_pade_tables(
             "AcranebCloudOpticsConstants",
             &[
@@ -1557,10 +1539,14 @@ impl Acraneb2CloudOpticsConstants {
             ("fcm_iwc2de", &self.fcm_iwc2de),
             ("fcm_lwc2re", &self.fcm_lwc2re),
         ] {
+            validate_array_fields(
+                "Acraneb2CloudOpticsConstants",
+                &[
+                    (name, &tbl[0], FieldBound::Finite),
+                    (name, &tbl[1], FieldBound::Finite),
+                ],
+            )?;
             for row in tbl {
-                for &v in row {
-                    check_finite("Acraneb2CloudOpticsConstants", name, v)?;
-                }
                 if row[0] <= 0.0 || row[1] < row[0] {
                     return Err(FullposError::InvalidArgument(format!(
                         "Acraneb2CloudOpticsConstants.{name} requires 0 < min <= max, got ({}, {})",
@@ -1569,33 +1555,16 @@ impl Acraneb2CloudOpticsConstants {
                 }
             }
         }
-        for (name, val) in [
-            ("fcm_ai", self.fcm_ai),
-            ("fcm_al", self.fcm_al),
-            ("fcm_b_ai", self.fcm_b_ai),
-            ("fcm_b_al", self.fcm_b_al),
-            ("fcm_b_bi", self.fcm_b_bi),
-            ("fcm_b_bl", self.fcm_b_bl),
-            ("fcm_mu_ai", self.fcm_mu_ai),
-            ("fcm_mu_al", self.fcm_mu_al),
-            ("fcm_mu_di", self.fcm_mu_di),
-            ("fcm_mu_dl", self.fcm_mu_dl),
-            ("fcm_nu_ai", self.fcm_nu_ai),
-            ("fcm_nu_al", self.fcm_nu_al),
-            ("fcm_nu_di", self.fcm_nu_di),
-            ("fcm_nu_dl", self.fcm_nu_dl),
-        ] {
-            check_nonneg("Acraneb2CloudOpticsConstants", name, val)?;
-        }
-        for (name, val) in [
-            ("fcm_del_ai", self.fcm_del_ai),
-            ("fcm_del_al", self.fcm_del_al),
-            ("fcm_del_di", self.fcm_del_di),
-            ("fcm_del_dl", self.fcm_del_dl),
-            ("ztrli", self.ztrli),
-        ] {
-            check_pos("Acraneb2CloudOpticsConstants", name, val)?;
-        }
+        validate_const_fields!(
+            self,
+            "Acraneb2CloudOpticsConstants",
+            NonNegative: [
+                fcm_ai, fcm_al, fcm_b_ai, fcm_b_al, fcm_b_bi, fcm_b_bl,
+                fcm_mu_ai, fcm_mu_al, fcm_mu_di, fcm_mu_dl,
+                fcm_nu_ai, fcm_nu_al, fcm_nu_di, fcm_nu_dl,
+            ],
+            Positive: [fcm_del_ai, fcm_del_al, fcm_del_di, fcm_del_dl, ztrli],
+        )?;
         validate_pade_tables(
             "Acraneb2CloudOpticsConstants",
             &[

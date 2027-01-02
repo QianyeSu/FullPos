@@ -2,8 +2,6 @@
 //! and `VDFEXCU` upper-level / PBL vertical eddy diffusivity with stratospheric short-tail
 //! diffusion.
 
-use std::collections::HashSet;
-
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::convection::NO_LEVEL_U32;
 use fullpos_physics::eddy_diffusivity::{
@@ -12,47 +10,24 @@ use fullpos_physics::eddy_diffusivity::{
     LowLevelEdrConfig as RustLowLevelEdrConfig,
 };
 use fullpos_physics::surface_layer::SurfaceLayerConstants as RustSurfaceLayerConstants;
-use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
+use crate::const_desc::{
+    py_const_eq_opt, py_const_overrides_mixed, py_const_parse_kwargs_mixed,
+    py_const_parse_mapping_mixed, py_const_reduce, py_const_repr_mixed, py_const_to_dict_mixed,
+    ConstKind, ConstOwned, ConstRef,
+};
 use crate::constants::extract_constants;
 use crate::ffi::{
-    borrow_1d, borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64,
-    extract_opt_u64, into_pyarray_dyn, unknown_key_err, value_err, BufND, FfiFloat,
+    borrow_1d, borrow_nd_c, dispatch_f32_f64, into_pyarray_dyn, value_err, BufND, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
 use super::physics_convection::{borrow_req_elem, set_arrays};
 use super::{
-    all_f32, borrow_2d_cols, borrow_opt_typed, extract_opt_bool, extract_surface_constants,
-    opt_slices_of, slices_of,
+    all_f32, borrow_2d_cols, borrow_opt_typed, extract_surface_constants, opt_slices_of, slices_of,
 };
-
-#[inline(never)]
-fn extract_opt_u8(obj: Option<&Bound<'_, PyAny>>, field: &str) -> PyResult<Option<u8>> {
-    let Some(val) = obj.filter(|v| !v.is_none()) else {
-        return Ok(None);
-    };
-    let u = extract_opt_u64(Some(val), field)?
-        .ok_or_else(|| PyTypeError::new_err(format!("{field} must be a non-negative integer")))?;
-    u8::try_from(u)
-        .map(Some)
-        .map_err(|_| PyValueError::new_err(format!("{field} value {u} out of u8 range")))
-}
-
-fn mixed_repr<'py>(name: &str, is_default: bool, ov: Bound<'py, PyDict>) -> PyResult<String> {
-    if is_default {
-        return Ok(format!("{name}()"));
-    }
-    let mut parts = Vec::with_capacity(ov.len());
-    for (k, v) in ov.iter() {
-        let ks: String = k.extract()?;
-        let vs: String = v.repr()?.extract()?;
-        parts.push(format!("{ks}={vs}"));
-    }
-    Ok(format!("{name}({})", parts.join(", ")))
-}
 
 // ---------------------------------------------------------------------------
 // LowLevelEdrConfig (`FPEDRD_LL`)
@@ -73,83 +48,57 @@ const EDR_LL_FIELDS: &[&str] = &[
     "edrdc_ratio",
     "convert_edrdc",
 ];
+const EDR_LL_KINDS: &[ConstKind] = &[
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::Bool,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::Bool,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::Bool,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::Bool,
+];
 
-fn edr_ll_f64_mut<'a>(
-    c: &'a mut RustLowLevelEdrConfig,
-    key: &str,
-) -> Option<(&'static str, &'a mut f64)> {
-    match key {
-        "max_height_m" => Some(("max_height_m", &mut c.max_height_m)),
-        "wnd_delta" => Some(("wnd_delta", &mut c.wnd_delta)),
-        "wnd_ratio" => Some(("wnd_ratio", &mut c.wnd_ratio)),
-        "edr_delta" => Some(("edr_delta", &mut c.edr_delta)),
-        "edr_ratio" => Some(("edr_ratio", &mut c.edr_ratio)),
-        "tke_delta" => Some(("tke_delta", &mut c.tke_delta)),
-        "tke_ratio" => Some(("tke_ratio", &mut c.tke_ratio)),
-        "edrdc_delta" => Some(("edrdc_delta", &mut c.edrdc_delta)),
-        "edrdc_ratio" => Some(("edrdc_ratio", &mut c.edrdc_ratio)),
-        _ => None,
-    }
+fn edr_ll_to_refs(c: &RustLowLevelEdrConfig) -> [ConstRef<'_>; EDR_LL_FIELDS.len()] {
+    [
+        ConstRef::F64(c.max_height_m),
+        ConstRef::F64(c.wnd_delta),
+        ConstRef::F64(c.wnd_ratio),
+        ConstRef::Bool(c.combine_wind),
+        ConstRef::F64(c.edr_delta),
+        ConstRef::F64(c.edr_ratio),
+        ConstRef::Bool(c.combine_edr),
+        ConstRef::F64(c.tke_delta),
+        ConstRef::F64(c.tke_ratio),
+        ConstRef::Bool(c.combine_tke),
+        ConstRef::F64(c.edrdc_delta),
+        ConstRef::F64(c.edrdc_ratio),
+        ConstRef::Bool(c.convert_edrdc),
+    ]
 }
 
-fn edr_ll_bool_mut<'a>(
-    c: &'a mut RustLowLevelEdrConfig,
-    key: &str,
-) -> Option<(&'static str, &'a mut bool)> {
-    match key {
-        "combine_wind" => Some(("combine_wind", &mut c.combine_wind)),
-        "combine_edr" => Some(("combine_edr", &mut c.combine_edr)),
-        "combine_tke" => Some(("combine_tke", &mut c.combine_tke)),
-        "convert_edrdc" => Some(("convert_edrdc", &mut c.convert_edrdc)),
-        _ => None,
+fn edr_ll_set_field(c: &mut RustLowLevelEdrConfig, idx: usize, val: ConstOwned) {
+    match (idx, val) {
+        (0, ConstOwned::F64(v)) => c.max_height_m = v,
+        (1, ConstOwned::F64(v)) => c.wnd_delta = v,
+        (2, ConstOwned::F64(v)) => c.wnd_ratio = v,
+        (3, ConstOwned::Bool(v)) => c.combine_wind = v,
+        (4, ConstOwned::F64(v)) => c.edr_delta = v,
+        (5, ConstOwned::F64(v)) => c.edr_ratio = v,
+        (6, ConstOwned::Bool(v)) => c.combine_edr = v,
+        (7, ConstOwned::F64(v)) => c.tke_delta = v,
+        (8, ConstOwned::F64(v)) => c.tke_ratio = v,
+        (9, ConstOwned::Bool(v)) => c.combine_tke = v,
+        (10, ConstOwned::F64(v)) => c.edrdc_delta = v,
+        (11, ConstOwned::F64(v)) => c.edrdc_ratio = v,
+        (12, ConstOwned::Bool(v)) => c.convert_edrdc = v,
+        _ => {}
     }
-}
-
-fn edr_ll_to_dict<'py>(
-    py: Python<'py>,
-    c: &RustLowLevelEdrConfig,
-    only_overrides: bool,
-) -> PyResult<Bound<'py, PyDict>> {
-    let mut cur = *c;
-    let mut def = RustLowLevelEdrConfig::default();
-    let d = PyDict::new(py);
-    for &key in EDR_LL_FIELDS {
-        if let (Some((_, slot)), Some((_, dslot))) =
-            (edr_ll_f64_mut(&mut cur, key), edr_ll_f64_mut(&mut def, key))
-        {
-            if !only_overrides || *slot != *dslot {
-                d.set_item(key, *slot)?;
-            }
-        } else if let (Some((_, slot)), Some((_, dslot))) = (
-            edr_ll_bool_mut(&mut cur, key),
-            edr_ll_bool_mut(&mut def, key),
-        ) {
-            if !only_overrides || *slot != *dslot {
-                d.set_item(key, *slot)?;
-            }
-        }
-    }
-    Ok(d)
-}
-
-fn set_edr_ll_field(
-    inner: &mut RustLowLevelEdrConfig,
-    key: &str,
-    val: Option<&Bound<'_, PyAny>>,
-) -> PyResult<&'static str> {
-    if let Some((canon, slot)) = edr_ll_f64_mut(inner, key) {
-        if let Some(parsed) = extract_opt_f64(val, canon)? {
-            *slot = parsed;
-        }
-        return Ok(canon);
-    }
-    if let Some((canon, slot)) = edr_ll_bool_mut(inner, key) {
-        if let Some(parsed) = extract_opt_bool(val, canon)? {
-            *slot = parsed;
-        }
-        return Ok(canon);
-    }
-    Err(unknown_key_err("LowLevelEdrConfig", key, EDR_LL_FIELDS))
 }
 
 #[inline(never)]
@@ -157,30 +106,31 @@ fn parse_low_level_edr_config_mapping(
     py: Python<'_>,
     mapping: &Bound<'_, PyAny>,
 ) -> PyResult<RustLowLevelEdrConfig> {
-    let items = extract_mapping_items(py, mapping, "LowLevelEdrConfig")?;
-    let mut seen: HashSet<&'static str> = HashSet::with_capacity(EDR_LL_FIELDS.len());
     let mut inner = RustLowLevelEdrConfig::default();
-    for (k, v) in items {
-        let canon = set_edr_ll_field(&mut inner, &k, Some(&v))?;
-        if !seen.insert(canon) {
-            return Err(PyValueError::new_err(format!(
-                "duplicate LowLevelEdrConfig field {k:?}"
-            )));
-        }
-    }
+    py_const_parse_mapping_mixed(
+        py,
+        "LowLevelEdrConfig",
+        mapping,
+        EDR_LL_FIELDS,
+        EDR_LL_KINDS,
+        &mut |i, v| edr_ll_set_field(&mut inner, i, v),
+    )?;
     inner.validate().map_err(error_to_py)?;
     Ok(inner)
 }
 
+#[inline(never)]
 fn apply_edr_ll_kwargs(
     mut inner: RustLowLevelEdrConfig,
-    pairs: &[(&str, Option<&Bound<'_, PyAny>>)],
+    kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyLowLevelEdrConfig> {
-    for &(name, opt) in pairs {
-        if opt.is_some() {
-            set_edr_ll_field(&mut inner, name, opt)?;
-        }
-    }
+    py_const_parse_kwargs_mixed(
+        "LowLevelEdrConfig",
+        kwargs,
+        EDR_LL_FIELDS,
+        EDR_LL_KINDS,
+        &mut |i, v| edr_ll_set_field(&mut inner, i, v),
+    )?;
     inner.validate().map_err(error_to_py)?;
     Ok(PyLowLevelEdrConfig { inner })
 }
@@ -195,56 +145,9 @@ pub(crate) struct PyLowLevelEdrConfig {
 #[pymethods]
 impl PyLowLevelEdrConfig {
     #[new]
-    #[pyo3(signature = (
-        *,
-        max_height_m=None,
-        wnd_delta=None,
-        wnd_ratio=None,
-        combine_wind=None,
-        edr_delta=None,
-        edr_ratio=None,
-        combine_edr=None,
-        tke_delta=None,
-        tke_ratio=None,
-        combine_tke=None,
-        edrdc_delta=None,
-        edrdc_ratio=None,
-        convert_edrdc=None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        max_height_m: Option<&Bound<'_, PyAny>>,
-        wnd_delta: Option<&Bound<'_, PyAny>>,
-        wnd_ratio: Option<&Bound<'_, PyAny>>,
-        combine_wind: Option<&Bound<'_, PyAny>>,
-        edr_delta: Option<&Bound<'_, PyAny>>,
-        edr_ratio: Option<&Bound<'_, PyAny>>,
-        combine_edr: Option<&Bound<'_, PyAny>>,
-        tke_delta: Option<&Bound<'_, PyAny>>,
-        tke_ratio: Option<&Bound<'_, PyAny>>,
-        combine_tke: Option<&Bound<'_, PyAny>>,
-        edrdc_delta: Option<&Bound<'_, PyAny>>,
-        edrdc_ratio: Option<&Bound<'_, PyAny>>,
-        convert_edrdc: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        apply_edr_ll_kwargs(
-            RustLowLevelEdrConfig::default(),
-            &[
-                ("max_height_m", max_height_m),
-                ("wnd_delta", wnd_delta),
-                ("wnd_ratio", wnd_ratio),
-                ("combine_wind", combine_wind),
-                ("edr_delta", edr_delta),
-                ("edr_ratio", edr_ratio),
-                ("combine_edr", combine_edr),
-                ("tke_delta", tke_delta),
-                ("tke_ratio", tke_ratio),
-                ("combine_tke", combine_tke),
-                ("edrdc_delta", edrdc_delta),
-                ("edrdc_ratio", edrdc_ratio),
-                ("convert_edrdc", convert_edrdc),
-            ],
-        )
+    #[pyo3(signature = (**kwargs))]
+    fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        apply_edr_ll_kwargs(RustLowLevelEdrConfig::default(), kwargs)
     }
 
     #[classmethod]
@@ -315,89 +218,46 @@ impl PyLowLevelEdrConfig {
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        edr_ll_to_dict(py, &self.inner, false)
+        py_const_to_dict_mixed(py, EDR_LL_FIELDS, &edr_ll_to_refs(&self.inner))
     }
 
     fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        edr_ll_to_dict(py, &self.inner, true)
-    }
-
-    #[pyo3(signature = (
-        *,
-        max_height_m=None,
-        wnd_delta=None,
-        wnd_ratio=None,
-        combine_wind=None,
-        edr_delta=None,
-        edr_ratio=None,
-        combine_edr=None,
-        tke_delta=None,
-        tke_ratio=None,
-        combine_tke=None,
-        edrdc_delta=None,
-        edrdc_ratio=None,
-        convert_edrdc=None
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn replace(
-        &self,
-        max_height_m: Option<&Bound<'_, PyAny>>,
-        wnd_delta: Option<&Bound<'_, PyAny>>,
-        wnd_ratio: Option<&Bound<'_, PyAny>>,
-        combine_wind: Option<&Bound<'_, PyAny>>,
-        edr_delta: Option<&Bound<'_, PyAny>>,
-        edr_ratio: Option<&Bound<'_, PyAny>>,
-        combine_edr: Option<&Bound<'_, PyAny>>,
-        tke_delta: Option<&Bound<'_, PyAny>>,
-        tke_ratio: Option<&Bound<'_, PyAny>>,
-        combine_tke: Option<&Bound<'_, PyAny>>,
-        edrdc_delta: Option<&Bound<'_, PyAny>>,
-        edrdc_ratio: Option<&Bound<'_, PyAny>>,
-        convert_edrdc: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        apply_edr_ll_kwargs(
-            self.inner,
-            &[
-                ("max_height_m", max_height_m),
-                ("wnd_delta", wnd_delta),
-                ("wnd_ratio", wnd_ratio),
-                ("combine_wind", combine_wind),
-                ("edr_delta", edr_delta),
-                ("edr_ratio", edr_ratio),
-                ("combine_edr", combine_edr),
-                ("tke_delta", tke_delta),
-                ("tke_ratio", tke_ratio),
-                ("combine_tke", combine_tke),
-                ("edrdc_delta", edrdc_delta),
-                ("edrdc_ratio", edrdc_ratio),
-                ("convert_edrdc", convert_edrdc),
-            ],
+        let def = RustLowLevelEdrConfig::default();
+        py_const_overrides_mixed(
+            py,
+            EDR_LL_FIELDS,
+            &edr_ll_to_refs(&self.inner),
+            &edr_ll_to_refs(&def),
         )
     }
 
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let ov = edr_ll_to_dict(py, &self.inner, true)?;
-        mixed_repr("LowLevelEdrConfig", self.inner.is_default(), ov)
+    #[pyo3(signature = (**kwargs))]
+    fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        apply_edr_ll_kwargs(self.inner, kwargs)
+    }
+
+    fn __repr__(&self) -> String {
+        let def = RustLowLevelEdrConfig::default();
+        py_const_repr_mixed(
+            "LowLevelEdrConfig",
+            self.inner.is_default(),
+            EDR_LL_FIELDS,
+            &edr_ll_to_refs(&self.inner),
+            &edr_ll_to_refs(&def),
+        )
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let py = other.py();
-        if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-            Ok((self.inner == rhs.inner)
-                .into_pyobject(py)?
-                .to_owned()
-                .into_any()
-                .unbind())
-        } else {
-            Ok(py.NotImplemented())
-        }
+        let eq = other
+            .extract::<PyRef<'_, Self>>()
+            .ok()
+            .map(|rhs| self.inner == rhs.inner);
+        py_const_eq_opt(other.py(), eq)
     }
 
     fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-        let py = slf.py();
-        let from_mapping = slf.get_type().getattr("from_mapping")?;
-        let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
-        PyTuple::new(py, [from_mapping, args.into_any()])
+        let dict = slf.borrow().to_dict(slf.py())?;
+        py_const_reduce(&slf.get_type(), dict)
     }
 }
 
@@ -425,121 +285,47 @@ macro_rules! define_eddy_constants {
         u8s: [$($u:ident),+ $(,)?],
         floats: [$($f:ident),+ $(,)?]
     ) => {
-        const EDDY_BOOL_FIELDS: &[&str] = &[$(stringify!($b)),+];
-        const EDDY_U8_FIELDS: &[&str] = &[$(stringify!($u)),+];
-        const EDDY_F64_FIELDS: &[&str] = &[$(stringify!($f)),+];
         const EDDY_ALL_FIELDS: &[&str] = &[
             $(stringify!($b),)+ $(stringify!($u),)+ $(stringify!($f)),+
         ];
+        const EDDY_ALL_KINDS: &[ConstKind] = &[
+            $({ let _ = stringify!($b); ConstKind::Bool },)+
+            $({ let _ = stringify!($u); ConstKind::U8 },)+
+            $({ let _ = stringify!($f); ConstKind::F64 }),+
+        ];
 
-        fn eddy_bool_mut<'a>(
-            c: &'a mut RustEddyDiffusivityConstants,
-            key: &str,
-        ) -> Option<(&'static str, &'a mut bool)> {
-            match key {
-                $(stringify!($b) => Some((stringify!($b), &mut c.$b)),)+
-                _ => None,
-            }
+        fn eddy_to_refs(c: &RustEddyDiffusivityConstants) -> [ConstRef<'_>; EDDY_ALL_FIELDS.len()] {
+            [
+                $(ConstRef::Bool(c.$b),)+
+                $(ConstRef::U8(c.$u),)+
+                $(ConstRef::F64(c.$f)),+
+            ]
         }
 
-        fn eddy_u8_mut<'a>(
-            c: &'a mut RustEddyDiffusivityConstants,
-            key: &str,
-        ) -> Option<(&'static str, &'a mut u8)> {
-            match key {
-                $(stringify!($u) => Some((stringify!($u), &mut c.$u)),)+
-                _ => None,
-            }
-        }
-
-        fn eddy_f64_mut<'a>(
-            c: &'a mut RustEddyDiffusivityConstants,
-            key: &str,
-        ) -> Option<(&'static str, &'a mut f64)> {
-            match key {
-                $(stringify!($f) => Some((stringify!($f), &mut c.$f)),)+
-                _ => None,
-            }
-        }
-
-        fn eddy_bool_values(c: &RustEddyDiffusivityConstants) -> [bool; EDDY_BOOL_FIELDS.len()] {
-            [$(c.$b),+]
-        }
-
-        fn eddy_u8_values(c: &RustEddyDiffusivityConstants) -> [u8; EDDY_U8_FIELDS.len()] {
-            [$(c.$u),+]
-        }
-
-        fn eddy_f64_values(c: &RustEddyDiffusivityConstants) -> [f64; EDDY_F64_FIELDS.len()] {
-            [$(c.$f),+]
-        }
-
-        #[inline(never)]
-        fn eddy_to_dict<'py>(
-            py: Python<'py>,
-            c: &RustEddyDiffusivityConstants,
-            only_overrides: bool,
-        ) -> PyResult<Bound<'py, PyDict>> {
-            let def = RustEddyDiffusivityConstants::default();
-            let d = PyDict::new(py);
-            for ((&name, val), dval) in EDDY_BOOL_FIELDS
-                .iter()
-                .zip(eddy_bool_values(c))
-                .zip(eddy_bool_values(&def))
-            {
-                if !only_overrides || val != dval {
-                    d.set_item(name, val)?;
+        fn eddy_set_field(c: &mut RustEddyDiffusivityConstants, idx: usize, val: ConstOwned) {
+            let mut i = 0usize;
+            $(
+                if idx == i {
+                    if let ConstOwned::Bool(v) = val { c.$b = v; }
+                    return;
                 }
-            }
-            for ((&name, val), dval) in EDDY_U8_FIELDS
-                .iter()
-                .zip(eddy_u8_values(c))
-                .zip(eddy_u8_values(&def))
-            {
-                if !only_overrides || val != dval {
-                    d.set_item(name, val)?;
+                i += 1;
+            )+
+            $(
+                if idx == i {
+                    if let ConstOwned::U8(v) = val { c.$u = v; }
+                    return;
                 }
-            }
-            for ((&name, val), dval) in EDDY_F64_FIELDS
-                .iter()
-                .zip(eddy_f64_values(c))
-                .zip(eddy_f64_values(&def))
-            {
-                if !only_overrides || val != dval {
-                    d.set_item(name, val)?;
+                i += 1;
+            )+
+            $(
+                if idx == i {
+                    if let ConstOwned::F64(v) = val { c.$f = v; }
+                    return;
                 }
-            }
-            Ok(d)
-        }
-
-        fn set_eddy_field(
-            inner: &mut RustEddyDiffusivityConstants,
-            key: &str,
-            val: Option<&Bound<'_, PyAny>>,
-        ) -> PyResult<&'static str> {
-            if let Some((canon, slot)) = eddy_bool_mut(inner, key) {
-                if let Some(parsed) = extract_opt_bool(val, canon)? {
-                    *slot = parsed;
-                }
-                return Ok(canon);
-            }
-            if let Some((canon, slot)) = eddy_u8_mut(inner, key) {
-                if let Some(parsed) = extract_opt_u8(val, canon)? {
-                    *slot = parsed;
-                }
-                return Ok(canon);
-            }
-            if let Some((canon, slot)) = eddy_f64_mut(inner, key) {
-                if let Some(parsed) = extract_opt_f64(val, canon)? {
-                    *slot = parsed;
-                }
-                return Ok(canon);
-            }
-            Err(unknown_key_err(
-                "EddyDiffusivityConstants",
-                key,
-                EDDY_ALL_FIELDS,
-            ))
+                i += 1;
+            )+
+            let _ = i;
         }
 
         #[inline(never)]
@@ -547,17 +333,15 @@ macro_rules! define_eddy_constants {
             py: Python<'_>,
             mapping: &Bound<'_, PyAny>,
         ) -> PyResult<RustEddyDiffusivityConstants> {
-            let items = extract_mapping_items(py, mapping, "EddyDiffusivityConstants")?;
-            let mut seen: HashSet<&'static str> = HashSet::with_capacity(EDDY_ALL_FIELDS.len());
             let mut inner = RustEddyDiffusivityConstants::default();
-            for (k, v) in items {
-                let canon = set_eddy_field(&mut inner, &k, Some(&v))?;
-                if !seen.insert(canon) {
-                    return Err(PyValueError::new_err(format!(
-                        "duplicate EddyDiffusivityConstants field {k:?}"
-                    )));
-                }
-            }
+            py_const_parse_mapping_mixed(
+                py,
+                "EddyDiffusivityConstants",
+                mapping,
+                EDDY_ALL_FIELDS,
+                EDDY_ALL_KINDS,
+                &mut |i, v| eddy_set_field(&mut inner, i, v),
+            )?;
             inner.validate().map_err(error_to_py)?;
             Ok(inner)
         }
@@ -565,28 +349,15 @@ macro_rules! define_eddy_constants {
         #[inline(never)]
         fn apply_eddy_kwargs(
             mut inner: RustEddyDiffusivityConstants,
-            bvals: &[Option<&Bound<'_, PyAny>>],
-            uvals: &[Option<&Bound<'_, PyAny>>],
-            fvals: &[Option<&Bound<'_, PyAny>>],
+            kwargs: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<PyEddyDiffusivityConstants> {
-            for (&name, opt) in EDDY_BOOL_FIELDS.iter().zip(bvals.iter().copied()) {
-                if let Some(v) = extract_opt_bool(opt, name)? {
-                    let (_, slot) = eddy_bool_mut(&mut inner, name).expect("valid field");
-                    *slot = v;
-                }
-            }
-            for (&name, opt) in EDDY_U8_FIELDS.iter().zip(uvals.iter().copied()) {
-                if let Some(v) = extract_opt_u8(opt, name)? {
-                    let (_, slot) = eddy_u8_mut(&mut inner, name).expect("valid field");
-                    *slot = v;
-                }
-            }
-            for (&name, opt) in EDDY_F64_FIELDS.iter().zip(fvals.iter().copied()) {
-                if let Some(v) = extract_opt_f64(opt, name)? {
-                    let (_, slot) = eddy_f64_mut(&mut inner, name).expect("valid field");
-                    *slot = v;
-                }
-            }
+            py_const_parse_kwargs_mixed(
+                "EddyDiffusivityConstants",
+                kwargs,
+                EDDY_ALL_FIELDS,
+                EDDY_ALL_KINDS,
+                &mut |i, v| eddy_set_field(&mut inner, i, v),
+            )?;
             inner.validate().map_err(error_to_py)?;
             Ok(PyEddyDiffusivityConstants { inner })
         }
@@ -606,19 +377,9 @@ macro_rules! define_eddy_constants {
         #[pymethods]
         impl PyEddyDiffusivityConstants {
             #[new]
-            #[pyo3(signature = (*, $($b = None,)+ $($u = None,)+ $($f = None),+))]
-            #[allow(clippy::too_many_arguments)]
-            fn new(
-                $($b: Option<&Bound<'_, PyAny>>,)+
-                $($u: Option<&Bound<'_, PyAny>>,)+
-                $($f: Option<&Bound<'_, PyAny>>,)+
-            ) -> PyResult<Self> {
-                apply_eddy_kwargs(
-                    RustEddyDiffusivityConstants::default(),
-                    &[$($b),+],
-                    &[$($u),+],
-                    &[$($f),+],
-                )
+            #[pyo3(signature = (**kwargs))]
+            fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                apply_eddy_kwargs(RustEddyDiffusivityConstants::default(), kwargs)
             }
 
             #[classmethod]
@@ -656,34 +417,38 @@ macro_rules! define_eddy_constants {
             }
 
             fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                eddy_to_dict(py, &self.inner, false)
+                py_const_to_dict_mixed(py, EDDY_ALL_FIELDS, &eddy_to_refs(&self.inner))
             }
 
             fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                eddy_to_dict(py, &self.inner, true)
+                let def = RustEddyDiffusivityConstants::default();
+                py_const_overrides_mixed(
+                    py,
+                    EDDY_ALL_FIELDS,
+                    &eddy_to_refs(&self.inner),
+                    &eddy_to_refs(&def),
+                )
             }
 
-            #[pyo3(signature = (*, $($b = None,)+ $($u = None,)+ $($f = None),+))]
-            #[allow(clippy::too_many_arguments)]
-            fn replace(
-                &self,
-                $($b: Option<&Bound<'_, PyAny>>,)+
-                $($u: Option<&Bound<'_, PyAny>>,)+
-                $($f: Option<&Bound<'_, PyAny>>,)+
-            ) -> PyResult<Self> {
-                apply_eddy_kwargs(self.inner, &[$($b),+], &[$($u),+], &[$($f),+])
+            #[pyo3(signature = (**kwargs))]
+            fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                apply_eddy_kwargs(self.inner, kwargs)
             }
 
-            fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-                let ov = eddy_to_dict(py, &self.inner, true)?;
-                mixed_repr("EddyDiffusivityConstants", self.inner.is_default(), ov)
+            fn __repr__(&self) -> String {
+                let def = RustEddyDiffusivityConstants::default();
+                py_const_repr_mixed(
+                    "EddyDiffusivityConstants",
+                    self.inner.is_default(),
+                    EDDY_ALL_FIELDS,
+                    &eddy_to_refs(&self.inner),
+                    &eddy_to_refs(&def),
+                )
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-                let py = slf.py();
-                let from_mapping = slf.get_type().getattr("from_mapping")?;
-                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
-                PyTuple::new(py, [from_mapping, args.into_any()])
+                let dict = slf.borrow().to_dict(slf.py())?;
+                py_const_reduce(&slf.get_type(), dict)
             }
         }
     };

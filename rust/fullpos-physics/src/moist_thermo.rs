@@ -143,28 +143,12 @@ impl Default for MoistThermoConstants {
 impl MoistThermoConstants {
     /// Validate that every moist thermodynamic override is finite and within physical bounds.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("r3les", self.r3les),
-            ("r3ies", self.r3ies),
-            ("es_triple_point", self.es_triple_point),
-            ("rtice_offset", self.rtice_offset),
-            ("rticecu_offset", self.rticecu_offset),
-            ("rlpal1", self.rlpal1),
-            ("rlpal2", self.rlpal2),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "MoistThermoConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [("r4les", self.r4les), ("r4ies", self.r4ies)] {
-            if !val.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "MoistThermoConstants.{name} must be finite, got {val}"
-                )));
-            }
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "MoistThermoConstants",
+            Positive: [r3les, r3ies, es_triple_point, rtice_offset, rticecu_offset, rlpal1, rlpal2],
+            Finite: [r4les, r4ies],
+        )?;
         if !self.zqmax.is_finite() || self.zqmax <= 0.0 || self.zqmax >= 1.0 {
             return Err(FullposError::InvalidArgument(format!(
                 "MoistThermoConstants.zqmax must be finite and in (0, 1), got {}",

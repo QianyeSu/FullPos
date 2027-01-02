@@ -16,9 +16,11 @@ use fullpos_core::{
     split_col_tiles, split_opt_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
 };
 
+use fullpos_core::validate::{validate_array_fields, FieldBound};
+use fullpos_core::validate_const_fields;
+
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len, verify_nlev_min};
 use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
-use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
 
 const STRUCT_UPPER: &str = "UpperLevelEdrConstants";
 const STRUCT_MULTI: &str = "MultiLayerEdrConstants";
@@ -173,51 +175,26 @@ impl UpperLevelEdrConstants {
 
     /// Validate all fields and derived mapping factors.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("c2", self.c2),
-            ("diss_exp", self.diss_exp),
-            ("cgwd_exp", self.cgwd_exp),
-            ("edr_cap", self.edr_cap),
-            ("cgwd_tke_max", self.cgwd_tke_max),
-            ("ellrod_ri_floor", self.ellrod_ri_floor),
-            ("f3d_deltheta_min", self.f3d_deltheta_min),
-            ("p_ref_pa", self.p_ref_pa),
-            ("sev_sigma_obs", self.sev_sigma_obs),
-            ("sev_sigma_mod", self.sev_sigma_mod),
-        ] {
-            check_pos(STRUCT_UPPER, name, val)?;
-        }
-        for (name, val) in [
-            ("c_eps", self.c_eps),
-            ("cat_scale", self.cat_scale),
-            ("ellrod_scale", self.ellrod_scale),
-            ("orog_max_m", self.orog_max_m),
-            ("orog_std_min_m", self.orog_std_min_m),
-            ("cgwd_heat_threshold", self.cgwd_heat_threshold),
-            ("cgwd_heat_offset", self.cgwd_heat_offset),
-            ("ellrod_ri_num", self.ellrod_ri_num),
-        ] {
-            check_nonneg(STRUCT_UPPER, name, val)?;
-        }
-        for (name, val) in [
-            ("c1", self.c1),
-            ("sev_mu_obs", self.sev_mu_obs),
-            ("sev_mu_mod", self.sev_mu_mod),
-        ] {
-            check_finite(STRUCT_UPPER, name, val)?;
-        }
-        for (i, (&e, &s)) in self.ev.iter().zip(self.sd.iter()).enumerate() {
-            if !e.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "{STRUCT_UPPER}.ev[{i}] must be finite, got {e}"
-                )));
-            }
-            if !s.is_finite() || s <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "{STRUCT_UPPER}.sd[{i}] must be finite and positive, got {s}"
-                )));
-            }
-        }
+        validate_const_fields!(
+            self,
+            STRUCT_UPPER,
+            Positive: [
+                c2, diss_exp, cgwd_exp, edr_cap, cgwd_tke_max, ellrod_ri_floor,
+                f3d_deltheta_min, p_ref_pa, sev_sigma_obs, sev_sigma_mod,
+            ],
+            NonNegative: [
+                c_eps, cat_scale, ellrod_scale, orog_max_m, orog_std_min_m,
+                cgwd_heat_threshold, cgwd_heat_offset, ellrod_ri_num,
+            ],
+            Finite: [c1, sev_mu_obs, sev_mu_mod],
+        )?;
+        validate_array_fields(
+            STRUCT_UPPER,
+            &[
+                ("ev", &self.ev, FieldBound::Finite),
+                ("sd", &self.sd, FieldBound::Positive),
+            ],
+        )?;
         let (zea, zb) = self.resolve_mapping();
         for (i, (&ea, &b)) in zea.iter().zip(zb.iter()).enumerate() {
             if !ea.is_finite() || !b.is_finite() {
@@ -1054,13 +1031,15 @@ impl Default for MultiLayerEdrConstants {
 impl MultiLayerEdrConstants {
     /// Validate pressure ordering, transition widths, thresholds, and all 8 `SUEDRD` curves.
     pub fn validate(&self) -> Result<()> {
-        check_pos(STRUCT_MULTI, "p_high_top_pa", self.p_high_top_pa)?;
-        check_pos(STRUCT_MULTI, "p_high_med_pa", self.p_high_med_pa)?;
-        check_pos(STRUCT_MULTI, "p_med_low_pa", self.p_med_low_pa)?;
-        check_nonneg(STRUCT_MULTI, "p_delta_pa", self.p_delta_pa)?;
-        check_pos(STRUCT_MULTI, "max_low_height_m", self.max_low_height_m)?;
-        check_pos(STRUCT_MULTI, "bvf_threshold", self.bvf_threshold)?;
-        check_pos(STRUCT_MULTI, "ri_threshold", self.ri_threshold)?;
+        validate_const_fields!(
+            self,
+            STRUCT_MULTI,
+            Positive: [
+                p_high_top_pa, p_high_med_pa, p_med_low_pa,
+                max_low_height_m, bvf_threshold, ri_threshold,
+            ],
+            NonNegative: [p_delta_pa],
+        )?;
 
         if !(self.p_high_top_pa < self.p_high_med_pa && self.p_high_med_pa < self.p_med_low_pa) {
             return Err(FullposError::InvalidArgument(format!(

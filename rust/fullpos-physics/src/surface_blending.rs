@@ -39,13 +39,11 @@ impl Default for SurfaceBlendingConstants {
 impl SurfaceBlendingConstants {
     /// Validate that all surface-blending constants are finite and strictly positive.
     pub fn validate(&self) -> Result<()> {
-        if !self.rplrg.is_finite() || self.rplrg <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "SurfaceBlendingConstants.rplrg must be finite and positive, got {}",
-                self.rplrg
-            )));
-        }
-        Ok(())
+        fullpos_core::validate_const_fields!(
+            self,
+            "SurfaceBlendingConstants",
+            Positive: [rplrg],
+        )
     }
 
     /// Return `true` when every field equals the OpenIFS CY50R1 default bit-for-bit.

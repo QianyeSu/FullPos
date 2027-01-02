@@ -56,25 +56,12 @@ impl Default for MassCorrectionConstants {
 impl MassCorrectionConstants {
     /// Validate that all physical constants are finite and within valid bounds.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("earth_radius_m", self.earth_radius_m),
-            ("g", self.g),
-            ("r_dry", self.r_dry),
-            ("rtsur_k", self.rtsur_k),
-        ] {
-            if !val.is_finite() || val <= 0.0_f64 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "{name} must be finite and strictly positive, got {val}"
-                )));
-            }
-        }
-        if !self.rcmslp0.is_finite() || self.rcmslp0 < 0.0_f64 {
-            return Err(FullposError::InvalidArgument(format!(
-                "rcmslp0 must be finite and non-negative, got {}",
-                self.rcmslp0
-            )));
-        }
-        Ok(())
+        fullpos_core::validate_const_fields!(
+            self,
+            "MassCorrectionConstants",
+            Positive: [earth_radius_m, g, r_dry, rtsur_k],
+            NonNegative: [rcmslp0],
+        )
     }
 
     #[inline]

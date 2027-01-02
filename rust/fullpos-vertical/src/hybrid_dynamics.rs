@@ -82,11 +82,11 @@ impl HybridDynamicsConstants {
     /// and that `ndlnpr` is `0`, `1`, or `2`.
     pub fn validate(&self) -> Result<()> {
         if let Some(p_top) = self.top_pressure_pa {
-            if !p_top.is_finite() || p_top <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "HybridDynamicsConstants.top_pressure_pa must be finite and positive, got {p_top}"
-                )));
-            }
+            fullpos_core::validate_fields(
+                "HybridDynamicsConstants",
+                &[("top_pressure_pa", fullpos_core::FieldBound::Positive)],
+                &[p_top],
+            )?;
         }
         if !matches!(self.ndlnpr, 0 | 1 | 2) {
             return Err(FullposError::InvalidArgument(format!(

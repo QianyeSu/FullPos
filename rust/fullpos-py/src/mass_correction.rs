@@ -1,8 +1,6 @@
 //! PyO3 bindings for global spherical Poisson inversion, horizontal spectral flux divergence,
 //! and OpenIFS CY49R1 `GPMASSCOR` surface-pressure mass conservation.
 
-use std::collections::HashSet;
-
 use fullpos_core::{FullposError, GaussianGridSpec};
 use fullpos_spectral::{
     gpmasscor_surface_pressure as rs_gpmasscor_surface_pressure,
@@ -14,50 +12,46 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::const_desc::{
+    py_const_eq_opt, py_const_overrides_f64, py_const_parse_kwargs_f64, py_const_parse_mapping_f64,
+    py_const_repr_f64, py_const_to_dict_f64,
+};
 use crate::ffi::{
-    borrow_1d, borrow_1d_or_2d, dispatch_f32_f64, extract_grid_spec, extract_mapping_items,
-    extract_opt_f64, into_pyarray1, into_pyarray_1d_or_2d, is_f32_ndarray, parse_nonneg_usize,
-    type_name_str, unknown_key_err, value_err, Buf1Or2D, FfiFloat,
+    borrow_1d, borrow_1d_or_2d, dispatch_f32_f64, extract_grid_spec, into_pyarray1,
+    into_pyarray_1d_or_2d, is_f32_ndarray, parse_nonneg_usize, type_name_str, value_err, Buf1Or2D,
+    FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
 const MC_FIELDS: [&str; 5] = ["earth_radius_m", "g", "r_dry", "rcmslp0", "rtsur_k"];
 
-fn mc_pairs(c: &RustMassCorrectionConstants) -> [(&'static str, f64); 5] {
-    [
-        ("earth_radius_m", c.earth_radius_m),
-        ("g", c.g),
-        ("r_dry", c.r_dry),
-        ("rcmslp0", c.rcmslp0),
-        ("rtsur_k", c.rtsur_k),
-    ]
+fn mc_vals(c: &RustMassCorrectionConstants) -> [f64; 5] {
+    [c.earth_radius_m, c.g, c.r_dry, c.rcmslp0, c.rtsur_k]
+}
+
+fn mc_from_vals(v: [f64; 5]) -> RustMassCorrectionConstants {
+    RustMassCorrectionConstants {
+        earth_radius_m: v[0],
+        g: v[1],
+        r_dry: v[2],
+        rcmslp0: v[3],
+        rtsur_k: v[4],
+    }
 }
 
 fn parse_mc_mapping(
     py: Python<'_>,
     mapping: &Bound<'_, PyAny>,
 ) -> PyResult<RustMassCorrectionConstants> {
-    let items = extract_mapping_items(py, mapping, "MassCorrectionConstants")?;
-    let mut seen: HashSet<&'static str> = HashSet::with_capacity(5);
-    let mut out = RustMassCorrectionConstants::default();
-    for (k, v) in items {
-        let slot: (&'static str, &mut f64) = match k.as_str() {
-            "earth_radius_m" => ("earth_radius_m", &mut out.earth_radius_m),
-            "g" => ("g", &mut out.g),
-            "r_dry" => ("r_dry", &mut out.r_dry),
-            "rcmslp0" => ("rcmslp0", &mut out.rcmslp0),
-            "rtsur_k" => ("rtsur_k", &mut out.rtsur_k),
-            _ => return Err(unknown_key_err("MassCorrectionConstants", &k, &MC_FIELDS)),
-        };
-        if !seen.insert(slot.0) {
-            return Err(PyValueError::new_err(format!(
-                "duplicate MassCorrectionConstants field {k:?}"
-            )));
-        }
-        if let Some(val) = extract_opt_f64(Some(&v), slot.0)? {
-            *slot.1 = val;
-        }
-    }
+    let mut vals = mc_vals(&RustMassCorrectionConstants::default());
+    py_const_parse_mapping_f64(
+        py,
+        "MassCorrectionConstants",
+        mapping,
+        &MC_FIELDS,
+        &mut vals,
+    )?;
+    let out = mc_from_vals(vals);
     out.validate().map_err(error_to_py)?;
     Ok(out)
 }
@@ -157,30 +151,11 @@ pub(crate) struct MassCorrectionConstants {
 #[pymethods]
 impl MassCorrectionConstants {
     #[new]
-    #[pyo3(signature = (*, earth_radius_m=None, g=None, r_dry=None, rcmslp0=None, rtsur_k=None))]
-    fn new(
-        earth_radius_m: Option<&Bound<'_, PyAny>>,
-        g: Option<&Bound<'_, PyAny>>,
-        r_dry: Option<&Bound<'_, PyAny>>,
-        rcmslp0: Option<&Bound<'_, PyAny>>,
-        rtsur_k: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let mut inner = RustMassCorrectionConstants::default();
-        if let Some(v) = extract_opt_f64(earth_radius_m, "earth_radius_m")? {
-            inner.earth_radius_m = v;
-        }
-        if let Some(v) = extract_opt_f64(g, "g")? {
-            inner.g = v;
-        }
-        if let Some(v) = extract_opt_f64(r_dry, "r_dry")? {
-            inner.r_dry = v;
-        }
-        if let Some(v) = extract_opt_f64(rcmslp0, "rcmslp0")? {
-            inner.rcmslp0 = v;
-        }
-        if let Some(v) = extract_opt_f64(rtsur_k, "rtsur_k")? {
-            inner.rtsur_k = v;
-        }
+    #[pyo3(signature = (**kwargs))]
+    fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let mut vals = mc_vals(&RustMassCorrectionConstants::default());
+        py_const_parse_kwargs_f64("MassCorrectionConstants", kwargs, &MC_FIELDS, &mut vals)?;
+        let inner = mc_from_vals(vals);
         inner.validate().map_err(error_to_py)?;
         Ok(Self { inner })
     }
@@ -225,70 +200,42 @@ impl MassCorrectionConstants {
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        for (name, val) in mc_pairs(&self.inner) {
-            d.set_item(name, val)?;
-        }
-        Ok(d)
+        py_const_to_dict_f64(py, &MC_FIELDS, &mc_vals(&self.inner))
     }
 
     fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let def = RustMassCorrectionConstants::default();
-        let d = PyDict::new(py);
-        for ((name, val), (_, def_val)) in mc_pairs(&self.inner).into_iter().zip(mc_pairs(&def)) {
-            if val != def_val {
-                d.set_item(name, val)?;
-            }
-        }
-        Ok(d)
+        py_const_overrides_f64(py, &MC_FIELDS, &mc_vals(&self.inner), &mc_vals(&def))
     }
 
-    #[pyo3(signature = (*, earth_radius_m=None, g=None, r_dry=None, rcmslp0=None, rtsur_k=None))]
-    fn replace(
-        &self,
-        earth_radius_m: Option<&Bound<'_, PyAny>>,
-        g: Option<&Bound<'_, PyAny>>,
-        r_dry: Option<&Bound<'_, PyAny>>,
-        rcmslp0: Option<&Bound<'_, PyAny>>,
-        rtsur_k: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let mut inner = self.inner;
-        if let Some(v) = extract_opt_f64(earth_radius_m, "earth_radius_m")? {
-            inner.earth_radius_m = v;
-        }
-        if let Some(v) = extract_opt_f64(g, "g")? {
-            inner.g = v;
-        }
-        if let Some(v) = extract_opt_f64(r_dry, "r_dry")? {
-            inner.r_dry = v;
-        }
-        if let Some(v) = extract_opt_f64(rcmslp0, "rcmslp0")? {
-            inner.rcmslp0 = v;
-        }
-        if let Some(v) = extract_opt_f64(rtsur_k, "rtsur_k")? {
-            inner.rtsur_k = v;
-        }
+    #[pyo3(signature = (**kwargs))]
+    fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let mut vals = mc_vals(&self.inner);
+        py_const_parse_kwargs_f64("MassCorrectionConstants", kwargs, &MC_FIELDS, &mut vals)?;
+        let inner = mc_from_vals(vals);
         inner.validate().map_err(error_to_py)?;
         Ok(Self { inner })
     }
 
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .extract::<PyRef<'_, Self>>()
-            .is_ok_and(|o| self.inner == o.inner)
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        py_const_eq_opt(
+            other.py(),
+            other
+                .extract::<PyRef<'_, Self>>()
+                .ok()
+                .map(|o| self.inner == o.inner),
+        )
     }
 
     fn __repr__(&self) -> String {
-        if self.is_default() {
-            return "MassCorrectionConstants()".to_string();
-        }
         let def = RustMassCorrectionConstants::default();
-        let parts: Vec<String> = mc_pairs(&self.inner)
-            .into_iter()
-            .zip(mc_pairs(&def))
-            .filter_map(|((n, v), (_, dv))| (v != dv).then(|| format!("{n}={v:?}")))
-            .collect();
-        format!("MassCorrectionConstants({})", parts.join(", "))
+        py_const_repr_f64(
+            "MassCorrectionConstants",
+            self.is_default(),
+            &MC_FIELDS,
+            &mc_vals(&self.inner),
+            &mc_vals(&def),
+        )
     }
 }
 

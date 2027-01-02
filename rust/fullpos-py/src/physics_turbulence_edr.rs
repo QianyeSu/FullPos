@@ -13,6 +13,10 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
+use crate::const_desc::{
+    py_const_overrides_f64, py_const_parse_kwargs_mixed, py_const_parse_mapping_mixed,
+    py_const_reduce, py_const_to_dict_f64, unexpected_kwarg_err, ConstKind, ConstOwned,
+};
 use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d, borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64,
@@ -23,7 +27,7 @@ use crate::{detach_scoped, error_to_py};
 
 use super::{
     all_f32, borrow_2d_cols, borrow_opt_typed, borrow_req_one, borrow_req_shaped, box_dict,
-    extract_opt_bool, py_const_overrides, py_const_to_dict, require_opt_arg, slices_of,
+    extract_opt_bool, require_opt_arg, slices_of,
 };
 
 // ---------------------------------------------------------------------------
@@ -73,6 +77,32 @@ fn format_constants_repr(
 // UpperLevelEdrConstants (`DIAG_TURB`)
 // ---------------------------------------------------------------------------
 
+const UPPER_FIELDS: [&str; 23] = [
+    "c1",
+    "c2",
+    "c_eps",
+    "diss_exp",
+    "cgwd_exp",
+    "cat_scale",
+    "ellrod_scale",
+    "edr_cap",
+    "orog_max_m",
+    "orog_std_min_m",
+    "cgwd_heat_threshold",
+    "cgwd_heat_offset",
+    "cgwd_tke_max",
+    "ellrod_ri_floor",
+    "ellrod_ri_num",
+    "f3d_deltheta_min",
+    "p_ref_pa",
+    "sev_sigma_obs",
+    "sev_sigma_mod",
+    "sev_mu_obs",
+    "sev_mu_mod",
+    "ev",
+    "sd",
+];
+
 const UPPER_F64_FIELDS: &[&str] = &[
     "c1",
     "c2",
@@ -97,30 +127,58 @@ const UPPER_F64_FIELDS: &[&str] = &[
     "sev_mu_mod",
 ];
 
-fn upper_f64_slot<'a>(c: &'a mut RustUpperLevelEdrConstants, key: &str) -> Option<&'a mut f64> {
-    match key {
-        "c1" => Some(&mut c.c1),
-        "c2" => Some(&mut c.c2),
-        "c_eps" => Some(&mut c.c_eps),
-        "diss_exp" => Some(&mut c.diss_exp),
-        "cgwd_exp" => Some(&mut c.cgwd_exp),
-        "cat_scale" => Some(&mut c.cat_scale),
-        "ellrod_scale" => Some(&mut c.ellrod_scale),
-        "edr_cap" => Some(&mut c.edr_cap),
-        "orog_max_m" => Some(&mut c.orog_max_m),
-        "orog_std_min_m" => Some(&mut c.orog_std_min_m),
-        "cgwd_heat_threshold" => Some(&mut c.cgwd_heat_threshold),
-        "cgwd_heat_offset" => Some(&mut c.cgwd_heat_offset),
-        "cgwd_tke_max" => Some(&mut c.cgwd_tke_max),
-        "ellrod_ri_floor" => Some(&mut c.ellrod_ri_floor),
-        "ellrod_ri_num" => Some(&mut c.ellrod_ri_num),
-        "f3d_deltheta_min" => Some(&mut c.f3d_deltheta_min),
-        "p_ref_pa" => Some(&mut c.p_ref_pa),
-        "sev_sigma_obs" => Some(&mut c.sev_sigma_obs),
-        "sev_sigma_mod" => Some(&mut c.sev_sigma_mod),
-        "sev_mu_obs" => Some(&mut c.sev_mu_obs),
-        "sev_mu_mod" => Some(&mut c.sev_mu_mod),
-        _ => None,
+const UPPER_KINDS: [ConstKind; 23] = [
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64,
+    ConstKind::F64Arr5,
+    ConstKind::F64Arr5,
+];
+
+fn apply_upper_val(c: &mut RustUpperLevelEdrConstants, idx: usize, val: ConstOwned) {
+    match (idx, val) {
+        (0, ConstOwned::F64(v)) => c.c1 = v,
+        (1, ConstOwned::F64(v)) => c.c2 = v,
+        (2, ConstOwned::F64(v)) => c.c_eps = v,
+        (3, ConstOwned::F64(v)) => c.diss_exp = v,
+        (4, ConstOwned::F64(v)) => c.cgwd_exp = v,
+        (5, ConstOwned::F64(v)) => c.cat_scale = v,
+        (6, ConstOwned::F64(v)) => c.ellrod_scale = v,
+        (7, ConstOwned::F64(v)) => c.edr_cap = v,
+        (8, ConstOwned::F64(v)) => c.orog_max_m = v,
+        (9, ConstOwned::F64(v)) => c.orog_std_min_m = v,
+        (10, ConstOwned::F64(v)) => c.cgwd_heat_threshold = v,
+        (11, ConstOwned::F64(v)) => c.cgwd_heat_offset = v,
+        (12, ConstOwned::F64(v)) => c.cgwd_tke_max = v,
+        (13, ConstOwned::F64(v)) => c.ellrod_ri_floor = v,
+        (14, ConstOwned::F64(v)) => c.ellrod_ri_num = v,
+        (15, ConstOwned::F64(v)) => c.f3d_deltheta_min = v,
+        (16, ConstOwned::F64(v)) => c.p_ref_pa = v,
+        (17, ConstOwned::F64(v)) => c.sev_sigma_obs = v,
+        (18, ConstOwned::F64(v)) => c.sev_sigma_mod = v,
+        (19, ConstOwned::F64(v)) => c.sev_mu_obs = v,
+        (20, ConstOwned::F64(v)) => c.sev_mu_mod = v,
+        (21, ConstOwned::F64Arr5(v)) => c.ev = v,
+        (22, ConstOwned::F64Arr5(v)) => c.sd = v,
+        _ => {}
     }
 }
 
@@ -177,43 +235,14 @@ fn parse_upper_mapping(
     mapping: &Bound<'_, PyAny>,
 ) -> PyResult<RustUpperLevelEdrConstants> {
     let mut inner = RustUpperLevelEdrConstants::default();
-    let mut allowed = Vec::with_capacity(UPPER_F64_FIELDS.len() + 2);
-    allowed.extend_from_slice(UPPER_F64_FIELDS);
-    allowed.extend_from_slice(&["ev", "sd"]);
-
-    let items = extract_mapping_items(py, mapping, "UpperLevelEdrConstants")?;
-    let mut seen = vec![false; allowed.len()];
-    for (k, v) in items {
-        let Some(pos) = allowed.iter().position(|&f| f == k.as_str()) else {
-            return Err(unknown_key_err("UpperLevelEdrConstants", &k, &allowed));
-        };
-        if seen[pos] {
-            return Err(PyValueError::new_err(format!(
-                "duplicate UpperLevelEdrConstants field {k:?}"
-            )));
-        }
-        seen[pos] = true;
-        match k.as_str() {
-            "ev" => {
-                if let Some(arr) = extract_opt_f64_array::<5>(Some(&v), "ev")? {
-                    inner.ev = arr;
-                }
-            }
-            "sd" => {
-                if let Some(arr) = extract_opt_f64_array::<5>(Some(&v), "sd")? {
-                    inner.sd = arr;
-                }
-            }
-            _ => {
-                let slot = upper_f64_slot(&mut inner, &k).ok_or_else(|| {
-                    value_err(format!("unknown UpperLevelEdrConstants field {k:?}"))
-                })?;
-                if let Some(val) = extract_opt_f64(Some(&v), &k)? {
-                    *slot = val;
-                }
-            }
-        }
-    }
+    py_const_parse_mapping_mixed(
+        py,
+        "UpperLevelEdrConstants",
+        mapping,
+        &UPPER_FIELDS,
+        &UPPER_KINDS,
+        &mut |idx, val| apply_upper_val(&mut inner, idx, val),
+    )?;
     inner.validate().map_err(error_to_py)?;
     Ok(inner)
 }
@@ -241,24 +270,15 @@ pub(crate) struct UpperLevelEdrConstants {
 impl UpperLevelEdrConstants {
     fn apply_kwargs(
         mut inner: RustUpperLevelEdrConstants,
-        scalars: &[Option<&Bound<'_, PyAny>>],
-        ev: Option<&Bound<'_, PyAny>>,
-        sd: Option<&Bound<'_, PyAny>>,
+        kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        for (&name, &opt) in UPPER_F64_FIELDS.iter().zip(scalars.iter()) {
-            if let Some(v) = extract_opt_f64(opt, name)? {
-                let slot = upper_f64_slot(&mut inner, name).ok_or_else(|| {
-                    value_err(format!("unknown UpperLevelEdrConstants field {name:?}"))
-                })?;
-                *slot = v;
-            }
-        }
-        if let Some(arr) = extract_opt_f64_array::<5>(ev, "ev")? {
-            inner.ev = arr;
-        }
-        if let Some(arr) = extract_opt_f64_array::<5>(sd, "sd")? {
-            inner.sd = arr;
-        }
+        py_const_parse_kwargs_mixed(
+            "UpperLevelEdrConstants",
+            kwargs,
+            &UPPER_FIELDS,
+            &UPPER_KINDS,
+            &mut |idx, val| apply_upper_val(&mut inner, idx, val),
+        )?;
         inner.validate().map_err(error_to_py)?;
         Ok(Self { inner })
     }
@@ -269,24 +289,9 @@ macro_rules! impl_upper_edr_pymethods {
         #[pymethods]
         impl UpperLevelEdrConstants {
             #[new]
-            #[pyo3(signature = (
-                *,
-                $($field = None,)+
-                ev = None,
-                sd = None,
-            ))]
-            #[allow(clippy::too_many_arguments)]
-            fn new(
-                $($field: Option<&Bound<'_, PyAny>>,)+
-                ev: Option<&Bound<'_, PyAny>>,
-                sd: Option<&Bound<'_, PyAny>>,
-            ) -> PyResult<Self> {
-                Self::apply_kwargs(
-                    RustUpperLevelEdrConstants::default(),
-                    &[$($field),+],
-                    ev,
-                    sd,
-                )
+            #[pyo3(signature = (**kwargs))]
+            fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                Self::apply_kwargs(RustUpperLevelEdrConstants::default(), kwargs)
             }
 
             #[classmethod]
@@ -356,7 +361,7 @@ macro_rules! impl_upper_edr_pymethods {
             }
 
             fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                let d = py_const_to_dict(py, UPPER_F64_FIELDS, &upper_f64_vals(&self.inner))?;
+                let d = py_const_to_dict_f64(py, UPPER_F64_FIELDS, &upper_f64_vals(&self.inner))?;
                 d.set_item("ev", PyTuple::new(py, self.inner.ev)?)?;
                 d.set_item("sd", PyTuple::new(py, self.inner.sd)?)?;
                 Ok(d)
@@ -364,7 +369,7 @@ macro_rules! impl_upper_edr_pymethods {
 
             fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
                 let def = RustUpperLevelEdrConstants::default();
-                let d = py_const_overrides(
+                let d = py_const_overrides_f64(
                     py,
                     UPPER_F64_FIELDS,
                     &upper_f64_vals(&self.inner),
@@ -379,25 +384,9 @@ macro_rules! impl_upper_edr_pymethods {
                 Ok(d)
             }
 
-            #[pyo3(signature = (
-                *,
-                $($field = None,)+
-                ev = None,
-                sd = None,
-            ))]
-            #[allow(clippy::too_many_arguments)]
-            fn replace(
-                &self,
-                $($field: Option<&Bound<'_, PyAny>>,)+
-                ev: Option<&Bound<'_, PyAny>>,
-                sd: Option<&Bound<'_, PyAny>>,
-            ) -> PyResult<Self> {
-                Self::apply_kwargs(
-                    self.inner,
-                    &[$($field),+],
-                    ev,
-                    sd,
-                )
+            #[pyo3(signature = (**kwargs))]
+            fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                Self::apply_kwargs(self.inner, kwargs)
             }
 
             fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
@@ -409,10 +398,8 @@ macro_rules! impl_upper_edr_pymethods {
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-                let py = slf.py();
-                let from_mapping = slf.get_type().getattr("from_mapping")?;
-                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
-                PyTuple::new(py, [from_mapping, args.into_any()])
+                let dict = slf.borrow().to_dict(slf.py())?;
+                py_const_reduce(&slf.get_type(), dict)
             }
         }
     };
@@ -589,6 +576,7 @@ fn apply_multi_kv(
     inner: &mut RustMultiLayerEdrConstants,
     key: &str,
     val: &Bound<'_, PyAny>,
+    as_kwarg: bool,
 ) -> PyResult<()> {
     assign_multi_f64_kv!(
         inner,
@@ -650,6 +638,9 @@ fn apply_multi_kv(
             }
         }
     }
+    if as_kwarg {
+        return Err(unexpected_kwarg_err("MultiLayerEdrConstants", key));
+    }
     let allowed = allowed_multi_keys();
     let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
     Err(unknown_key_err(
@@ -672,7 +663,7 @@ fn parse_multi_mapping(
                 "duplicate MultiLayerEdrConstants field {k:?}"
             )));
         }
-        apply_multi_kv(py, &mut inner, &k, &v)?;
+        apply_multi_kv(py, &mut inner, &k, &v, false)?;
     }
     inner.validate().map_err(error_to_py)?;
     Ok(inner)
@@ -699,23 +690,17 @@ pub(crate) struct MultiLayerEdrConstants {
 }
 
 impl MultiLayerEdrConstants {
-    fn apply_args(
+    fn apply_kwargs(
         py: Python<'_>,
         mut inner: RustMultiLayerEdrConstants,
-        named: &[(&str, Option<&Bound<'_, PyAny>>)],
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        for &(name, opt) in named {
-            if let Some(val) = opt {
-                apply_multi_kv(py, &mut inner, name, val)?;
-            }
-        }
         if let Some(kw) = kwargs {
             for (k, v) in kw.iter() {
                 let ks: String = k.extract().map_err(|_| {
                     PyTypeError::new_err("MultiLayerEdrConstants keyword names must be strings")
                 })?;
-                apply_multi_kv(py, &mut inner, &ks, &v)?;
+                apply_multi_kv(py, &mut inner, &ks, &v, true)?;
             }
         }
         inner.validate().map_err(error_to_py)?;
@@ -731,31 +716,9 @@ macro_rules! impl_multi_edr_pymethods {
         #[pymethods]
         impl MultiLayerEdrConstants {
             #[new]
-            #[pyo3(signature = (
-                *,
-                $($sfield = None,)+
-                convert_edr_all = None,
-                $($curve = None,)+
-                **kwargs
-            ))]
-            #[allow(clippy::too_many_arguments)]
-            fn new(
-                py: Python<'_>,
-                $($sfield: Option<&Bound<'_, PyAny>>,)+
-                convert_edr_all: Option<&Bound<'_, PyAny>>,
-                $($curve: Option<&Bound<'_, PyAny>>,)+
-                kwargs: Option<&Bound<'_, PyDict>>,
-            ) -> PyResult<Self> {
-                Self::apply_args(
-                    py,
-                    RustMultiLayerEdrConstants::default(),
-                    &[
-                        $((stringify!($sfield), $sfield),)+
-                        ("convert_edr_all", convert_edr_all),
-                        $((stringify!($curve), $curve),)+
-                    ],
-                    kwargs,
-                )
+            #[pyo3(signature = (**kwargs))]
+            fn new(py: Python<'_>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                Self::apply_kwargs(py, RustMultiLayerEdrConstants::default(), kwargs)
             }
 
             #[classmethod]
@@ -809,7 +772,7 @@ macro_rules! impl_multi_edr_pymethods {
             }
 
             fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                let d = py_const_to_dict(py, MULTI_F64_FIELDS, &multi_f64_vals(&self.inner))?;
+                let d = py_const_to_dict_f64(py, MULTI_F64_FIELDS, &multi_f64_vals(&self.inner))?;
                 d.set_item("convert_edr_all", self.inner.convert_edr_all)?;
                 for &c in &CURVE_NAMES {
                     d.set_item(c, curve_to_dict(py, curve_ref(&self.inner, c))?)?;
@@ -819,7 +782,7 @@ macro_rules! impl_multi_edr_pymethods {
 
             fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
                 let def = RustMultiLayerEdrConstants::default();
-                let d = py_const_overrides(
+                let d = py_const_overrides_f64(
                     py,
                     MULTI_F64_FIELDS,
                     &multi_f64_vals(&self.inner),
@@ -847,32 +810,9 @@ macro_rules! impl_multi_edr_pymethods {
                 Ok(d)
             }
 
-            #[pyo3(signature = (
-                *,
-                $($sfield = None,)+
-                convert_edr_all = None,
-                $($curve = None,)+
-                **kwargs
-            ))]
-            #[allow(clippy::too_many_arguments)]
-            fn replace(
-                &self,
-                py: Python<'_>,
-                $($sfield: Option<&Bound<'_, PyAny>>,)+
-                convert_edr_all: Option<&Bound<'_, PyAny>>,
-                $($curve: Option<&Bound<'_, PyAny>>,)+
-                kwargs: Option<&Bound<'_, PyDict>>,
-            ) -> PyResult<Self> {
-                Self::apply_args(
-                    py,
-                    self.inner,
-                    &[
-                        $((stringify!($sfield), $sfield),)+
-                        ("convert_edr_all", convert_edr_all),
-                        $((stringify!($curve), $curve),)+
-                    ],
-                    kwargs,
-                )
+            #[pyo3(signature = (**kwargs))]
+            fn replace(&self, py: Python<'_>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                Self::apply_kwargs(py, self.inner, kwargs)
             }
 
             fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
@@ -884,10 +824,8 @@ macro_rules! impl_multi_edr_pymethods {
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-                let py = slf.py();
-                let from_mapping = slf.get_type().getattr("from_mapping")?;
-                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
-                PyTuple::new(py, [from_mapping, args.into_any()])
+                let dict = slf.borrow().to_dict(slf.py())?;
+                py_const_reduce(&slf.get_type(), dict)
             }
         }
     };

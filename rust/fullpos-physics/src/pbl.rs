@@ -333,66 +333,33 @@ impl Default for PblConstants {
 impl PblConstants {
     /// Validate that all 47 fields are finite and satisfy physical positivity/bound invariants.
     pub fn validate(&self) -> Result<()> {
-        macro_rules! check_fields {
-            (pos: $($f:ident),+ $(,)?) => {
-                $(if !self.$f.is_finite() || self.$f <= 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "PblConstants.{} must be finite and positive, got {}",
-                        stringify!($f),
-                        self.$f
-                    )));
-                })+
-            };
-            (nonneg: $($f:ident),+ $(,)?) => {
-                $(if !self.$f.is_finite() || self.$f < 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "PblConstants.{} must be finite and non-negative, got {}",
-                        stringify!($f),
-                        self.$f
-                    )));
-                })+
-            };
-            (fin: $($f:ident),+ $(,)?) => {
-                $(if !self.$f.is_finite() {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "PblConstants.{} must be finite, got {}",
-                        stringify!($f),
-                        self.$f
-                    )));
-                })+
-            };
-        }
-        check_fields!(
-            pos: ri_crit, default_blh_m, repdu2, pbl_ri_cap, rplrg, eis_espy_coeff, eis_q_min,
-            eis_e0_pa, eis_p_ref_pa, eis_p_upper_pa, eis_p_mid_pa, inversion_search_max_z_m,
-            tofd_k1, tofd_ih, tofd_kflt, tofd_iz_m, tofd_zmax_m,
-            duct_earth_curvature, duct_zmax_m, edr_c2, diag_turb_diss_exp, diag_turb_cgwd_exp,
-            edr_sd_ellrod, edr_sd_f3d, edr_sd_mwt, edr_sd_gwd, edr_sd_turb
-        );
-        check_fields!(
-            nonneg: sv_eps, tofd_alpha, tofd_beta, tofd_cmd, tofd_corr, tofd_ic, tofd_zfact2,
-            duct_c1, duct_c2, edr_c_eps, edr_cat_scale, edr_ellrod_scale,
-            edr_orog_max_m, edr_orog_std_min_m
-        );
-        check_fields!(
-            fin: eis_sc_threshold_k, tofd_n1, tofd_n2, tofd_in, duct_missing_value,
-            edr_c1, edr_ev_ellrod, edr_ev_f3d, edr_ev_mwt, edr_ev_gwd, edr_ev_turb
-        );
-        for (i, &val) in self.edr_zea.iter().enumerate() {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "PblConstants.edr_zea[{i}] must be finite and positive, got {val}"
-                )));
-            }
-        }
-        for (i, &val) in self.edr_zb.iter().enumerate() {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "PblConstants.edr_zb[{i}] must be finite and positive, got {val}"
-                )));
-            }
-        }
-        Ok(())
+        fullpos_core::validate_const_fields!(
+            self,
+            "PblConstants",
+            Positive: [
+                ri_crit, default_blh_m, repdu2, pbl_ri_cap, rplrg, eis_espy_coeff, eis_q_min,
+                eis_e0_pa, eis_p_ref_pa, eis_p_upper_pa, eis_p_mid_pa, inversion_search_max_z_m,
+                tofd_k1, tofd_ih, tofd_kflt, tofd_iz_m, tofd_zmax_m,
+                duct_earth_curvature, duct_zmax_m, edr_c2, diag_turb_diss_exp, diag_turb_cgwd_exp,
+                edr_sd_ellrod, edr_sd_f3d, edr_sd_mwt, edr_sd_gwd, edr_sd_turb,
+            ],
+            NonNegative: [
+                sv_eps, tofd_alpha, tofd_beta, tofd_cmd, tofd_corr, tofd_ic, tofd_zfact2,
+                duct_c1, duct_c2, edr_c_eps, edr_cat_scale, edr_ellrod_scale,
+                edr_orog_max_m, edr_orog_std_min_m,
+            ],
+            Finite: [
+                eis_sc_threshold_k, tofd_n1, tofd_n2, tofd_in, duct_missing_value,
+                edr_c1, edr_ev_ellrod, edr_ev_f3d, edr_ev_mwt, edr_ev_gwd, edr_ev_turb,
+            ],
+        )?;
+        fullpos_core::validate_array_fields(
+            "PblConstants",
+            &[
+                ("edr_zea", &self.edr_zea, fullpos_core::FieldBound::Positive),
+                ("edr_zb", &self.edr_zb, fullpos_core::FieldBound::Positive),
+            ],
+        )
     }
 
     /// Return `true` when every field equals the CY49R1 default bit-for-bit.

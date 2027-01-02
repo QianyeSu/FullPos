@@ -289,69 +289,21 @@ impl Default for GravityWaveConstants {
 impl GravityWaveConstants {
     /// Validate that all scalar fields and mode switches satisfy CY49R1 physical invariants.
     pub fn validate(&self) -> Result<()> {
-        macro_rules! check_gwd {
-            ($cond:expr, $msg:expr, $($f:ident),+ $(,)?) => {
-                $(if !$cond(self.$f) {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "GravityWaveConstants.{} {}, got {}",
-                        stringify!($f),
-                        $msg,
-                        self.$f
-                    )));
-                })+
-            };
-        }
-
-        check_gwd!(
-            |v: f64| v.is_finite() && v > 0.0,
-            "must be finite and positive",
-            grcrit,
-            gfrcrit,
-            gvsec,
-            gssec,
-            gtsec,
-            grfplm,
-            gtenlim,
-            breaking_nu_crit,
-            sugwd_zpr_pa,
-            sugwd_zplim_high_res_pa,
-            sugwd_zplim_low_res_pa,
-            zcimax,
-            zcimin_operational,
-            zcimin_simplified,
-            zgam,
-            zdxa,
-            zdxb,
-            gcstar,
-            gmstar_l1,
-            gmstar_l2,
-            gmstar_l3,
-            gtphygwwms,
-            ggaussa,
-            zlaunchp1,
-            zlaunchp2,
-            zlaunchp3,
-            rplrg
-        );
-        check_gwd!(
-            |v: f64| v.is_finite() && v >= 0.0,
-            "must be finite and non-negative",
-            gkdrag,
-            gkwake,
-            sso_active_hstd_min_m,
-            rlpdrag,
-            gfluxlaun,
-            gfluxlaun2,
-            gfluxlaun3,
-            gcoeff
-        );
-        check_gwd!(
-            |v: f64| v.is_finite(),
-            "must be finite",
-            ggaussb1,
-            ggaussb2,
-            ggaussb3
-        );
+        fullpos_core::validate_const_fields!(
+            self,
+            "GravityWaveConstants",
+            Positive: [
+                grcrit, gfrcrit, gvsec, gssec, gtsec, grfplm, gtenlim, breaking_nu_crit,
+                sugwd_zpr_pa, sugwd_zplim_high_res_pa, sugwd_zplim_low_res_pa, zcimax,
+                zcimin_operational, zcimin_simplified, zgam, zdxa, zdxb, gcstar, gmstar_l1,
+                gmstar_l2, gmstar_l3, gtphygwwms, ggaussa, zlaunchp1, zlaunchp2, zlaunchp3, rplrg,
+            ],
+            NonNegative: [
+                gkdrag, gkwake, sso_active_hstd_min_m, rlpdrag, gfluxlaun, gfluxlaun2,
+                gfluxlaun3, gcoeff,
+            ],
+            Finite: [ggaussb1, ggaussb2, ggaussb3],
+        )?;
 
         let err_arg = |msg: String| Err(FullposError::InvalidArgument(msg));
         if !(self.gptwo == 2.0 || self.gptwo == 3.0) {

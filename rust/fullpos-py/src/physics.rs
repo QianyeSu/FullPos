@@ -28,96 +28,6 @@ use crate::ffi::{
 };
 use crate::{detach_scoped, error_to_py};
 
-#[inline(never)]
-pub(crate) fn py_const_parse_mapping(
-    py: Python<'_>,
-    cls_name: &str,
-    mapping: &Bound<'_, PyAny>,
-    fields: &[&'static str],
-    vals: &mut [f64],
-) -> PyResult<()> {
-    let items = crate::ffi::extract_mapping_items(py, mapping, cls_name)?;
-    let mut seen = vec![false; fields.len()];
-    for (k, v) in items {
-        let Some(idx) = fields.iter().position(|&f| f == k.as_str()) else {
-            return Err(crate::ffi::unknown_key_err(cls_name, &k, fields));
-        };
-        if seen[idx] {
-            return Err(PyValueError::new_err(format!(
-                "duplicate {cls_name} field {k:?}"
-            )));
-        }
-        seen[idx] = true;
-        if let Some(parsed) = crate::ffi::extract_opt_f64(Some(&v), fields[idx])? {
-            vals[idx] = parsed;
-        }
-    }
-    Ok(())
-}
-
-#[inline(never)]
-pub(crate) fn py_const_apply_kwargs(
-    fields: &[&'static str],
-    opts: &[Option<&Bound<'_, PyAny>>],
-    vals: &mut [f64],
-) -> PyResult<()> {
-    for ((&name, opt), slot) in fields.iter().zip(opts.iter().copied()).zip(vals.iter_mut()) {
-        if let Some(v) = crate::ffi::extract_opt_f64(opt, name)? {
-            *slot = v;
-        }
-    }
-    Ok(())
-}
-
-#[inline(never)]
-pub(crate) fn py_const_to_dict<'py>(
-    py: Python<'py>,
-    fields: &[&'static str],
-    vals: &[f64],
-) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    for (&name, &val) in fields.iter().zip(vals.iter()) {
-        d.set_item(name, val)?;
-    }
-    Ok(d)
-}
-
-#[inline(never)]
-pub(crate) fn py_const_overrides<'py>(
-    py: Python<'py>,
-    fields: &[&'static str],
-    vals: &[f64],
-    defs: &[f64],
-) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    for ((&name, &val), &dval) in fields.iter().zip(vals.iter()).zip(defs.iter()) {
-        if val != dval {
-            d.set_item(name, val)?;
-        }
-    }
-    Ok(d)
-}
-
-#[inline(never)]
-pub(crate) fn py_const_repr(
-    cls_name: &str,
-    is_default: bool,
-    fields: &[&'static str],
-    vals: &[f64],
-    defs: &[f64],
-) -> String {
-    if is_default {
-        return format!("{cls_name}()");
-    }
-    let mut parts = Vec::new();
-    for ((&name, &val), &dval) in fields.iter().zip(vals.iter()).zip(defs.iter()) {
-        if val != dval {
-            parts.push(format!("{name}={val:?}"));
-        }
-    }
-    format!("{cls_name}({})", parts.join(", "))
-}
-
 macro_rules! define_py_constants {
     (
         $PyName:ident,
@@ -162,7 +72,7 @@ macro_rules! define_py_constants {
             mapping: &Bound<'_, PyAny>,
         ) -> PyResult<$RustName> {
             let mut vals = $PyName::to_arr(&$RustName::default());
-            $crate::physics::py_const_parse_mapping(
+            $crate::const_desc::py_const_parse_mapping_f64(
                 py,
                 stringify!($PyName),
                 mapping,
@@ -192,11 +102,15 @@ macro_rules! define_py_constants {
         #[pymethods]
         impl $PyName {
             #[new]
-            #[pyo3(signature = (*, $($field = None),+))]
-            #[allow(clippy::too_many_arguments)]
-            fn new($($field: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
+            #[pyo3(signature = (**kwargs))]
+            fn new(kwargs: Option<&Bound<'_, pyo3::types::PyDict>>) -> PyResult<Self> {
                 let mut vals = Self::to_arr(&$RustName::default());
-                $crate::physics::py_const_apply_kwargs(Self::FIELDS, &[$($field),+], &mut vals)?;
+                $crate::const_desc::py_const_parse_kwargs_f64(
+                    stringify!($PyName),
+                    kwargs,
+                    Self::FIELDS,
+                    &mut vals,
+                )?;
                 Ok(Self {
                     inner: Self::from_arr(&vals)?,
                 })
@@ -225,11 +139,11 @@ macro_rules! define_py_constants {
             }
 
             fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-                $crate::physics::py_const_to_dict(py, Self::FIELDS, &Self::to_arr(&self.inner))
+                $crate::const_desc::py_const_to_dict_f64(py, Self::FIELDS, &Self::to_arr(&self.inner))
             }
 
             fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-                $crate::physics::py_const_overrides(
+                $crate::const_desc::py_const_overrides_f64(
                     py,
                     Self::FIELDS,
                     &Self::to_arr(&self.inner),
@@ -237,18 +151,22 @@ macro_rules! define_py_constants {
                 )
             }
 
-            #[pyo3(signature = (*, $($field = None),+))]
-            #[allow(clippy::too_many_arguments)]
-            fn replace(&self, $($field: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
+            #[pyo3(signature = (**kwargs))]
+            fn replace(&self, kwargs: Option<&Bound<'_, pyo3::types::PyDict>>) -> PyResult<Self> {
                 let mut vals = Self::to_arr(&self.inner);
-                $crate::physics::py_const_apply_kwargs(Self::FIELDS, &[$($field),+], &mut vals)?;
+                $crate::const_desc::py_const_parse_kwargs_f64(
+                    stringify!($PyName),
+                    kwargs,
+                    Self::FIELDS,
+                    &mut vals,
+                )?;
                 Ok(Self {
                     inner: Self::from_arr(&vals)?,
                 })
             }
 
             fn __repr__(&self) -> String {
-                $crate::physics::py_const_repr(
+                $crate::const_desc::py_const_repr_f64(
                     stringify!($PyName),
                     self.inner.is_default(),
                     Self::FIELDS,
@@ -258,27 +176,18 @@ macro_rules! define_py_constants {
             }
 
             fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-                let py = other.py();
-                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-                    Ok((self.inner == rhs.inner)
-                        .into_pyobject(py)?
-                        .to_owned()
-                        .into_any()
-                        .unbind())
-                } else {
-                    Ok(py.NotImplemented())
-                }
+                let eq = other
+                    .extract::<PyRef<'_, Self>>()
+                    .ok()
+                    .map(|rhs| self.inner == rhs.inner);
+                $crate::const_desc::py_const_eq_opt(other.py(), eq)
             }
 
             fn __reduce__<'py>(
                 slf: &Bound<'py, Self>,
             ) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
-                let py = slf.py();
-                let cls = slf.get_type();
-                let from_mapping = cls.getattr("from_mapping")?;
-                let d = slf.borrow().to_dict(py)?;
-                let args = pyo3::types::PyTuple::new(py, [d.into_any()])?;
-                pyo3::types::PyTuple::new(py, [from_mapping, args.into_any()])
+                let d = slf.borrow().to_dict(slf.py())?;
+                $crate::const_desc::py_const_reduce(&slf.get_type(), d)
             }
             $($($extra)*)?
         }

@@ -287,77 +287,23 @@ impl Default for SurfaceLayerConstants {
 impl SurfaceLayerConstants {
     /// Validate that all fields are finite and satisfy physical positivity/bound invariants.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("kappa", self.kappa),
-            ("repdu2", self.repdu2),
-            ("repust", self.repust),
-            ("rnu", self.rnu),
-            ("rnum_coeff", self.rnum_coeff),
-            ("rnuh_coeff", self.rnuh_coeff),
-            ("rnuq_coeff", self.rnuq_coeff),
-            ("rcdhalf", self.rcdhalf),
-            ("rchbd", self.rchbd),
-            ("rchbhdl", self.rchbhdl),
-            ("rz0ice", self.rz0ice),
-            ("z0hq_min", self.z0hq_min),
-            ("ocean_rho_w", self.ocean_rho_w),
-            ("ocean_rho_a", self.ocean_rho_a),
-            ("ocean_cp_w", self.ocean_cp_w),
-            ("ocean_kw", self.ocean_kw),
-            ("ocean_csa", self.ocean_csa),
-            ("ocean_cra", self.ocean_cra),
-            ("ocean_dzc", self.ocean_dzc),
-            ("ocean_nu_profile", self.ocean_nu_profile),
-            ("ocean_t0_k", self.ocean_t0_k),
-            ("ocean_nuw_c0", self.ocean_nuw_c0),
-            ("ocean_zeps", self.ocean_zeps),
-            ("ocean_alpha_min", self.ocean_alpha_min),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "SurfaceLayerConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [
-            ("charnock", self.charnock),
-            ("pbl_height_m", self.pbl_height_m),
-            ("rchba", self.rchba),
-            ("rchbb", self.rchbb),
-            ("rchbc", self.rchbc),
-            ("rcheta", self.rcheta),
-            ("rchetb", self.rchetb),
-            ("zcdfc", self.zcdfc),
-            ("knmi_zscale", self.knmi_zscale),
-            ("louis_b", self.louis_b),
-            ("louis_c", self.louis_c),
-            ("louis_d", self.louis_d),
-            ("az0ice", self.az0ice),
-            ("bz0ice", self.bz0ice),
-            ("cz0ice", self.cz0ice),
-            ("ocean_nuw_c1", self.ocean_nuw_c1),
-            ("ocean_nuw_c2", self.ocean_nuw_c2),
-            ("ocean_alpha_coeff", self.ocean_alpha_coeff),
-            ("ocean_alpha_exp", self.ocean_alpha_exp),
-        ] {
-            if !val.is_finite() || val < 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "SurfaceLayerConstants.{name} must be finite and non-negative, got {val}"
-                )));
-            }
-        }
-        if !self.ocean_alpha_offset_k.is_finite() {
-            return Err(FullposError::InvalidArgument(format!(
-                "SurfaceLayerConstants.ocean_alpha_offset_k must be finite, got {}",
-                self.ocean_alpha_offset_k
-            )));
-        }
-        if !self.knmi_zlimval.is_finite() || !(0.0..=1.0).contains(&self.knmi_zlimval) {
-            return Err(FullposError::InvalidArgument(format!(
-                "SurfaceLayerConstants.knmi_zlimval must be in [0.0, 1.0], got {}",
-                self.knmi_zlimval
-            )));
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "SurfaceLayerConstants",
+            Positive: [
+                kappa, repdu2, repust, rnu, rnum_coeff, rnuh_coeff, rnuq_coeff, rcdhalf,
+                rchbd, rchbhdl, rz0ice, z0hq_min, ocean_rho_w, ocean_rho_a, ocean_cp_w,
+                ocean_kw, ocean_csa, ocean_cra, ocean_dzc, ocean_nu_profile, ocean_t0_k,
+                ocean_nuw_c0, ocean_zeps, ocean_alpha_min,
+            ],
+            NonNegative: [
+                charnock, pbl_height_m, rchba, rchbb, rchbc, rcheta, rchetb, zcdfc,
+                knmi_zscale, louis_b, louis_c, louis_d, az0ice, bz0ice, cz0ice,
+                ocean_nuw_c1, ocean_nuw_c2, ocean_alpha_coeff, ocean_alpha_exp,
+            ],
+            UnitInterval: [knmi_zlimval],
+            Finite: [ocean_alpha_offset_k],
+        )?;
         Ok(())
     }
 

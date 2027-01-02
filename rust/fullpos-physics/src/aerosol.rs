@@ -740,77 +740,28 @@ impl Default for AerosolConstants {
 impl AerosolConstants {
     /// Validate that all aerosol constants are finite and satisfy physical bounds.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("rss_rh80_massfac", self.rss_rh80_massfac),
-            ("rss_dry_massfac", self.rss_dry_massfac),
-            ("ssalt_grythe_rho", self.ssalt_grythe_rho),
-            ("dust_snow_max", self.dust_snow_max),
-            ("epstau", self.epstau),
-            ("ssalt_tactic_rmmd_bin1", self.ssalt_tactic_rmmd_bin1),
-            ("ssalt_tactic_rmmd_bin2", self.ssalt_tactic_rmmd_bin2),
-            ("ssalt_tactic_rmmd_bin3", self.ssalt_tactic_rmmd_bin3),
-            ("ssalt_tactic_rho", self.ssalt_tactic_rho),
-            ("ssalt_tactic_c3", self.ssalt_tactic_c3),
-            ("dust_tactic_rho", self.dust_tactic_rho),
-            ("dust_tactic_z0sal", self.dust_tactic_z0sal),
-            ("dust_tactic_rcv_kok", self.dust_tactic_rcv_kok),
-            ("dust_tactic_lambda_kok", self.dust_tactic_lambda_kok),
-            ("dust_tactic_ds_kok", self.dust_tactic_ds_kok),
-            ("dust_tactic_rwsat", self.dust_tactic_rwsat),
-            ("tactic_dust_rvonkar", self.tactic_dust_rvonkar),
-            ("dust_z0s_m", self.dust_z0s_m),
-            ("lidar_wl_532_m", self.lidar_wl_532_m),
-            ("tactic_dust_dp0_cm", self.tactic_dust_dp0_cm),
-            ("tactic_dust_deldp", self.tactic_dust_deldp),
-            ("lidar_rlins", self.lidar_rlins),
-            ("lidar_zboltz", self.lidar_zboltz),
-            ("lidar_max_two_way_tau", self.lidar_max_two_way_tau),
-            ("rali_532_bc", self.rali_532_bc),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "AerosolConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [
-            ("rssflx_bin1", self.rssflx_bin1),
-            ("rssflx_bin2", self.rssflx_bin2),
-            ("rssflx_bin3", self.rssflx_bin3),
-            ("ssalt_wind_exp", self.ssalt_wind_exp),
-            ("ssalt_albert_scale", self.ssalt_albert_scale),
-            ("dust_u_thresh_base", self.dust_u_thresh_base),
-            ("dust_c_saltation", self.dust_c_saltation),
-            ("dust_clay_moisture_weight", self.dust_clay_moisture_weight),
-            ("opt_scale_ss", self.opt_scale_ss),
-            ("opt_scale_dd", self.opt_scale_dd),
-            ("opt_scale_om", self.opt_scale_om),
-            ("opt_scale_bc", self.opt_scale_bc),
-            ("opt_scale_su", self.opt_scale_su),
-            ("ssalt_tactic_c1", self.ssalt_tactic_c1),
-            ("ssalt_tactic_c2", self.ssalt_tactic_c2),
-            ("ssalt_tactic_lim1", self.ssalt_tactic_lim1),
-            ("ssalt_tactic_lim2", self.ssalt_tactic_lim2),
-            ("ssalt_tactic_lim3", self.ssalt_tactic_lim3),
-            ("ssalt_tactic_lim4", self.ssalt_tactic_lim4),
-            ("dust_tactic_rcoefdust", self.dust_tactic_rcoefdust),
-            ("dust_tactic_repsdd", self.dust_tactic_repsdd),
-            ("lidar_rlicls", self.lidar_rlicls),
-            ("alf_550_bc", self.alf_550_bc),
-            ("alf_532_bc", self.alf_532_bc),
-        ] {
-            if !val.is_finite() || val < 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "AerosolConstants.{name} must be finite and non-negative, got {val}"
-                )));
-            }
-        }
-        if !self.ssalt_tactic_c4.is_finite() {
-            return Err(FullposError::InvalidArgument(format!(
-                "AerosolConstants.ssalt_tactic_c4 must be finite, got {}",
-                self.ssalt_tactic_c4
-            )));
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "AerosolConstants",
+            Positive: [
+                rss_rh80_massfac, rss_dry_massfac, ssalt_grythe_rho, dust_snow_max, epstau,
+                ssalt_tactic_rmmd_bin1, ssalt_tactic_rmmd_bin2, ssalt_tactic_rmmd_bin3,
+                ssalt_tactic_rho, ssalt_tactic_c3, dust_tactic_rho, dust_tactic_z0sal,
+                dust_tactic_rcv_kok, dust_tactic_lambda_kok, dust_tactic_ds_kok,
+                dust_tactic_rwsat, tactic_dust_rvonkar, dust_z0s_m, lidar_wl_532_m,
+                tactic_dust_dp0_cm, tactic_dust_deldp, lidar_rlins, lidar_zboltz,
+                lidar_max_two_way_tau, rali_532_bc,
+            ],
+            NonNegative: [
+                rssflx_bin1, rssflx_bin2, rssflx_bin3, ssalt_wind_exp, ssalt_albert_scale,
+                dust_u_thresh_base, dust_c_saltation, dust_clay_moisture_weight,
+                opt_scale_ss, opt_scale_dd, opt_scale_om, opt_scale_bc, opt_scale_su,
+                ssalt_tactic_c1, ssalt_tactic_c2, ssalt_tactic_lim1, ssalt_tactic_lim2,
+                ssalt_tactic_lim3, ssalt_tactic_lim4, dust_tactic_rcoefdust, dust_tactic_repsdd,
+                lidar_rlicls, alf_550_bc, alf_532_bc,
+            ],
+            Finite: [ssalt_tactic_c4],
+        )?;
         if self.ssalt_tactic_lim1 > self.ssalt_tactic_lim2
             || self.ssalt_tactic_lim2 > self.ssalt_tactic_lim3
             || self.ssalt_tactic_lim3 > self.ssalt_tactic_lim4
