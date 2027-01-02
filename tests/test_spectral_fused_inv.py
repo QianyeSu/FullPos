@@ -108,6 +108,7 @@ def test_inv_trans_scalar_wind_into_nan_propagation() -> None:
     npoints = int(pl.sum())
     scalars, vor, div = _synth_inputs(trunc, 2, 2, np.float64, seed=77)
     scalars[1, 0] = np.nan
+    # Zonal (m = 0, n = 1) vorticity couples only to u, not v.
     vor[1, 2] = np.nan
 
     s_out = np.empty((2, npoints), dtype=np.float64)
@@ -119,6 +120,13 @@ def test_inv_trans_scalar_wind_into_nan_propagation() -> None:
     assert np.all(np.isnan(s_out[1]))
     assert np.all(np.isfinite(u_out[0]))
     assert np.all(np.isfinite(v_out[0]))
+    assert np.all(np.isnan(u_out[1]))
+    assert np.all(np.isfinite(v_out[1]))
+
+    # Non-zonal (m = 1, n = 1) vorticity couples to both u and v.
+    _, vor2, div2 = _synth_inputs(trunc, 2, 2, np.float64, seed=77)
+    vor2[1, 2 * (trunc + 1)] = np.nan
+    rs.inv_trans_scalar_wind_into(scalars, vor2, div2, pl, trunc, s_out, u_out, v_out)
     assert np.all(np.isnan(u_out[1]))
     assert np.all(np.isnan(v_out[1]))
 
