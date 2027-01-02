@@ -26,6 +26,14 @@ except ImportError:
 else:
     yaml = _yaml
 
+tomllib: Any
+try:
+    import tomllib as _tomllib
+except ImportError:
+    tomllib = None
+else:
+    tomllib = _tomllib
+
 sys.dont_write_bytecode = True
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
@@ -2306,6 +2314,410 @@ def scan_wheel_workflow_verification(root: pathlib.Path) -> list[str]:
     )
 
 
+TOOL_VERSION_PARITY_REQ_FILES = (
+    ".github/requirements/type-check.txt",
+    ".github/requirements/test-constraints.txt",
+)
+RUFF_ACTION_USES_RE = re.compile(r"^astral-sh/ruff-action(?:@|$)")
+REQ_NAME_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?(.*)$")
+REQ_EXACT_PIN_RE = re.compile(r"^\s*==\s*([^\s,;#]+)\s*$")
+TOML_SECTION_HEADER_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+TOML_DEV_KEY_RE = re.compile(r"^\s*dev\s*=\s*\[(.*)$")
+TOML_ARRAY_TOKEN_RE = re.compile(r'"([^"]*)"|\'([^\']*)\'|(#)|(])')
+
+
+def _strip_yaml_scalar_value(raw: str) -> str:
+    """Strip inline comments and surrounding quotes from a single-line YAML scalar."""
+    value = raw.strip()
+    if not value:
+        return ""
+    if value[0] in ("'", '"'):
+        quote = value[0]
+        end = value.find(quote, 1)
+        if end != -1:
+            return value[1:end].strip()
+        return value[1:].strip()
+    return re.sub(r"\s+#.*$", "", value).strip()
+
+
+def _extract_pyproject_dev_deps_toml(source: str) -> list[str] | None:
+    """Extract `[project.optional-dependencies].dev` via `tomllib`, or None if unavailable."""
+    if tomllib is None:
+        return None
+    try:
+        data = tomllib.loads(source)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    project = data.get("project")
+    if not isinstance(project, dict):
+        return []
+    opt_deps = project.get("optional-dependencies")
+    if not isinstance(opt_deps, dict):
+        return []
+    dev_deps = opt_deps.get("dev")
+    if not isinstance(dev_deps, list):
+        return []
+    return [item for item in dev_deps if isinstance(item, str)]
+
+
+def _extract_pyproject_dev_deps_fallback(source: str) -> list[str]:
+    """Line-based fallback extractor for `[project.optional-dependencies].dev`."""
+    deps: list[str] = []
+    in_opt_deps = False
+    in_dev_array = False
+
+    for line in source.splitlines():
+        if not in_dev_array:
+            header_match = TOML_SECTION_HEADER_RE.match(line)
+            if header_match:
+                in_opt_deps = (
+                    header_match.group(1).strip() == "project.optional-dependencies"
+                )
+                continue
+            if not in_opt_deps:
+                continue
+            dev_match = TOML_DEV_KEY_RE.match(line)
+            if not dev_match:
+                continue
+            in_dev_array = True
+            scan_segment = dev_match.group(1)
+        else:
+            scan_segment = line
+
+        for match in TOML_ARRAY_TOKEN_RE.finditer(scan_segment):
+            if match.group(3):  # '#' outside quotes starts a comment
+                break
+            if match.group(4):  # ']' closes the dev array
+                return deps
+            quoted = match.group(1) if match.group(1) is not None else match.group(2)
+            if quoted is not None:
+                deps.append(quoted)
+
+    return deps
+
+
+def _parse_exact_requirement_pins(
+    specs: list[str], package_name: str
+) -> tuple[list[str], list[str]]:
+    """Return `(exact_versions, non_exact_specs)` for `package_name` in requirement specs."""
+    target = package_name.lower()
+    exact_versions: list[str] = []
+    non_exact_specs: list[str] = []
+
+    for raw in specs:
+        cleaned = raw.split("#", 1)[0].split(";", 1)[0].strip()
+        if not cleaned or cleaned.startswith("-"):
+            continue
+        name_match = REQ_NAME_RE.match(cleaned)
+        if not name_match:
+            continue
+        if name_match.group(1).lower() != target:
+            continue
+        remainder = name_match.group(2)
+        pin_match = REQ_EXACT_PIN_RE.match(remainder)
+        if pin_match:
+            exact_versions.append(pin_match.group(1))
+        else:
+            non_exact_specs.append(cleaned)
+
+    return exact_versions, non_exact_specs
+
+
+def _extract_ruff_action_steps_yaml(
+    source: str,
+) -> list[tuple[str, str, str | None]] | None:
+    """Extract `(job_name, step_label, version)` for `astral-sh/ruff-action` steps via PyYAML."""
+    if yaml is None:
+        return None
+    try:
+        data = yaml.safe_load(source)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_jobs = data.get("jobs")
+    if not isinstance(raw_jobs, dict):
+        return []
+
+    matches: list[tuple[str, str, str | None]] = []
+    for job_name, job_cfg in raw_jobs.items():
+        if not isinstance(job_cfg, dict):
+            continue
+        raw_steps = job_cfg.get("steps")
+        if not isinstance(raw_steps, list):
+            continue
+        for idx, step in enumerate(raw_steps, start=1):
+            if not isinstance(step, dict):
+                continue
+            uses = step.get("uses")
+            if not isinstance(uses, str) or not RUFF_ACTION_USES_RE.match(uses.strip()):
+                continue
+            step_name = step.get("name")
+            label = (
+                step_name.strip()
+                if isinstance(step_name, str) and step_name.strip()
+                else f"step #{idx}"
+            )
+            version: str | None = None
+            with_cfg = step.get("with")
+            if isinstance(with_cfg, dict):
+                raw_ver = with_cfg.get("version")
+                if raw_ver is not None and not isinstance(raw_ver, (bool, dict, list)):
+                    ver_str = str(raw_ver).strip()
+                    if ver_str:
+                        version = ver_str
+            matches.append((str(job_name), label, version))
+    return matches
+
+
+def _extract_ruff_action_steps_fallback(
+    source: str,
+) -> list[tuple[str, str, str | None]]:
+    """Indentation-based fallback extractor for `astral-sh/ruff-action` steps and `with.version`."""
+    matches: list[tuple[str, str, str | None]] = []
+    in_jobs = False
+    job_indent: int | None = None
+    current_job: str | None = None
+    job_prop_indent: int | None = None
+    in_steps = False
+    steps_indent: int | None = None
+    step_indent: int | None = None
+    step_idx = 0
+    step_name: str | None = None
+    step_uses: str | None = None
+    step_version: str | None = None
+    in_step = False
+    with_indent: int | None = None
+    block_scalar_indent: int | None = None
+
+    def _flush_step() -> None:
+        nonlocal in_step, step_name, step_uses, step_version, with_indent
+        if (
+            in_step
+            and current_job is not None
+            and step_uses is not None
+            and RUFF_ACTION_USES_RE.match(step_uses)
+        ):
+            label = step_name if step_name else f"step #{step_idx}"
+            matches.append((current_job, label, step_version))
+        in_step = False
+        step_name = None
+        step_uses = None
+        step_version = None
+        with_indent = None
+
+    def _consume_step_kv(key: str, raw_val: str, key_indent: int) -> None:
+        nonlocal step_name, step_uses, with_indent, block_scalar_indent
+        val = raw_val.strip()
+        if WORKFLOW_BLOCK_SCALAR_RE.match(val):
+            block_scalar_indent = key_indent
+            return
+        if key == "name":
+            parsed = _strip_yaml_scalar_value(val)
+            if parsed:
+                step_name = parsed
+        elif key == "uses":
+            parsed = _strip_yaml_scalar_value(val)
+            if parsed:
+                step_uses = parsed
+        elif key == "with":
+            with_indent = key_indent
+
+    for line in source.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+
+        if block_scalar_indent is not None:
+            if not stripped or indent > block_scalar_indent:
+                continue
+            block_scalar_indent = None
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if not in_jobs:
+            if indent == 0 and re.match(r"^jobs:\s*(?:#.*)?$", stripped):
+                in_jobs = True
+            continue
+
+        if indent == 0:
+            _flush_step()
+            break
+
+        if job_indent is None:
+            job_indent = indent
+
+        if indent == job_indent:
+            _flush_step()
+            job_match = re.match(r"^([A-Za-z0-9_-]+):\s*(?:#.*)?$", stripped)
+            if job_match:
+                current_job = job_match.group(1)
+                job_prop_indent = None
+                in_steps = False
+                steps_indent = None
+                step_indent = None
+                step_idx = 0
+            continue
+
+        if current_job is None or indent < job_indent:
+            continue
+
+        if job_prop_indent is None:
+            job_prop_indent = indent
+
+        if indent == job_prop_indent:
+            _flush_step()
+            in_steps = False
+            steps_indent = None
+            step_indent = None
+            if re.match(r"^steps:\s*(?:#.*)?$", stripped):
+                in_steps = True
+                steps_indent = indent
+                step_idx = 0
+            continue
+
+        if not (in_steps and steps_indent is not None and indent > steps_indent):
+            continue
+
+        if step_indent is None and stripped.startswith("-"):
+            step_indent = indent
+
+        if (
+            step_indent is not None
+            and indent == step_indent
+            and stripped.startswith("-")
+        ):
+            _flush_step()
+            in_step = True
+            step_idx += 1
+            after_dash = stripped[1:].lstrip()
+            kv_match = re.match(r"^([A-Za-z0-9_-]+):(.*)$", after_dash)
+            if kv_match:
+                _consume_step_kv(kv_match.group(1), kv_match.group(2), indent)
+            continue
+
+        if not in_step:
+            continue
+
+        if with_indent is not None:
+            if indent > with_indent:
+                kv_match = re.match(r"^([A-Za-z0-9_-]+):(.*)$", stripped)
+                if kv_match:
+                    key, val = kv_match.group(1), kv_match.group(2).strip()
+                    if WORKFLOW_BLOCK_SCALAR_RE.match(val):
+                        block_scalar_indent = indent
+                    elif key == "version":
+                        parsed = _strip_yaml_scalar_value(val)
+                        if parsed:
+                            step_version = parsed
+                continue
+            with_indent = None
+
+        kv_match = re.match(r"^([A-Za-z0-9_-]+):(.*)$", stripped)
+        if kv_match:
+            _consume_step_kv(kv_match.group(1), kv_match.group(2), indent)
+
+    _flush_step()
+    return matches
+
+
+def scan_tool_version_parity(root: pathlib.Path) -> list[str]:
+    """Fail if ruff or mypy pins diverge across pyproject.toml, ci.yml, and .github/requirements/."""
+    errors: list[str] = []
+
+    pyproject_path = root / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return ["missing pyproject.toml for tool version parity check"]
+
+    pyproject_source = pyproject_path.read_text(encoding="utf-8")
+    dev_deps = _extract_pyproject_dev_deps_toml(pyproject_source)
+    if dev_deps is None:
+        dev_deps = _extract_pyproject_dev_deps_fallback(pyproject_source)
+
+    expected_pins: dict[str, str] = {}
+    for tool in ("ruff", "mypy"):
+        exact, non_exact = _parse_exact_requirement_pins(dev_deps, tool)
+        unique_exact = list(dict.fromkeys(exact))
+        if len(unique_exact) == 1 and not non_exact:
+            expected_pins[tool] = unique_exact[0]
+        elif len(unique_exact) > 1:
+            errors.append(
+                f"conflicting {tool}== pins in pyproject.toml [project.optional-dependencies].dev: "
+                f"{', '.join(unique_exact)}"
+            )
+        elif non_exact:
+            errors.append(
+                f"non-exact {tool} pin in pyproject.toml [project.optional-dependencies].dev: "
+                f"{non_exact[0]!r} (expected '{tool}==<version>')"
+            )
+        else:
+            errors.append(
+                f"missing exact '{tool}==<version>' pin in pyproject.toml "
+                "[project.optional-dependencies].dev"
+            )
+
+    expected_ruff = expected_pins.get("ruff")
+    ci_workflow_path = root / ".github" / "workflows" / "ci.yml"
+    if not ci_workflow_path.is_file():
+        errors.append("missing .github/workflows/ci.yml for ruff version parity check")
+    elif expected_ruff is not None:
+        ci_source = ci_workflow_path.read_text(encoding="utf-8")
+        ruff_steps = _extract_ruff_action_steps_yaml(ci_source)
+        if ruff_steps is None:
+            ruff_steps = _extract_ruff_action_steps_fallback(ci_source)
+        if not ruff_steps:
+            errors.append(
+                "missing astral-sh/ruff-action step in .github/workflows/ci.yml "
+                f"(expected version {expected_ruff!r} from pyproject.toml)"
+            )
+        for job_name, step_label, actual_version in ruff_steps:
+            if actual_version is None:
+                errors.append(
+                    f"missing 'with.version' input on astral-sh/ruff-action step "
+                    f"{step_label!r} (job {job_name!r}) in .github/workflows/ci.yml "
+                    f"(expected {expected_ruff!r} from pyproject.toml)"
+                )
+            elif actual_version != expected_ruff:
+                errors.append(
+                    f"ruff version mismatch in .github/workflows/ci.yml "
+                    f"(job {job_name!r}, step {step_label!r}): "
+                    f"ruff-action pins {actual_version!r}, expected {expected_ruff!r} "
+                    "from pyproject.toml"
+                )
+
+    expected_mypy = expected_pins.get("mypy")
+    for rel_req in TOOL_VERSION_PARITY_REQ_FILES:
+        req_path = root / rel_req
+        if not req_path.is_file():
+            errors.append(f"missing {rel_req} for mypy version parity check")
+            continue
+        if expected_mypy is None:
+            continue
+        req_lines = req_path.read_text(encoding="utf-8").splitlines()
+        exact, non_exact = _parse_exact_requirement_pins(req_lines, "mypy")
+        for spec in non_exact:
+            errors.append(
+                f"non-exact mypy pin in {rel_req}: {spec!r} "
+                f"(expected 'mypy=={expected_mypy}' from pyproject.toml)"
+            )
+        if not exact and not non_exact:
+            errors.append(
+                f"missing 'mypy=={expected_mypy}' pin in {rel_req} "
+                "(expected from pyproject.toml)"
+            )
+        for actual_ver in exact:
+            if actual_ver != expected_mypy:
+                errors.append(
+                    f"mypy version mismatch in {rel_req}: "
+                    f"pins 'mypy=={actual_ver}', expected 'mypy=={expected_mypy}' "
+                    "from pyproject.toml"
+                )
+
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -2322,6 +2734,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_wheel_workflow_verification(root))
     errors.extend(scan_dockerfile_supply_chain(root))
     errors.extend(scan_local_tooling_portability(root))
+    errors.extend(scan_tool_version_parity(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
         errors.extend(scan_new_undocumented_exports(root, base_ref))
