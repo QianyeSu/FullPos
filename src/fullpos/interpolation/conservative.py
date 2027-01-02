@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 import numpy as np
 
-from .._dataset_dispatch import dispatch_dataset_variables
+from .._dataset_dispatch import (
+    dispatch_dataset_variables,
+    project_chunks_for_var,
+    resolve_named_chunks,
+    validate_dataset_chunks,
+)
 from .._grid_utils import (
     _IDENTITY_ORIENT,
     _apply_regular_grid_orient,
@@ -374,27 +379,6 @@ def _run_horiz_slabbed_moved(
         return out_buf.reshape(leading_shape + tgt_shape)
 
 
-def _resolve_horiz_named_chunks(
-    da: xr.DataArray,
-    leading_dims: list[str] | tuple[str, ...],
-    chunks: dict[str, int] | None,
-) -> tuple[int, ...] | None:
-    if chunks is None:
-        return None
-    unknown = set(chunks) - set(da.dims)
-    if unknown:
-        raise ValueError(
-            f"chunks contains dimensions not present in object: {sorted(unknown)}"
-        )
-    resolved = []
-    for dim in leading_dims:
-        size = int(chunks.get(dim, da.sizes[dim]))
-        if size <= 0:
-            raise ValueError("chunk sizes must be positive")
-        resolved.append(size)
-    return tuple(resolved)
-
-
 def _lazy_horiz_block(
     block: np.ndarray,
     *aux_blocks: np.ndarray,
@@ -537,7 +521,7 @@ def _apply_lazy_da_named_chunks(
 ) -> xr.DataArray:
     rechunk_map: dict[str, int] = {}
     if chunks is not None:
-        resolved = _resolve_horiz_named_chunks(da_in, leading_dims, chunks)
+        resolved = resolve_named_chunks(da_in, leading_dims, chunks)
         if resolved is not None:
             for d, csz in zip(leading_dims, resolved, strict=False):
                 if d in chunks:
@@ -603,7 +587,7 @@ def _execute_da_chunks_or_slabs(
     if leading_shape and 0 in leading_shape:
         return np.empty(leading_shape + tgt_shape, dtype=eff_out_dtype)
 
-    chunk_sizes = _resolve_horiz_named_chunks(transposed, leading_dims, chunks)
+    chunk_sizes = resolve_named_chunks(transposed, leading_dims, chunks)
     if chunk_sizes is None or not leading_dims:
         return run_eager_slab(raw_data, leading_shape, None)
 
@@ -1155,6 +1139,7 @@ def _run_conservative_dataset(
     run_da_arrays: Callable[
         [xr.DataArray, Any, dict[str, object], tuple[str, ...], list[str]], Any
     ],
+    chunks: Mapping[str, int] | None = None,
     parse_grid_fn: Callable[[Any], Any] = parse_grid,
     resolve_source_fn: Callable[[Any, Any], Any] = _resolve_source_for_obj,
     to_spec_fn: Callable[[Any], dict[str, object]] = grid_to_conservative_spec,
@@ -1167,6 +1152,7 @@ def _run_conservative_dataset(
     missing = [name for name in selected if name not in values.data_vars]
     if missing:
         raise KeyError(f"variables not found in dataset: {missing}")
+    validate_dataset_chunks(values, chunks)
 
     data_vars: dict[str, Any] = {}
     used_dims: set[str] = set()
@@ -1493,7 +1479,7 @@ def conservative_interpolate(
             hdims=hdims,
             leading_dims=leading_dims,
             raw_mask=raw_mask,
-            chunks=chunks,
+            chunks=project_chunks_for_var(da, chunks),
             chunk_size=chunk_size,
             num_threads=num_threads,
             operator_name=method_label,
@@ -1513,6 +1499,7 @@ def conservative_interpolate(
             skip_non_horizontal=skip_non_horizontal,
             keep_attrs=keep_attrs,
             run_da_arrays=_run_da_arrays,
+            chunks=chunks,
         )
 
     src_parsed = _resolve_source_for_obj(values, source_grid)
@@ -3649,8 +3636,13 @@ def caas_filter(
         da: xr.DataArray,
         grid_opt,
         area_cache: dict[object, np.ndarray],
+        *,
+        pre_hdims: tuple[tuple[str, ...], list[str]] | None = None,
+        var_chunks: dict[str, int] | None = None,
     ) -> tuple[Any, tuple[str, ...]]:
-        hdims, leading_dims = _resolve_da_horiz_dims(da, grid_opt)
+        hdims, leading_dims = (
+            pre_hdims if pre_hdims is not None else _resolve_da_horiz_dims(da, grid_opt)
+        )
         target_dims = (*leading_dims, *hdims)
         transposed = da if da.dims == target_dims else da.transpose(*target_dims)
         leading_shape = transposed.shape[: len(leading_dims)]
@@ -3697,7 +3689,7 @@ def caas_filter(
                 )
             if is_dask_xarray(transposed):
                 aligned = _apply_lazy_da_named_chunks(
-                    transposed, leading_dims, hdims, chunks
+                    transposed, leading_dims, hdims, var_chunks
                 )
                 d_vals = aligned.data
             else:
@@ -3721,7 +3713,7 @@ def caas_filter(
             leading_dims=leading_dims,
             hdims=hdims,
             tgt_shape=horiz_shape,
-            chunks=chunks,
+            chunks=var_chunks,
             chunk_size=chunk_size,
             num_threads=num_threads,
             operator_name="caas_filter",
@@ -3747,6 +3739,7 @@ def caas_filter(
         missing = [name for name in selected if name not in values.data_vars]
         if missing:
             raise KeyError(f"variables not found in dataset: {missing}")
+        validate_dataset_chunks(values, chunks)
         ds_source_grid = _infer_dataset_source_grid_fallback(
             values, parsed_grid, parse_fn=parse_grid
         )
@@ -3766,7 +3759,7 @@ def caas_filter(
                     continue
                 raise ValueError(f"variable {name!r} has 0 dimensions")
             try:
-                out_arr, out_dims = _run_da_arr(da, var_grid, area_cache)
+                hdims, leading_dims = _resolve_da_horiz_dims(da, var_grid)
             except ValueError:
                 if (
                     variables is None
@@ -3775,6 +3768,13 @@ def caas_filter(
                 ):
                     continue
                 raise
+            out_arr, out_dims = _run_da_arr(
+                da,
+                var_grid,
+                area_cache,
+                pre_hdims=(hdims, leading_dims),
+                var_chunks=project_chunks_for_var(da, chunks),
+            )
             var_attrs = dict(da.attrs) if keep_attrs else {}
             var_attrs = append_history(var_attrs, "fullpos caas_filter")
             data_vars[str(name)] = xr.Variable(out_dims, out_arr, var_attrs)
@@ -3798,7 +3798,9 @@ def caas_filter(
 
     if is_dataarray(values):
         xr = import_xarray()
-        out_arr, out_dims = _run_da_arr(values, parsed_grid, area_cache)
+        out_arr, out_dims = _run_da_arr(
+            values, parsed_grid, area_cache, var_chunks=chunks
+        )
         if values.dims != out_dims:
             order_map = {d: i for i, d in enumerate(out_dims)}
             perm = [order_map[str(d)] for d in values.dims]
@@ -4035,9 +4037,17 @@ def healpix_reorder(
             return parse_healpix_grid(inferred)
         raise ValueError(f"expected HEALPix grid, got {inferred!r}")
 
-    def _reorder_da(da: xr.DataArray, src_hp: HealpixGrid) -> xr.DataArray:
+    def _reorder_da(
+        da: xr.DataArray,
+        src_hp: HealpixGrid,
+        *,
+        pre_hdims: tuple[tuple[str, ...], list[str]] | None = None,
+        var_chunks: dict[str, int] | None = None,
+    ) -> xr.DataArray:
         dst_hp = HealpixGrid(nside=src_hp.nside, order=to_order)
-        hdims, leading_dims = _extract_da_horiz_dims(da, src_hp)
+        hdims, leading_dims = (
+            pre_hdims if pre_hdims is not None else _extract_da_horiz_dims(da, src_hp)
+        )
         target_dims = (*leading_dims, *hdims)
         transposed = da if da.dims == target_dims else da.transpose(*target_dims)
         out_arr = _execute_da_chunks_or_slabs(
@@ -4045,7 +4055,7 @@ def healpix_reorder(
             leading_dims=leading_dims,
             hdims=hdims,
             tgt_shape=(dst_hp.npoints,),
-            chunks=chunks,
+            chunks=var_chunks,
             chunk_size=chunk_size,
             num_threads=num_threads,
             operator_name="healpix_reorder",
@@ -4067,6 +4077,7 @@ def healpix_reorder(
         )
 
     if is_dataset(values):
+        validate_dataset_chunks(values, chunks)
         ds_refs = _referenced_grid_mapping_names(values)
         explicit_src: HealpixGrid | None = (
             parse_healpix_grid(grid)
@@ -4085,24 +4096,54 @@ def healpix_reorder(
             if explicit_src is not None
             else None
         ]
+        resolved_hp: dict[str, tuple[HealpixGrid, tuple[str, ...], list[str]]] = {}
 
-        def _transform_hp_var(_name: str, da: xr.DataArray) -> xr.DataArray:
-            eff_src = _effective_dataset_var_source_grid(
-                da, explicit_src, ds_source_grid
-            )
-            src_hp = (
-                parse_healpix_grid(eff_src)
-                if eff_src is not None
-                else _resolve_hp_grid(da)
-            )
+        def _can_reorder_hp_var(name: str, da: xr.DataArray) -> bool:
+            if _is_invalid_grid_metadata(da):
+                return True
+            try:
+                eff_src = _effective_dataset_var_source_grid(
+                    da, explicit_src, ds_source_grid
+                )
+                src_hp = (
+                    parse_healpix_grid(eff_src)
+                    if eff_src is not None
+                    else _resolve_hp_grid(da)
+                )
+                hdims, leading_dims = _extract_da_horiz_dims(da, src_hp)
+            except ValueError:
+                return False
+            resolved_hp[name] = (src_hp, hdims, leading_dims)
+            return True
+
+        def _transform_hp_var(name: str, da: xr.DataArray) -> xr.DataArray:
+            entry = resolved_hp.get(name)
+            if entry is not None:
+                src_hp, hdims, leading_dims = entry
+            else:
+                eff_src = _effective_dataset_var_source_grid(
+                    da, explicit_src, ds_source_grid
+                )
+                src_hp = (
+                    parse_healpix_grid(eff_src)
+                    if eff_src is not None
+                    else _resolve_hp_grid(da)
+                )
+                hdims, leading_dims = _extract_da_horiz_dims(da, src_hp)
             last_dst[0] = HealpixGrid(nside=src_hp.nside, order=to_order)
-            return _reorder_da(da, src_hp)
+            return _reorder_da(
+                da,
+                src_hp,
+                pre_hdims=(hdims, leading_dims),
+                var_chunks=project_chunks_for_var(da, chunks),
+            )
 
         return dispatch_dataset_variables(
             values,
             transform_var=_transform_hp_var,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
+            should_transform=_can_reorder_hp_var,
             is_invalid_metadata=_is_invalid_grid_metadata,
             keep_attrs=keep_attrs,
             target_grid=lambda: last_dst[0],
@@ -4122,7 +4163,7 @@ def healpix_reorder(
         )
 
     if is_dataarray(values):
-        return _reorder_da(values, _resolve_hp_grid(values))
+        return _reorder_da(values, _resolve_hp_grid(values), var_chunks=chunks)
 
     if grid is not None:
         src_hp = parse_healpix_grid(grid)
@@ -4625,7 +4666,12 @@ def healpix_interpolate(
             attrs=clear_grid_grib_attrs(da.attrs) if keep_attrs else {},
         )
 
-    def _run_hp_obj(obj: Any, src_parsed, pre_hdims=None) -> Any:
+    def _run_hp_obj(
+        obj: Any,
+        src_parsed,
+        pre_hdims=None,
+        var_chunks: dict[str, int] | None = None,
+    ) -> Any:
         tgt_shape = _resolve_hp_tgt_shape(src_parsed)
         return _dispatch_horiz_masked_values(
             obj,
@@ -4636,7 +4682,7 @@ def healpix_interpolate(
             raw_mask=None,
             axis=axis,
             chunk_size=chunk_size,
-            chunks=chunks,
+            chunks=var_chunks,
             num_threads=num_threads,
             operator_name=f"healpix_{norm_method}",
             run_moved=lambda moved, lead, _s_shape, _m: _run_hp_moved(
@@ -4649,27 +4695,59 @@ def healpix_interpolate(
         )
 
     if is_dataset(values):
+        validate_dataset_chunks(values, chunks)
         ds_refs = _referenced_grid_mapping_names(values)
         explicit_src = parse_grid(source_grid) if source_grid is not None else None
         ds_source_grid = _infer_dataset_source_grid_fallback(
             values, explicit_src, parse_fn=parse_grid
         )
+        resolved_hp_interp: dict[str, tuple[Any, tuple[str, ...], list[str]]] = {}
 
-        def _transform_hp_interp_var(_name: str, da: xr.DataArray) -> xr.DataArray:
-            eff_src = _effective_dataset_var_source_grid(
-                da, explicit_src, ds_source_grid
+        def _can_interp_hp_var(name: str, da: xr.DataArray) -> bool:
+            if _is_invalid_grid_metadata(da):
+                return True
+            try:
+                eff_src = _effective_dataset_var_source_grid(
+                    da, explicit_src, ds_source_grid
+                )
+                src_parsed = (
+                    eff_src
+                    if eff_src is not None
+                    else _resolve_source_for_obj(da, None)
+                )
+                hdims, leading_dims = _extract_da_horiz_dims(da, src_parsed)
+            except ValueError:
+                return False
+            resolved_hp_interp[name] = (src_parsed, hdims, leading_dims)
+            return True
+
+        def _transform_hp_interp_var(name: str, da: xr.DataArray) -> xr.DataArray:
+            entry = resolved_hp_interp.get(name)
+            if entry is not None:
+                src_parsed, hdims, leading_dims = entry
+            else:
+                eff_src = _effective_dataset_var_source_grid(
+                    da, explicit_src, ds_source_grid
+                )
+                src_parsed = (
+                    eff_src
+                    if eff_src is not None
+                    else _resolve_source_for_obj(da, None)
+                )
+                hdims, leading_dims = _extract_da_horiz_dims(da, src_parsed)
+            return _run_hp_obj(
+                da,
+                src_parsed,
+                pre_hdims=(hdims, leading_dims),
+                var_chunks=project_chunks_for_var(da, chunks),
             )
-            src_parsed = (
-                eff_src if eff_src is not None else _resolve_source_for_obj(da, None)
-            )
-            hdims, leading_dims = _extract_da_horiz_dims(da, src_parsed)
-            return _run_hp_obj(da, src_parsed, pre_hdims=(hdims, leading_dims))
 
         return dispatch_dataset_variables(
             values,
             transform_var=_transform_hp_interp_var,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
+            should_transform=_can_interp_hp_var,
             is_invalid_metadata=_is_invalid_grid_metadata,
             keep_attrs=keep_attrs,
             target_grid=tgt_parsed,
@@ -4689,7 +4767,7 @@ def healpix_interpolate(
         )
 
     src_parsed = _resolve_source_for_obj(values, source_grid)
-    return _run_hp_obj(values, src_parsed)
+    return _run_hp_obj(values, src_parsed, var_chunks=chunks)
 
 
 __all__ = [

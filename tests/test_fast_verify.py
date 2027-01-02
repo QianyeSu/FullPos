@@ -874,6 +874,67 @@ def test_main_run_mypy_sets_bytecode_env_and_forwards_exit_code(
     assert env["PYTHONDONTWRITEBYTECODE"] == "1"
 
 
+def test_windows_backslash_paths_normalize_for_docs_l1_and_single_crate_l2() -> None:
+    docs_plan = fast_verify.build_verification_plan(
+        [r"docs\index.rst", r".\docs\index.rst", r".\.\docs\index.rst", ".\\", "\\"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert docs_plan.changed_files == (
+        "docs/index.rst",
+        "docs/index.rst",
+        "docs/index.rst",
+    )
+    assert docs_plan.tier == "docs"
+    assert not docs_plan.rust_quality
+    assert not docs_plan.rust_test
+    assert not docs_plan.type_check
+    assert not docs_plan.python_test
+    assert docs_plan.rust_crates == ()
+
+    python_plan = fast_verify.build_verification_plan(
+        [
+            r"src\fullpos\grids.py",
+            r".\src/fullpos\grids.py",
+            r"\src\fullpos\grids.py",
+        ],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert python_plan.changed_files == (
+        "src/fullpos/grids.py",
+        "src/fullpos/grids.py",
+        "src/fullpos/grids.py",
+    )
+    assert python_plan.tier == "L1"
+    assert not python_plan.rust_quality
+    assert not python_plan.rust_test
+    assert python_plan.type_check
+    assert python_plan.python_test
+    assert python_plan.rust_crates == ()
+
+    rust_plan = fast_verify.build_verification_plan(
+        [r"rust\fullpos-spectral\src\lib.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert rust_plan.changed_files == ("rust/fullpos-spectral/src/lib.rs",)
+    assert rust_plan.tier == "L2"
+    assert rust_plan.rust_quality
+    assert rust_plan.rust_test
+    assert rust_plan.rust_crates == ("fullpos-spectral",)
+    assert rust_plan.rust_test_args == "-p fullpos-spectral"
+    assert rust_plan.clippy_targets == ("fullpos-spectral",)
+    assert not rust_plan.type_check
+    assert rust_plan.python_test
+
+
 def test_ci_requirements_change_triggers_type_check_and_python_test() -> None:
     plan = fast_verify.build_verification_plan(
         [".github/requirements/type-check.txt"],
@@ -884,3 +945,67 @@ def test_ci_requirements_change_triggers_type_check_and_python_test() -> None:
     )
     assert plan.type_check
     assert plan.python_test
+    assert not plan.smoke_requirements
+
+
+@pytest.mark.parametrize(
+    "changed_path",
+    [
+        ".github/requirements/smoke-test-numpy1.txt",
+        ".github/requirements/smoke-test-numpy2.txt",
+        ".github/workflows/build-wheels.yml",
+        ".github/workflows/ci.yml",
+    ],
+)
+def test_smoke_requirements_pr_triggers_compatibility_check(changed_path: str) -> None:
+    plan = fast_verify.build_verification_plan(
+        [changed_path],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.smoke_requirements
+    assert plan.to_github_outputs()["smoke_requirements"] == "true"
+
+
+def test_smoke_requirements_runs_on_push_schedule_and_workflow_dispatch() -> None:
+    for event_name, files in (
+        ("push", ["README.md"]),
+        ("schedule", []),
+        ("workflow_dispatch", []),
+    ):
+        plan = fast_verify.build_verification_plan(
+            files,
+            event_name=event_name,
+            repo_private=False,
+            input_full_matrix=False,
+            pr_has_full_ci_label=False,
+        )
+        assert plan.smoke_requirements, f"Expected smoke_requirements on {event_name}"
+
+    docs_pr = fast_verify.build_verification_plan(
+        ["README.md"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert not docs_pr.smoke_requirements
+
+
+def test_ci_workflow_wires_smoke_requirements_check_into_ci_gate() -> None:
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
+    assert (
+        "smoke_requirements: ${{ steps.filter.outputs.smoke_requirements }}" in ci_text
+    )
+    assert "smoke-requirements-check:" in ci_text
+    assert "if: needs.changes.outputs.smoke_requirements == 'true'" in ci_text
+    assert ".github/requirements/smoke-test-numpy1.txt:numpy>=1.26,<2" in ci_text
+    assert ".github/requirements/smoke-test-numpy2.txt:numpy>=2" in ci_text
+    assert (
+        "SMOKE_REQUIREMENTS_CHECK_RESULT: ${{ needs.smoke-requirements-check.result }}"
+        in ci_text
+    )

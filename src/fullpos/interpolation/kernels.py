@@ -414,6 +414,7 @@ def _run_masked_regular_kernel(
     fallback_radius: int = 0,
     fill_value: float = float("nan"),
     missing_mode: str = "renormalize",
+    polar_mode: str = "slextpol",
 ) -> np.ndarray:
     data, nloen, src_lats, lon0, flat_src_mask = _prepare_horizontal_ext(
         values,
@@ -425,6 +426,7 @@ def _run_masked_regular_kernel(
         batch=batch,
     )
     normalized_method = _normalize_any_method(method)
+    normalized_polar = _normalize_polar_mode(polar_mode)
     monotonic_flag = bool(_strict_binary_flag(monotonic, name="monotonic"))
     if monotonic_flag and normalized_method != "quadratic12":
         raise FullposArgumentError(
@@ -460,6 +462,7 @@ def _run_masked_regular_kernel(
         fallback_radius=fallback_radius,
         fill_value=fill_value,
         missing_mode=missing_mode,
+        polar_mode=normalized_polar,
     )
 
 
@@ -481,13 +484,15 @@ def horizontal_masked_regular_kernel(
     fallback_radius: int = 0,
     fill_value: float = float("nan"),
     missing_mode: str = "renormalize",
+    polar_mode: str = "slextpol",
 ) -> np.ndarray:
     """Call native OpenIFS CY49R1 mask-aware horizontal interpolation for a single field.
 
     Supports ``bilinear`` (``SUHOWLSM``/``FPINT4X``), ``quadratic12`` (``SUHOWLSM`` + optional
-    ``monotonic=True``), ``nearest`` (``FPNEAR``), and ``average`` (``FPAVG``) with native
-    ``SLEXTPOL`` polar interpolation, optional boolean ``source_mask``/``target_mask``,
-    NaN/``missing_value`` awareness, and optional nearest-valid ``fallback_radius``.
+    ``monotonic=True``), ``nearest`` (``FPNEAR``), and ``average`` (``FPAVG``) with configurable
+    ``polar_mode`` (``"slextpol"`` across-pole mirror rows or ``"legacy"`` polar guard),
+    optional boolean ``source_mask``/``target_mask``, NaN/``missing_value`` awareness, and
+    optional nearest-valid ``fallback_radius``.
     """
     return _run_masked_regular_kernel(
         values,
@@ -507,6 +512,7 @@ def horizontal_masked_regular_kernel(
         fallback_radius=fallback_radius,
         fill_value=fill_value,
         missing_mode=missing_mode,
+        polar_mode=polar_mode,
     )
 
 
@@ -528,6 +534,7 @@ def horizontal_masked_regular_kernel_batch(
     fallback_radius: int = 0,
     fill_value: float = float("nan"),
     missing_mode: str = "renormalize",
+    polar_mode: str = "slextpol",
 ) -> np.ndarray:
     """Batched variant of :func:`horizontal_masked_regular_kernel` over ``(nfields, ...)`` fields.
 
@@ -552,6 +559,7 @@ def horizontal_masked_regular_kernel_batch(
         fallback_radius=fallback_radius,
         fill_value=fill_value,
         missing_mode=missing_mode,
+        polar_mode=polar_mode,
     )
 
 
@@ -966,6 +974,7 @@ def _horizontal_masked_regular_kernel_single_prepared(
     fallback_radius: int,
     fill_value: float,
     missing_mode: str = "renormalize",
+    polar_mode: str = "slextpol",
 ) -> np.ndarray:
     return _call_prepared_kernel(
         "horizontal_masked_regular_kernel",
@@ -983,6 +992,7 @@ def _horizontal_masked_regular_kernel_single_prepared(
         int(fallback_radius),
         float(fill_value),
         str(missing_mode),
+        str(polar_mode),
         dtype=field.dtype,
         out_shape=target_shape,
     )
@@ -1057,6 +1067,7 @@ def _horizontal_masked_regular_kernel_batch_prepared(
     fallback_radius: int,
     fill_value: float,
     missing_mode: str = "renormalize",
+    polar_mode: str = "slextpol",
 ) -> np.ndarray:
     return _call_prepared_kernel(
         "horizontal_masked_regular_kernel_batch",
@@ -1074,6 +1085,7 @@ def _horizontal_masked_regular_kernel_batch_prepared(
         int(fallback_radius),
         float(fill_value),
         str(missing_mode),
+        str(polar_mode),
         dtype=fields.dtype,
         out_shape=(fields.shape[0],) + target_shape,
     )

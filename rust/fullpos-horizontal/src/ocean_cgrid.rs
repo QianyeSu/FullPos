@@ -31,7 +31,10 @@ use fullpos_core::{
     fij_corner_to_z_lon, runtime_config, FullposError, FullposFloat, HealpixOrder, Result,
 };
 
-use crate::conservative::{clip_halfplane, ConservativeGrid, Poly2D, RingGridDesc, RingLonSpec};
+use crate::conservative::{
+    clip_halfplane, csr_slab_budget_bytes, target_tile_size, ConservativeGrid, Poly2D,
+    RingGridDesc, RingLonSpec,
+};
 use crate::fe::{FeMesh, FeMissingMode, FeOptions, FePlan, FeProjectionFail, FeQuadMode};
 use crate::knn::{KnnPick, KnnPlan};
 use crate::nonlinear::MissingValueMode;
@@ -2890,47 +2893,48 @@ fn build_conservative_grid_quad_geom(grid: &ConservativeGrid) -> Result<CellQuad
     }
 }
 
-fn build_quad_overlap_csr(src: &CellQuadGeom, tgt: &CellQuadGeom) -> Result<CsrWeights> {
-    let n_src = src.centers.len();
-    let n_tgt = tgt.centers.len();
-    if n_src == 0 || n_tgt == 0 {
-        return Ok(CsrWeights {
-            n_tgt,
-            n_src,
-            row_ptr: vec![0_u64; n_tgt + 1],
-            col_idx: Vec::new(),
-            weights: Vec::new(),
-        });
-    }
-    let tree = SphereKdTree::build_from_xyz(src.centers.clone())?;
-    let max_src_r = src.bound_r.iter().copied().fold(0.0_f64, f64::max);
+struct QuadOverlapContext<'a> {
+    tree: &'a SphereKdTree,
+    src_quads: &'a [[[f64; 3]; 4]],
+    src_bound_r: &'a [f64],
+    max_src_r: f64,
+    tgt: &'a CellQuadGeom,
+}
 
-    let compute_row = |t: usize,
-                       scratch: &mut KdScratch,
-                       cand: &mut Vec<(u32, f64)>,
-                       entries: &mut Vec<(u32, f64)>| {
+impl QuadOverlapContext<'_> {
+    #[inline]
+    fn compute_row(
+        &self,
+        t: usize,
+        scratch: &mut KdScratch,
+        cand: &mut Vec<(u32, f64)>,
+        entries: &mut Vec<(u32, f64)>,
+    ) {
         entries.clear();
-        let t_area = tgt.areas[t];
+        let t_area = self.tgt.areas[t];
         if !(t_area > 0.0 && t_area.is_finite()) {
             return;
         }
-        let ct = tgt.centers[t];
+        let ct = self.tgt.centers[t];
         let (e1, e2) = tangent_basis_at(ct);
-        let Some((t_pieces, t_np, t_bbox)) = ensure_ccw_and_split(&tgt.quads[t], ct, e1, e2) else {
+        let Some((t_pieces, t_np, t_bbox)) = ensure_ccw_and_split(&self.tgt.quads[t], ct, e1, e2)
+        else {
             return;
         };
 
-        let rad = (tgt.bound_r[t] + max_src_r + 1.0e-12).min(2.0);
-        tree.within_chord2_unsorted(ct, rad * rad, scratch, cand);
+        let rad = (self.tgt.bound_r[t] + self.max_src_r + 1.0e-12).min(2.0);
+        self.tree
+            .within_chord2_unsorted(ct, rad * rad, scratch, cand);
 
         let mut total_w = 0.0_f64;
         for &(s_u32, d2) in cand.iter() {
             let s = s_u32 as usize;
-            let limit = tgt.bound_r[t] + src.bound_r[s] + 1.0e-12;
+            let limit = self.tgt.bound_r[t] + self.src_bound_r[s] + 1.0e-12;
             if d2 > limit * limit {
                 continue;
             }
-            let Some((s_pieces, s_np, s_bbox)) = ensure_ccw_and_split(&src.quads[s], ct, e1, e2)
+            let Some((s_pieces, s_np, s_bbox)) =
+                ensure_ccw_and_split(&self.src_quads[s], ct, e1, e2)
             else {
                 continue;
             };
@@ -2961,45 +2965,110 @@ fn build_quad_overlap_csr(src: &CellQuadGeom, tgt: &CellQuadGeom) -> Result<CsrW
         } else {
             entries.clear();
         }
-    };
+    }
+}
 
-    let rows: Vec<Vec<(u32, f64)>> = if should_parallelize(n_tgt) {
-        par_map_collect_with_scratch(
+fn build_quad_overlap_csr(src: CellQuadGeom, tgt: &CellQuadGeom) -> Result<CsrWeights> {
+    let CellQuadGeom {
+        centers,
+        quads,
+        bound_r,
+        areas,
+    } = src;
+    drop(areas);
+    let n_src = centers.len();
+    let n_tgt = tgt.centers.len();
+    if n_src == 0 || n_tgt == 0 {
+        return Ok(CsrWeights {
             n_tgt,
-            64,
-            true,
-            || (KdScratch::new(), Vec::with_capacity(32)),
-            |t, (scratch, cand)| {
-                let mut entries = Vec::with_capacity(8);
-                compute_row(t, scratch, cand, &mut entries);
-                entries
-            },
-        )
-    } else {
-        let mut scratch = KdScratch::new();
-        let mut cand = Vec::with_capacity(32);
-        let mut all = Vec::with_capacity(n_tgt);
-        for t in 0..n_tgt {
-            let mut entries = Vec::with_capacity(8);
-            compute_row(t, &mut scratch, &mut cand, &mut entries);
-            all.push(entries);
-        }
-        all
+            n_src,
+            row_ptr: vec![0_u64; n_tgt + 1],
+            col_idx: Vec::new(),
+            weights: Vec::new(),
+        });
+    }
+    let tree = SphereKdTree::build_from_xyz(centers)?;
+    let max_src_r = bound_r.iter().copied().fold(0.0_f64, f64::max);
+    let ctx = QuadOverlapContext {
+        tree: &tree,
+        src_quads: &quads,
+        src_bound_r: &bound_r,
+        max_src_r,
+        tgt,
     };
 
+    let tile_rows = target_tile_size().clamp(64, 4096);
+    let max_slab_rows = (csr_slab_budget_bytes() / 256).max(tile_rows).min(n_tgt);
     let mut row_ptr = Vec::with_capacity(n_tgt + 1);
     row_ptr.push(0_u64);
-    let mut nnz = 0_usize;
-    for r in &rows {
-        nnz += r.len();
-        row_ptr.push(nnz as u64);
+    let mut col_idx = Vec::new();
+    let mut weights = Vec::new();
+
+    struct TileCsr {
+        counts: Vec<u32>,
+        cols: Vec<u32>,
+        ws: Vec<f64>,
     }
-    let mut col_idx = Vec::with_capacity(nnz);
-    let mut weights = Vec::with_capacity(nnz);
-    for r in rows {
-        for (c, w) in r {
-            col_idx.push(c);
-            weights.push(w);
+
+    for slab_start in (0..n_tgt).step_by(max_slab_rows) {
+        let slab_end = (slab_start + max_slab_rows).min(n_tgt);
+        let slab_len = slab_end - slab_start;
+        if should_parallelize(slab_len) {
+            let sub_rows = 64.min(tile_rows);
+            let n_sub = slab_len.div_ceil(sub_rows);
+            let tiles: Vec<TileCsr> = par_map_collect_with_scratch(
+                n_sub,
+                1,
+                true,
+                || {
+                    (
+                        KdScratch::new(),
+                        Vec::with_capacity(32),
+                        Vec::with_capacity(8),
+                    )
+                },
+                |ti, (scratch, cand, entries)| {
+                    let r0 = slab_start + ti * sub_rows;
+                    let r1 = (r0 + sub_rows).min(slab_end);
+                    let len = r1 - r0;
+                    let mut counts = Vec::with_capacity(len);
+                    let mut cols = Vec::with_capacity(len * 4);
+                    let mut ws = Vec::with_capacity(len * 4);
+                    for t in r0..r1 {
+                        ctx.compute_row(t, scratch, cand, entries);
+                        counts.push(entries.len() as u32);
+                        for &(c, w) in entries.iter() {
+                            cols.push(c);
+                            ws.push(w);
+                        }
+                    }
+                    TileCsr { counts, cols, ws }
+                },
+            );
+            let slab_nnz: usize = tiles.iter().map(|tile| tile.cols.len()).sum();
+            col_idx.reserve(slab_nnz);
+            weights.reserve(slab_nnz);
+            let mut offset = col_idx.len() as u64;
+            for tile in tiles {
+                for cnt in tile.counts {
+                    offset += u64::from(cnt);
+                    row_ptr.push(offset);
+                }
+                col_idx.extend_from_slice(&tile.cols);
+                weights.extend_from_slice(&tile.ws);
+            }
+        } else {
+            let mut scratch = KdScratch::new();
+            let mut cand = Vec::with_capacity(32);
+            let mut entries = Vec::with_capacity(8);
+            for t in slab_start..slab_end {
+                ctx.compute_row(t, &mut scratch, &mut cand, &mut entries);
+                for &(c, w) in &entries {
+                    col_idx.push(c);
+                    weights.push(w);
+                }
+                row_ptr.push(col_idx.len() as u64);
+            }
         }
     }
 
@@ -3259,7 +3328,7 @@ fn build_cgrid_target_csr(
                     ));
                 }
             };
-            build_quad_overlap_csr(&src_geom, &tgt_geom)
+            build_quad_overlap_csr(src_geom, &tgt_geom)
         }
         CGridRegridMethod::Fe => {
             let tripolar_north = src.north_fold == NorthFold::FPivot;
@@ -4186,5 +4255,218 @@ mod tests {
         // Unmasked wet faces remain finite
         assert!(u_out[tv.nx + 4].is_finite());
         assert!(v_out[tv.nx + 4].is_finite());
+    }
+
+    fn reference_quad_overlap_csr(src: &CellQuadGeom, tgt: &CellQuadGeom) -> CsrWeights {
+        let n_src = src.centers.len();
+        let n_tgt = tgt.centers.len();
+        if n_src == 0 || n_tgt == 0 {
+            return CsrWeights {
+                n_tgt,
+                n_src,
+                row_ptr: vec![0_u64; n_tgt + 1],
+                col_idx: Vec::new(),
+                weights: Vec::new(),
+            };
+        }
+        let tree = SphereKdTree::build_from_xyz(src.centers.clone()).unwrap();
+        let max_src_r = src.bound_r.iter().copied().fold(0.0_f64, f64::max);
+        let ctx = QuadOverlapContext {
+            tree: &tree,
+            src_quads: &src.quads,
+            src_bound_r: &src.bound_r,
+            max_src_r,
+            tgt,
+        };
+        let mut scratch = KdScratch::new();
+        let mut cand = Vec::with_capacity(32);
+        let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+        row_ptr.push(0_u64);
+        let mut col_idx = Vec::new();
+        let mut weights = Vec::new();
+        for t in 0..n_tgt {
+            let mut entries = Vec::with_capacity(8);
+            ctx.compute_row(t, &mut scratch, &mut cand, &mut entries);
+            for (c, w) in entries {
+                col_idx.push(c);
+                weights.push(w);
+            }
+            row_ptr.push(col_idx.len() as u64);
+        }
+        CsrWeights {
+            n_tgt,
+            n_src,
+            row_ptr,
+            col_idx,
+            weights,
+        }
+    }
+
+    fn assert_csr_parity(actual: &CsrWeights, expected: &CsrWeights) {
+        assert_eq!(actual.n_tgt, expected.n_tgt);
+        assert_eq!(actual.n_src, expected.n_src);
+        assert_eq!(actual.row_ptr, expected.row_ptr);
+        assert_eq!(actual.col_idx, expected.col_idx);
+        assert_eq!(actual.weights.len(), expected.weights.len());
+        for (i, (&a, &b)) in actual
+            .weights
+            .iter()
+            .zip(expected.weights.iter())
+            .enumerate()
+        {
+            if a.is_nan() && b.is_nan() {
+                continue;
+            }
+            let tol = 1.0e-12 + 1.0e-11 * b.abs();
+            assert!(
+                (a - b).abs() <= tol,
+                "weight mismatch at index {i}: actual={a}, expected={b}, tol={tol}"
+            );
+            assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch at index {i}");
+        }
+    }
+
+    #[test]
+    fn tiled_quad_overlap_csr_matches_row_reference() {
+        let src = make_synthetic_orca(14, 24, NorthFold::FPivot);
+        let sv = src.as_view();
+        let src_geom = build_curvilinear_quad_geom(CurvilinearQuadSpec {
+            t_lat_rad: sv.t_lat_rad,
+            t_lon_rad: sv.t_lon_rad,
+            f_lat_rad: Some((sv.f_lat_rad, sv.f_lon_rad)),
+            u_lat_rad: Some((sv.u_lat_rad, sv.u_lon_rad)),
+            v_lat_rad: Some((sv.v_lat_rad, sv.v_lon_rad)),
+            ny: sv.ny,
+            nx: sv.nx,
+            periodic_x: sv.periodic_x,
+            north_fold: sv.north_fold,
+        })
+        .unwrap();
+
+        // 1. CGrid target (sequential path)
+        let tgt_cgrid = make_synthetic_orca(10, 16, NorthFold::TPivot);
+        let tv = tgt_cgrid.as_view();
+        let tgt_cgrid_geom = build_curvilinear_quad_geom(CurvilinearQuadSpec {
+            t_lat_rad: tv.t_lat_rad,
+            t_lon_rad: tv.t_lon_rad,
+            f_lat_rad: Some((tv.f_lat_rad, tv.f_lon_rad)),
+            u_lat_rad: Some((tv.u_lat_rad, tv.u_lon_rad)),
+            v_lat_rad: Some((tv.v_lat_rad, tv.v_lon_rad)),
+            ny: tv.ny,
+            nx: tv.nx,
+            periodic_x: tv.periodic_x,
+            north_fold: tv.north_fold,
+        })
+        .unwrap();
+        let ref_cgrid = reference_quad_overlap_csr(&src_geom, &tgt_cgrid_geom);
+        let tiled_cgrid = build_cgrid_target_csr(
+            &sv,
+            &CGridTarget::CGrid {
+                grid: tv,
+                weighting: StaggerWeighting::Area,
+                dry_value: f64::NAN,
+            },
+            CGridRegridMethod::Conservative,
+        )
+        .unwrap();
+        assert_csr_parity(&tiled_cgrid, &ref_cgrid);
+
+        // 2. CurvilinearA target (including degenerate / zero-area target rows)
+        let mut tgt_curv_geom = build_curvilinear_quad_geom(CurvilinearQuadSpec {
+            t_lat_rad: tv.t_lat_rad,
+            t_lon_rad: tv.t_lon_rad,
+            f_lat_rad: None,
+            u_lat_rad: None,
+            v_lat_rad: None,
+            ny: tv.ny,
+            nx: tv.nx,
+            periodic_x: tv.periodic_x,
+            north_fold: tv.north_fold,
+        })
+        .unwrap();
+        let ref_curv = reference_quad_overlap_csr(&src_geom, &tgt_curv_geom);
+        let tiled_curv = build_cgrid_target_csr(
+            &sv,
+            &CGridTarget::CurvilinearA {
+                lats_rad: tv.t_lat_rad,
+                lons_rad: tv.t_lon_rad,
+                ny: tv.ny,
+                nx: tv.nx,
+                periodic_x: tv.periodic_x,
+                north_fold: tv.north_fold,
+                rot_cos_sin: None,
+            },
+            CGridRegridMethod::Conservative,
+        )
+        .unwrap();
+        assert_csr_parity(&tiled_curv, &ref_curv);
+
+        // Degenerate / empty-row edge cases
+        tgt_curv_geom.areas[0] = 0.0;
+        tgt_curv_geom.areas[1] = f64::NAN;
+        tgt_curv_geom.quads[2] = [tgt_curv_geom.centers[2]; 4];
+        let ref_degen = reference_quad_overlap_csr(&src_geom, &tgt_curv_geom);
+        let tiled_degen = build_quad_overlap_csr(src_geom.clone(), &tgt_curv_geom).unwrap();
+        assert_csr_parity(&tiled_degen, &ref_degen);
+        assert_eq!(tiled_degen.row_ptr[0], tiled_degen.row_ptr[1]);
+        assert_eq!(tiled_degen.row_ptr[1], tiled_degen.row_ptr[2]);
+        assert_eq!(tiled_degen.row_ptr[2], tiled_degen.row_ptr[3]);
+
+        // 3. StructuredA target (large enough to exercise parallel tiled path >= PAR_WORK_THRESHOLD)
+        let nlat = 100_usize;
+        let nlon = 180_usize;
+        let tgt_lats: Vec<f64> = (0..nlat)
+            .map(|k| (-75.0 + 150.0 * (k as f64) / ((nlat - 1) as f64)).to_radians())
+            .collect();
+        let tgt_lons: Vec<f64> = (0..nlon)
+            .map(|k| (360.0 * (k as f64) / (nlon as f64)).to_radians())
+            .collect();
+        let mut t_pts_lat = Vec::with_capacity(nlat * nlon);
+        let mut t_pts_lon = Vec::with_capacity(nlat * nlon);
+        for &la in &tgt_lats {
+            for &lo in &tgt_lons {
+                t_pts_lat.push(la);
+                t_pts_lon.push(lo);
+            }
+        }
+        let spec = ConservativeGrid::RegularLatLon {
+            lats_rad: tgt_lats,
+            lons_rad: tgt_lons,
+            lat_bounds_rad: None,
+            lon_bounds_rad: None,
+        };
+        let tgt_struct_geom = build_conservative_grid_quad_geom(&spec).unwrap();
+        assert!(tgt_struct_geom.centers.len() >= fullpos_core::PAR_WORK_THRESHOLD);
+        let ref_struct = reference_quad_overlap_csr(&src_geom, &tgt_struct_geom);
+        let tiled_struct = build_cgrid_target_csr(
+            &sv,
+            &CGridTarget::StructuredA {
+                spec,
+                lats_rad: &t_pts_lat,
+                lons_rad: &t_pts_lon,
+            },
+            CGridRegridMethod::Conservative,
+        )
+        .unwrap();
+        assert_csr_parity(&tiled_struct, &ref_struct);
+
+        // 4. Empty source / target early returns
+        let empty = CellQuadGeom {
+            centers: Vec::new(),
+            quads: Vec::new(),
+            bound_r: Vec::new(),
+            areas: Vec::new(),
+        };
+        let empty_src = build_quad_overlap_csr(empty.clone(), &tgt_cgrid_geom).unwrap();
+        assert_eq!(
+            empty_src.row_ptr,
+            vec![0_u64; tgt_cgrid_geom.centers.len() + 1]
+        );
+        assert!(empty_src.col_idx.is_empty());
+        assert!(empty_src.weights.is_empty());
+        let empty_tgt = build_quad_overlap_csr(src_geom, &empty).unwrap();
+        assert_eq!(empty_tgt.row_ptr, vec![0_u64]);
+        assert!(empty_tgt.col_idx.is_empty());
+        assert!(empty_tgt.weights.is_empty());
     }
 }

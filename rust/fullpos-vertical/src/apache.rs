@@ -23,8 +23,8 @@ use crate::constants::{
 };
 use crate::fast_math::{fast_exp_f64, fast_ln_f64};
 use crate::hydrostatic::{
-    gpgeo_col, gphpre_col_with_prefix, gphpre_pressures_col_with_prefix, gprcp_point_with,
-    should_parallelize, validate_hybrid_ab, HybridTopPrefix,
+    gpgeo_col_monotonic, gphpre_col_with_prefix, gphpre_pressures_col_with_prefix,
+    gprcp_point_with, should_parallelize, validate_hybrid_ab, HybridTopPrefix,
 };
 use crate::pp_chain::{
     ctstar_point_with_tc, ppflev_point, ppq_col, ppq_col_blend_masked,
@@ -486,7 +486,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat>(
                 }
             }
         }
-        gpgeo_col(
+        let geoph_monotonic = gpgeo_col_monotonic(
             &s.t_col,
             &s.rgas,
             &s.lnpr,
@@ -508,6 +508,8 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat>(
             &mut p_out,
             thermo,
             &crate::pp_chain::PpExtrapConfig::default(),
+            geoph_monotonic,
+            None,
         );
         if o1 > o2 && ptstar.is_nan() {
             return Ok(f64::NAN);

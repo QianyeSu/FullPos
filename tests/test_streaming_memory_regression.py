@@ -492,3 +492,93 @@ def test_tropopause_auto_streams_under_tight_resource_budget_via_planner(
     assert np.all(ds_wmo["level_index"].values == 5) and "geopotential" in ds_wmo
     assert np.all(ds_hum["level_index"].values == 5)
     assert np.all(ds_off["level_index"].values == 0)
+
+
+def test_mixed_precision_streaming_chunk_update_avoids_whole_chunk_f64_copy() -> None:
+    """Mixed f32/f64 chunk updates avoid whole-chunk Vec<f64> copies and match f64."""
+    import os
+    import subprocess
+
+    nlev, nlat, nlon = 32, 128, 128
+    ncol = nlat * nlon
+    ak = np.linspace(0.0, 10_000.0, nlev + 1, dtype=np.float64)
+    bk = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64) ** 1.4
+    ps = np.full(ncol, 101_325.0, dtype=np.float64)
+    phis = np.full(ncol, 120.0, dtype=np.float64)
+
+    rng = np.random.default_rng(77)
+    u32 = rng.normal(5.0, 4.0, size=(nlat, nlev, nlon)).astype(np.float32)
+    v32 = rng.normal(-2.0, 3.0, size=(nlat, nlev, nlon)).astype(np.float32)
+    q32 = rng.uniform(1e-4, 0.01, size=(nlat, nlev, nlon)).astype(np.float32)
+    t32 = rng.uniform(220.0, 295.0, size=(nlat, nlev, nlon)).astype(np.float32)
+    phi32 = rng.uniform(1_000.0, 120_000.0, size=(nlat, nlev, nlon)).astype(np.float32)
+    t64 = t32.astype(np.float64)
+
+    import fullpos as fp
+
+    acc_mix = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=phis)
+    acc_mix.update(0, nlev, u32, v32, q32, t64, phi=phi32)
+    mom_mix = acc_mix.finalize()
+
+    acc_ref = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=phis)
+    acc_ref.update(
+        0,
+        nlev,
+        u32.astype(np.float64),
+        v32.astype(np.float64),
+        q32.astype(np.float64),
+        t64,
+        phi=phi32.astype(np.float64),
+    )
+    mom_ref = acc_ref.finalize()
+    for key in ("m_dry", "m_q", "m_h", "f_h_u", "f_ku"):
+        np.testing.assert_allclose(
+            mom_mix[key], mom_ref[key], rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
+    # On Linux, measure native Rust heap peak (VmHWM) in isolated subprocesses so
+    # a single 32-level mixed chunk cannot hide whole-chunk Vec<f64> copies
+    # (4 * 32 * 256 * 256 * 8 = 64 MiB if widened via as_f64_cow).
+    if os.path.exists("/proc/self/status"):
+        probe = (
+            "import sys, numpy as np, fullpos as fp\n"
+            "mode = sys.argv[1]\n"
+            "nlev, nlat, nlon = 32, 256, 256\n"
+            "ncol = nlat * nlon\n"
+            "ak = np.linspace(0.0, 10000.0, nlev + 1, dtype=np.float64)\n"
+            "bk = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64) ** 1.4\n"
+            "ps = np.full(ncol, 101325.0, dtype=np.float64)\n"
+            "u32 = np.ones((nlat, nlev, nlon), dtype=np.float32)\n"
+            "v32 = np.ones((nlat, nlev, nlon), dtype=np.float32)\n"
+            "q32 = np.full((nlat, nlev, nlon), 0.005, dtype=np.float32)\n"
+            "t_arr = np.full((nlat, nlev, nlon), 270.0, dtype=np.float64 if mode == 'mixed' else np.float32)\n"
+            "phi32 = np.full((nlat, nlev, nlon), 5000.0, dtype=np.float32)\n"
+            "acc = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps)\n"
+            "def hwm_kb():\n"
+            "    with open('/proc/self/status', encoding='utf-8') as f:\n"
+            "        for line in f:\n"
+            "            if line.startswith('VmHWM:'):\n"
+            "                return int(line.split()[1])\n"
+            "    return 0\n"
+            "before = hwm_kb()\n"
+            "acc.update(0, nlev, u32, v32, q32, t_arr, phi=phi32)\n"
+            "after = hwm_kb()\n"
+            "print(after - before)\n"
+        )
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "RAYON_NUM_THREADS": "1"}
+        delta_f32_kb = int(
+            subprocess.check_output(
+                [sys.executable, "-B", "-c", probe, "f32"], text=True, env=env
+            ).strip()
+        )
+        delta_mix_kb = int(
+            subprocess.check_output(
+                [sys.executable, "-B", "-c", probe, "mixed"], text=True, env=env
+            ).strip()
+        )
+        # Whole-chunk Vec<f64> copy of 4 f32 fields would add ~65,536 KiB (64 MiB).
+        # Zero-copy FloatSliceIn keeps mixed-precision delta well under 16 MiB above f32.
+        assert delta_mix_kb - delta_f32_kb < 16 * 1024, (
+            f"unexpected mixed-precision native heap growth: "
+            f"mixed={delta_mix_kb} KiB vs f32={delta_f32_kb} KiB"
+        )

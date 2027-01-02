@@ -29,6 +29,7 @@ pub mod lam_ezone;
 pub mod legendre;
 pub mod mass_correction;
 pub mod schmidt;
+pub mod workspace;
 
 pub use engine::{
     clear_caches, fit, global_spectral_cache, regrid, sync_cache_limits, synthesis,
@@ -77,6 +78,7 @@ pub use mass_correction::{
     gpmasscor_surface_pressure, solve_spherical_poisson, spectral_flux_divergence, GpmasscorMode,
     GpmasscorResult, MassCorrectionConstants, SphericalPoissonResult,
 };
+pub use workspace::SpectralWorkspace;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

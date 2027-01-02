@@ -672,6 +672,7 @@ def horizontal_masked_regular_kernel(
     fallback_radius: int = 0,
     fill_value: float = ...,
     missing_mode: str = "renormalize",
+    polar_mode: str = "slextpol",
 ) -> NDArray[Any]: ...
 def horizontal_masked_regular_kernel_batch(
     values: Any,
@@ -688,6 +689,7 @@ def horizontal_masked_regular_kernel_batch(
     fallback_radius: int = 0,
     fill_value: float = ...,
     missing_mode: str = "renormalize",
+    polar_mode: str = "slextpol",
 ) -> NDArray[Any]: ...
 def correct_surface_orography(
     source_orography: Any,
@@ -8586,6 +8588,16 @@ def vordiv_synthesis_into(
     u_out: Any,
     v_out: Any,
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def inv_trans_scalar_wind_into(
+    scalars: Any,
+    vorticity: Any,
+    divergence: Any,
+    pl: Any,
+    trunc: int,
+    scalars_out: Any,
+    u_out: Any,
+    v_out: Any,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def spectral_plan_footprint_bytes(pl: Any, trunc: int) -> int: ...
 def vector_scalar_diagnostics(
     u: Any,

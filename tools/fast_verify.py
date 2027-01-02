@@ -73,6 +73,12 @@ GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     ".github/workflows/ci.yml",
 )
 
+SMOKE_REQUIREMENTS_GLOBS: tuple[str, ...] = (
+    ".github/requirements/smoke-test*.txt",
+    ".github/workflows/ci.yml",
+    ".github/workflows/build-wheels.yml",
+)
+
 FULL_RUST_OS_MATRIX: tuple[str, ...] = (
     "ubuntu-24.04",
     "ubuntu-24.04-arm",
@@ -116,6 +122,7 @@ class VerificationPlan:
     clippy_targets: tuple[str, ...]
     type_check: bool
     python_test: bool
+    smoke_requirements: bool
     full_ci: bool
     rust_os_matrix: tuple[str, ...]
     python_matrix: tuple[dict[str, str], ...]
@@ -131,6 +138,7 @@ class VerificationPlan:
             "rust_test_args": self.rust_test_args,
             "type_check": _bool_str(self.type_check),
             "python_test": _bool_str(self.python_test),
+            "smoke_requirements": _bool_str(self.smoke_requirements),
             "full_ci": _bool_str(self.full_ci),
             "rust_os_matrix": json.dumps(
                 list(self.rust_os_matrix), separators=(",", ":")
@@ -151,6 +159,7 @@ class VerificationPlan:
             "clippy_targets": list(self.clippy_targets),
             "type_check": self.type_check,
             "python_test": self.python_test,
+            "smoke_requirements": self.smoke_requirements,
             "full_ci": self.full_ci,
             "rust_os_matrix": list(self.rust_os_matrix),
             "python_matrix": list(self.python_matrix),
@@ -181,7 +190,7 @@ def _format_rust_test_args(rust_crates: tuple[str, ...]) -> str:
 
 
 def _normalize_path(raw: str) -> str:
-    norm = raw.strip()
+    norm = raw.strip().replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
     return norm.lstrip("/")
@@ -229,6 +238,7 @@ def build_verification_plan(
             clippy_targets=rust_crates,
             type_check=True,
             python_test=True,
+            smoke_requirements=True,
             full_ci=full_ci,
             rust_os_matrix=rust_os_matrix,
             python_matrix=python_matrix,
@@ -241,9 +251,12 @@ def build_verification_plan(
     rust_test = False
     type_check = False
     python_test = False
+    smoke_requirements = event_name == "push"
     has_non_doc = False
 
     for path in normalized:
+        if _matches_any(path, SMOKE_REQUIREMENTS_GLOBS):
+            smoke_requirements = True
         if _matches_any(path, DOCS_ONLY_GLOBS):
             continue
         has_non_doc = True
@@ -304,6 +317,7 @@ def build_verification_plan(
             rust_test = True
             type_check = True
             python_test = True
+            smoke_requirements = True
 
     rust_crates = tuple(sorted(pure_set))
     clippy_targets = tuple(sorted(clippy_set))
@@ -325,6 +339,7 @@ def build_verification_plan(
         clippy_targets=clippy_targets,
         type_check=type_check,
         python_test=python_test,
+        smoke_requirements=smoke_requirements,
         full_ci=full_ci,
         rust_os_matrix=rust_os_matrix,
         python_matrix=python_matrix,

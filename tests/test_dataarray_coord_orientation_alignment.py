@@ -1416,6 +1416,238 @@ def test_schmidt_transforms_regular_orientation_dask_laziness_and_mismatch(
         )
 
 
+@pytest.mark.parametrize("variant", ["asc_lat", "lon_180", "asc_lat_lon_180"])
+def test_schmidt_same_grid_unstretched_preserves_input_orientation(
+    variant: str,
+) -> None:
+    """Unstretched, untilted same-grid schmidt_spectral_regrid and vector regrid restore input orientation."""
+    dask = pytest.importorskip("dask")
+    s_c, u_c, v_c = _smooth_f16_scalar_and_wind()
+    s_v = _reorient_regular_da(s_c, variant)
+    u_v = _reorient_regular_da(u_c, variant)
+    v_v = _reorient_regular_da(v_c, variant)
+
+    # Eager scalar same-grid regrid preserves input coords and orientation
+    ref_s = fp.schmidt_spectral_regrid(s_c, source_grid="F16", target_grid="F16")
+    got_s = fp.schmidt_spectral_regrid(s_v, source_grid="F16", target_grid="F16")
+    np.testing.assert_allclose(
+        got_s.coords["latitude"].values, s_v.coords["latitude"].values
+    )
+    np.testing.assert_allclose(
+        got_s.coords["longitude"].values, s_v.coords["longitude"].values
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(got_s, variant).values, ref_s.values, rtol=1e-11, atol=1e-11
+    )
+
+    # Eager vector same-grid regrid preserves input coords and orientation
+    ref_u, ref_v = fp.schmidt_spectral_regrid_vector(
+        u_c, v_c, source_grid="F16", target_grid="F16"
+    )
+    got_u, got_v = fp.schmidt_spectral_regrid_vector(
+        u_v, v_v, source_grid="F16", target_grid="F16"
+    )
+    np.testing.assert_allclose(
+        got_u.coords["latitude"].values, u_v.coords["latitude"].values
+    )
+    np.testing.assert_allclose(
+        got_u.coords["longitude"].values, u_v.coords["longitude"].values
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(got_u, variant).values, ref_u.values, rtol=1e-11, atol=1e-11
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(got_v, variant).values, ref_v.values, rtol=1e-11, atol=1e-11
+    )
+
+    # Lazy Dask same-grid scalar regrid preserves input orientation without eager compute
+    calls = {"n": 0}
+
+    def _load(arr: np.ndarray) -> np.ndarray:
+        calls["n"] += 1
+        return arr
+
+    s_d = xr.DataArray(
+        da.from_delayed(
+            dask.delayed(_load)(s_v.values), shape=s_v.shape, dtype=np.float64
+        ),
+        dims=s_v.dims,
+        coords=s_v.coords,
+    )
+    lazy_s = fp.schmidt_spectral_regrid(s_d, source_grid="F16", target_grid="F16")
+    assert hasattr(lazy_s.data, "chunks")
+    assert calls["n"] == 0
+    comp_s = lazy_s.compute()
+    assert calls["n"] == 1
+    np.testing.assert_allclose(
+        comp_s.coords["latitude"].values, s_v.coords["latitude"].values
+    )
+    np.testing.assert_allclose(
+        _align_to_canonical(comp_s, variant).values,
+        ref_s.values,
+        rtol=1e-11,
+        atol=1e-11,
+    )
+
+
+@pytest.mark.parametrize("variant", ["asc_lat", "lon_180", "asc_lat_lon_180"])
+def test_streaming_vertical_velocity_accumulator_regular_orientation(
+    variant: str,
+) -> None:
+    """StreamingVerticalVelocityAccumulator normalizes regular-grid DataArray chunks and rejects mismatches."""
+    _, u2d, v2d = _smooth_f16_scalar_and_wind()
+    plevs = np.array([20000.0, 50000.0, 85000.0, 100000.0], dtype=np.float64)
+    scale = xr.DataArray(
+        np.array([0.8, 1.0, 1.15, 0.9], dtype=np.float64),
+        dims=("level",),
+        coords={"level": plevs},
+    )
+    u3d_c = (scale * u2d).transpose("level", "latitude", "longitude")
+    v3d_c = (scale * v2d).transpose("level", "latitude", "longitude")
+    u3d_v = _reorient_regular_da(u3d_c, variant)
+    v3d_v = _reorient_regular_da(v3d_c, variant)
+
+    acc_c = fp.StreamingVerticalVelocityAccumulator(
+        u3d_c.shape, axis=0, pressure=plevs, grid="F16", output="omega"
+    )
+    ref_omega = acc_c.update(u_chunk=u3d_c, v_chunk=v3d_c)
+
+    acc_v = fp.StreamingVerticalVelocityAccumulator(
+        u3d_v.shape, axis=0, pressure=plevs, grid="F16", output="omega"
+    )
+    got_omega = acc_v.update(u_chunk=u3d_v, v_chunk=v3d_v)
+
+    got_da = xr.DataArray(got_omega, dims=u3d_v.dims, coords=u3d_v.coords)
+    np.testing.assert_allclose(
+        _align_to_canonical(got_da, variant).values,
+        ref_omega,
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+    acc_bad = fp.StreamingVerticalVelocityAccumulator(
+        u3d_v.shape, axis=0, pressure=plevs, grid="F16", output="omega"
+    )
+    with pytest.raises(ValueError, match="coordinate|orientation"):
+        acc_bad.update(u_chunk=u3d_v, v_chunk=v3d_c)
+
+    # Hybrid mode: surface_pressure gradient must honor orientation for both
+    # div_chunk=None and div_chunk!=None, plus raw NumPy u_chunk with DataArray v_chunk.
+    ak = np.array([0.0, 10000.0, 20000.0, 5000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.1, 0.35, 0.7, 1.0], dtype=np.float64)
+    lats_c = u2d.coords["latitude"].values
+    lons_c = u2d.coords["longitude"].values
+    ps_c = xr.DataArray(
+        98000.0
+        + 3500.0 * np.sin(np.deg2rad(lats_c))[:, None]
+        + 1800.0
+        * np.cos(np.deg2rad(lats_c))[:, None]
+        * np.sin(np.deg2rad(lons_c))[None, :],
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats_c, "longitude": lons_c},
+    )
+    ps_v = _reorient_regular_da(ps_c, variant)
+    acc_hc = fp.StreamingVerticalVelocityAccumulator(
+        u3d_c.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_c,
+        grid="F16",
+        output="omega",
+    )
+    ref_h = acc_hc.update(u_chunk=u3d_c, v_chunk=v3d_c)
+
+    acc_hv = fp.StreamingVerticalVelocityAccumulator(
+        u3d_v.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_v,
+        grid="F16",
+        output="omega",
+    )
+    got_h = acc_hv.update(u_chunk=u3d_v, v_chunk=v3d_v)
+    got_h_da = xr.DataArray(got_h, dims=u3d_v.dims, coords=u3d_v.coords)
+    np.testing.assert_allclose(
+        _align_to_canonical(got_h_da, variant).values,
+        ref_h,
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+    # Precomputed div_chunk with hybrid (u_chunk, v_chunk) and raw NumPy u_chunk + DataArray v_chunk
+    div_c = fp.nabla_divergence(u3d_c.values, v3d_c.values, grid="F16", axis=(1, 2))
+    div_v_da = _reorient_regular_da(
+        xr.DataArray(div_c, dims=u3d_c.dims, coords=u3d_c.coords), variant
+    )
+    acc_hd_ref = fp.StreamingVerticalVelocityAccumulator(
+        u3d_c.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_c,
+        grid="F16",
+        output="omega",
+    )
+    ref_hd = acc_hd_ref.update(div_chunk=div_c, u_chunk=u3d_c, v_chunk=v3d_c)
+    acc_hd = fp.StreamingVerticalVelocityAccumulator(
+        u3d_v.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_v,
+        grid="F16",
+        output="omega",
+    )
+    got_hd = acc_hd.update(
+        div_chunk=div_v_da.values, u_chunk=u3d_v.values, v_chunk=v3d_v
+    )
+    got_hd_da = xr.DataArray(got_hd, dims=u3d_v.dims, coords=u3d_v.coords)
+    np.testing.assert_allclose(
+        _align_to_canonical(got_hd_da, variant).values,
+        ref_hd,
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+    # Mismatched surface_pressure vs u/v orientation must raise
+    acc_hm = fp.StreamingVerticalVelocityAccumulator(
+        u3d_v.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_c,
+        grid="F16",
+        output="omega",
+    )
+    with pytest.raises(ValueError, match="surface_pressure.*orientation"):
+        acc_hm.update(u_chunk=u3d_v, v_chunk=v3d_v)
+
+    # Scalar surface_pressure with non-canonical u/v must return zero gradient
+    # instead of calling _find_horiz_axes on a 0-D array.
+    acc_hs_ref = fp.StreamingVerticalVelocityAccumulator(
+        u3d_c.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=101325.0,
+        grid="F16",
+        output="omega",
+    )
+    ref_hs = acc_hs_ref.update(u_chunk=u3d_c, v_chunk=v3d_c)
+    acc_hs = fp.StreamingVerticalVelocityAccumulator(
+        u3d_v.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=101325.0,
+        grid="F16",
+        output="omega",
+    )
+    got_hs = acc_hs.update(u_chunk=u3d_v, v_chunk=v3d_v)
+    got_hs_da = xr.DataArray(got_hs, dims=u3d_v.dims, coords=u3d_v.coords)
+    np.testing.assert_allclose(
+        _align_to_canonical(got_hs_da, variant).values,
+        ref_hs,
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+
 def _asymmetric_scalar_field(lats_deg: np.ndarray, lons_deg: np.ndarray) -> np.ndarray:
     """Asymmetric field sensitive to both hemisphere flips and longitude shifts."""
     lat_r = np.deg2rad(lats_deg)[:, None]

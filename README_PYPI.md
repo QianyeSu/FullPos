@@ -19,7 +19,7 @@ Optional extras:
 pip install "fullpos[all]"    # io + grib + zarr + dask + scipy + units
 pip install "fullpos[io]"     # netCDF4 + h5netcdf
 pip install "fullpos[grib]"   # pure-Rust GRIB1/GRIB2 (gribx>=0.5.0)
-pip install "fullpos[zarr]"   # Zarr v3 streaming (zarr>=3)
+pip install "fullpos[zarr]"   # Zarr streaming (zarr>=3 on Python 3.12+; zarr>=2.18,<3 with automatic v2 fallback on Python 3.10–3.11)
 pip install "fullpos[dask]"   # Dask lazy arrays (dask[array])
 pip install "fullpos[scipy]"  # SciPy sparse weights interop
 pip install "fullpos[units]"  # Pint + pint-xarray unit awareness

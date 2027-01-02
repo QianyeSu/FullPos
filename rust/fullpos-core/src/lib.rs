@@ -27,7 +27,10 @@ pub use col_tile::{
 };
 pub use error::{FullposError, Result};
 pub use grid::{nspec2_for_truncation, octahedral_pl, regular_pl, GaussianGridSpec};
-pub use healpix::{fij_corner_to_z_lon, healpix_reorder_batch, HealpixGridSpec, HealpixOrder};
+pub use healpix::{
+    cached_healpix_lut_bytes, clear_healpix_lut_cache, fij_corner_to_z_lon, healpix_reorder_batch,
+    sync_healpix_lut_cache_limit, HealpixGridSpec, HealpixOrder,
+};
 pub use layout::{
     apply_optional_mask_to_nan, pack_c_contiguous, pack_strided, stitch_bytes_into,
     transpose_2d_row_to_col, transpose_3d_row_to_col, unpack_c_contiguous, unpack_strided_2d,
@@ -51,7 +54,7 @@ pub use planner::{
     CgroupLevelSample, MultiStageRechunkPlan, PlannerPolicy, RechunkStage, StreamingRechunkPlan,
     SystemMemoryInfo, WorkerPoolPlan,
 };
-pub use precision::{FloatSliceRef, FullposFloat, PAR_WORK_THRESHOLD};
+pub use precision::{FloatSliceMut, FloatSliceRef, FullposFloat, PAR_WORK_THRESHOLD};
 pub use runtime_config::{
     reset_runtime_config, set_runtime_config, snapshot as runtime_config_snapshot, RuntimeConfig,
     RuntimeConfigUpdate,

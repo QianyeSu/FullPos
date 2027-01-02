@@ -2657,6 +2657,11 @@ impl StreamingMassStreamfunctionState {
                 ps.is_some(),
             )?
         };
+        if p1d.reversed {
+            return Err(FullposError::InvalidArgument(
+                "StreamingMassStreamfunctionState pressure mode expects ascending pressures (top-to-bottom)".to_string(),
+            ));
+        }
         let targets = TargetPressures::new(target_pressures_pa)?;
         Self::build_state(
             n_outer,
@@ -4124,6 +4129,97 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_streaming_msf_new_pressure_1d_rejects_descending_eagerly() {
+        let hmap = unit_meridional_map();
+        let tc = ThermodynamicConstants::default();
+        let targets = [25_000.0, 50_000.0, 75_000.0];
+
+        // Descending full pressures (bottom-to-top) must be rejected at construction time.
+        let p_full_desc = [90_000.0, 50_000.0, 10_000.0];
+        let err_full = StreamingMassStreamfunctionState::new_pressure_1d(
+            1,
+            3,
+            hmap.clone(),
+            &p_full_desc,
+            true,
+            None,
+            &targets,
+            StreamDirection::TopDown,
+            BelowSurfacePolicy::Clamp,
+            false,
+            tc,
+        )
+        .expect_err("descending full pressures should fail eagerly in constructor");
+        assert!(
+            matches!(err_full, FullposError::InvalidArgument(_)),
+            "expected InvalidArgument for descending full pressures, got {err_full:?}"
+        );
+
+        // Descending half pressures (bottom-to-top) must also be rejected at construction time.
+        let p_half_desc = [100_000.0, 60_000.0, 20_000.0, 0.0];
+        let err_half = StreamingMassStreamfunctionState::new_pressure_1d(
+            1,
+            3,
+            hmap.clone(),
+            &p_half_desc,
+            false,
+            None,
+            &targets,
+            StreamDirection::BottomUp,
+            BelowSurfacePolicy::Clamp,
+            false,
+            tc,
+        )
+        .expect_err("descending half pressures should fail eagerly in constructor");
+        assert!(
+            matches!(err_half, FullposError::InvalidArgument(_)),
+            "expected InvalidArgument for descending half pressures, got {err_half:?}"
+        );
+
+        // Ascending full pressures succeed and produce exact parity with monolithic reference.
+        let p_full_asc = [10_000.0, 50_000.0, 90_000.0];
+        let v = [tc.g, tc.g, tc.g];
+        let ref_psi = mass_streamfunction_pressure_1d(
+            &v,
+            1,
+            3,
+            &hmap,
+            &p_full_asc,
+            true,
+            None,
+            Some(&targets),
+            BelowSurfacePolicy::Clamp,
+            false,
+            None,
+            &tc,
+        )
+        .unwrap();
+        let mut st = StreamingMassStreamfunctionState::new_pressure_1d(
+            1,
+            3,
+            hmap,
+            &p_full_asc,
+            true,
+            None,
+            &targets,
+            StreamDirection::TopDown,
+            BelowSurfacePolicy::Clamp,
+            false,
+            tc,
+        )
+        .unwrap();
+        st.update_chunk(&v, 3, Some(0), Some(3)).unwrap();
+        let got_psi = st.finalize().unwrap();
+        assert_eq!(got_psi.len(), ref_psi.len());
+        for (i, (&got, &expected)) in got_psi.iter().zip(ref_psi.iter()).enumerate() {
+            assert!(
+                (got - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+                "ascending full pressure parity mismatch at idx={i}: got={got}, expected={expected}"
+            );
         }
     }
 }
