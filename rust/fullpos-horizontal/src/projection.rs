@@ -4006,7 +4006,8 @@ mod tests {
             dy: 10_000.0,
             x0: 0.0,
             y0: 0.0,
-            earth_radius: 6_371_229.0,
+            semi_major_axis: 6_371_229.0,
+            semi_minor_axis: 6_371_229.0,
         };
         let (mx, my) = merc
             .forward(&[90.0, -90.0, 90.01, -90.01, 45.0], &[10.0; 5])
@@ -4031,7 +4032,8 @@ mod tests {
             dy: 10_000.0,
             x0: 0.0,
             y0: 0.0,
-            earth_radius: 6_371_229.0,
+            semi_major_axis: 6_371_229.0,
+            semi_minor_axis: 6_371_229.0,
         };
         let (pnx, pny) = polar_n
             .forward(
@@ -4060,7 +4062,8 @@ mod tests {
             dy: 10_000.0,
             x0: 0.0,
             y0: 0.0,
-            earth_radius: 6_371_229.0,
+            semi_major_axis: 6_371_229.0,
+            semi_minor_axis: 6_371_229.0,
         };
         let (psx, psy) = polar_s
             .forward(&[-90.0, 90.0, 90.01, -70.0], &[25.0; 4])
@@ -4081,7 +4084,8 @@ mod tests {
             dy: 10_000.0,
             x0: 0.0,
             y0: 0.0,
-            earth_radius: 6_371_229.0,
+            semi_major_axis: 6_371_229.0,
+            semi_minor_axis: 6_371_229.0,
         };
         let lcc_s = ProjectionSpec::LambertConformal {
             lat1_deg: -30.0,
@@ -4094,7 +4098,8 @@ mod tests {
             dy: 10_000.0,
             x0: 0.0,
             y0: 0.0,
-            earth_radius: 6_371_229.0,
+            semi_major_axis: 6_371_229.0,
+            semi_minor_axis: 6_371_229.0,
         };
         let rot = ProjectionSpec::RotatedLatLon {
             south_pole_lat_deg: -90.0,
