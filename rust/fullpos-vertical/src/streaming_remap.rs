@@ -32,9 +32,8 @@ use crate::pp_chain::{
     ppuv_linear_point, should_parallelize, PpExtrapConfig,
 };
 use crate::stream_state::{
-    ensure_not_consumed, fmax_fast, fmin_fast, prepare_hybrid_geom,
-    prepare_hybrid_geom_tolerant_checked, reset_vec_with, validate_hybrid_coeffs, ChunkSeamState,
-    FloatSlice, FloatSliceIn, HydrostaticStreamState, RowBuf, StreamDirection,
+    ensure_not_consumed, fmax_fast, fmin_fast, reset_vec_with, validate_hybrid_stream_grid,
+    ChunkSeamState, FloatSlice, FloatSliceIn, HydrostaticStreamState, RowBuf, StreamDirection,
     StreamingAccumulator, StreamingMemoryEstimate,
 };
 
@@ -217,18 +216,9 @@ impl StreamingConservativeRemapAccumulator {
         config: ConservativeRemapConfig,
         input_itemsize: usize,
     ) -> Result<Self> {
-        if ak.len() != bk.len() || ak.len() < 2 {
-            return Err(FullposError::InvalidArgument(
-                "ak/bk must have matching lengths >= 2".to_string(),
-            ));
-        }
-        let nlev = ak.len() - 1;
-        let ncol = ps.len();
-        if ncol == 0 {
-            validate_hybrid_coeffs(ak, bk, nlev)?;
-        } else {
-            prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
-        }
+        let grid = validate_hybrid_stream_grid(ak, bk, ps, 1, false, true)?;
+        let nlev = grid.nlev;
+        let ncol = grid.ncol;
         Self::new_inner(
             ncol,
             nlev,
@@ -260,50 +250,20 @@ impl StreamingConservativeRemapAccumulator {
         config: ConservativeRemapConfig,
         input_itemsize: usize,
     ) -> Result<Self> {
-        if ak.len() != bk.len() || ak.len() < 2 {
-            return Err(FullposError::InvalidArgument(
-                "ak/bk must have matching lengths >= 2".to_string(),
-            ));
-        }
-        if tgt_ak.len() != tgt_bk.len() || tgt_ak.len() < 2 {
-            return Err(FullposError::InvalidArgument(
-                "target ak/bk must have matching lengths >= 2".to_string(),
-            ));
-        }
-        let nlev = ak.len() - 1;
-        let nout = tgt_ak.len() - 1;
-        let ncol = ps.len();
-        if ncol == 0 {
-            validate_hybrid_coeffs(ak, bk, nlev)?;
-            validate_hybrid_coeffs(tgt_ak, tgt_bk, nout)?;
-            if let Some(tps) = tgt_ps {
-                if !tps.is_empty() {
-                    return Err(FullposError::DimensionMismatch {
-                        expected: "tgt_ps len 0".to_string(),
-                        actual: tps.len().to_string(),
-                    });
-                }
+        let src_grid = validate_hybrid_stream_grid(ak, bk, ps, 1, false, true)?;
+        let nlev = src_grid.nlev;
+        let ncol = src_grid.ncol;
+        if let Some(tps) = tgt_ps {
+            if tps.len() != ncol {
+                return Err(FullposError::DimensionMismatch {
+                    expected: format!("tgt_ps len {ncol}"),
+                    actual: tps.len().to_string(),
+                });
             }
-            return Self::new_inner::<f64>(
-                0,
-                nlev,
-                nout,
-                ak.to_vec(),
-                bk.to_vec(),
-                Vec::new(),
-                Vec::new(),
-                None,
-                tgt_ak.to_vec(),
-                tgt_bk.to_vec(),
-                Vec::new(),
-                false,
-                config,
-                input_itemsize,
-            );
         }
-        prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
         let eff_tgt_ps = tgt_ps.unwrap_or(ps);
-        let tgt_geom = prepare_hybrid_geom(tgt_ak, tgt_bk, nout, eff_tgt_ps, ncol)?;
+        let tgt_grid = validate_hybrid_stream_grid(tgt_ak, tgt_bk, eff_tgt_ps, 1, false, true)?;
+        let nout = tgt_grid.nlev;
         Self::new_inner::<f64>(
             ncol,
             nlev,
@@ -316,7 +276,7 @@ impl StreamingConservativeRemapAccumulator {
             tgt_ak.to_vec(),
             tgt_bk.to_vec(),
             tgt_ps.map(|s| s.to_vec()).unwrap_or_default(),
-            tgt_geom.reversed,
+            tgt_grid.reversed,
             config,
             input_itemsize,
         )
@@ -364,25 +324,16 @@ impl StreamingConservativeRemapAccumulator {
         config: ConservativeRemapConfig,
         input_itemsize: usize,
     ) -> Result<Self> {
-        if tgt_ak.len() != tgt_bk.len() || tgt_ak.len() < 2 {
-            return Err(FullposError::InvalidArgument(
-                "target ak/bk must have matching lengths >= 2".to_string(),
-            ));
-        }
-        let nout = tgt_ak.len() - 1;
         let src_1d = parse_src_p_half_1d(src_p_half_1d, nlev)?;
-        let tgt_rev = if ncol == 0 {
-            validate_hybrid_coeffs(tgt_ak, tgt_bk, nout)?;
-            if !tgt_ps.is_empty() {
-                return Err(FullposError::DimensionMismatch {
-                    expected: "tgt_ps len 0".to_string(),
-                    actual: tgt_ps.len().to_string(),
-                });
-            }
-            false
-        } else {
-            prepare_hybrid_geom(tgt_ak, tgt_bk, nout, tgt_ps, ncol)?.reversed
-        };
+        if tgt_ps.len() != ncol {
+            return Err(FullposError::DimensionMismatch {
+                expected: format!("tgt_ps len {ncol}"),
+                actual: tgt_ps.len().to_string(),
+            });
+        }
+        let tgt_grid = validate_hybrid_stream_grid(tgt_ak, tgt_bk, tgt_ps, 1, false, true)?;
+        let nout = tgt_grid.nlev;
+        let tgt_rev = tgt_grid.reversed;
         Self::new_inner::<f64>(
             ncol,
             nlev,
@@ -1895,19 +1846,9 @@ impl StreamingVerticalInterpAccumulator {
     ) -> Result<Self> {
         constants.validate()?;
         extrap.validate()?;
-        if ak.len() != bk.len() || ak.len() < 2 {
-            return Err(FullposError::InvalidArgument(
-                "ak/bk must have matching lengths >= 2".to_string(),
-            ));
-        }
-        let nlev = ak.len() - 1;
-        let ncol = ps.len();
-        let (core, _has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
-        if core.reversed {
-            return Err(FullposError::InvalidArgument(
-                "StreamingVerticalInterpAccumulator requires top-to-bottom (increasing pressure) hybrid coefficients (ak, bk)".to_string(),
-            ));
-        }
+        let grid = validate_hybrid_stream_grid(ak, bk, ps, 2, true, false)?;
+        let nlev = grid.nlev;
+        let ncol = grid.ncol;
         let expected_tgt = if target_is_1d { nout } else { ncol * nout };
         if target_pressures.len() != expected_tgt {
             return Err(FullposError::DimensionMismatch {
@@ -6980,5 +6921,201 @@ mod streaming_remap_parity_tests {
                 assert!(v_c.is_none());
             }
         }
+    }
+
+    #[test]
+    fn test_vertical_interp_rejects_nlev_lt_2_and_zero_col_non_monotonic() {
+        let tc = ThermodynamicConstants::default();
+        let targets = [50_000.0_f64, 85_000.0];
+        let all_modes = [
+            VerticalStreamInterpMode::Ppq,
+            VerticalStreamInterpMode::Ppt { extrapolate: true },
+            VerticalStreamInterpMode::Ppuv,
+            VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+        ];
+
+        // nlev == 1 must be rejected across all four modes (parity with monolithic pressure_pp*)
+        let ak_1lev = [0.0_f64, 0.0];
+        let bk_1lev = [0.0_f64, 1.0];
+        let ps_1col = [101_325.0_f64];
+        let orog_1col = [0.0_f64];
+        for mode in all_modes {
+            let orog = matches!(mode, VerticalStreamInterpMode::Ppgeop { .. })
+                .then_some(orog_1col.as_slice());
+            let err = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_1lev,
+                &bk_1lev,
+                &ps_1col,
+                orog,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .expect_err("nlev == 1 must be rejected");
+            assert!(matches!(err, FullposError::InvalidArgument(_)));
+        }
+
+        // Verify parity with monolithic pressure_pp* on nlev == 1
+        let f1 = [280.0_f64];
+        let extrap = PpExtrapConfig::default();
+        assert!(matches!(
+            crate::pp_chain::pressure_ppq(&f1, 1, 1, &ak_1lev, &bk_1lev, &ps_1col, &targets),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            crate::pp_chain::pressure_ppt_with_config(
+                &f1, 1, 1, &ak_1lev, &bk_1lev, &ps_1col, &targets, None, &extrap
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            crate::pp_chain::pressure_ppuv(&f1, &f1, 1, 1, &ak_1lev, &bk_1lev, &ps_1col, &targets),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            crate::pp_chain::pressure_ppgeop_with_config(
+                &f1, None, 1, 1, &orog_1col, &ak_1lev, &bk_1lev, &ps_1col, &targets, true, None,
+                &extrap
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        // Non-monotonic and reversed grids must be rejected even when ncol == 0
+        let ps_empty: [f64; 0] = [];
+        let ak_bad = [0.0_f64, 40_000.0, 20_000.0, 0.0];
+        let bk_bad = [0.0_f64, 0.2, 0.1, 1.0];
+        let ak_rev = [0.0_f64, 10_000.0, 20_000.0, 0.0];
+        let bk_rev = [1.0_f64, 0.5, 0.1, 0.0];
+        for mode in all_modes {
+            let err_bad = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_bad,
+                &bk_bad,
+                &ps_empty,
+                None,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .expect_err("non-monotonic ak/bk must be rejected at ncol == 0");
+            assert!(matches!(err_bad, FullposError::InvalidArgument(_)));
+
+            let err_rev = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_rev,
+                &bk_rev,
+                &ps_empty,
+                None,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .expect_err("reversed ak/bk must be rejected at ncol == 0");
+            assert!(matches!(err_rev, FullposError::InvalidArgument(_)));
+        }
+
+        // Valid boundary: nlev == 2 with both non-empty and ncol == 0 monotonic top-down grids
+        let ak_2lev = [0.0_f64, 20_000.0, 0.0];
+        let bk_2lev = [0.0_f64, 0.3, 1.0];
+        for mode in all_modes {
+            let orog = matches!(mode, VerticalStreamInterpMode::Ppgeop { .. })
+                .then_some(orog_1col.as_slice());
+            assert!(StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_2lev,
+                &bk_2lev,
+                &ps_1col,
+                orog,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .is_ok());
+            assert!(StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_2lev,
+                &bk_2lev,
+                &ps_empty,
+                None,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
+    fn conservative_remap_constructors_validate_empty_hybrid_and_reversed_target() {
+        let ak_ok = [0.0_f64, 50_000.0, 0.0];
+        let bk_ok = [0.0_f64, 0.2, 1.0];
+        let ak_rev = [0.0_f64, 50_000.0, 0.0];
+        let bk_rev = [1.0_f64, 0.2, 0.0];
+        let ak_bad = [0.0_f64, 60_000.0, 50_000.0];
+        let bk_bad = [0.0_f64, 0.0, 0.0];
+        let empty: [f64; 0] = [];
+        let tgt_p = [0.0_f64, 50_000.0, 100_000.0];
+        let cfg = ConservativeRemapConfig::default();
+
+        assert!(
+            StreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
+                &ak_bad, &bk_bad, &empty, &tgt_p, true, 2, cfg, 8,
+            )
+            .is_err()
+        );
+        assert!(StreamingConservativeRemapAccumulator::new_hybrid_to_hybrid(
+            &ak_bad, &bk_bad, &empty, &ak_ok, &bk_ok, None, cfg, 8,
+        )
+        .is_err());
+        assert!(StreamingConservativeRemapAccumulator::new_hybrid_to_hybrid(
+            &ak_ok, &bk_ok, &empty, &ak_bad, &bk_bad, None, cfg, 8,
+        )
+        .is_err());
+        assert!(
+            StreamingConservativeRemapAccumulator::new_pressures_to_hybrid(
+                0,
+                2,
+                Some(&tgt_p),
+                &ak_bad,
+                &bk_bad,
+                &empty,
+                cfg,
+                8,
+            )
+            .is_err()
+        );
+        assert!(StreamingConservativeRemapAccumulator::new_hybrid_to_hybrid(
+            &ak_ok,
+            &bk_ok,
+            &empty,
+            &ak_ok,
+            &bk_ok,
+            Some(&[101_325.0]),
+            cfg,
+            8,
+        )
+        .is_err());
+        let acc = StreamingConservativeRemapAccumulator::new_hybrid_to_hybrid(
+            &ak_ok, &bk_ok, &empty, &ak_rev, &bk_rev, None, cfg, 8,
+        )
+        .expect("reversed target hybrid at ncol==0 should succeed");
+        assert_eq!(acc.ncol(), 0);
+        assert!(acc.tgt_hybrid_rev);
     }
 }

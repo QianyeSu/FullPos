@@ -561,15 +561,69 @@ pub(crate) fn validate_hybrid_monotonicity_range(
     Ok(rev_min)
 }
 
-fn build_hybrid_geom_core(
+/// Validated hybrid-coordinate metadata for streaming constructors.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ValidatedHybridGrid {
+    pub(crate) nlev: usize,
+    pub(crate) ncol: usize,
+    pub(crate) reversed: bool,
+    pub(crate) ps_min: f64,
+    pub(crate) ps_max: f64,
+    pub(crate) has_invalid_ps: bool,
+}
+
+/// Validate a streaming `top_pressure_pa` cutoff (must be finite and non-negative).
+pub(crate) fn validate_top_pressure_pa(top_pressure_pa: f64) -> Result<()> {
+    if !top_pressure_pa.is_finite() || top_pressure_pa < 0.0 {
+        return Err(invalid_arg(format!(
+            "top_pressure_pa must be non-negative and finite, got {top_pressure_pa}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate hybrid `(ak, bk, ps)` for streaming constructors across both non-empty and
+/// zero-column (`ncol == 0`) inputs.
+///
+/// Always checks `validate_hybrid_ab(ak, bk, min_nlev)`, `validate_hybrid_coeffs(ak, bk, nlev)`,
+/// and `validate_hybrid_monotonicity_range` — using standard sea-level pressure
+/// `(101_325.0, 101_325.0)` Pa when `ncol == 0` (or when `tolerant_ps` is true and every column
+/// is masked).
+pub(crate) fn validate_hybrid_stream_grid(
     ak: &[f64],
     bk: &[f64],
-    nlev: usize,
-    ps_min: f64,
-    ps_max: f64,
-) -> Result<HybridGeomCore> {
+    ps: &[f64],
+    min_nlev: usize,
+    tolerant_ps: bool,
+    allow_reversed: bool,
+) -> Result<ValidatedHybridGrid> {
+    let nlev = crate::hydrostatic::validate_hybrid_ab(ak, bk, min_nlev)?;
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    let ncol = ps.len();
+    let ((ps_min, ps_max), has_invalid_ps) = if ncol == 0 {
+        ((101_325.0, 101_325.0), false)
+    } else if tolerant_ps {
+        tolerant_surface_pressure_bounds(ps, ncol)?
+    } else {
+        (validate_surface_pressures(ps, ncol)?, false)
+    };
     let reversed = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
+    if reversed && !allow_reversed {
+        return Err(invalid_arg(
+            "hybrid coefficients (ak, bk) must be ordered top-to-bottom (increasing pressure)",
+        ));
+    }
+    Ok(ValidatedHybridGrid {
+        nlev,
+        ncol,
+        reversed,
+        ps_min,
+        ps_max,
+        has_invalid_ps,
+    })
+}
 
+fn build_hybrid_da_db(ak: &[f64], bk: &[f64], nlev: usize, reversed: bool) -> (Vec<f64>, Vec<f64>) {
     let mut da = Vec::with_capacity(nlev);
     let mut db = Vec::with_capacity(nlev);
     if !reversed {
@@ -583,6 +637,18 @@ fn build_hybrid_geom_core(
             db.push(bk[k] - bk[k + 1]);
         }
     }
+    (da, db)
+}
+
+fn build_hybrid_geom_core(
+    ak: &[f64],
+    bk: &[f64],
+    nlev: usize,
+    ps_min: f64,
+    ps_max: f64,
+) -> Result<HybridGeomCore> {
+    let reversed = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
+    let (da, db) = build_hybrid_da_db(ak, bk, nlev, reversed);
 
     Ok(HybridGeomCore {
         da,
@@ -1310,30 +1376,25 @@ impl HydrostaticStreamState {
         tolerant_ps: bool,
     ) -> Result<Self> {
         constants.validate()?;
-        if ak.len() != bk.len() || ak.len() < 2 {
-            return Err(FullposError::InvalidArgument(format!(
-                "hybrid ak/bk must have matching lengths >= 2, got ak={}, bk={}",
-                ak.len(),
-                bk.len()
-            )));
-        }
-        let nlev = ak.len() - 1;
-        validate_hybrid_coeffs(ak, bk, nlev)?;
-        let ncol = ps.len();
+        let grid = validate_hybrid_stream_grid(ak, bk, ps, 1, tolerant_ps, true)?;
+        let nlev = grid.nlev;
+        let ncol = grid.ncol;
         if let Some(p0) = phis {
             if p0.len() != ncol {
                 return Err(dim_mismatch(format!("phis len {ncol}"), p0.len()));
             }
         }
         let top_pressure = constants.effective_top_pressure();
+        let cursor_k = if grid.reversed { 0 } else { nlev };
         if ncol == 0 {
-            let phi_s = vec![0.0_f64; 0];
+            let top_idx = if !grid.reversed { 0 } else { nlev };
+            let has_zero_top = ak[top_idx] + bk[top_idx] * grid.ps_min <= top_pressure;
             return Ok(Self {
                 ncol: 0,
                 nlev,
-                cursor_k: nlev,
-                reversed: false,
-                has_zero_top: ak[0] <= top_pressure,
+                cursor_k,
+                reversed: grid.reversed,
+                has_zero_top,
                 is_hybrid: true,
                 has_invalid_ps: false,
                 ak: ak.to_vec(),
@@ -1341,8 +1402,8 @@ impl HydrostaticStreamState {
                 da: vec![0.0; nlev],
                 db: vec![0.0; nlev],
                 ps: Vec::new(),
-                phis: phi_s.clone(),
-                phi_half: phi_s,
+                phis: Vec::new(),
+                phi_half: Vec::new(),
                 n_pure_p: 0,
                 prefix_dp: Vec::new(),
                 prefix_lnpr: Vec::new(),
@@ -1351,21 +1412,14 @@ impl HydrostaticStreamState {
             });
         }
 
-        let (core, has_invalid_ps) = if tolerant_ps {
-            prepare_hybrid_geom_tolerant(ak, bk, nlev, ps, ncol)?
-        } else {
-            (
-                prepare_hybrid_geom_validated(ak, bk, nlev, ps, ncol)?,
-                false,
-            )
-        };
+        let (da, db) = build_hybrid_da_db(ak, bk, nlev, grid.reversed);
         let prefix = prepare_hybrid_prefix(
             ak,
             bk,
             nlev,
-            core.reversed,
-            core.ps_min,
-            core.ps_max,
+            grid.reversed,
+            grid.ps_min,
+            grid.ps_max,
             top_pressure,
             nlev,
         );
@@ -1375,20 +1429,19 @@ impl HydrostaticStreamState {
             None => vec![0.0_f64; ncol],
         };
         let phi_half = phis_vec.clone();
-        let cursor_k = if core.reversed { 0 } else { nlev };
 
         Ok(Self {
             ncol,
             nlev,
             cursor_k,
-            reversed: core.reversed,
+            reversed: grid.reversed,
             has_zero_top: prefix.has_zero_top,
             is_hybrid: true,
-            has_invalid_ps,
+            has_invalid_ps: grid.has_invalid_ps,
             ak: ak.to_vec(),
             bk: bk.to_vec(),
-            da: core.da,
-            db: core.db,
+            da,
+            db,
             ps: ps.to_vec(),
             phis: phis_vec,
             phi_half,
@@ -2578,6 +2631,111 @@ impl ChunkSeamMut<'_> {
         if col < self.done.len() && self.done[col] == 0 {
             self.done[col] = 1;
             *self.done_count += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::streaming_budget::{BudgetConfig, StreamingBudgetAccumulator};
+    use crate::streaming_column::{
+        StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode,
+    };
+
+    #[test]
+    fn test_hydrostatic_zero_col_rejects_non_monotonic_hybrid_and_propagates() {
+        let tc = ThermodynamicConstants::default();
+        let ak_bad = [0.0, 40_000.0, 20_000.0, 0.0];
+        let bk_bad = [0.0, 0.2, 0.1, 1.0];
+        let ps_empty: [f64; 0] = [];
+
+        let err_strict = HydrostaticStreamState::new_hybrid(&ak_bad, &bk_bad, &ps_empty, None, tc)
+            .expect_err("strict HydrostaticStreamState must reject non-monotonic ak/bk at ncol==0");
+        assert!(matches!(err_strict, FullposError::InvalidArgument(_)));
+
+        let err_tol =
+            HydrostaticStreamState::new_hybrid_tolerant(&ak_bad, &bk_bad, &ps_empty, None, tc)
+                .expect_err(
+                    "tolerant HydrostaticStreamState must reject non-monotonic ak/bk at ncol==0",
+                );
+        assert!(matches!(err_tol, FullposError::InvalidArgument(_)));
+
+        let err_budget = StreamingBudgetAccumulator::new_hybrid(
+            &ak_bad,
+            &bk_bad,
+            &ps_empty,
+            None,
+            tc,
+            BudgetConfig::default(),
+        )
+        .expect_err("StreamingBudgetAccumulator must reject non-monotonic ak/bk at ncol==0");
+        assert!(matches!(err_budget, FullposError::InvalidArgument(_)));
+
+        let err_col = StreamingColumnIntegralAccumulator::new_hybrid(
+            StreamingColumnIntegralMode::Generic {
+                divide_by_g: true,
+                skipna: false,
+            },
+            &ak_bad,
+            &bk_bad,
+            &ps_empty,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .expect_err(
+            "StreamingColumnIntegralAccumulator must reject non-monotonic ak/bk at ncol==0",
+        );
+        assert!(matches!(err_col, FullposError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn test_hydrostatic_zero_col_sets_orientation_cursor_and_zero_top() {
+        let tc = ThermodynamicConstants::default();
+        let ak_top = [0.0, 20_000.0, 10_000.0, 0.0];
+        let bk_top = [0.0, 0.1, 0.5, 1.0];
+        let ps_empty: [f64; 0] = [];
+
+        let st_top =
+            HydrostaticStreamState::new_hybrid(&ak_top, &bk_top, &ps_empty, None, tc).unwrap();
+        assert_eq!(st_top.ncol(), 0);
+        assert_eq!(st_top.nlev(), 3);
+        assert!(!st_top.is_reversed());
+        assert_eq!(st_top.cursor_k, 3);
+        assert!(st_top.has_zero_top);
+        assert!(st_top.ps().is_empty());
+
+        let ak_rev: Vec<f64> = ak_top.iter().copied().rev().collect();
+        let bk_rev: Vec<f64> = bk_top.iter().copied().rev().collect();
+        let st_rev =
+            HydrostaticStreamState::new_hybrid(&ak_rev, &bk_rev, &ps_empty, None, tc).unwrap();
+        assert_eq!(st_rev.ncol(), 0);
+        assert_eq!(st_rev.nlev(), 3);
+        assert!(st_rev.is_reversed());
+        assert_eq!(st_rev.cursor_k, 0);
+        assert!(st_rev.has_zero_top);
+
+        // Non-zero top pressure grid (reversed): top is at index nlev with ak=5000 > top_pressure
+        let ak_nz_rev = [0.0, 10_000.0, 20_000.0, 5_000.0];
+        let bk_nz_rev = [1.0, 0.5, 0.1, 0.0];
+        let st_nz_rev =
+            HydrostaticStreamState::new_hybrid(&ak_nz_rev, &bk_nz_rev, &ps_empty, None, tc)
+                .unwrap();
+        assert!(st_nz_rev.is_reversed());
+        assert_eq!(st_nz_rev.cursor_k, 0);
+        assert!(!st_nz_rev.has_zero_top);
+    }
+
+    #[test]
+    fn test_validate_top_pressure_pa() {
+        assert!(validate_top_pressure_pa(0.0).is_ok());
+        assert!(validate_top_pressure_pa(10_000.0).is_ok());
+        for bad in [f64::NAN, -1.0, -1e-9, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = validate_top_pressure_pa(bad).expect_err("invalid top_pressure_pa must fail");
+            assert!(matches!(err, FullposError::InvalidArgument(_)));
         }
     }
 }
