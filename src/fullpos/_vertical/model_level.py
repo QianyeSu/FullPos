@@ -923,11 +923,19 @@ def _validate_identity_model_level_pressures(request: ModelLevelRequest) -> None
     validate_hybrid_ab_tolerant(request.source_ak, request.source_bk, surface)
 
 
+def _output_dtype(dtype: Any) -> np.dtype[Any]:
+    """Preserve float32 outputs; promote all other dtypes to float64."""
+    return (
+        np.dtype(np.float32) if np.dtype(dtype) == np.float32 else np.dtype(np.float64)
+    )
+
+
 def _identity_copy_masked(
     obj: xr.DataArray,
     *,
     request: ModelLevelRequest,
     validate: bool,
+    out_dtype: np.dtype[Any] | None = None,
 ) -> np.ndarray:
     """Copy ``obj`` for CDCONF='M' identity remapping, masking invalid-``ps`` columns to ``NaN``."""
     v_axis = obj.dims.index(request.hybrid_dim)
@@ -939,9 +947,12 @@ def _identity_copy_masked(
         )
     else:
         invalid = (~np.isfinite(ps_vals)) | (ps_vals <= 0.0)
-    copied = np.asarray(obj.values, dtype=np.float64).copy()
+    target_dtype = (
+        _output_dtype(obj.dtype) if out_dtype is None else np.dtype(out_dtype)
+    )
+    copied = np.array(obj.values, dtype=target_dtype, copy=True)
     if np.any(invalid):
-        copied = np.where(np.expand_dims(invalid, axis=v_axis), np.nan, copied)
+        np.copyto(copied, np.nan, where=np.expand_dims(invalid, axis=v_axis))
     return copied
 
 
@@ -1033,6 +1044,11 @@ def _interpolate_wind_pair(
             raise ValueError(
                 "u and v variables must have matching dimensions and shapes for FULLPOS PPUV"
             )
+        work_dtype = (
+            np.dtype(np.float32)
+            if (u.dtype == np.float32 and v.dtype == np.float32)
+            else np.dtype(np.float64)
+        )
         if has_lazy_input(u, v, request.surface_pressure):
             u_copied: Any = map_lazy_model_level_identity(
                 u,
@@ -1040,6 +1056,7 @@ def _interpolate_wind_pair(
                 surface_pressure=request.surface_pressure,
                 ak=request.source_ak,
                 bk=request.source_bk,
+                work_dtype=work_dtype,
             )
             v_copied: Any = map_lazy_model_level_identity(
                 v,
@@ -1047,12 +1064,21 @@ def _interpolate_wind_pair(
                 surface_pressure=request.surface_pressure,
                 ak=request.source_ak,
                 bk=request.source_bk,
+                work_dtype=work_dtype,
             )
         else:
             u_copied = _identity_copy_masked(
-                u, request=request, validate=(pre_identity is None)
+                u,
+                request=request,
+                validate=(pre_identity is None),
+                out_dtype=work_dtype,
             )
-            v_copied = _identity_copy_masked(v, request=request, validate=False)
+            v_copied = _identity_copy_masked(
+                v,
+                request=request,
+                validate=False,
+                out_dtype=work_dtype,
+            )
         return (
             _wrap_model_level_output(
                 u,
