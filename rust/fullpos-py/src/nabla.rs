@@ -14,8 +14,8 @@ use pyo3::types::PyDict;
 
 use crate::ffi::{
     borrow_1d, borrow_2d_c, borrow_nd_c, borrow_nonneg_usize_1d, borrow_optional_bool_mask_batch,
-    dispatch_f32_f64, extract_opt_f64, extract_req_nonneg_usize, into_pyarray_1d_or_2d,
-    is_f32_ndarray, Buf2D, BufBoolMask, FfiFloat,
+    dispatch_f32_f64, extract_dict_bool_or, extract_opt_f64, extract_req_nonneg_usize,
+    into_pyarray_1d_or_2d, is_f32_ndarray, Buf2D, BufBoolMask, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -105,13 +105,7 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
                 None => None,
             };
             if lat_bounds_rad.is_none() {
-                let use_weights: bool = match spec
-                    .get_item("use_gaussian_weights")?
-                    .filter(|v| !v.is_none())
-                {
-                    Some(v) => v.is_truthy()?,
-                    None => true,
-                };
+                let use_weights = extract_dict_bool_or(spec, "use_gaussian_weights", true)?;
                 if use_weights && lats_rad.len() >= 2 && lats_rad.len() % 2 == 0 {
                     let weights = get_gauss_weights(py, lats_rad.len())?;
                     let nloen = vec![nlon; lats_rad.len()];
@@ -150,13 +144,7 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
                 None => None,
             };
             if lat_bounds_rad.is_none() {
-                let use_weights: bool = match spec
-                    .get_item("use_gaussian_weights")?
-                    .filter(|v| !v.is_none())
-                {
-                    Some(v) => v.is_truthy()?,
-                    None => true,
-                };
+                let use_weights = extract_dict_bool_or(spec, "use_gaussian_weights", true)?;
                 if use_weights && lats_rad.len() >= 2 && lats_rad.len() % 2 == 0 {
                     let weights = get_gauss_weights(py, lats_rad.len())?;
                     return NablaGrid::from_gaussian_with_weights(
@@ -236,14 +224,8 @@ fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaG
                 .get_item("nx")?
                 .ok_or_else(|| PyValueError::new_err("curvilinear requires 'nx'"))?;
             let nx = extract_req_nonneg_usize(&nx_obj, "nx")?;
-            let periodic_x = match spec.get_item("periodic_x")?.filter(|v| !v.is_none()) {
-                Some(v) => v.is_truthy()?,
-                None => false,
-            };
-            let tripolar_north = match spec.get_item("tripolar_north")?.filter(|v| !v.is_none()) {
-                Some(v) => v.is_truthy()?,
-                None => false,
-            };
+            let periodic_x = extract_dict_bool_or(spec, "periodic_x", false)?;
+            let tripolar_north = extract_dict_bool_or(spec, "tripolar_north", false)?;
             let lats_rad = borrow_1d::<f64>(py, &lats_obj, "lats_rad", "float64")?
                 .as_slice()
                 .to_vec();

@@ -681,6 +681,24 @@ pub(crate) fn extract_opt_bool(
     )))
 }
 
+/// Extract an optional strict boolean key from a `PyDict`, accepting absent keys,
+/// `None`, Python `bool`, and 0-D NumPy boolean scalars (`ndim == 0`, `dtype.kind == "b"`).
+#[inline(never)]
+pub(crate) fn extract_dict_opt_bool(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<bool>> {
+    extract_opt_bool(dict.get_item(key)?.as_ref(), key)
+}
+
+/// Extract a defaulted strict boolean key from a `PyDict`, returning `default`
+/// when the key is absent or `None`.
+#[inline(never)]
+pub(crate) fn extract_dict_bool_or(
+    dict: &Bound<'_, PyDict>,
+    key: &str,
+    default: bool,
+) -> PyResult<bool> {
+    Ok(extract_dict_opt_bool(dict, key)?.unwrap_or(default))
+}
+
 /// Return `true` for Python `bool`, `np.bool_`, boolean `ndarray`/`DataArray` (`dtype.kind == "b"`),
 /// or `list`/`tuple` containing any bool-like element.
 #[inline(never)]
