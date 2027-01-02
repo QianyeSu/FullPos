@@ -20,6 +20,9 @@ from .._grid_utils import (
     _native_pl,
     _normalize_horizontal_axes,
     _resolve_horizontal_axes,
+    apply_regular_orient_forward,
+    apply_regular_orient_inverse,
+    resolve_regular_grid_orient,
 )
 from .._resource_budget import (
     OperatorCostProfile,
@@ -454,6 +457,7 @@ def _filter_data_array_gaussian(
     horizontal_dims, leading_dims = _extract_da_horiz_dims(obj, grid)
     target_dims = (*leading_dims, *horizontal_dims)
     transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
+    orient = resolve_regular_grid_orient(transposed, horizontal_dims, grid)
     leading_shape = transposed.shape[: len(leading_dims)]
     nfields = 1 if not leading_shape else int(np.prod(leading_shape))
     work_dtype = (
@@ -475,10 +479,11 @@ def _filter_data_array_gaussian(
         )
 
         def _block(blk: np.ndarray) -> np.ndarray:
-            arr_b = np.asarray(blk)
+            arr_b = apply_regular_orient_forward(np.asarray(blk), orient)
             lead_b = arr_b.shape[: len(leading_dims)]
             with scoped_threads(num_threads):
-                return chunk_fn(arr_b, lead_b, eff_chunk_size)
+                out_b = chunk_fn(arr_b, lead_b, eff_chunk_size)
+            return apply_regular_orient_inverse(out_b, orient)
 
         stacked: Any = _lazy_map_tail(
             transposed.data,
@@ -487,7 +492,7 @@ def _filter_data_array_gaussian(
             out_dtype=work_dtype,
         )
     else:
-        vals = np.asarray(transposed.data)
+        vals = apply_regular_orient_forward(np.asarray(transposed.data), orient)
         mono_chunk_size = _resolve_eager_filter_chunk_size(
             vals,
             grid=grid,
@@ -499,11 +504,19 @@ def _filter_data_array_gaussian(
         )
         with scoped_threads(num_threads):
             stacked = chunk_fn(vals, leading_shape, mono_chunk_size)
+        stacked = apply_regular_orient_inverse(stacked, orient)
 
     coords = _leading_coords(obj, leading_dims, drop_grid_mapping=not keep_attrs)
-    tgt_hdims, tgt_hcoords = _target_horiz_coords(grid)
-    out_dims = tuple(leading_dims) + tgt_hdims
-    coords.update(tgt_hcoords)
+    if not grid.is_reduced and all(d in transposed.coords for d in horizontal_dims):
+        out_dims = tuple(leading_dims) + tuple(horizontal_dims)
+        hdim_set = set(horizontal_dims)
+        for cname, coord in transposed.coords.items():
+            if coord.dims and set(coord.dims).issubset(hdim_set):
+                coords[cname] = coord
+    else:
+        tgt_hdims, tgt_hcoords = _target_horiz_coords(grid)
+        out_dims = tuple(leading_dims) + tgt_hdims
+        coords.update(tgt_hcoords)
 
     if keep_attrs:
         attrs = dict(obj.attrs)
@@ -1111,10 +1124,26 @@ def level_specific_spectral_filter(
         transposed = (
             values if values.dims == target_dims else values.transpose(*target_dims)
         )
+        orient = resolve_regular_grid_orient(transposed, horizontal_dims, resolved_grid)
         lvl_pos = len(other_dims)
         horiz_axis: int | tuple[int, ...] = -1 if resolved_grid.is_reduced else (-2, -1)
+        data_in: Any = transposed.data
+        if not orient.is_canonical:
+            if is_dask_array(data_in):
+                import dask.array as dask_da
+
+                if orient.flip_lat:
+                    data_in = data_in[..., ::-1, :]
+                if orient.flip_lon:
+                    data_in = data_in[..., :, ::-1]
+                if orient.drop_seam:
+                    data_in = data_in[..., :, :-1]
+                if orient.lon_shift:
+                    data_in = dask_da.roll(data_in, orient.lon_shift, axis=-1)
+            else:
+                data_in = apply_regular_orient_forward(np.asarray(data_in), orient)
         filtered = level_specific_spectral_filter(
-            transposed.data,
+            data_in,
             grid=resolved_grid,
             ntrunc=ntrunc,
             profiles=profiles,
@@ -1130,6 +1159,22 @@ def level_specific_spectral_filter(
             missing_policy=missing_policy,
             num_threads=num_threads,
         )
+        if not orient.is_canonical:
+            if is_dask_array(filtered):
+                import dask.array as dask_da
+
+                if orient.lon_shift:
+                    filtered = dask_da.roll(filtered, -orient.lon_shift, axis=-1)
+                if orient.drop_seam:
+                    filtered = dask_da.concatenate(
+                        [filtered, filtered[..., :, :1]], axis=-1
+                    )
+                if orient.flip_lon:
+                    filtered = filtered[..., :, ::-1]
+                if orient.flip_lat:
+                    filtered = filtered[..., ::-1, :]
+            else:
+                filtered = apply_regular_orient_inverse(np.asarray(filtered), orient)
         xr = import_xarray()
         out_da = xr.DataArray(
             filtered,

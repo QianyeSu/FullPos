@@ -15,6 +15,12 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._grid_utils import (
+    apply_regular_orient_forward,
+    apply_regular_orient_inverse,
+    resolve_regular_grid_orient,
+    validate_same_regular_coords,
+)
 from .._resource_budget import scoped_threads
 from .._xarray_compat import (
     import_xarray,
@@ -234,6 +240,7 @@ def _compute_divergence_from_uv_da(
 ) -> xr.DataArray:
     horiz_shape = _grid_horiz_shape(grid_obj)
     hdims = _find_horiz_dims_da(u_da, vdim, horiz_shape, grid=grid_obj)
+    validate_same_regular_coords(u_da, v_da, hdims, label="u and v")
     if isinstance(grid_obj, GaussianGrid):
         lead_dims = tuple(str(d) for d in u_da.dims if str(d) not in hdims)
         ordered_dims = (*lead_dims, *hdims)
@@ -247,16 +254,20 @@ def _compute_divergence_from_uv_da(
             if tuple(str(d) for d in v_da.dims) == ordered_dims
             else v_da.transpose(*ordered_dims)
         )
+        orient = resolve_regular_grid_orient(u_ord, hdims, grid_obj)
         h_axes = tuple(range(len(lead_dims), len(ordered_dims)))
         axis_arg: int | tuple[int, ...] = h_axes[0] if len(h_axes) == 1 else h_axes
+        u_arr = apply_regular_orient_forward(np.asarray(u_ord.values), orient)
+        v_arr = apply_regular_orient_forward(np.asarray(v_ord.values), orient)
         _vor, div_spec = spectral_vordiv(
-            np.asarray(u_ord.values),
-            np.asarray(v_ord.values),
+            u_arr,
+            v_arr,
             grid=grid_obj,
             ntrunc=ntrunc,
             axis=axis_arg,
         )
         div_vals = spectral_synthesis(div_spec, grid=grid_obj, ntrunc=ntrunc, axis=-1)
+        div_vals = apply_regular_orient_inverse(div_vals, orient)
         coords = {
             str(k): (c.dims, c.values, dict(c.attrs))
             for k, c in u_ord.coords.items()
@@ -694,6 +705,15 @@ def _vertical_velocity_impl(
         elif u is not None and v is not None:
             u = _align_matching_da(u, ref_da, vdim, "u", xr_mod)
             v = _align_matching_da(v, ref_da, vdim, "v", xr_mod)
+        if ps is not None and is_dataarray(ps):
+            shared_ps_dims = tuple(str(d) for d in ref_da.dims if d in ps.dims)
+            if shared_ps_dims:
+                validate_same_regular_coords(
+                    ref_da,
+                    ps,
+                    shared_ps_dims,
+                    label="input and surface_pressure",
+                )
 
         n_3d_fields = (
             (2 if div is None else 1)
@@ -1836,13 +1856,41 @@ class StreamingVerticalVelocityAccumulator:
                 )
             u_raw = np.asarray(u_chunk.values if is_dataarray(u_chunk) else u_chunk)
             v_raw = np.asarray(v_chunk.values if is_dataarray(v_chunk) else v_chunk)
-            div_nd = _compute_divergence_from_uv(
-                u_raw,
-                v_raw,
-                grid_obj=self._grid,
-                h_axes=self._h_axes,
-                ntrunc=self._ntrunc,
-            )
+            orient = None
+            if is_dataarray(u_chunk):
+                hdims = tuple(str(u_chunk.dims[ax]) for ax in self._h_axes)
+                if is_dataarray(v_chunk):
+                    validate_same_regular_coords(
+                        u_chunk, v_chunk, hdims, label="u and v"
+                    )
+                orient = resolve_regular_grid_orient(u_chunk, hdims, self._grid)
+            if orient is not None and not orient.is_canonical:
+                other_axes = tuple(
+                    i for i in range(u_raw.ndim) if i not in self._h_axes
+                )
+                perm = other_axes + self._h_axes
+                inv_perm = tuple(int(v) for v in np.argsort(perm))
+                u_t = apply_regular_orient_forward(np.transpose(u_raw, perm), orient)
+                v_t = apply_regular_orient_forward(np.transpose(v_raw, perm), orient)
+                tail_axes = tuple(range(len(other_axes), u_t.ndim))
+                div_t = _compute_divergence_from_uv(
+                    u_t,
+                    v_t,
+                    grid_obj=self._grid,
+                    h_axes=tail_axes,
+                    ntrunc=self._ntrunc,
+                )
+                div_nd = np.transpose(
+                    apply_regular_orient_inverse(div_t, orient), inv_perm
+                )
+            else:
+                div_nd = _compute_divergence_from_uv(
+                    u_raw,
+                    v_raw,
+                    grid_obj=self._grid,
+                    h_axes=self._h_axes,
+                    ntrunc=self._ntrunc,
+                )
             div_3d, chunk_levels = self._to_chunk_3d(
                 div_nd, "div_chunk", dtype=target_dtype
             )

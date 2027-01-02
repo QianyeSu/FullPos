@@ -29,7 +29,15 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
-from ._grid_utils import _chunk_slices
+from ._grid_utils import (
+    _CANONICAL_ORIENT,
+    RegularGridOrient,
+    _chunk_slices,
+    apply_regular_orient_forward,
+    apply_regular_orient_inverse,
+    resolve_regular_grid_orient,
+    validate_same_regular_coords,
+)
 from ._mask_validation import coerce_bool_mask
 from ._resource_budget import (
     OperatorCostProfile,
@@ -737,6 +745,7 @@ def _run_nabla_operator(
     da_perm: tuple[int, ...] | None = None
     da_orig_horiz_shape: tuple[int, ...] | None = None
     da_spatial_perm: tuple[int, ...] | None = None
+    orient: RegularGridOrient = _CANONICAL_ORIENT
 
     if primary_is_da:
         primary = inputs[0]
@@ -747,6 +756,7 @@ def _run_nabla_operator(
         hdims, leading_dims = _extract_da_horiz_dims(
             primary, grid=resolved, expected_shape=expected_shape
         )
+        orient = resolve_regular_grid_orient(primary, hdims, resolved)
         eff_shape = tuple(int(primary.sizes[d]) for d in hdims)
         target_dims = (*leading_dims, *hdims)
         da_orig_shape = tuple(int(s) for s in primary.shape)
@@ -767,6 +777,8 @@ def _run_nabla_operator(
                     raise ValueError(
                         f"input dims {inp.dims!r} incompatible with {target_dims!r}"
                     )
+                if inp is not primary:
+                    validate_same_regular_coords(primary, inp, hdims, label="u and v")
                 t_da = inp if inp.dims == target_dims else inp.transpose(*target_dims)
                 raw_list.append(t_da.data)
             else:
@@ -810,6 +822,7 @@ def _run_nabla_operator(
             hdims, leading_dims = _extract_da_horiz_dims(
                 template_da, grid=resolved, expected_shape=expected_shape
             )
+            orient = resolve_regular_grid_orient(template_da, hdims, resolved)
             target_dims = (*leading_dims, *hdims)
             if set(template_da.dims) != set(target_dims):
                 raise ValueError(
@@ -872,6 +885,15 @@ def _run_nabla_operator(
         orig_horiz_shape=da_orig_horiz_shape,
         spatial_perm=da_spatial_perm,
     )
+    if mask_arr is not None and not orient.is_canonical:
+        mask_nd = (
+            mask_arr.reshape(leading_shape + eff_shape)
+            if mask_arr.ndim == 2
+            else mask_arr.reshape(eff_shape)
+        )
+        mask_arr = np.ascontiguousarray(
+            apply_regular_orient_forward(mask_nd, orient)
+        ).reshape(mask_arr.shape)
     merged_mask = _merge_space_view_mask(mask_arr, disk_mask)
 
     if any(is_dask_array(r) for r in moved_raws):
@@ -909,14 +931,19 @@ def _run_nabla_operator(
 
         def _lazy_block(*blocks: np.ndarray) -> np.ndarray:
             if d_mask is not None:
-                arr_blocks = tuple(np.asarray(b) for b in blocks[:-1])
+                arr_blocks = tuple(
+                    apply_regular_orient_forward(np.asarray(b), orient)
+                    for b in blocks[:-1]
+                )
                 blk_lead = arr_blocks[0].shape[:d_lead_ndim]
                 blk_n = 1 if not blk_lead else int(np.prod(blk_lead))
                 blk_mask: np.ndarray | None = coerce_bool_mask(
                     blocks[-1], name="src_mask"
                 ).reshape((blk_n, npoints))
             else:
-                arr_blocks = tuple(np.asarray(b) for b in blocks)
+                arr_blocks = tuple(
+                    apply_regular_orient_forward(np.asarray(b), orient) for b in blocks
+                )
                 blk_lead = arr_blocks[0].shape[:d_lead_ndim]
                 blk_mask = merged_mask
             res_tuple = _run_nabla_slabs(
@@ -935,6 +962,10 @@ def _run_nabla_operator(
                 eff_chunk_size=eff_chunk_size,
                 num_threads=eff_threads,
             )
+            if not orient.is_canonical:
+                res_tuple = tuple(
+                    apply_regular_orient_inverse(r, orient) for r in res_tuple
+                )
             return res_tuple[0] if n_outputs == 1 else np.stack(res_tuple, axis=0)
 
         map_args = (*d_inputs, d_mask) if d_mask is not None else tuple(d_inputs)
@@ -963,8 +994,13 @@ def _run_nabla_operator(
         if inv_perm is not None:
             out_raws = tuple(dask_da.transpose(o, inv_perm) for o in out_raws)
     else:
+        eager_raws = (
+            moved_raws
+            if orient.is_canonical
+            else tuple(apply_regular_orient_forward(r, orient) for r in moved_raws)
+        )
         out_raws = _run_nabla_slabs(
-            moved_raws,
+            eager_raws,
             lead_shape=leading_shape,
             eff_shape=eff_shape,
             npoints=npoints,
@@ -979,6 +1015,8 @@ def _run_nabla_operator(
             eff_chunk_size=eff_chunk_size,
             num_threads=num_threads,
         )
+        if not orient.is_canonical:
+            out_raws = tuple(apply_regular_orient_inverse(o, orient) for o in out_raws)
         if inv_perm is not None:
             out_raws = tuple(np.transpose(o, inv_perm) for o in out_raws)
 
