@@ -342,8 +342,9 @@ pub(crate) fn uv_sym_asym_pair_to_vordiv_m(
     uvtvd_m(geometry, m, u_m, v_m, geometry.trunc + 1, vor_m, div_m);
 }
 
-/// Execute a per-wavenumber kernel `f(&mut scratch, m) -> R` over `0..=trunc` with exact
-/// symmetric pair scheduling `(k, trunc - k)`.
+/// Execute a per-wavenumber kernel `f(&mut scratch, m) -> R` over `0..=trunc`, using
+/// sequential order for `!use_par` and symmetric pair scheduling `(k, trunc - k)` when
+/// `use_par` is true.
 ///
 /// Pairing `(k, trunc - k)` balances linearly-skewed triangular work (`n_deg(k) + n_deg(trunc - k)
 /// = trunc + 2` constant for every pair), avoids `LinkedList` collect merges, and visits the
@@ -356,8 +357,12 @@ where
     F: Fn(&mut S, usize) -> R + Sync,
 {
     let len = trunc + 1;
+    if !use_par {
+        let mut scratch = S::default();
+        return (0..len).map(|m| f(&mut scratch, m)).collect();
+    }
     let n_pairs = len.div_ceil(2);
-    let pairs = par_map_collect_with_scratch(n_pairs, 1, use_par, S::default, |k, scratch| {
+    let pairs = par_map_collect_with_scratch(n_pairs, 1, true, S::default, |k, scratch| {
         let v_lo = f(scratch, k);
         let partner = trunc - k;
         let v_hi = (k < partner).then(|| f(scratch, partner));
@@ -5664,7 +5669,7 @@ mod tests {
             assert_eq!(seq, expected);
             assert_eq!(par, expected);
 
-            // Verify symmetric pair ordering: within each (k, trunc - k) pair, k is visited before trunc - k.
+            // Verify sequential locality order when `!use_par`.
             let observed_order = std::sync::Mutex::new(Vec::<usize>::new());
             let _ = map_wavenumbers_balanced::<usize, usize, _>(trunc, false, |last_m, m| {
                 observed_order.lock().unwrap().push(m);
@@ -5672,14 +5677,7 @@ mod tests {
                 m
             });
             let order = observed_order.into_inner().unwrap();
-            let mut expected_order = Vec::with_capacity(trunc + 1);
-            for k in 0..(trunc + 1).div_ceil(2) {
-                expected_order.push(k);
-                let partner = trunc - k;
-                if k < partner {
-                    expected_order.push(partner);
-                }
-            }
+            let expected_order: Vec<usize> = (0..=trunc).collect();
             assert_eq!(order, expected_order);
         }
     }

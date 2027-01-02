@@ -639,8 +639,14 @@ pub fn par_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
         return;
     }
     let step = chunk_size.max(1);
+    if !parallel {
+        for (idx, chunk) in slice.chunks_mut(step).enumerate() {
+            f(idx * step, chunk);
+        }
+        return;
+    }
     let buf = DisjointMutSlice::new(slice);
-    par_for_each_range_dyn(total, step, parallel, &|start, end| {
+    par_for_each_range_dyn(total, step, true, &|start, end| {
         // SAFETY: `par_for_each_range_dyn` dispatches strictly disjoint `[start, end)` ranges within `0..total`.
         let chunk = unsafe { buf.range_mut(start, end) };
         f(start, chunk);
