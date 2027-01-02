@@ -109,6 +109,26 @@ ChunkSizeSpec = int | Literal["auto"] | None
 _has_explicit_horiz_budget_override = has_explicit_slab_override
 
 
+def _normalize_horiz_footprint_method(name: str) -> str:
+    """Normalize a descriptive horizontal operator label to a canonical footprint method."""
+    norm = str(name).strip().lower().replace("-", "_")
+    if norm.startswith("horizontal_"):
+        return norm[len("horizontal_") :]
+    if norm.startswith("regridder_vector_"):
+        return norm[len("regridder_vector_") :]
+    if norm == "mass_weighted_conservative":
+        return "conservative"
+    if norm == "mass_weighted_conservative_2nd":
+        return "conservative_2nd"
+    if norm.startswith("gridbox:"):
+        return "conservative"
+    if norm.startswith("healpix_") and norm != "healpix_reorder":
+        return "healpix"
+    if norm.startswith("voronoi:"):
+        return "voronoi"
+    return norm
+
+
 def _build_horiz_operator_profile(
     name: str,
     *,
@@ -124,6 +144,7 @@ def _build_horiz_operator_profile(
     eff_item = max(1, int(itemsize))
     eff_fields = max(1, int(n_active_fields))
     if fixed_table_bytes is None:
+        probe_method = _normalize_horiz_footprint_method(name)
         fallback_reason: str | None = None
         table_bytes_opt: int | None = None
         try:
@@ -136,7 +157,7 @@ def _build_horiz_operator_profile(
             )
         if probe_fn is not None:
             try:
-                table_bytes_opt = int(probe_fn(eff_src, eff_tgt, str(name)))
+                table_bytes_opt = int(probe_fn(eff_src, eff_tgt, probe_method))
             except Exception as exc:
                 table_bytes_opt = None
                 fallback_reason = (
@@ -177,7 +198,7 @@ def _resolve_horiz_slab_size(
     n_tgt: int,
     itemsize: int,
     chunk_size: ChunkSizeSpec = "auto",
-    operator_name: str = "horizontal",
+    operator_name: str = "bilinear",
     n_active_fields: int = 1,
     fixed_table_bytes: int | None = None,
     scratch_multiplier: int = 1,
@@ -3310,6 +3331,7 @@ def caas_filter(
             num_threads=num_threads,
             operator_name="caas_filter",
             aux_arrays=(w_arg, lo_arg, hi_arg),
+            fixed_table_bytes=0,
             rust_self_chunked=True,
             run_slab=lambda flat_s, _m, w_s, lo_s, hi_s: fn(
                 flat_s,
@@ -3771,6 +3793,7 @@ def healpix_reorder(
             chunk_size=chunk_size,
             num_threads=num_threads,
             operator_name="healpix_reorder",
+            fixed_table_bytes=0,
             rust_self_chunked=True,
             run_slab=lambda flat_s, _m: fn(
                 flat_s, src_hp.nside, src_hp.order, dst_hp.order
