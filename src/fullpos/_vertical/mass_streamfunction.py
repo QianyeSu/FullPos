@@ -36,6 +36,7 @@ from ..grids import (
 from ..interpolation.conservative import grid_cell_areas
 from ..metadata import append_history, infer_source_grid
 from ._common import (
+    align_labeled_dataarray,
     align_surface_da_canonical,
     extract_non_vertical_horiz_dims,
     normalize_surface_pressure_to_pa,
@@ -142,6 +143,311 @@ def _projected_authalic_radius_sq(grid: ProjectedGrid) -> float:
         return eff_a * eff_a
     qp = 1.0 + ((1.0 - e2) / e) * math.atanh(e)
     return 0.5 * eff_a * eff_a * qp
+
+
+def _space_view_authalic_unit_xyz(
+    lats_deg: np.ndarray,
+    lons_deg: np.ndarray,
+    grid: ProjectedGrid,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Map geographic (lat, lon) degrees to authalic unit-sphere Cartesian vectors."""
+    eff_a = (
+        float(grid.semi_major_axis)
+        if grid.semi_major_axis is not None
+        else float(grid.earth_radius)
+    )
+    eff_b = float(grid.semi_minor_axis) if grid.semi_minor_axis is not None else eff_a
+    phi = np.deg2rad(lats_deg)
+    lam = np.deg2rad(lons_deg)
+    if eff_b >= eff_a * (1.0 - 1.0e-15):
+        sin_beta = np.sin(phi)
+        cos_beta = np.cos(phi)
+    else:
+        e2 = 1.0 - (eff_b * eff_b) / (eff_a * eff_a)
+        e = math.sqrt(max(e2, 0.0))
+        if e < 1.0e-8:
+            sin_beta = np.sin(phi)
+            cos_beta = np.cos(phi)
+        else:
+            qp = 1.0 + ((1.0 - e2) / e) * math.atanh(e)
+            sp = np.sin(phi)
+            e_sp = np.clip(e * sp, -1.0 + 1.0e-15, 1.0 - 1.0e-15)
+            q = (1.0 - e2) * (sp / (1.0 - e_sp * e_sp) + np.arctanh(e_sp) / e)
+            sin_beta = np.clip(q / qp, -1.0, 1.0)
+            cos_beta = np.sqrt(np.maximum(0.0, 1.0 - sin_beta * sin_beta))
+    return cos_beta * np.cos(lam), cos_beta * np.sin(lam), sin_beta
+
+
+def _spherical_triangle_area_sr(
+    ax: np.ndarray,
+    ay: np.ndarray,
+    az: np.ndarray,
+    bx: np.ndarray,
+    by: np.ndarray,
+    bz: np.ndarray,
+    cx: np.ndarray,
+    cy: np.ndarray,
+    cz: np.ndarray,
+) -> np.ndarray:
+    """Compute unsigned spherical triangle solid angle [sr] via Oosterom-Strackee."""
+    det = np.abs(
+        ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+    )
+    denom = (
+        1.0
+        + (ax * bx + ay * by + az * bz)
+        + (bx * cx + by * cy + bz * cz)
+        + (cx * ax + cy * ay + cz * az)
+    )
+    return 2.0 * np.arctan2(det, denom)
+
+
+def _space_view_bisect_limb(
+    grid: ProjectedGrid,
+    x_in: np.ndarray,
+    y_in: np.ndarray,
+    x_out: np.ndarray,
+    y_out: np.ndarray,
+    n_iter: int = 52,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bisect on-disk/off-disk segment endpoints to locate the Earth limb boundary."""
+    lo_x = np.asarray(x_in, dtype=np.float64).copy()
+    lo_y = np.asarray(y_in, dtype=np.float64).copy()
+    hi_x = np.asarray(x_out, dtype=np.float64).copy()
+    hi_y = np.asarray(y_out, dtype=np.float64).copy()
+    for _ in range(n_iter):
+        mx = 0.5 * (lo_x + hi_x)
+        my = 0.5 * (lo_y + hi_y)
+        la, lo = grid.inverse(mx, my)
+        on = np.isfinite(la) & np.isfinite(lo)
+        lo_x = np.where(on, mx, lo_x)
+        lo_y = np.where(on, my, lo_y)
+        hi_x = np.where(on, hi_x, mx)
+        hi_y = np.where(on, hi_y, my)
+    return lo_x, lo_y
+
+
+def _space_view_cell_areas_sr(grid: ProjectedGrid) -> np.ndarray:
+    """Integrate SpaceView cell solid angles [sr] via disk-clipped spherical polygons.
+
+    Off-disk pixels (``earth_disk_mask() == False``) receive exact ``0.0``.
+    Interior pixels integrate the exact authalic spherical quadrilateral of their
+    four corners, and limb-straddling pixels clip the cell rectangle to the Earth
+    horizon so the integrable ``1 / sqrt(x_limb - x)`` singularity is bounded.
+    """
+    valid = grid.earth_disk_mask()
+    areas_2d = np.zeros(grid.shape, dtype=np.float64)
+    if not bool(valid.any()):
+        return areas_2d.reshape(-1)
+
+    nx, ny = int(grid.nx), int(grid.ny)
+    dx, dy = float(grid.dx), float(grid.dy)
+    x_edges = float(grid.x0) + (np.arange(nx + 1, dtype=np.float64) - 0.5) * dx
+    y_edges = float(grid.y0) + (np.arange(ny + 1, dtype=np.float64) - 0.5) * dy
+    xe_2d, ye_2d = np.meshgrid(x_edges, y_edges)
+    lat_c, lon_c = grid.inverse(xe_2d, ye_2d)
+    c_ok = np.isfinite(lat_c) & np.isfinite(lon_c)
+
+    # Vectorized exact spherical quad area for all interior cells with 4 on-disk corners
+    interior = valid & c_ok[:-1, :-1] & c_ok[:-1, 1:] & c_ok[1:, 1:] & c_ok[1:, :-1]
+    if bool(interior.any()):
+        safe_lat = np.where(c_ok, lat_c, 0.0)
+        safe_lon = np.where(c_ok, lon_c, 0.0)
+        ux, uy, uz = _space_view_authalic_unit_xyz(safe_lat, safe_lon, grid)
+        jj, ii = np.nonzero(interior)
+        a1 = _spherical_triangle_area_sr(
+            ux[jj, ii],
+            uy[jj, ii],
+            uz[jj, ii],
+            ux[jj, ii + 1],
+            uy[jj, ii + 1],
+            uz[jj, ii + 1],
+            ux[jj + 1, ii + 1],
+            uy[jj + 1, ii + 1],
+            uz[jj + 1, ii + 1],
+        )
+        a2 = _spherical_triangle_area_sr(
+            ux[jj, ii],
+            uy[jj, ii],
+            uz[jj, ii],
+            ux[jj + 1, ii + 1],
+            uy[jj + 1, ii + 1],
+            uz[jj + 1, ii + 1],
+            ux[jj + 1, ii],
+            uy[jj + 1, ii],
+            uz[jj + 1, ii],
+        )
+        areas_2d[jj, ii] = a1 + a2
+
+    # Limb-straddling valid cells: clip cell rectangle to the Earth disk
+    limb_mask = valid & (~interior)
+    if not bool(limb_mask.any()):
+        return areas_2d.reshape(-1)
+
+    lj, li = np.nonzero(limb_mask)
+    c_flags = np.stack(
+        [
+            c_ok[lj, li],
+            c_ok[lj, li + 1],
+            c_ok[lj + 1, li + 1],
+            c_ok[lj + 1, li],
+        ],
+        axis=1,
+    )
+    n_on = np.sum(c_flags, axis=1)
+
+    # Case A: 1 to 3 corners on-disk -> clip the 4 cell edges against the limb
+    part_idx = np.nonzero(n_on > 0)[0]
+    if part_idx.size > 0:
+        in_xs: list[float] = []
+        in_ys: list[float] = []
+        out_xs: list[float] = []
+        out_ys: list[float] = []
+        # Record polygon blueprint per partial cell: list of (x, y) or limb-edge index
+        blueprints: list[tuple[int, int, list[tuple[str, float, float, int]]]] = []
+        for idx in part_idx:
+            j = int(lj[idx])
+            i = int(li[idx])
+            corners = (
+                (float(x_edges[i]), float(y_edges[j])),
+                (float(x_edges[i + 1]), float(y_edges[j])),
+                (float(x_edges[i + 1]), float(y_edges[j + 1])),
+                (float(x_edges[i]), float(y_edges[j + 1])),
+            )
+            flags = (
+                bool(c_flags[idx, 0]),
+                bool(c_flags[idx, 1]),
+                bool(c_flags[idx, 2]),
+                bool(c_flags[idx, 3]),
+            )
+            verts: list[tuple[str, float, float, int]] = []
+            for k in range(4):
+                kn = (k + 1) & 3
+                if flags[k]:
+                    verts.append(("c", corners[k][0], corners[k][1], -1))
+                if flags[k] != flags[kn]:
+                    e_idx = len(in_xs)
+                    if flags[k]:
+                        in_xs.append(corners[k][0])
+                        in_ys.append(corners[k][1])
+                        out_xs.append(corners[kn][0])
+                        out_ys.append(corners[kn][1])
+                    else:
+                        in_xs.append(corners[kn][0])
+                        in_ys.append(corners[kn][1])
+                        out_xs.append(corners[k][0])
+                        out_ys.append(corners[k][1])
+                    verts.append(("l", 0.0, 0.0, e_idx))
+            blueprints.append((j, i, verts))
+
+        limb_x, limb_y = _space_view_bisect_limb(
+            grid,
+            np.asarray(in_xs, dtype=np.float64),
+            np.asarray(in_ys, dtype=np.float64),
+            np.asarray(out_xs, dtype=np.float64),
+            np.asarray(out_ys, dtype=np.float64),
+        )
+        poly_x: list[float] = []
+        poly_y: list[float] = []
+        offsets: list[tuple[int, int, int, int]] = []
+        for j, i, verts in blueprints:
+            start = len(poly_x)
+            for kind, vx, vy, e_idx in verts:
+                if kind == "c":
+                    poly_x.append(vx)
+                    poly_y.append(vy)
+                else:
+                    poly_x.append(float(limb_x[e_idx]))
+                    poly_y.append(float(limb_y[e_idx]))
+            offsets.append((j, i, start, len(poly_x)))
+
+        p_lat, p_lon = grid.inverse(
+            np.asarray(poly_x, dtype=np.float64),
+            np.asarray(poly_y, dtype=np.float64),
+        )
+        px, py, pz = _space_view_authalic_unit_xyz(p_lat, p_lon, grid)
+        for j, i, start, stop in offsets:
+            n_v = stop - start
+            if n_v < 3:
+                continue
+            area = 0.0
+            for k in range(1, n_v - 1):
+                area += float(
+                    _spherical_triangle_area_sr(
+                        px[start],
+                        py[start],
+                        pz[start],
+                        px[start + k],
+                        py[start + k],
+                        pz[start + k],
+                        px[start + k + 1],
+                        py[start + k + 1],
+                        pz[start + k + 1],
+                    )
+                )
+            areas_2d[j, i] = area
+
+    # Case B: ultra-coarse cell where center is on-disk but all 4 corners are off-disk
+    zero_idx = np.nonzero(n_on == 0)[0]
+    if zero_idx.size > 0:
+        x_centers = grid.x_values()
+        y_centers = grid.y_values()
+        # 16 boundary directions around the cell perimeter
+        perim_s = (
+            (-0.5, -0.5),
+            (-0.25, -0.5),
+            (0.0, -0.5),
+            (0.25, -0.5),
+            (0.5, -0.5),
+            (0.5, -0.25),
+            (0.5, 0.0),
+            (0.5, 0.25),
+            (0.5, 0.5),
+            (0.25, 0.5),
+            (0.0, 0.5),
+            (-0.25, 0.5),
+            (-0.5, 0.5),
+            (-0.5, 0.25),
+            (-0.5, 0.0),
+            (-0.5, -0.25),
+        )
+        n_ray = len(perim_s)
+        m = zero_idx.size
+        c_x = np.repeat(x_centers[li[zero_idx]], n_ray)
+        c_y = np.repeat(y_centers[lj[zero_idx]], n_ray)
+        ox = np.tile(np.array([p[0] * dx for p in perim_s], dtype=np.float64), m)
+        oy = np.tile(np.array([p[1] * dy for p in perim_s], dtype=np.float64), m)
+        bx = c_x + ox
+        by = c_y + oy
+        b_lat, b_lon = grid.inverse(bx, by)
+        b_on = np.isfinite(b_lat) & np.isfinite(b_lon)
+        if not bool(b_on.all()):
+            off = ~b_on
+            lx, ly = _space_view_bisect_limb(grid, c_x[off], c_y[off], bx[off], by[off])
+            bx[off] = lx
+            by[off] = ly
+        b_lat, b_lon = grid.inverse(bx, by)
+        c_lat, c_lon = grid.inverse(x_centers[li[zero_idx]], y_centers[lj[zero_idx]])
+        bux, buy, buz = _space_view_authalic_unit_xyz(b_lat, b_lon, grid)
+        cux, cuy, cuz = _space_view_authalic_unit_xyz(c_lat, c_lon, grid)
+        bux = bux.reshape(m, n_ray)
+        buy = buy.reshape(m, n_ray)
+        buz = buz.reshape(m, n_ray)
+        next_idx = np.roll(np.arange(n_ray), -1)
+        tri = _spherical_triangle_area_sr(
+            cux[:, None],
+            cuy[:, None],
+            cuz[:, None],
+            bux,
+            buy,
+            buz,
+            bux[:, next_idx],
+            buy[:, next_idx],
+            buz[:, next_idx],
+        )
+        areas_2d[lj[zero_idx], li[zero_idx]] = np.sum(tri, axis=1)
+
+    return areas_2d.reshape(-1)
 
 
 def _align_cell_area_for_grid(
@@ -431,17 +737,7 @@ def _resolve_msf_grid_spec_with_grid(
             areas_2d[ok] = (dlat_r * dlon_r) / hk[ok]
             areas_sr = areas_2d.reshape(-1)
         elif parsed.projection == "space_view":
-            valid = parsed.earth_disk_mask()
-            h, k = parsed.scale_factors()
-            hk = h * k
-            ok = valid & np.isfinite(hk) & (hk > 0.0)
-            r_eff2 = _projected_authalic_radius_sq(parsed)
-            pix_m2 = (float(parsed.altitude) ** 2) * abs(
-                float(parsed.dx) * float(parsed.dy)
-            )
-            areas_2d = np.zeros(parsed.shape, dtype=np.float64)
-            areas_2d[ok] = pix_m2 / (hk[ok] * r_eff2)
-            areas_sr = areas_2d.reshape(-1)
+            areas_sr = _space_view_cell_areas_sr(parsed)
         else:
             h, k = parsed.scale_factors()
             hk = h * k
@@ -604,15 +900,30 @@ def _align_msf_surface_da(
     expected_horiz_shape: tuple[int, ...],
     *,
     grid: Any = None,
+    reference: xr.DataArray | None = None,
+    name: str = "surface",
 ) -> Any:
     if not is_dataarray(val):
         return val
     if val.ndim == len(expected_horiz_shape):
-        return align_surface_da_canonical(val, expected_horiz_shape, grid=grid)
-    if lead_shape and val.ndim == len(lead_shape) + len(expected_horiz_shape):
-        return align_surface_da_canonical(
+        val = align_surface_da_canonical(val, expected_horiz_shape, grid=grid)
+    elif lead_shape and val.ndim == len(lead_shape) + len(expected_horiz_shape):
+        val = align_surface_da_canonical(
             val, lead_shape + expected_horiz_shape, grid=grid
         )
+    if reference is not None and is_dataarray(reference) and val.ndim > 0:
+        val_dims = tuple(str(d) for d in val.dims)
+        ref_dims = {str(d) for d in reference.dims}
+        shared_dims = tuple(d for d in val_dims if d in ref_dims)
+        if shared_dims:
+            val = align_labeled_dataarray(
+                reference,
+                val,
+                target_dims=val_dims,
+                name=name,
+                allow_broadcast=False,
+                align_dims=shared_dims,
+            )
     return val
 
 
@@ -956,7 +1267,7 @@ def _mass_streamfunction_impl(
                     "could not resolve vertical coordinate; pass pressure=..., half_pressures=..., or hybrid_coefficients=..."
                 )
 
-        def _prep_lazy_msf_surface(val: Any, *, allow_lnsp: bool) -> Any:
+        def _prep_lazy_msf_surface(val: Any, *, allow_lnsp: bool, name: str) -> Any:
             if val is None or not is_dataarray(val):
                 return val
             if allow_lnsp:
@@ -986,6 +1297,16 @@ def _mass_streamfunction_impl(
                 str(d) for d in val.dims if str(d) not in s_lead and str(d) not in h_set
             ]
             target_dims = (*s_lead, *s_extra, *s_horiz)
+            shared_dims = tuple(d for d in target_dims if d in da_ord.dims)
+            if shared_dims:
+                return align_labeled_dataarray(
+                    da_ord,
+                    val,
+                    target_dims=target_dims,
+                    name=name,
+                    allow_broadcast=False,
+                    align_dims=shared_dims,
+                )
             if target_dims != tuple(str(d) for d in val.dims):
                 val = val.transpose(*target_dims)
             return val
@@ -1015,8 +1336,12 @@ def _mass_streamfunction_impl(
                 raise ValueError(
                     "surface_pressure is required for hybrid mass_streamfunction"
                 )
-            ps_src = _prep_lazy_msf_surface(surface_pressure, allow_lnsp=True)
-            bw_src = _prep_lazy_msf_surface(barotropic_wind, allow_lnsp=False)
+            ps_src = _prep_lazy_msf_surface(
+                surface_pressure, allow_lnsp=True, name="surface_pressure"
+            )
+            bw_src = _prep_lazy_msf_surface(
+                barotropic_wind, allow_lnsp=False, name="barotropic_wind"
+            )
             if target_pressures is None:
                 raise ValueError(
                     "target_pressures is required for hybrid mass_streamfunction"
@@ -1062,8 +1387,12 @@ def _mass_streamfunction_impl(
             native_targets: np.ndarray | None = tgt_pa_hyb
             p_out_coord = tgt_pa_hyb
         else:
-            ps_src = _prep_lazy_msf_surface(surface_pressure, allow_lnsp=True)
-            bw_src = _prep_lazy_msf_surface(barotropic_wind, allow_lnsp=False)
+            ps_src = _prep_lazy_msf_surface(
+                surface_pressure, allow_lnsp=True, name="surface_pressure"
+            )
+            bw_src = _prep_lazy_msf_surface(
+                barotropic_wind, allow_lnsp=False, name="barotropic_wind"
+            )
             tgt_pa_opt: np.ndarray | None = (
                 None
                 if target_pressures is None

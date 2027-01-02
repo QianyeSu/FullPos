@@ -472,3 +472,120 @@ def test_fe_cache_respects_runtime_prune_eps_and_pruned_nan_parity(tmp_path) -> 
     np.testing.assert_allclose(
         reg_irr(field_irr), loaded_irr(field_irr), equal_nan=True
     )
+
+
+def test_knn_pseudo_laplace_renormalization_cancellation_guard() -> None:
+    s_lats_deg = np.array([0.0, 0.2, -0.2, 0.0], dtype=np.float64)
+    s_lons_deg = np.array([0.05, 0.4, 0.4, 0.9], dtype=np.float64)
+    t_lats_deg = np.array([0.0], dtype=np.float64)
+    t_lons_deg = np.array([0.0], dtype=np.float64)
+
+    rp, ci, ws, _ = csr_extract_knn(
+        np.deg2rad(s_lats_deg),
+        np.deg2rad(s_lons_deg),
+        np.deg2rad(t_lats_deg),
+        np.deg2rad(t_lons_deg),
+        pick="n_closest",
+        k=4,
+        weighting="pseudo_laplace",
+    )
+    assert np.any(ws < 0.0), f"expected negative pseudo_laplace weight, got {ws}"
+
+    vals = np.array([10.0, 14.0, 16.0, 20.0], dtype=np.float64)
+    mask = np.ones(len(vals), dtype=bool)
+    vals_nan = vals.copy()
+    for p in range(int(rp[0]), int(rp[1])):
+        if ws[p] > 0.0:
+            c = int(ci[p])
+            mask[c] = False
+            vals_nan[c] = np.nan
+
+    # Both masked and unmasked NaN paths must return NaN instead of unphysical blowup
+    out_masked = knn_interpolate(
+        vals,
+        source_lats=s_lats_deg,
+        source_lons=s_lons_deg,
+        target_lats=t_lats_deg,
+        target_lons=t_lons_deg,
+        pick="n_closest",
+        k=4,
+        weighting="pseudo_laplace",
+        source_mask=mask,
+        missing_mode="renormalize",
+    )
+    out_nan = knn_interpolate(
+        vals_nan,
+        source_lats=s_lats_deg,
+        source_lons=s_lons_deg,
+        target_lats=t_lats_deg,
+        target_lons=t_lons_deg,
+        pick="n_closest",
+        k=4,
+        weighting="pseudo_laplace",
+        missing_mode="renormalize",
+    )
+    assert np.isnan(out_masked[0])
+    assert np.isnan(out_nan[0])
+
+    # Non-negative inverse_distance kNN continues to renormalize cleanly inside input bounds
+    out_idw = knn_interpolate(
+        vals,
+        source_lats=s_lats_deg,
+        source_lons=s_lons_deg,
+        target_lats=t_lats_deg,
+        target_lons=t_lons_deg,
+        pick="n_closest",
+        k=4,
+        weighting="inverse_distance",
+        source_mask=np.array([False, True, True, True], dtype=bool),
+        missing_mode="renormalize",
+    )
+    assert np.isfinite(out_idw[0])
+    assert 14.0 <= float(out_idw[0]) <= 20.0
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_knn_nearest_map_non_finite_parity(dtype: type[np.floating]) -> None:
+    dt = np.dtype(dtype)
+    s_lats = [0.0, 0.0, 0.0, 0.0]
+    s_lons = [0.0, 1.0, 2.0, 3.0]
+    t_lats = [0.0, 0.0, 0.0, 0.0]
+    t_lons = [0.0, 1.0, 2.0, 3.0]
+
+    vals = np.array([np.inf, -np.inf, np.nan, 273.5], dtype=dt)
+    for k in (1, 2):
+        out = knn_interpolate(
+            vals,
+            source_lats=s_lats,
+            source_lons=s_lons,
+            target_lats=t_lats,
+            target_lons=t_lons,
+            pick="n_closest",
+            k=k,
+            weighting="no_weighting",
+        )
+        assert out.dtype == dt
+        assert np.isnan(out[0])
+        assert np.isnan(out[1])
+        assert np.isnan(out[2])
+        assert np.isfinite(out[3])
+        if k == 1:
+            assert out[3] == pytest.approx(273.5)
+
+    mask = np.array([True, True, True, True], dtype=bool)
+    out_masked = knn_interpolate(
+        vals,
+        source_lats=s_lats,
+        source_lons=s_lons,
+        target_lats=t_lats,
+        target_lons=t_lons,
+        source_mask=mask,
+        pick="n_closest",
+        k=1,
+        weighting="no_weighting",
+    )
+    assert out_masked.dtype == dt
+    assert np.isnan(out_masked[0])
+    assert np.isnan(out_masked[1])
+    assert np.isnan(out_masked[2])
+    assert out_masked[3] == pytest.approx(273.5)

@@ -15,7 +15,7 @@
 
 use fullpos_core::constants::{RATM, RDTDZ1};
 use fullpos_core::streaming::{try_par_chunks_mut_with_scratch, try_par_for_each_vec_with_scratch};
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{FloatSliceRef, FullposError, FullposFloat, Result};
 
 use crate::column_integral::ZeroAllocFloat;
 use crate::constants::{
@@ -23,8 +23,8 @@ use crate::constants::{
 };
 use crate::fast_math::{fast_exp_f64, fast_ln_f64};
 use crate::hydrostatic::{
-    gpgeo_col, gphpre_col_with_prefix, gphpre_pressures_col_with_prefix, gprcp_point_with,
-    should_parallelize, validate_hybrid_ab, HybridTopPrefix,
+    gpgeo_col_monotonic, gphpre_col_with_prefix, gphpre_pressures_col_with_prefix,
+    gprcp_point_with, should_parallelize, validate_hybrid_ab, HybridTopPrefix,
 };
 use crate::pp_chain::{
     ctstar_point_with_tc, ppflev_point, ppq_col, ppq_col_blend_masked,
@@ -33,7 +33,7 @@ use crate::pp_chain::{
 };
 use crate::stream_state::{
     orient_hybrid_ab, prepare_hybrid_geom_tolerant_checked, tolerant_surface_pressure_bounds,
-    validate_hybrid_monotonicity_range,
+    validate_hybrid_monotonicity_range, FloatSliceIn,
 };
 use crate::targets::{fpps_col_with_tc, fpview_col, fpview_weights, is_identity_hybrid_grid};
 
@@ -42,11 +42,108 @@ use crate::targets::{fpps_col_with_tc, fpview_col, fpview_weights, is_identity_h
 pub enum ApacheTarget<'a> {
     /// Constant pressure levels `(nout,)` \[Pa\] shared across all columns (zero 3D buffer).
     Constant(&'a [f64]),
-    /// Per-column target pressures `(ncol, nout)` or `(n_outer, nout, n_inner)` \[Pa\].
-    PerColumn(&'a [f64]),
+    /// Per-column target pressures `(ncol, nout)` or `(n_outer, nout, n_inner)` \[Pa\],
+    /// borrowed zero-copy as `&[f32]` or `&[f64]` via [`FloatSliceIn`].
+    PerColumn(FloatSliceIn<'a>),
     /// On-the-fly target hybrid model levels `(ak_tgt, bk_tgt)` (`len = nout + 1`)
     /// evaluated from `target_ps` inside the column tile loop (zero 3D pressure buffer).
     Hybrid { ak: &'a [f64], bk: &'a [f64] },
+}
+
+impl<'a> ApacheTarget<'a> {
+    /// Construct [`ApacheTarget::PerColumn`] from `&[f32]`, `&[f64]`, [`FloatSliceRef`], or [`FloatSliceIn`].
+    #[inline]
+    pub fn per_column(targets: impl Into<FloatSliceIn<'a>>) -> Self {
+        Self::PerColumn(targets.into())
+    }
+}
+
+#[inline]
+fn validate_apache_target_pressure(p: f64) -> Result<()> {
+    if p.is_infinite() || p <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "apache: target pressure must be positive and finite, got {p}"
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_apache_targets_col(
+    targets: FloatSliceIn<'_>,
+    range: std::ops::Range<usize>,
+) -> Result<()> {
+    match targets {
+        FloatSliceIn::F64(src) => {
+            for &p in &src[range] {
+                validate_apache_target_pressure(p)?;
+            }
+        }
+        FloatSliceIn::F32(src) => {
+            for &v in &src[range] {
+                validate_apache_target_pressure(f64::from(v))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn gather_validate_apache_targets_2d(
+    targets: FloatSliceIn<'_>,
+    range: std::ops::Range<usize>,
+    dst: &mut [f64],
+) -> Result<()> {
+    match targets {
+        FloatSliceIn::F64(src) => {
+            for (d, &p) in dst.iter_mut().zip(src[range].iter()) {
+                validate_apache_target_pressure(p)?;
+                *d = p;
+            }
+        }
+        FloatSliceIn::F32(src) => {
+            for (d, &v) in dst.iter_mut().zip(src[range].iter()) {
+                let p = f64::from(v);
+                validate_apache_target_pressure(p)?;
+                *d = p;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn gather_validate_apache_targets_strided(
+    targets: FloatSliceIn<'_>,
+    tgt_base: usize,
+    nout: usize,
+    n_inner: usize,
+    tile_cols: usize,
+    tile_tgt: &mut [f64],
+) -> Result<()> {
+    match targets {
+        FloatSliceIn::F64(src) => {
+            for lev in 0..nout {
+                let row = &src[tgt_base + lev * n_inner..tgt_base + lev * n_inner + tile_cols];
+                for lj in 0..tile_cols {
+                    let p = row[lj];
+                    validate_apache_target_pressure(p)?;
+                    tile_tgt[lj * nout + lev] = p;
+                }
+            }
+        }
+        FloatSliceIn::F32(src) => {
+            for lev in 0..nout {
+                let row = &src[tgt_base + lev * n_inner..tgt_base + lev * n_inner + tile_cols];
+                for lj in 0..tile_cols {
+                    let p = f64::from(row[lj]);
+                    validate_apache_target_pressure(p)?;
+                    tile_tgt[lj * nout + lev] = p;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Configuration for OpenIFS CY49R1 `APACHE` coupled vertical interpolation (`927` / `ENDPOS`).
@@ -486,7 +583,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat>(
                 }
             }
         }
-        gpgeo_col(
+        let geoph_monotonic = gpgeo_col_monotonic(
             &s.t_col,
             &s.rgas,
             &s.lnpr,
@@ -508,6 +605,8 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat>(
             &mut p_out,
             thermo,
             &crate::pp_chain::PpExtrapConfig::default(),
+            geoph_monotonic,
+            None,
         );
         if o1 > o2 && ptstar.is_nan() {
             return Ok(f64::NAN);
@@ -1461,14 +1560,8 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat>(
                     targets.len().to_string(),
                 ));
             }
-            // Per-column targets may carry `NaN` (propagated to `NaN` outputs).
-            for &p in targets {
-                if p.is_infinite() || p <= 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "apache: target pressure must be positive and finite, got {p}"
-                    )));
-                }
-            }
+            // Per-column targets may carry `NaN` (propagated to `NaN` outputs);
+            // positivity and finiteness are validated on the fly inside the worker tile gather loops.
             false
         }
         ApacheTarget::Hybrid { ak: tak, bk: tbk } => {
@@ -1731,6 +1824,9 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat>(
                 if ctx.has_invalid_ps
                     && (is_invalid_ps(ctx.ps[j]) || is_invalid_ps(ctx.eff_target_ps[j]))
                 {
+                    if let ApacheTarget::PerColumn(targets) = ctx.target {
+                        validate_apache_targets_col(targets, j * nout..(j + 1) * nout)?;
+                    }
                     let out_r = lj * nout..(lj + 1) * nout;
                     let nan = T::from_f64(f64::NAN);
                     tc[out_r.clone()].fill(nan);
@@ -1775,8 +1871,11 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat>(
                 }
 
                 if let ApacheTarget::PerColumn(targets) = ctx.target {
-                    s.pepr2f_buf
-                        .copy_from_slice(&targets[j * nout..(j + 1) * nout]);
+                    gather_validate_apache_targets_2d(
+                        targets,
+                        j * nout..(j + 1) * nout,
+                        &mut s.pepr2f_buf,
+                    )?;
                 }
                 let (run_escale, is_id, k_src_start) =
                     prepare_and_run_core_col(&ctx, s, j, thermo)?;
@@ -1959,13 +2058,14 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat>(
             );
         }
         if let ApacheTarget::PerColumn(targets) = ctx.target {
-            let tgt_base = o * nout * n_inner + col_start;
-            for lev in 0..nout {
-                let row = &targets[tgt_base + lev * n_inner..tgt_base + lev * n_inner + tile_cols];
-                for lj in 0..tile_cols {
-                    s.tile_tgt[lj * nout + lev] = row[lj];
-                }
-            }
+            gather_validate_apache_targets_strided(
+                targets,
+                o * nout * n_inner + col_start,
+                nout,
+                n_inner,
+                tile_cols,
+                &mut s.tile_tgt,
+            )?;
         }
 
         if has_tracers {
@@ -2207,7 +2307,7 @@ pub fn apache_with_constants<T: ZeroAllocFloat>(
         ak,
         bk,
         ps,
-        ApacheTarget::PerColumn(targets),
+        ApacheTarget::PerColumn(FloatSliceIn::F64(targets)),
         target_ps,
         None,
         None,
@@ -2297,6 +2397,61 @@ pub fn apache_pressure_interpolate_with_constants<T: ZeroAllocFloat>(
         enable_lescale,
         constants,
     )
+}
+
+/// Coupled OpenIFS CY49R1 `APACHE` vertical interpolation (`(T, U, V, Q)`) accepting
+/// `f32`/`f64` per-column target pressures via [`FloatSliceRef`] without full-grid copies.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments, private_bounds)]
+pub fn apache_pressure_interpolate_slices<T: ZeroAllocFloat>(
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    t: &[T],
+    u: &[T],
+    v: &[T],
+    q: &[T],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: FloatSliceRef<'_>,
+    target_ps: Option<&[f64]>,
+    enable_lescale: bool,
+    constants: Option<&ThermodynamicConstants>,
+) -> Result<ApacheResult<T>> {
+    let default_tc = ThermodynamicConstants::default();
+    let tc = constants.unwrap_or(&default_tc);
+    let res = apache_remap_927_with_constants(
+        ncol,
+        nlev,
+        nout,
+        t,
+        Some(u),
+        Some(v),
+        Some(q),
+        &[],
+        ak,
+        bk,
+        ps,
+        ApacheTarget::PerColumn(targets),
+        target_ps,
+        None,
+        None,
+        None,
+        None,
+        ApacheConfig {
+            enable_lescale,
+            pdpblc: 0.0,
+            use_ctstar: false,
+        },
+        tc,
+    )?;
+    Ok(ApacheResult {
+        temperature: res.temperature,
+        u: res.u.unwrap_or_default(),
+        v: res.v.unwrap_or_default(),
+        q: res.q.unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]

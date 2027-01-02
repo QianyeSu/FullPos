@@ -4,6 +4,7 @@
 //! construction live in non-generic `#[inline(never)]` helpers so monomorphized element wrappers
 //! remain small and `.text` size stays minimal.
 
+#[cfg(feature = "physics")]
 use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
@@ -383,8 +384,11 @@ pub(crate) enum FloatSlice<'a> {
 
 impl<'a> FloatSlice<'a> {
     #[inline]
-    pub(crate) fn is_f32(self) -> bool {
-        matches!(self, Self::F32(_))
+    pub(crate) fn as_core_ref(self) -> fullpos_core::FloatSliceRef<'a> {
+        match self {
+            Self::F32(s) => fullpos_core::FloatSliceRef::F32(s),
+            Self::F64(s) => fullpos_core::FloatSliceRef::F64(s),
+        }
     }
 
     #[inline]
@@ -407,6 +411,7 @@ impl<'a> FloatSlice<'a> {
         }
     }
 
+    #[cfg(feature = "physics")]
     #[inline]
     pub(crate) fn as_f64_cow(self) -> Cow<'a, [f64]> {
         match self {
@@ -478,6 +483,14 @@ impl FloatBuf2Or3D<'_> {
         match self {
             Self::F32(b) => FloatSlice::F32(b.as_slice()),
             Self::F64(b) => FloatSlice::F64(b.as_slice()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice_ref(&self) -> fullpos_core::FloatSliceRef<'_> {
+        match self {
+            Self::F32(b) => fullpos_core::FloatSliceRef::F32(b.as_slice()),
+            Self::F64(b) => fullpos_core::FloatSliceRef::F64(b.as_slice()),
         }
     }
 }
@@ -3110,6 +3123,22 @@ pub(crate) fn borrow_float_1d<'py>(
 }
 
 #[inline(never)]
+pub(crate) fn borrow_float_2d_or_3d<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    use_f32: bool,
+) -> PyResult<(bool, usize, usize, usize, FloatBuf2Or3D<'py>)> {
+    if use_f32 {
+        let (is_3d, d0, d1, d2, buf) = borrow_2d_or_3d::<f32>(py, obj, name, "float32")?;
+        Ok((is_3d, d0, d1, d2, FloatBuf2Or3D::F32(buf)))
+    } else {
+        let (is_3d, d0, d1, d2, buf) = borrow_2d_or_3d::<f64>(py, obj, name, "float64")?;
+        Ok((is_3d, d0, d1, d2, FloatBuf2Or3D::F64(buf)))
+    }
+}
+
+#[inline(never)]
 pub(crate) fn borrow_float_2d_c<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
@@ -3172,6 +3201,19 @@ pub(crate) fn borrow_float_nd_c<'py>(
             py, obj, name, "float64",
         )?))
     }
+}
+
+#[inline(never)]
+pub(crate) fn borrow_opt_float_nd_c<'py>(
+    py: Python<'py>,
+    obj: Option<&Bound<'py, PyAny>>,
+    name: &str,
+) -> PyResult<Option<FloatBufND<'py>>> {
+    let Some(val) = obj.filter(|v| !v.is_none()) else {
+        return Ok(None);
+    };
+    let use_f32 = is_f32_array(py, val);
+    Ok(Some(borrow_float_nd_c(py, val, name, use_f32)?))
 }
 
 // ============================================================================
@@ -3663,49 +3705,92 @@ pub(crate) fn extract_grid_spec(
     GaussianGridSpec::from_nloen(nloen).map_err(crate::error_to_py)
 }
 
-/// Verify two contiguous raw byte spans `[a_ptr, a_ptr + a_len * elem_bytes)`
-/// and `[b_ptr, b_ptr + b_len * elem_bytes)` do not overlap, using checked
-/// arithmetic before any mutable borrow or slice creation.
+/// Raw byte range of a live borrowed buffer used for overlap checks before
+/// acquiring any mutable NumPy borrow.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ByteSpan<'a> {
+    ptr: *const u8,
+    byte_len: usize,
+    name: &'a str,
+}
+
+impl<'a> ByteSpan<'a> {
+    /// Construct a `ByteSpan` from a live typed Rust slice `&[T]`.
+    #[inline]
+    pub(crate) fn from_slice<T>(name: &'a str, slice: &[T]) -> Self {
+        Self {
+            ptr: slice.as_ptr().cast::<u8>(),
+            byte_len: std::mem::size_of_val(slice),
+            name,
+        }
+    }
+
+    /// Construct a `ByteSpan` from a raw pointer and byte length.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn from_raw(name: &'a str, ptr: *const u8, byte_len: usize) -> Self {
+        Self {
+            ptr,
+            byte_len,
+            name,
+        }
+    }
+
+    /// Construct a `ByteSpan` from a raw `PyUntypedArray` and element byte size.
+    #[inline]
+    pub(crate) fn from_untyped_array(
+        name: &'a str,
+        arr: &Bound<'_, PyUntypedArray>,
+        elem_bytes: usize,
+    ) -> PyResult<Self> {
+        let byte_len = arr.len().checked_mul(elem_bytes).ok_or_else(|| {
+            crate::argument_err(format!("{name} buffer byte length overflows usize"))
+        })?;
+        let ptr = if byte_len == 0 {
+            std::ptr::null()
+        } else {
+            untyped_array_data_ptr(arr)?
+        };
+        Ok(Self {
+            ptr,
+            byte_len,
+            name,
+        })
+    }
+}
+
+/// Verify two contiguous raw byte spans do not overlap, using checked
+/// address arithmetic before any mutable borrow or slice creation.
 #[inline(never)]
-pub(crate) fn check_disjoint_ranges(
-    a_ptr: *const u8,
-    a_len: usize,
-    b_ptr: *const u8,
-    b_len: usize,
-    elem_bytes: usize,
-    err_msg: &str,
-) -> PyResult<()> {
-    if a_len == 0 || b_len == 0 || elem_bytes == 0 {
+pub(crate) fn check_disjoint_byte_spans(a: ByteSpan<'_>, b: ByteSpan<'_>) -> PyResult<()> {
+    if a.byte_len == 0 || b.byte_len == 0 {
         return Ok(());
     }
-    if a_ptr.is_null() || b_ptr.is_null() {
+    if a.ptr.is_null() || b.ptr.is_null() {
         return Err(crate::argument_err(
             "array data buffer pointer is null".to_string(),
         ));
     }
-    let a_bytes = a_len.checked_mul(elem_bytes).ok_or_else(|| {
-        crate::argument_err("input buffer byte length overflows usize".to_string())
+    let a_start = a.ptr as usize;
+    let b_start = b.ptr as usize;
+    let a_end = a_start.checked_add(a.byte_len).ok_or_else(|| {
+        crate::argument_err(format!("{} buffer address range overflows usize", a.name))
     })?;
-    let b_bytes = b_len.checked_mul(elem_bytes).ok_or_else(|| {
-        crate::argument_err("output buffer byte length overflows usize".to_string())
-    })?;
-    let a_start = a_ptr as usize;
-    let b_start = b_ptr as usize;
-    let a_end = a_start.checked_add(a_bytes).ok_or_else(|| {
-        crate::argument_err("input buffer address range overflows usize".to_string())
-    })?;
-    let b_end = b_start.checked_add(b_bytes).ok_or_else(|| {
-        crate::argument_err("output buffer address range overflows usize".to_string())
+    let b_end = b_start.checked_add(b.byte_len).ok_or_else(|| {
+        crate::argument_err(format!("{} buffer address range overflows usize", b.name))
     })?;
     if a_start < b_end && b_start < a_end {
-        return Err(crate::argument_err(err_msg.to_string()));
+        return Err(crate::argument_err(format!(
+            "{} buffer must not overlap {}",
+            b.name, a.name
+        )));
     }
     Ok(())
 }
 
 /// Return the raw data pointer of a non-empty `PyUntypedArray` (or null when empty).
 #[inline]
-pub(crate) fn untyped_array_data_ptr(arr: &Bound<'_, PyUntypedArray>) -> PyResult<*const u8> {
+fn untyped_array_data_ptr(arr: &Bound<'_, PyUntypedArray>) -> PyResult<*const u8> {
     if arr.is_empty() {
         return Ok(std::ptr::null());
     }
@@ -3749,12 +3834,12 @@ pub(crate) fn check_out_shape_1d_or_2d(
 }
 
 #[inline(never)]
-pub(crate) fn borrow_mut_c_array<'py, T: Element>(
-    out: &Bound<'py, PyAny>,
+fn validate_mut_c_array<'py, 'out, 'name, T: Element>(
+    out: &'out Bound<'py, PyAny>,
     dtype_name: &str,
-    name: &str,
+    name: &'name str,
     expected_len: usize,
-) -> PyResult<PyReadwriteArrayDyn<'py, T>> {
+) -> PyResult<(&'out Bound<'py, PyArrayDyn<T>>, ByteSpan<'name>)> {
     let arr = out
         .cast::<PyArrayDyn<T>>()
         .map_err(|_| crate::argument_err(format!("{name} must be a {dtype_name} NumPy ndarray")))?;
@@ -3780,9 +3865,70 @@ pub(crate) fn borrow_mut_c_array<'py, T: Element>(
             "{name} buffer must be properly aligned for {dtype_name}"
         )));
     }
+    let span = ByteSpan::from_untyped_array(name, arr.as_untyped(), std::mem::size_of::<T>())?;
+    Ok((arr, span))
+}
+
+#[inline(never)]
+fn borrow_mut_c_array<'py, T: Element>(
+    arr: &Bound<'py, PyArrayDyn<T>>,
+    name: &str,
+) -> PyResult<PyReadwriteArrayDyn<'py, T>> {
     arr.try_readwrite().map_err(|e| {
         crate::argument_err(format!("{name} buffer must be writable and unaliased: {e}"))
     })
+}
+
+/// Validate C-contiguity, element count, alignment, and raw byte-span
+/// disjointness against all live `inputs` before acquiring a mutable borrow.
+#[inline(never)]
+pub(crate) fn borrow_mut_c_array_disjoint<'py, T: Element>(
+    out: &Bound<'py, PyAny>,
+    dtype_name: &str,
+    name: &str,
+    expected_len: usize,
+    inputs: &[ByteSpan<'_>],
+) -> PyResult<PyReadwriteArrayDyn<'py, T>> {
+    let (arr, out_span) = validate_mut_c_array::<T>(out, dtype_name, name, expected_len)?;
+    for &in_span in inputs {
+        check_disjoint_byte_spans(in_span, out_span)?;
+    }
+    borrow_mut_c_array(arr, name)
+}
+
+/// Validate C-contiguity, element count, alignment, input-output disjointness,
+/// and pairwise output disjointness for a sequence of output buffers before
+/// acquiring any mutable borrow.
+#[inline(never)]
+pub(crate) fn borrow_many_mut_c_arrays_disjoint<'py, T: Element>(
+    outs: &[(&Bound<'py, PyAny>, &str, usize)],
+    dtype_name: &str,
+    inputs: &[ByteSpan<'_>],
+) -> PyResult<Vec<PyReadwriteArrayDyn<'py, T>>> {
+    let mut validated = Vec::with_capacity(outs.len());
+    for &(out, name, expected_len) in outs {
+        validated.push(validate_mut_c_array::<T>(
+            out,
+            dtype_name,
+            name,
+            expected_len,
+        )?);
+    }
+    for &(_, out_span) in &validated {
+        for &in_span in inputs {
+            check_disjoint_byte_spans(in_span, out_span)?;
+        }
+    }
+    for (i, &(_, span_a)) in validated.iter().enumerate() {
+        for &(_, span_b) in validated.iter().skip(i + 1) {
+            check_disjoint_byte_spans(span_a, span_b)?;
+        }
+    }
+    let mut rws = Vec::with_capacity(validated.len());
+    for (arr, out_span) in validated {
+        rws.push(borrow_mut_c_array(arr, out_span.name)?);
+    }
+    Ok(rws)
 }
 
 #[inline]
@@ -4128,17 +4274,63 @@ mod tests {
     }
 
     #[test]
-    fn check_disjoint_ranges_rejects_overlap_and_overflow() {
+    fn check_disjoint_byte_spans_rejects_overlap_null_and_overflow() {
+        pyo3::Python::initialize();
         let buf = [0_u8; 64];
         let base = buf.as_ptr();
+        let first_half = ByteSpan::from_raw("in", base, 32);
+        let second_half = ByteSpan::from_raw("out", buf[32..].as_ptr(), 32);
         // Disjoint adjacent ranges pass.
-        assert!(check_disjoint_ranges(base, 4, buf[32..].as_ptr(), 4, 8, "overlap").is_ok());
-        // Empty ranges always pass.
-        assert!(check_disjoint_ranges(base, 0, base, 4, 8, "overlap").is_ok());
-        assert!(check_disjoint_ranges(base, 4, std::ptr::null(), 0, 8, "overlap").is_ok());
+        assert!(check_disjoint_byte_spans(first_half, second_half).is_ok());
+
+        // Empty ranges always pass, even with identical or null pointers.
+        let empty_same = ByteSpan::from_raw("empty", base, 0);
+        let empty_null = ByteSpan::from_raw("empty_null", std::ptr::null(), 0);
+        assert!(check_disjoint_byte_spans(empty_same, first_half).is_ok());
+        assert!(check_disjoint_byte_spans(first_half, empty_null).is_ok());
+
         // Partial sub-range overlap rejected.
-        assert!(check_disjoint_ranges(base, 4, buf[24..].as_ptr(), 4, 8, "overlap").is_err());
-        // Byte-length overflow rejected cleanly.
-        assert!(check_disjoint_ranges(base, usize::MAX, base, 1, 8, "overlap").is_err());
+        let overlapping = ByteSpan::from_raw("out", buf[24..].as_ptr(), 32);
+        assert!(check_disjoint_byte_spans(first_half, overlapping).is_err());
+
+        // Cross-dtype heterogeneous slices (`f32`, `f64`, `u64`, `u32`, `u8`, `bool`).
+        let f64_arr = [0.0_f64; 4];
+        let f32_arr = [0.0_f32; 4];
+        let u64_arr = [0_u64; 4];
+        let u32_arr = [0_u32; 4];
+        let u8_arr = [0_u8; 4];
+        let bool_arr = [false; 4];
+        assert!(check_disjoint_byte_spans(
+            ByteSpan::from_slice("f64", &f64_arr),
+            ByteSpan::from_slice("f32", &f32_arr),
+        )
+        .is_ok());
+        assert!(check_disjoint_byte_spans(
+            ByteSpan::from_slice("u64", &u64_arr),
+            ByteSpan::from_slice("u32", &u32_arr),
+        )
+        .is_ok());
+        assert!(check_disjoint_byte_spans(
+            ByteSpan::from_slice("u8", &u8_arr),
+            ByteSpan::from_slice("bool", &bool_arr),
+        )
+        .is_ok());
+        let cross_overlap = ByteSpan::from_raw(
+            "out_f32",
+            f64_arr.as_ptr().cast::<u8>().wrapping_add(4),
+            std::mem::size_of::<f32>(),
+        );
+        assert!(
+            check_disjoint_byte_spans(ByteSpan::from_slice("in_f64", &f64_arr), cross_overlap)
+                .is_err()
+        );
+
+        // Non-empty null pointer rejected cleanly.
+        let non_empty_null = ByteSpan::from_raw("null_buf", std::ptr::null(), 8);
+        assert!(check_disjoint_byte_spans(non_empty_null, first_half).is_err());
+
+        // Address range overflow rejected cleanly.
+        let overflowing = ByteSpan::from_raw("overflow", base, usize::MAX);
+        assert!(check_disjoint_byte_spans(overflowing, first_half).is_err());
     }
 }

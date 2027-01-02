@@ -11,15 +11,18 @@ across all 7 FullPos grid families), and ``output = "omega" | "w" | "sigma_dot"`
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from .._grid_utils import (
+    RegularGridOrient,
+    _chunk_slices,
     _resolve_regular_grid_orient,
     _validate_regular_coord_alignment,
 )
-from .._resource_budget import scoped_threads
+from .._resource_budget import resolve_slab_chunk_size, scoped_threads
 from .._xarray_compat import (
     import_xarray,
     is_dask_array,
@@ -257,18 +260,98 @@ def _compute_divergence_from_uv_da(
         orient = _resolve_regular_grid_orient(u_ord, hdims, grid_obj)
         h_axes = tuple(range(len(lead_dims), len(ordered_dims)))
         axis_arg: int | tuple[int, ...] = h_axes[0] if len(h_axes) == 1 else h_axes
-        u_in = orient.to_canonical(np.asarray(u_ord.values))
-        v_in = orient.to_canonical(np.asarray(v_ord.values))
-        _vor, div_spec = spectral_vordiv(
-            u_in,
-            v_in,
-            grid=grid_obj,
-            ntrunc=ntrunc,
-            axis=axis_arg,
-        )
-        div_vals = orient.from_canonical(
-            spectral_synthesis(div_spec, grid=grid_obj, ntrunc=ntrunc, axis=-1)
-        )
+        u_arr = np.asarray(u_ord.values)
+        v_arr = np.asarray(v_ord.values)
+        lead_shape = tuple(int(u_ord.sizes[d]) for d in lead_dims)
+        caller_hshape = tuple(int(u_ord.sizes[d]) for d in hdims)
+        if orient.is_identity:
+            _vor, div_spec = spectral_vordiv(
+                u_arr,
+                v_arr,
+                grid=grid_obj,
+                ntrunc=ntrunc,
+                axis=axis_arg,
+            )
+            div_vals = spectral_synthesis(
+                div_spec, grid=grid_obj, ntrunc=ntrunc, axis=-1
+            )
+        elif not lead_shape:
+            work_dtype = (
+                np.dtype(np.float32)
+                if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
+                else np.dtype(np.float64)
+            )
+            u_in = orient.to_canonical_into(
+                u_arr, np.empty(horiz_shape, dtype=work_dtype)
+            )
+            v_in = orient.to_canonical_into(
+                v_arr, np.empty(horiz_shape, dtype=work_dtype)
+            )
+            _vor, div_spec = spectral_vordiv(
+                u_in,
+                v_in,
+                grid=grid_obj,
+                ntrunc=ntrunc,
+                axis=axis_arg,
+                chunk_size=None,
+            )
+            div_canon = spectral_synthesis(
+                div_spec, grid=grid_obj, ntrunc=ntrunc, axis=-1, chunk_size=None
+            )
+            div_vals = np.empty(caller_hshape, dtype=div_canon.dtype)
+            orient.from_canonical_into(div_canon, div_vals)
+        else:
+            n_fields = math.prod(lead_shape)
+            work_dtype = (
+                np.dtype(np.float32)
+                if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
+                else np.dtype(np.float64)
+            )
+            if n_fields == 0:
+                div_vals = np.empty((*lead_shape, *caller_hshape), dtype=work_dtype)
+            else:
+                slab_k = resolve_slab_chunk_size(
+                    n_fields,
+                    grid_obj.size,
+                    work_dtype.itemsize,
+                    n_active_fields=3,
+                )
+                u_buf = np.empty((slab_k, *horiz_shape), dtype=work_dtype)
+                v_buf = np.empty((slab_k, *horiz_shape), dtype=work_dtype)
+                div_out: np.ndarray | None = None
+                slab_h_axes: int | tuple[int, ...] = (
+                    1 if len(horiz_shape) == 1 else (1, 2)
+                )
+                for start, stop in _chunk_slices(n_fields, slab_k):
+                    k = stop - start
+                    u_slab = orient.extract_slab_into(
+                        u_arr, start, stop, lead_shape=lead_shape, out=u_buf[:k]
+                    )
+                    v_slab = orient.extract_slab_into(
+                        v_arr, start, stop, lead_shape=lead_shape, out=v_buf[:k]
+                    )
+                    _vor, div_spec = spectral_vordiv(
+                        u_slab,
+                        v_slab,
+                        grid=grid_obj,
+                        ntrunc=ntrunc,
+                        axis=slab_h_axes,
+                        chunk_size=None,
+                    )
+                    div_canon = spectral_synthesis(
+                        div_spec,
+                        grid=grid_obj,
+                        ntrunc=ntrunc,
+                        axis=-1,
+                        chunk_size=None,
+                    )
+                    if div_out is None:
+                        div_out = np.empty(
+                            (n_fields, *caller_hshape), dtype=div_canon.dtype
+                        )
+                    orient.from_canonical_into(div_canon, div_out[start:stop])
+                assert div_out is not None
+                div_vals = div_out.reshape((*lead_shape, *caller_hshape))
         coords = {
             str(k): (c.dims, c.values, dict(c.attrs))
             for k, c in u_ord.coords.items()
@@ -307,6 +390,7 @@ def _resolve_lnps_gradient(
     other_shape: tuple[int, ...],
     work_dtype: np.dtype[Any],
     grad_lnps_cached: tuple[np.ndarray, np.ndarray] | None = None,
+    orient: RegularGridOrient | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Horizontal gradient ``(d ln ps / dx, d ln ps / dy)`` in ``work_dtype``."""
     if grad_lnps_cached is not None:
@@ -326,8 +410,20 @@ def _resolve_lnps_gradient(
         ps_h_axes = tuple(ax if ax < v_axis else ax - 1 for ax in h_axes)
     else:
         ps_h_axes = _find_horiz_axes(ps_arr.shape, ps_arr.ndim, horiz_shape)
-    axis_arg: int | tuple[int, ...] = ps_h_axes[0] if len(ps_h_axes) == 1 else ps_h_axes
-    gx_64, gy_64 = nabla_gradient(np.log(ps_arr), grid=grid_obj, axis=axis_arg)
+    if orient is not None and not orient.is_identity:
+        lead_axes = tuple(i for i in range(ps_arr.ndim) if i not in ps_h_axes)
+        perm = lead_axes + ps_h_axes
+        inv_perm = tuple(int(v) for v in np.argsort(perm))
+        ps_c = orient.to_canonical(np.transpose(ps_arr, perm))
+        tail_axes = tuple(range(len(lead_axes), ps_c.ndim))
+        gx_c, gy_c = nabla_gradient(np.log(ps_c), grid=grid_obj, axis=tail_axes)
+        gx_64 = np.transpose(orient.from_canonical(gx_c), inv_perm)
+        gy_64 = np.transpose(orient.from_canonical(gy_c), inv_perm)
+    else:
+        axis_arg: int | tuple[int, ...] = (
+            ps_h_axes[0] if len(ps_h_axes) == 1 else ps_h_axes
+        )
+        gx_64, gy_64 = nabla_gradient(np.log(ps_arr), grid=grid_obj, axis=axis_arg)
     return np.asarray(gx_64, dtype=work_dtype), np.asarray(gy_64, dtype=work_dtype)
 
 
@@ -393,6 +489,7 @@ def _grad_lnps_columns(
     h_axes: tuple[int, ...],
     shape: tuple[int, ...],
     work_dtype: np.dtype[Any],
+    orient: RegularGridOrient | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """``(d ln ps / dx, d ln ps / dy)`` as flat ``float64`` per-column vectors.
 
@@ -408,6 +505,7 @@ def _grad_lnps_columns(
         h_axes=h_axes,
         other_shape=other_shape,
         work_dtype=work_dtype,
+        orient=orient,
     )
     out: list[np.ndarray] = []
     for g in (gx, gy):
@@ -1711,6 +1809,8 @@ class StreamingVerticalVelocityAccumulator:
         )
         self._is_hybrid = hybrid_coefficients is not None
         self._lnps_grad_cached: tuple[np.ndarray, np.ndarray] | None = None
+        self._lnps_grad_orient: RegularGridOrient | None = None
+        self._ps_orient: RegularGridOrient | None = None
 
         other_shape = self._outer_shape + self._inner_shape
         ncol = self._n_outer * self._n_inner
@@ -1731,7 +1831,29 @@ class StreamingVerticalVelocityAccumulator:
         sp_norm = normalize_surface_pressure_to_pa(
             surface_pressure, allow_lnsp=True, update_attrs=True
         )
-        sp_val = _unwrap(sp_norm)
+        if (
+            sp_norm is not None
+            and is_dataarray(sp_norm)
+            and self._grid is not None
+            and self._h_axes is not None
+        ):
+            sp_aligned = align_surface_da_canonical(
+                sp_norm, other_shape, grid=self._grid
+            )
+            horiz_shape = _grid_horiz_shape(self._grid)
+            ps_h_axes = (
+                tuple(ax if ax < self._axis else ax - 1 for ax in self._h_axes)
+                if sp_aligned.shape == other_shape
+                else _find_horiz_axes(sp_aligned.shape, sp_aligned.ndim, horiz_shape)
+            )
+            if len(ps_h_axes) == 2:
+                ps_hdims = tuple(str(sp_aligned.dims[ax]) for ax in ps_h_axes)
+                self._ps_orient = _resolve_regular_grid_orient(
+                    sp_aligned, ps_hdims, self._grid
+                )
+            sp_val: Any = np.asarray(sp_aligned.values)
+        else:
+            sp_val = _unwrap(sp_norm)
         self._ps_raw = None if sp_val is None else np.asarray(sp_val, dtype=np.float64)
         dt_val = _unwrap(dlnps_dt)
         p_val = _unwrap_coord(pressure)
@@ -1872,6 +1994,27 @@ class StreamingVerticalVelocityAccumulator:
 
         u_raw: np.ndarray | None = None
         v_raw: np.ndarray | None = None
+        orient: RegularGridOrient | None = None
+
+        def _resolve_chunk_orient(u_obj: Any, v_obj: Any) -> RegularGridOrient | None:
+            assert self._grid is not None and self._h_axes is not None
+            u_is_da = is_dataarray(u_obj)
+            v_is_da = is_dataarray(v_obj)
+            if not (u_is_da or v_is_da):
+                return None
+            ref_da = u_obj if u_is_da else v_obj
+            hdims = tuple(str(ref_da.dims[ax]) for ax in self._h_axes)
+            if u_is_da and v_is_da:
+                _validate_regular_coord_alignment(
+                    u_obj,
+                    v_obj,
+                    hdims,
+                    ref_label="u",
+                    other_label="v",
+                    grid=self._grid,
+                )
+            return _resolve_regular_grid_orient(ref_da, hdims, self._grid)
+
         if div_chunk is None:
             if u_chunk is None or v_chunk is None:
                 raise ValueError("provide div_chunk or both u_chunk and v_chunk")
@@ -1881,13 +2024,32 @@ class StreamingVerticalVelocityAccumulator:
                 )
             u_raw = np.asarray(u_chunk.values if is_dataarray(u_chunk) else u_chunk)
             v_raw = np.asarray(v_chunk.values if is_dataarray(v_chunk) else v_chunk)
-            div_nd = _compute_divergence_from_uv(
-                u_raw,
-                v_raw,
-                grid_obj=self._grid,
-                h_axes=self._h_axes,
-                ntrunc=self._ntrunc,
-            )
+            orient = _resolve_chunk_orient(u_chunk, v_chunk)
+            if orient is not None and not orient.is_identity:
+                other_axes = tuple(
+                    i for i in range(u_raw.ndim) if i not in self._h_axes
+                )
+                perm = other_axes + self._h_axes
+                inv_perm = tuple(int(v) for v in np.argsort(perm))
+                u_t = orient.to_canonical(np.transpose(u_raw, perm))
+                v_t = orient.to_canonical(np.transpose(v_raw, perm))
+                tail_axes = tuple(range(len(other_axes), u_t.ndim))
+                div_t = _compute_divergence_from_uv(
+                    u_t,
+                    v_t,
+                    grid_obj=self._grid,
+                    h_axes=tail_axes,
+                    ntrunc=self._ntrunc,
+                )
+                div_nd = np.transpose(orient.from_canonical(div_t), inv_perm)
+            else:
+                div_nd = _compute_divergence_from_uv(
+                    u_raw,
+                    v_raw,
+                    grid_obj=self._grid,
+                    h_axes=self._h_axes,
+                    ntrunc=self._ntrunc,
+                )
             div_3d, chunk_levels = self._to_chunk_3d(
                 div_nd, "div_chunk", dtype=target_dtype
             )
@@ -1908,9 +2070,11 @@ class StreamingVerticalVelocityAccumulator:
                     )
                 u_raw = np.asarray(u_chunk.values if is_dataarray(u_chunk) else u_chunk)
                 v_raw = np.asarray(v_chunk.values if is_dataarray(v_chunk) else v_chunk)
+                orient = _resolve_chunk_orient(u_chunk, v_chunk)
 
         fused_kw: dict[str, Any] = {}
         grad_pair: tuple[np.ndarray, np.ndarray] | None = None
+        grad_orient: RegularGridOrient | None = None
         if (
             u_grad_lnps_chunk is None
             and u_raw is not None
@@ -1919,7 +2083,20 @@ class StreamingVerticalVelocityAccumulator:
             and self._ps_raw is not None
         ):
             assert self._grid is not None and self._h_axes is not None
-            if target_dtype == self._dtype and self._lnps_grad_cached is not None:
+            if (
+                self._ps_orient is not None
+                and orient is not None
+                and self._ps_orient != orient
+            ):
+                raise ValueError(
+                    "surface_pressure and u/v have mismatched regular horizontal coordinate orientation"
+                )
+            grad_orient = self._ps_orient if self._ps_orient is not None else orient
+            if (
+                target_dtype == self._dtype
+                and self._lnps_grad_cached is not None
+                and self._lnps_grad_orient == grad_orient
+            ):
                 grad_pair = self._lnps_grad_cached
             else:
                 grad_pair = _grad_lnps_columns(
@@ -1929,6 +2106,7 @@ class StreamingVerticalVelocityAccumulator:
                     h_axes=self._h_axes,
                     shape=self._shape,
                     work_dtype=target_dtype,
+                    orient=grad_orient,
                 )
             gx_cols, gy_cols = grad_pair
             u_3d, _ = self._to_chunk_3d(
@@ -1981,8 +2159,12 @@ class StreamingVerticalVelocityAccumulator:
         if target_dtype != self._dtype:
             self._dtype = target_dtype
             self._lnps_grad_cached = grad_pair
-        elif grad_pair is not None and self._lnps_grad_cached is None:
+            self._lnps_grad_orient = grad_orient
+        elif grad_pair is not None and (
+            self._lnps_grad_cached is None or self._lnps_grad_orient != grad_orient
+        ):
             self._lnps_grad_cached = grad_pair
+            self._lnps_grad_orient = grad_orient
         out_arr = np.asarray(out)
         out_nlev = int(out_arr.shape[1])
         return out_arr.reshape(self._outer_shape + (out_nlev,) + self._inner_shape)

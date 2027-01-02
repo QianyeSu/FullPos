@@ -32,10 +32,9 @@ use crate::pp_chain::{
     ppuv_linear_point, should_parallelize, PpExtrapConfig,
 };
 use crate::stream_state::{
-    ensure_not_consumed, fmax_fast, fmin_fast, prepare_hybrid_geom,
-    prepare_hybrid_geom_tolerant_checked, reset_vec_with, validate_hybrid_coeffs, ChunkSeamState,
-    FloatSlice, HydrostaticStreamState, RowBuf, StreamDirection, StreamingAccumulator,
-    StreamingMemoryEstimate,
+    ensure_not_consumed, fmax_fast, fmin_fast, reset_vec_with, validate_hybrid_stream_grid,
+    ChunkSeamState, FloatSlice, FloatSliceIn, HydrostaticStreamState, RowBuf, StreamDirection,
+    StreamingAccumulator, StreamingMemoryEstimate,
 };
 
 #[inline]
@@ -217,18 +216,9 @@ impl StreamingConservativeRemapAccumulator {
         config: ConservativeRemapConfig,
         input_itemsize: usize,
     ) -> Result<Self> {
-        if ak.len() != bk.len() || ak.len() < 2 {
-            return Err(FullposError::InvalidArgument(
-                "ak/bk must have matching lengths >= 2".to_string(),
-            ));
-        }
-        let nlev = ak.len() - 1;
-        let ncol = ps.len();
-        if ncol == 0 {
-            validate_hybrid_coeffs(ak, bk, nlev)?;
-        } else {
-            prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
-        }
+        let grid = validate_hybrid_stream_grid(ak, bk, ps, 1, false, true)?;
+        let nlev = grid.nlev;
+        let ncol = grid.ncol;
         Self::new_inner(
             ncol,
             nlev,
@@ -260,50 +250,20 @@ impl StreamingConservativeRemapAccumulator {
         config: ConservativeRemapConfig,
         input_itemsize: usize,
     ) -> Result<Self> {
-        if ak.len() != bk.len() || ak.len() < 2 {
-            return Err(FullposError::InvalidArgument(
-                "ak/bk must have matching lengths >= 2".to_string(),
-            ));
-        }
-        if tgt_ak.len() != tgt_bk.len() || tgt_ak.len() < 2 {
-            return Err(FullposError::InvalidArgument(
-                "target ak/bk must have matching lengths >= 2".to_string(),
-            ));
-        }
-        let nlev = ak.len() - 1;
-        let nout = tgt_ak.len() - 1;
-        let ncol = ps.len();
-        if ncol == 0 {
-            validate_hybrid_coeffs(ak, bk, nlev)?;
-            validate_hybrid_coeffs(tgt_ak, tgt_bk, nout)?;
-            if let Some(tps) = tgt_ps {
-                if !tps.is_empty() {
-                    return Err(FullposError::DimensionMismatch {
-                        expected: "tgt_ps len 0".to_string(),
-                        actual: tps.len().to_string(),
-                    });
-                }
+        let src_grid = validate_hybrid_stream_grid(ak, bk, ps, 1, false, true)?;
+        let nlev = src_grid.nlev;
+        let ncol = src_grid.ncol;
+        if let Some(tps) = tgt_ps {
+            if tps.len() != ncol {
+                return Err(FullposError::DimensionMismatch {
+                    expected: format!("tgt_ps len {ncol}"),
+                    actual: tps.len().to_string(),
+                });
             }
-            return Self::new_inner::<f64>(
-                0,
-                nlev,
-                nout,
-                ak.to_vec(),
-                bk.to_vec(),
-                Vec::new(),
-                Vec::new(),
-                None,
-                tgt_ak.to_vec(),
-                tgt_bk.to_vec(),
-                Vec::new(),
-                false,
-                config,
-                input_itemsize,
-            );
         }
-        prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
         let eff_tgt_ps = tgt_ps.unwrap_or(ps);
-        let tgt_geom = prepare_hybrid_geom(tgt_ak, tgt_bk, nout, eff_tgt_ps, ncol)?;
+        let tgt_grid = validate_hybrid_stream_grid(tgt_ak, tgt_bk, eff_tgt_ps, 1, false, true)?;
+        let nout = tgt_grid.nlev;
         Self::new_inner::<f64>(
             ncol,
             nlev,
@@ -316,7 +276,7 @@ impl StreamingConservativeRemapAccumulator {
             tgt_ak.to_vec(),
             tgt_bk.to_vec(),
             tgt_ps.map(|s| s.to_vec()).unwrap_or_default(),
-            tgt_geom.reversed,
+            tgt_grid.reversed,
             config,
             input_itemsize,
         )
@@ -364,25 +324,16 @@ impl StreamingConservativeRemapAccumulator {
         config: ConservativeRemapConfig,
         input_itemsize: usize,
     ) -> Result<Self> {
-        if tgt_ak.len() != tgt_bk.len() || tgt_ak.len() < 2 {
-            return Err(FullposError::InvalidArgument(
-                "target ak/bk must have matching lengths >= 2".to_string(),
-            ));
-        }
-        let nout = tgt_ak.len() - 1;
         let src_1d = parse_src_p_half_1d(src_p_half_1d, nlev)?;
-        let tgt_rev = if ncol == 0 {
-            validate_hybrid_coeffs(tgt_ak, tgt_bk, nout)?;
-            if !tgt_ps.is_empty() {
-                return Err(FullposError::DimensionMismatch {
-                    expected: "tgt_ps len 0".to_string(),
-                    actual: tgt_ps.len().to_string(),
-                });
-            }
-            false
-        } else {
-            prepare_hybrid_geom(tgt_ak, tgt_bk, nout, tgt_ps, ncol)?.reversed
-        };
+        if tgt_ps.len() != ncol {
+            return Err(FullposError::DimensionMismatch {
+                expected: format!("tgt_ps len {ncol}"),
+                actual: tgt_ps.len().to_string(),
+            });
+        }
+        let tgt_grid = validate_hybrid_stream_grid(tgt_ak, tgt_bk, tgt_ps, 1, false, true)?;
+        let nout = tgt_grid.nlev;
+        let tgt_rev = tgt_grid.reversed;
         Self::new_inner::<f64>(
             ncol,
             nlev,
@@ -533,6 +484,32 @@ impl StreamingConservativeRemapAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(q_chunk),
+            src_p_half_chunk.map(P::as_float_slice),
+            p_is_1d,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest contiguous top-down source chunk `[k_start, k_stop)` using per-field borrowed
+    /// `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        q_chunk: FloatSliceIn<'_>,
+        src_p_half_chunk: Option<FloatSliceIn<'_>>,
+        p_is_1d: bool,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let q_s = FloatSlice::from(q_chunk);
+        let p_opt = src_p_half_chunk.map(FloatSlice::from);
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -542,16 +519,16 @@ impl StreamingConservativeRemapAccumulator {
                 actual: (n_outer * n_inner).to_string(),
             });
         }
-        if q_chunk.len() != self.ncol * chunk_levels {
+        if q_s.len() != self.ncol * chunk_levels {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("q_chunk len {}", self.ncol * chunk_levels),
-                actual: q_chunk.len().to_string(),
+                actual: q_s.len().to_string(),
             });
         }
 
         let is_hybrid = !self.src_ak.is_empty();
         if !is_hybrid && self.src_p_half_1d.is_empty() {
-            let p_s = src_p_half_chunk.ok_or_else(|| {
+            let p_s = p_opt.ok_or_else(|| {
                 FullposError::InvalidArgument(
                     "src_p_half_chunk is required for chunked pressure remapping".to_string(),
                 )
@@ -575,15 +552,7 @@ impl StreamingConservativeRemapAccumulator {
             return Ok(());
         }
 
-        self.update_chunk_inner(
-            k_start,
-            k_stop,
-            FloatSlice::from_slice(q_chunk),
-            src_p_half_chunk.map(FloatSlice::from_slice),
-            p_is_1d,
-            n_outer,
-            n_inner,
-        )
+        self.update_chunk_inner(k_start, k_stop, q_s, p_opt, p_is_1d, n_outer, n_inner)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1877,24 +1846,9 @@ impl StreamingVerticalInterpAccumulator {
     ) -> Result<Self> {
         constants.validate()?;
         extrap.validate()?;
-        if ak.len() != bk.len() || ak.len() < 2 {
-            return Err(FullposError::InvalidArgument(
-                "ak/bk must have matching lengths >= 2".to_string(),
-            ));
-        }
-        let nlev = ak.len() - 1;
-        let ncol = ps.len();
-        if ncol == 0 {
-            validate_hybrid_coeffs(ak, bk, nlev)?;
-        } else {
-            let (core, _has_invalid_ps) =
-                prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
-            if core.reversed {
-                return Err(FullposError::InvalidArgument(
-                    "StreamingVerticalInterpAccumulator requires top-to-bottom (increasing pressure) hybrid coefficients (ak, bk)".to_string(),
-                ));
-            }
-        }
+        let grid = validate_hybrid_stream_grid(ak, bk, ps, 2, true, false)?;
+        let nlev = grid.nlev;
+        let ncol = grid.ncol;
         let expected_tgt = if target_is_1d { nout } else { ncol * nout };
         if target_pressures.len() != expected_tgt {
             return Err(FullposError::DimensionMismatch {
@@ -2051,6 +2005,29 @@ impl StreamingVerticalInterpAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(f0_chunk),
+            f1_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up chunk `[k_start, k_stop)` using per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        f0_chunk: FloatSliceIn<'_>,
+        f1_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let f0_s = FloatSlice::from(f0_chunk);
+        let f1_s = f1_chunk.map(FloatSlice::from);
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -2060,18 +2037,18 @@ impl StreamingVerticalInterpAccumulator {
                 actual: (n_outer * n_inner).to_string(),
             });
         }
-        if f0_chunk.len() != self.ncol * chunk_levels {
+        if f0_s.len() != self.ncol * chunk_levels {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("f0_chunk len {}", self.ncol * chunk_levels),
-                actual: f0_chunk.len().to_string(),
+                actual: f0_s.len().to_string(),
             });
         }
-        if matches!(self.mode, VerticalStreamInterpMode::Ppuv) && f1_chunk.is_none() {
+        if matches!(self.mode, VerticalStreamInterpMode::Ppuv) && f1_s.is_none() {
             return Err(FullposError::InvalidArgument(
                 "Ppuv streaming update requires both u (f0) and v (f1) chunks".to_string(),
             ));
         }
-        if let Some(f1) = f1_chunk {
+        if let Some(f1) = f1_s {
             if f1.len() != self.ncol * chunk_levels {
                 return Err(FullposError::DimensionMismatch {
                     expected: format!("f1_chunk len {}", self.ncol * chunk_levels),
@@ -2080,20 +2057,12 @@ impl StreamingVerticalInterpAccumulator {
             }
         }
         let thermo = self.constants.into_effective_custom()?;
-        if std::mem::size_of::<T>() > 4 {
+        if f0_s.is_f64() || f1_s.is_some_and(FloatSlice::is_f64) {
             self.out0.promote_to_f64();
             self.out1.promote_to_f64();
-            self.input_itemsize = self.input_itemsize.max(std::mem::size_of::<T>());
+            self.input_itemsize = self.input_itemsize.max(std::mem::size_of::<f64>());
         }
-        self.update_chunk_impl(
-            k_start,
-            k_stop,
-            FloatSlice::from_slice(f0_chunk),
-            f1_chunk.map(FloatSlice::from_slice),
-            n_outer,
-            n_inner,
-            thermo,
-        )
+        self.update_chunk_impl(k_start, k_stop, f0_s, f1_s, n_outer, n_inner, thermo)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3513,6 +3482,9 @@ pub struct StreamingOceanVerticalAccumulator {
     sigma_env: Vec<f64>,
     first_coord: Vec<f64>,
     last_coord: Vec<f64>,
+    last_mono_z: Vec<f64>,
+    last_1d_z: f64,
+    sign_1d: i8,
     first_val: Vec<f64>,
     last_val: Vec<f64>,
     has_wet: Vec<u8>,
@@ -3663,6 +3635,9 @@ impl StreamingOceanVerticalAccumulator {
             sigma_env: vec![f64::NEG_INFINITY; ncol],
             first_coord: vec![f64::NAN; ncol],
             last_coord: vec![f64::NAN; ncol],
+            last_mono_z: vec![f64::NAN; ncol],
+            last_1d_z: f64::NAN,
+            sign_1d: 0,
             first_val: vec![f64::NAN; ncol],
             last_val: vec![f64::NAN; ncol],
             has_wet: vec![0; ncol],
@@ -3718,6 +3693,37 @@ impl StreamingOceanVerticalAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(values_chunk),
+            P::as_float_slice(coord_chunk),
+            coord_is_1d,
+            temp_chunk.map(T::as_float_slice),
+            sal_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest top-down chunk `[k_start, k_stop)` using per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        values_chunk: FloatSliceIn<'_>,
+        coord_chunk: FloatSliceIn<'_>,
+        coord_is_1d: bool,
+        temp_chunk: Option<FloatSliceIn<'_>>,
+        sal_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let values_s = FloatSlice::from(values_chunk);
+        let coord_s = FloatSlice::from(coord_chunk);
+        let temp_s = temp_chunk.map(FloatSlice::from);
+        let sal_s = sal_chunk.map(FloatSlice::from);
         ensure_not_consumed(self.consumed)?;
         self.seam.validate_chunk_range(k_start, k_stop)?;
         let chunk_levels = k_stop - k_start;
@@ -3727,10 +3733,10 @@ impl StreamingOceanVerticalAccumulator {
                 actual: (n_outer * n_inner).to_string(),
             });
         }
-        if values_chunk.len() != self.ncol * chunk_levels {
+        if values_s.len() != self.ncol * chunk_levels {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("values_chunk len {}", self.ncol * chunk_levels),
-                actual: values_chunk.len().to_string(),
+                actual: values_s.len().to_string(),
             });
         }
         let exp_c_levs = if matches!(self.mode, OceanStreamMode::ConservativeDepth) {
@@ -3743,15 +3749,15 @@ impl StreamingOceanVerticalAccumulator {
         } else {
             self.ncol * exp_c_levs
         };
-        if coord_chunk.len() != exp_c_len {
+        if coord_s.len() != exp_c_len {
             return Err(FullposError::DimensionMismatch {
                 expected: format!("coord_chunk len {exp_c_len}"),
-                actual: coord_chunk.len().to_string(),
+                actual: coord_s.len().to_string(),
             });
         }
 
         if matches!(self.mode, OceanStreamMode::Isopycnal { .. }) {
-            let (Some(ts), Some(ss)) = (temp_chunk, sal_chunk) else {
+            let (Some(ts), Some(ss)) = (temp_s, sal_s) else {
                 return Err(FullposError::InvalidArgument(
                     "Isopycnal streaming requires temperature and salinity chunks".to_string(),
                 ));
@@ -3771,11 +3777,11 @@ impl StreamingOceanVerticalAccumulator {
         self.update_chunk_inner(
             k_start,
             k_stop,
-            FloatSlice::from_slice(values_chunk),
-            FloatSlice::from_slice(coord_chunk),
+            values_s,
+            coord_s,
             coord_is_1d,
-            temp_chunk.map(FloatSlice::from_slice),
-            sal_chunk.map(FloatSlice::from_slice),
+            temp_s,
+            sal_s,
             n_outer,
             n_inner,
         )
@@ -3814,6 +3820,38 @@ impl StreamingOceanVerticalAccumulator {
         } else {
             &[]
         };
+        if coord_is_1d && matches!(self.mode, OceanStreamMode::Depth { .. }) {
+            let mut prev = self.last_1d_z;
+            let mut sign = self.sign_1d;
+            for (lk, &zk) in coord_1d_buf.iter().enumerate() {
+                let k = k_start + lk;
+                if !zk.is_finite() {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "src_z[{k}] must be finite, got {zk}"
+                    )));
+                }
+                if prev.is_finite() {
+                    if sign == 0 {
+                        if zk > prev {
+                            sign = 1;
+                        } else if zk < prev {
+                            sign = -1;
+                        } else {
+                            return Err(FullposError::InvalidArgument(format!(
+                                "src_z must be finite and strictly monotonic (got {prev}, {zk})"
+                            )));
+                        }
+                    } else if (sign as f64) * zk <= (sign as f64) * prev {
+                        return Err(FullposError::InvalidArgument(format!(
+                            "src_z must be strictly monotonic at index {k}"
+                        )));
+                    }
+                }
+                prev = zk;
+            }
+            self.last_1d_z = prev;
+            self.sign_1d = sign;
+        }
 
         let Self {
             mode,
@@ -3830,6 +3868,7 @@ impl StreamingOceanVerticalAccumulator {
             sigma_env,
             first_coord,
             last_coord,
+            last_mono_z,
             first_val,
             last_val,
             has_wet,
@@ -3866,6 +3905,7 @@ impl StreamingOceanVerticalAccumulator {
             dst_coords,
             dst_is_1d: *dst_is_1d,
             dst_order: *dst_order,
+            coord_is_1d,
             bad_mono: &bad_mono,
         };
 
@@ -3882,6 +3922,7 @@ impl StreamingOceanVerticalAccumulator {
             sigma_env,
             first_coord,
             last_coord,
+            last_mono_z,
             first_val,
             last_val,
             has_wet,
@@ -3954,6 +3995,7 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
             + self.sigma_env.len()
             + self.first_coord.len()
             + self.last_coord.len()
+            + self.last_mono_z.len()
             + self.first_val.len()
             + self.last_val.len()
             + self.pchip_z.len()
@@ -4004,6 +4046,9 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
         reset_vec_with(&mut self.sigma_env, self.ncol, f64::NEG_INFINITY);
         reset_vec_with(&mut self.first_coord, self.ncol, f64::NAN);
         reset_vec_with(&mut self.last_coord, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.last_mono_z, self.ncol, f64::NAN);
+        self.last_1d_z = f64::NAN;
+        self.sign_1d = 0;
         reset_vec_with(&mut self.first_val, self.ncol, f64::NAN);
         reset_vec_with(&mut self.last_val, self.ncol, f64::NAN);
         reset_vec_with(&mut self.has_wet, self.ncol, 0);
@@ -4079,6 +4124,7 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
         drop(std::mem::take(&mut self.sigma_env));
         drop(std::mem::take(&mut self.first_coord));
         drop(std::mem::take(&mut self.last_coord));
+        drop(std::mem::take(&mut self.last_mono_z));
         drop(std::mem::take(&mut self.first_val));
         drop(std::mem::take(&mut self.last_val));
         drop(std::mem::take(&mut self.has_wet));
@@ -4743,6 +4789,7 @@ struct OceanCtx<'a> {
     dst_coords: &'a [f64],
     dst_is_1d: bool,
     dst_order: DstCoordOrder,
+    coord_is_1d: bool,
     bad_mono: &'a std::sync::atomic::AtomicBool,
 }
 
@@ -4780,33 +4827,40 @@ fn validate_ocean_edge_grid(edges: &[f64], ncells: usize, label: &str) -> Result
     Ok(())
 }
 
-#[inline]
+#[inline(always)]
 fn check_ocean_depth_mono(
     tile: &mut OceanTile<'_>,
     lj: usize,
     zk: f64,
     ctx: &OceanCtx<'_>,
 ) -> bool {
-    if tile.has_wet[lj] == 0 {
-        return true;
-    }
-    let prev = tile.last_coord[lj];
-    let sign = tile.src_sign[lj];
-    if sign == 0 {
-        if zk > prev {
-            tile.src_sign[lj] = 1;
-            return true;
+    let prev = tile.last_mono_z[lj];
+    let ok = if !prev.is_finite() {
+        true
+    } else {
+        let sign = tile.src_sign[lj];
+        if sign == 0 {
+            if zk > prev {
+                tile.src_sign[lj] = 1;
+                true
+            } else if zk < prev {
+                tile.src_sign[lj] = -1;
+                true
+            } else {
+                false
+            }
+        } else {
+            (sign as f64) * zk > (sign as f64) * prev
         }
-        if zk < prev {
-            tile.src_sign[lj] = -1;
-            return true;
-        }
-    } else if (sign as f64) * zk > (sign as f64) * prev {
-        return true;
+    };
+    if ok {
+        tile.last_mono_z[lj] = zk;
+        true
+    } else {
+        ctx.bad_mono
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        false
     }
-    ctx.bad_mono
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    false
 }
 
 struct OceanTile<'a> {
@@ -4817,6 +4871,7 @@ struct OceanTile<'a> {
     sigma_env: &'a mut [f64],
     first_coord: &'a mut [f64],
     last_coord: &'a mut [f64],
+    last_mono_z: &'a mut [f64],
     first_val: &'a mut [f64],
     last_val: &'a mut [f64],
     has_wet: &'a mut [u8],
@@ -4839,6 +4894,7 @@ fn collect_ocean_tiles<'a>(
     sigma_env: &'a mut [f64],
     first_coord: &'a mut [f64],
     last_coord: &'a mut [f64],
+    last_mono_z: &'a mut [f64],
     first_val: &'a mut [f64],
     last_val: &'a mut [f64],
     has_wet: &'a mut [u8],
@@ -4867,6 +4923,7 @@ fn collect_ocean_tiles<'a>(
     let mut r_sig = sigma_env.chunks_exact_mut(n_inner);
     let mut r_fc = first_coord.chunks_exact_mut(n_inner);
     let mut r_lc = last_coord.chunks_exact_mut(n_inner);
+    let mut r_lmz = last_mono_z.chunks_exact_mut(n_inner);
     let mut r_fv = first_val.chunks_exact_mut(n_inner);
     let mut r_lv = last_val.chunks_exact_mut(n_inner);
     let mut r_hw = has_wet.chunks_exact_mut(n_inner);
@@ -4886,6 +4943,7 @@ fn collect_ocean_tiles<'a>(
         Some(row_sig),
         Some(row_fc),
         Some(row_lc),
+        Some(row_lmz),
         Some(row_fv),
         Some(row_lv),
         Some(row_hw),
@@ -4898,6 +4956,7 @@ fn collect_ocean_tiles<'a>(
         r_sig.next(),
         r_fc.next(),
         r_lc.next(),
+        r_lmz.next(),
         r_fv.next(),
         r_lv.next(),
         r_hw.next(),
@@ -4915,6 +4974,7 @@ fn collect_ocean_tiles<'a>(
         let mut it_sig = row_sig.chunks_mut(tile_w);
         let mut it_fc = row_fc.chunks_mut(tile_w);
         let mut it_lc = row_lc.chunks_mut(tile_w);
+        let mut it_lmz = row_lmz.chunks_mut(tile_w);
         let mut it_fv = row_fv.chunks_mut(tile_w);
         let mut it_lv = row_lv.chunks_mut(tile_w);
         let mut it_hw = row_hw.chunks_mut(tile_w);
@@ -4934,6 +4994,7 @@ fn collect_ocean_tiles<'a>(
             Some(sig),
             Some(fc),
             Some(lc),
+            Some(lmz),
             Some(fv),
             Some(lv),
             Some(hw),
@@ -4946,6 +5007,7 @@ fn collect_ocean_tiles<'a>(
             it_sig.next(),
             it_fc.next(),
             it_lc.next(),
+            it_lmz.next(),
             it_fv.next(),
             it_lv.next(),
             it_hw.next(),
@@ -4964,6 +5026,7 @@ fn collect_ocean_tiles<'a>(
                     sigma_env: sig,
                     first_coord: fc,
                     last_coord: lc,
+                    last_mono_z: lmz,
                     first_val: fv,
                     last_val: lv,
                     has_wet: hw,
@@ -5102,7 +5165,11 @@ fn step_ocean_depth_linear_level(
     let dst_off = if ctx.dst_is_1d { 0 } else { j * nout };
     let dst_slice = &ctx.dst_coords[dst_off..dst_off + nout];
     let (floor_min, floor_max) = seafloor_valid_range(b_depth, ctx.positive_down);
-    let wet = zk.is_finite() && val.is_finite() && zk >= floor_min && zk <= floor_max;
+    let coord_valid = zk.is_finite() && zk >= floor_min && zk <= floor_max;
+    if !ctx.coord_is_1d && coord_valid && !check_ocean_depth_mono(tile, lj, zk, ctx) {
+        return;
+    }
+    let wet = coord_valid && val.is_finite();
     if !wet {
         if tile.pchip_len[lj] == 1 && tile.prev_z[lj].is_finite() && tile.prev_v[lj].is_finite() {
             emit_single_point_match(
@@ -5120,9 +5187,6 @@ fn step_ocean_depth_linear_level(
         tile.pchip_len[lj] = 0;
         tile.prev_z[lj] = f64::NAN;
         tile.prev_v[lj] = f64::NAN;
-        return;
-    }
-    if !check_ocean_depth_mono(tile, lj, zk, ctx) {
         return;
     }
     if tile.has_wet[lj] == 0 {
@@ -5184,7 +5248,11 @@ fn step_ocean_depth_pchip_level(
     let dst_off = if ctx.dst_is_1d { 0 } else { j * nout };
     let dst_slice = &ctx.dst_coords[dst_off..dst_off + nout];
     let (floor_min, floor_max) = seafloor_valid_range(b_depth, ctx.positive_down);
-    let wet = zk.is_finite() && val.is_finite() && zk >= floor_min && zk <= floor_max;
+    let coord_valid = zk.is_finite() && zk >= floor_min && zk <= floor_max;
+    if !ctx.coord_is_1d && coord_valid && !check_ocean_depth_mono(tile, lj, zk, ctx) {
+        return;
+    }
+    let wet = coord_valid && val.is_finite();
     if !wet {
         let pbase = lj * 4;
         let plen = tile.pchip_len[lj] as usize;
@@ -5205,9 +5273,6 @@ fn step_ocean_depth_pchip_level(
         tile.pchip_len[lj] = 0;
         tile.prev_z[lj] = f64::NAN;
         tile.prev_v[lj] = f64::NAN;
-        return;
-    }
-    if !check_ocean_depth_mono(tile, lj, zk, ctx) {
         return;
     }
     if tile.has_wet[lj] == 0 {
@@ -6410,6 +6475,186 @@ mod streaming_remap_parity_tests {
             assert!(acc_nm
                 .update_chunk(2, 3, &[3.0_f64], &[15.0_f64], true, None, None, 1, 1)
                 .is_err());
+
+            // Inverted and duplicate finite src_z on NaN values (1D & 3D, all-NaN, interior & trailing NaN)
+            for coord_is_1d in [true, false] {
+                for (vals, coords) in [
+                    ([f64::NAN, f64::NAN, f64::NAN], [10.0_f64, 50.0, 30.0]),
+                    ([1.0, f64::NAN, 3.0], [10.0, 50.0, 30.0]),
+                    ([1.0, 2.0, f64::NAN], [10.0, 50.0, 30.0]),
+                    ([1.0, f64::NAN, 3.0], [10.0, 10.0, 30.0]),
+                    ([1.0, 2.0, f64::NAN], [10.0, 20.0, 20.0]),
+                ] {
+                    let mut acc_nan_nm = StreamingOceanVerticalAccumulator::new(
+                        OceanStreamMode::Depth {
+                            method,
+                            extrapolate: OceanExtrapolateMode::Nan,
+                        },
+                        1,
+                        3,
+                        &[20.0],
+                        true,
+                        1,
+                        None,
+                        true,
+                        8,
+                    )
+                    .unwrap();
+                    let err = acc_nan_nm
+                        .update_chunk(0, 3, &vals, &coords, coord_is_1d, None, None, 1, 1)
+                        .unwrap_err();
+                    assert!(matches!(err, FullposError::InvalidArgument(_)));
+                }
+            }
+
+            // Non-finite 1D src_z and invalid 1D src_z on land-masked column must fail
+            for bad_1d in [[10.0_f64, f64::NAN, 30.0], [10.0_f64, 50.0, 30.0]] {
+                let mut acc_land_1d = StreamingOceanVerticalAccumulator::new(
+                    OceanStreamMode::Depth {
+                        method,
+                        extrapolate: OceanExtrapolateMode::Nan,
+                    },
+                    1,
+                    3,
+                    &[20.0],
+                    true,
+                    1,
+                    Some(&[0.0]),
+                    true,
+                    8,
+                )
+                .unwrap();
+                let err = acc_land_1d
+                    .update_chunk(
+                        0,
+                        3,
+                        &[f64::NAN, f64::NAN, f64::NAN],
+                        &bad_1d,
+                        true,
+                        None,
+                        None,
+                        1,
+                        1,
+                    )
+                    .unwrap_err();
+                assert!(matches!(err, FullposError::InvalidArgument(_)));
+            }
+
+            // Non-finite 3D src_z skips monotonicity without poisoning last_mono_z,
+            // and below-seafloor 3D levels stay excluded from per-column monotonicity checks.
+            let mut acc_3d_ok = StreamingOceanVerticalAccumulator::new(
+                OceanStreamMode::Depth {
+                    method,
+                    extrapolate: OceanExtrapolateMode::Nan,
+                },
+                1,
+                6,
+                &[15.0, 25.0],
+                true,
+                2,
+                Some(&[100.0]),
+                true,
+                8,
+            )
+            .unwrap();
+            acc_3d_ok
+                .update_chunk(
+                    0,
+                    6,
+                    &[f64::NAN, 1.0_f64, 3.0, f64::NAN, 5.0, f64::NAN],
+                    &[f64::NAN, 10.0_f64, 20.0, f64::NAN, 30.0, 200.0],
+                    false,
+                    None,
+                    None,
+                    1,
+                    1,
+                )
+                .unwrap();
+            let got_3d_ok = acc_3d_ok.finalize().unwrap();
+            assert!((got_3d_ok[0] - 2.0).abs() < 1.0e-12);
+            assert!(got_3d_ok[1].is_nan());
+
+            // Below-seafloor inverted 3D src_z stays excluded from per-column checks
+            let mut acc_3d_below = StreamingOceanVerticalAccumulator::new(
+                OceanStreamMode::Depth {
+                    method,
+                    extrapolate: OceanExtrapolateMode::Nan,
+                },
+                1,
+                4,
+                &[15.0],
+                true,
+                1,
+                Some(&[100.0]),
+                true,
+                8,
+            )
+            .unwrap();
+            acc_3d_below
+                .update_chunk(
+                    0,
+                    4,
+                    &[1.0_f64, 3.0, f64::NAN, f64::NAN],
+                    &[10.0_f64, 20.0, 300.0, 200.0],
+                    false,
+                    None,
+                    None,
+                    1,
+                    1,
+                )
+                .unwrap();
+            let got_3d_below = acc_3d_below.finalize().unwrap();
+            assert!((got_3d_below[0] - 2.0).abs() < 1.0e-12);
+
+            // Valid monotonic column with trailing NaN under Clamp still clamps to last wet level
+            for coord_is_1d in [true, false] {
+                let mut acc_clamp = StreamingOceanVerticalAccumulator::new(
+                    OceanStreamMode::Depth {
+                        method,
+                        extrapolate: OceanExtrapolateMode::Clamp,
+                    },
+                    1,
+                    3,
+                    &[5.0, 15.0, 25.0, 35.0],
+                    true,
+                    4,
+                    None,
+                    true,
+                    8,
+                )
+                .unwrap();
+                acc_clamp
+                    .update_chunk(
+                        0,
+                        2,
+                        &[10.0_f64, 20.0],
+                        &[10.0_f64, 20.0],
+                        coord_is_1d,
+                        None,
+                        None,
+                        1,
+                        1,
+                    )
+                    .unwrap();
+                acc_clamp
+                    .update_chunk(
+                        2,
+                        3,
+                        &[f64::NAN],
+                        &[30.0_f64],
+                        coord_is_1d,
+                        None,
+                        None,
+                        1,
+                        1,
+                    )
+                    .unwrap();
+                let got_clamp = acc_clamp.finalize().unwrap();
+                assert!((got_clamp[0] - 10.0).abs() < 1.0e-12);
+                assert!((got_clamp[1] - 15.0).abs() < 1.0e-12);
+                assert!((got_clamp[2] - 20.0).abs() < 1.0e-12);
+                assert!((got_clamp[3] - 20.0).abs() < 1.0e-12);
+            }
         }
 
         let mut acc_bad_src_edges = StreamingOceanVerticalAccumulator::new(
@@ -6921,5 +7166,201 @@ mod streaming_remap_parity_tests {
                 assert!(v_c.is_none());
             }
         }
+    }
+
+    #[test]
+    fn test_vertical_interp_rejects_nlev_lt_2_and_zero_col_non_monotonic() {
+        let tc = ThermodynamicConstants::default();
+        let targets = [50_000.0_f64, 85_000.0];
+        let all_modes = [
+            VerticalStreamInterpMode::Ppq,
+            VerticalStreamInterpMode::Ppt { extrapolate: true },
+            VerticalStreamInterpMode::Ppuv,
+            VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+        ];
+
+        // nlev == 1 must be rejected across all four modes (parity with monolithic pressure_pp*)
+        let ak_1lev = [0.0_f64, 0.0];
+        let bk_1lev = [0.0_f64, 1.0];
+        let ps_1col = [101_325.0_f64];
+        let orog_1col = [0.0_f64];
+        for mode in all_modes {
+            let orog = matches!(mode, VerticalStreamInterpMode::Ppgeop { .. })
+                .then_some(orog_1col.as_slice());
+            let err = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_1lev,
+                &bk_1lev,
+                &ps_1col,
+                orog,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .expect_err("nlev == 1 must be rejected");
+            assert!(matches!(err, FullposError::InvalidArgument(_)));
+        }
+
+        // Verify parity with monolithic pressure_pp* on nlev == 1
+        let f1 = [280.0_f64];
+        let extrap = PpExtrapConfig::default();
+        assert!(matches!(
+            crate::pp_chain::pressure_ppq(&f1, 1, 1, &ak_1lev, &bk_1lev, &ps_1col, &targets),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            crate::pp_chain::pressure_ppt_with_config(
+                &f1, 1, 1, &ak_1lev, &bk_1lev, &ps_1col, &targets, None, &extrap
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            crate::pp_chain::pressure_ppuv(&f1, &f1, 1, 1, &ak_1lev, &bk_1lev, &ps_1col, &targets),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            crate::pp_chain::pressure_ppgeop_with_config(
+                &f1, None, 1, 1, &orog_1col, &ak_1lev, &bk_1lev, &ps_1col, &targets, true, None,
+                &extrap
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        // Non-monotonic and reversed grids must be rejected even when ncol == 0
+        let ps_empty: [f64; 0] = [];
+        let ak_bad = [0.0_f64, 40_000.0, 20_000.0, 0.0];
+        let bk_bad = [0.0_f64, 0.2, 0.1, 1.0];
+        let ak_rev = [0.0_f64, 10_000.0, 20_000.0, 0.0];
+        let bk_rev = [1.0_f64, 0.5, 0.1, 0.0];
+        for mode in all_modes {
+            let err_bad = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_bad,
+                &bk_bad,
+                &ps_empty,
+                None,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .expect_err("non-monotonic ak/bk must be rejected at ncol == 0");
+            assert!(matches!(err_bad, FullposError::InvalidArgument(_)));
+
+            let err_rev = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_rev,
+                &bk_rev,
+                &ps_empty,
+                None,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .expect_err("reversed ak/bk must be rejected at ncol == 0");
+            assert!(matches!(err_rev, FullposError::InvalidArgument(_)));
+        }
+
+        // Valid boundary: nlev == 2 with both non-empty and ncol == 0 monotonic top-down grids
+        let ak_2lev = [0.0_f64, 20_000.0, 0.0];
+        let bk_2lev = [0.0_f64, 0.3, 1.0];
+        for mode in all_modes {
+            let orog = matches!(mode, VerticalStreamInterpMode::Ppgeop { .. })
+                .then_some(orog_1col.as_slice());
+            assert!(StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_2lev,
+                &bk_2lev,
+                &ps_1col,
+                orog,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .is_ok());
+            assert!(StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_2lev,
+                &bk_2lev,
+                &ps_empty,
+                None,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
+    fn conservative_remap_constructors_validate_empty_hybrid_and_reversed_target() {
+        let ak_ok = [0.0_f64, 50_000.0, 0.0];
+        let bk_ok = [0.0_f64, 0.2, 1.0];
+        let ak_rev = [0.0_f64, 50_000.0, 0.0];
+        let bk_rev = [1.0_f64, 0.2, 0.0];
+        let ak_bad = [0.0_f64, 60_000.0, 50_000.0];
+        let bk_bad = [0.0_f64, 0.0, 0.0];
+        let empty: [f64; 0] = [];
+        let tgt_p = [0.0_f64, 50_000.0, 100_000.0];
+        let cfg = ConservativeRemapConfig::default();
+
+        assert!(
+            StreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
+                &ak_bad, &bk_bad, &empty, &tgt_p, true, 2, cfg, 8,
+            )
+            .is_err()
+        );
+        assert!(StreamingConservativeRemapAccumulator::new_hybrid_to_hybrid(
+            &ak_bad, &bk_bad, &empty, &ak_ok, &bk_ok, None, cfg, 8,
+        )
+        .is_err());
+        assert!(StreamingConservativeRemapAccumulator::new_hybrid_to_hybrid(
+            &ak_ok, &bk_ok, &empty, &ak_bad, &bk_bad, None, cfg, 8,
+        )
+        .is_err());
+        assert!(
+            StreamingConservativeRemapAccumulator::new_pressures_to_hybrid(
+                0,
+                2,
+                Some(&tgt_p),
+                &ak_bad,
+                &bk_bad,
+                &empty,
+                cfg,
+                8,
+            )
+            .is_err()
+        );
+        assert!(StreamingConservativeRemapAccumulator::new_hybrid_to_hybrid(
+            &ak_ok,
+            &bk_ok,
+            &empty,
+            &ak_ok,
+            &bk_ok,
+            Some(&[101_325.0]),
+            cfg,
+            8,
+        )
+        .is_err());
+        let acc = StreamingConservativeRemapAccumulator::new_hybrid_to_hybrid(
+            &ak_ok, &bk_ok, &empty, &ak_rev, &bk_rev, None, cfg, 8,
+        )
+        .expect("reversed target hybrid at ncol==0 should succeed");
+        assert_eq!(acc.ncol(), 0);
+        assert!(acc.tgt_hybrid_rev);
     }
 }

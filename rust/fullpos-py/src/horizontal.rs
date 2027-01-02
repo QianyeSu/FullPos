@@ -46,8 +46,9 @@ use fullpos_horizontal::{
     healpix_interpolate_single as rs_healpix_interpolate_single,
     healpix_pixel_latlon_rad as rs_healpix_pixel_latlon_rad,
     healpix_to_healpix_batch as rs_healpix_to_healpix_batch, horizontal_halo_kernel_batch_for_grid,
-    horizontal_halo_kernel_for_grid, horizontal_masked_kernel_batch_field_major_for_grid,
-    horizontal_masked_kernel_for_grid,
+    horizontal_halo_kernel_for_grid,
+    horizontal_masked_kernel_batch_field_major_for_grid_with_polar_mode,
+    horizontal_masked_kernel_for_grid_with_polar_mode,
     horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode,
     horizontal_regular_kernel_batch_for_grid_with_polar_mode,
     horizontal_regular_kernel_for_grid_with_polar_mode,
@@ -73,14 +74,14 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::ffi::{
-    borrow_1d, borrow_2d_c, borrow_2d_fortran, borrow_3d_fortran, borrow_mut_c_array, borrow_nd_c,
-    borrow_opt_nd_c, borrow_optional_bool_mask_1d, borrow_optional_bool_mask_batch,
+    borrow_1d, borrow_2d_c, borrow_2d_fortran, borrow_3d_fortran, borrow_mut_c_array_disjoint,
+    borrow_nd_c, borrow_opt_nd_c, borrow_optional_bool_mask_1d, borrow_optional_bool_mask_batch,
     can_borrow_contiguous, coerce_contiguous_ndim, copy_1d_c, copy_2d_row_major, copy_nd_c,
     dispatch_f32_f64, extract_dict_opt_bool, extract_mapping_items, extract_opt_1d_f64,
     extract_opt_f64, extract_opt_usize, extract_req_nonneg_usize, into_c_pyarray2,
     into_fortran_pyarray2, into_pyarray1, into_pyarray_1d_or_2d,
     into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, is_f32_ndim, normalize_axis,
-    reject_bool_like, unknown_key_err, value_err, Buf1D, Buf2D, BufBoolMask, FfiFloat,
+    reject_bool_like, unknown_key_err, value_err, Buf1D, Buf2D, BufBoolMask, ByteSpan, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
@@ -782,11 +783,22 @@ fn run_regular_batch_field_major_into_typed<'py, T: FfiFloat>(
     let expected_out_len = nfields
         .checked_mul(ntarget)
         .ok_or_else(|| PyValueError::new_err("output buffer length overflows usize"))?;
-    let mut out_rw = borrow_mut_c_array::<T>(out, T::DTYPE_NAME, "out", expected_out_len)?;
+    let vals = vals_b.as_slice();
+    let mut out_rw = borrow_mut_c_array_disjoint::<T>(
+        out,
+        T::DTYPE_NAME,
+        "out",
+        expected_out_len,
+        &[
+            ByteSpan::from_slice("values", vals),
+            ByteSpan::from_slice("source_lats", src_lats),
+            ByteSpan::from_slice("target_lats", tgt_lats),
+            ByteSpan::from_slice("target_lons", tgt_lons),
+        ],
+    )?;
     let out_slice = out_rw
         .as_slice_mut()
         .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
-    let vals = vals_b.as_slice();
 
     detach_scoped(py, move || {
         let plan = global_horizontal_cache().get_or_build_regular_for_grid_with_polar_mode(
@@ -1112,12 +1124,13 @@ fn run_horizontal_masked_regular_typed<'py, T: FfiFloat>(
     parsed_method: InterpolationMethod,
     mono: MonotonicMode,
     kslw: usize,
+    parsed_polar: PolarMode,
     opts: MaskedApplyOptions<'_>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let vals_b = borrow_1d::<T>(py, values, "array", T::DTYPE_NAME)?;
     let vals = vals_b.as_slice();
     let out = detach_scoped(py, move || {
-        horizontal_masked_kernel_for_grid(
+        horizontal_masked_kernel_for_grid_with_polar_mode(
             vals,
             grid,
             src_lats,
@@ -1126,6 +1139,7 @@ fn run_horizontal_masked_regular_typed<'py, T: FfiFloat>(
             parsed_method,
             mono,
             kslw,
+            parsed_polar,
             opts,
         )
     })
@@ -1134,7 +1148,8 @@ fn run_horizontal_masked_regular_typed<'py, T: FfiFloat>(
 }
 
 /// Call authentic OpenIFS CY49R1 mask-aware horizontal interpolation (`SUHOWLSM` / `FPINT4X` /
-/// `FPAVG` / `FPNEAR` with `SLEXTPOL` poles and optional nearest-valid fallback) for a single field.
+/// `FPAVG` / `FPNEAR` with `PolarMode::Legacy` polar guard or `SLEXTPOL` across-pole rows and
+/// optional nearest-valid fallback) for a single field.
 #[pyfunction]
 #[pyo3(signature = (
     values,
@@ -1150,7 +1165,8 @@ fn run_horizontal_masked_regular_typed<'py, T: FfiFloat>(
     missing_value=None,
     fallback_radius=0,
     fill_value=f64::NAN,
-    missing_mode="renormalize"
+    missing_mode="renormalize",
+    polar_mode="slextpol"
 ))]
 #[allow(clippy::too_many_arguments)]
 fn horizontal_masked_regular_kernel<'py>(
@@ -1169,9 +1185,11 @@ fn horizontal_masked_regular_kernel<'py>(
     #[pyo3(from_py_with = crate::ffi::extract_strict_i32)] fallback_radius: i32,
     #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] fill_value: f64,
     missing_mode: &str,
+    polar_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let missing_value = extract_opt_f64_allow_nonfinite(missing_value, "missing_value")?;
     let miss_enum = parse_missing_value_mode(missing_mode)?;
+    let parsed_polar = PolarMode::parse(polar_mode).map_err(error_to_py)?;
     let (parsed_method, mono, kslw, fb_rad) =
         parse_masked_options(method, monotonic, kslwide, fallback_radius)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
@@ -1204,6 +1222,7 @@ fn horizontal_masked_regular_kernel<'py>(
             parsed_method,
             mono,
             kslw,
+            parsed_polar,
             opts,
         )
     )
@@ -1220,6 +1239,7 @@ fn run_horizontal_masked_regular_batch_typed<'py, T: FfiFloat>(
     parsed_method: InterpolationMethod,
     mono: MonotonicMode,
     kslw: usize,
+    parsed_polar: PolarMode,
     source_mask: Option<&Bound<'py, PyAny>>,
     tgt_mask_slice: Option<&[bool]>,
     missing_value: Option<f64>,
@@ -1242,7 +1262,7 @@ fn run_horizontal_masked_regular_batch_typed<'py, T: FfiFloat>(
     };
     let vals = vals_b.as_slice();
     let out = detach_scoped(py, move || {
-        horizontal_masked_kernel_batch_field_major_for_grid(
+        horizontal_masked_kernel_batch_field_major_for_grid_with_polar_mode(
             vals,
             nfields,
             grid,
@@ -1252,6 +1272,7 @@ fn run_horizontal_masked_regular_batch_typed<'py, T: FfiFloat>(
             parsed_method,
             mono,
             kslw,
+            parsed_polar,
             opts,
         )
     })
@@ -1276,7 +1297,8 @@ fn run_horizontal_masked_regular_batch_typed<'py, T: FfiFloat>(
     missing_value=None,
     fallback_radius=0,
     fill_value=f64::NAN,
-    missing_mode="renormalize"
+    missing_mode="renormalize",
+    polar_mode="slextpol"
 ))]
 #[allow(clippy::too_many_arguments)]
 fn horizontal_masked_regular_kernel_batch<'py>(
@@ -1295,9 +1317,11 @@ fn horizontal_masked_regular_kernel_batch<'py>(
     #[pyo3(from_py_with = crate::ffi::extract_strict_i32)] fallback_radius: i32,
     #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] fill_value: f64,
     missing_mode: &str,
+    polar_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let missing_value = extract_opt_f64_allow_nonfinite(missing_value, "missing_value")?;
     let miss_enum = parse_missing_value_mode(missing_mode)?;
+    let parsed_polar = PolarMode::parse(polar_mode).map_err(error_to_py)?;
     let (parsed_method, mono, kslw, fb_rad) =
         parse_masked_options(method, monotonic, kslwide, fallback_radius)?;
     let (grid, src_lats_b, tgt_lats_b, tgt_lons_b) =
@@ -1320,6 +1344,7 @@ fn horizontal_masked_regular_kernel_batch<'py>(
             parsed_method,
             mono,
             kslw,
+            parsed_polar,
             source_mask,
             tgt_mask_b.as_ref().map(|m| m.as_slice()),
             missing_value,
@@ -6045,7 +6070,19 @@ fn csr_apply_into_typed<'py, T: FfiFloat>(
         }
         let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
         let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
-        let mut out_rw = borrow_mut_c_array::<T>(out, T::DTYPE_NAME, "out", n_tgt)?;
+        let mut out_rw = borrow_mut_c_array_disjoint::<T>(
+            out,
+            T::DTYPE_NAME,
+            "out",
+            n_tgt,
+            &[
+                ByteSpan::from_slice("values", vals),
+                ByteSpan::from_slice("row_ptr", row_ptr),
+                ByteSpan::from_slice("col_idx", col_idx),
+                ByteSpan::from_slice("weights", weights),
+                ByteSpan::from_slice("src_mask", mask_s.unwrap_or(&[])),
+            ],
+        )?;
         let out_slice = out_rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
@@ -6083,7 +6120,19 @@ fn csr_apply_into_typed<'py, T: FfiFloat>(
         let expected_out = nfields
             .checked_mul(n_tgt)
             .ok_or_else(|| PyValueError::new_err("output buffer length overflows usize"))?;
-        let mut out_rw = borrow_mut_c_array::<T>(out, T::DTYPE_NAME, "out", expected_out)?;
+        let mut out_rw = borrow_mut_c_array_disjoint::<T>(
+            out,
+            T::DTYPE_NAME,
+            "out",
+            expected_out,
+            &[
+                ByteSpan::from_slice("values", vals),
+                ByteSpan::from_slice("row_ptr", row_ptr),
+                ByteSpan::from_slice("col_idx", col_idx),
+                ByteSpan::from_slice("weights", weights),
+                ByteSpan::from_slice("src_mask", mask_s.unwrap_or(&[])),
+            ],
+        )?;
         let out_slice = out_rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;

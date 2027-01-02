@@ -19,6 +19,7 @@ from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
 from ..native import get_native_module, load_native_fn
 from ._common import (
+    align_shared_1d_coords,
     normalize_surface_pressure_to_pa,
     pressure_to_pa_obj,
     pressure_unit_scale_to_pa,
@@ -279,7 +280,12 @@ def _resolve_da_hybrid(
         return (
             ak,
             bk,
-            _align_labeled_obj(sp_obj, tuple(str(d) for d in template.dims), vert_dim),
+            _align_labeled_obj(
+                sp_obj,
+                tuple(str(d) for d in template.dims),
+                vert_dim,
+                template=template,
+            ),
         )
     return ak, bk, np.asarray(sp_obj)
 
@@ -288,27 +294,25 @@ def _align_labeled_obj(
     val: Any,
     template_dims: tuple[str, ...],
     vert_dim: str | None = None,
+    *,
+    template: Any = None,
 ) -> Any:
+    del vert_dim
     if val is None:
         return None
     if is_dataarray(val):
         val_dims = tuple(str(d) for d in val.dims)
-        if val_dims == template_dims:
-            return val
-        if set(val_dims) == set(template_dims):
-            return val.transpose(*template_dims)
-        if vert_dim is not None:
-            surf_dims = tuple(d for d in template_dims if d != vert_dim)
-            if val_dims == surf_dims:
-                return val
-            if set(val_dims) == set(surf_dims):
-                return val.transpose(*surf_dims)
-            if vert_dim not in val_dims and set(val_dims).issubset(surf_dims):
-                ordered = tuple(d for d in surf_dims if d in val_dims)
-                return val if val_dims == ordered else val.transpose(*ordered)
-        elif set(val_dims).issubset(template_dims):
-            ordered = tuple(d for d in template_dims if d in val_dims)
-            return val if val_dims == ordered else val.transpose(*ordered)
+        template_dim_strs = tuple(str(d) for d in template_dims)
+        if not set(val_dims).issubset(template_dim_strs):
+            raise ValueError(
+                f"auxiliary DataArray dims {val_dims!r} are incompatible with "
+                f"template dims {template_dim_strs!r}"
+            )
+        ordered = tuple(d for d in template_dim_strs if d in val_dims)
+        if val_dims != ordered:
+            val = val.transpose(*ordered)
+        if template is not None and is_dataarray(template) and ordered:
+            val = align_shared_1d_coords(val, template, ordered)
         return val
     return np.asarray(val)
 
@@ -543,18 +547,21 @@ def _resolve_weather_da_coords(
             "hybrid",
             np.asarray(ak, dtype=np.float64),
             np.asarray(bk, dtype=np.float64),
-            _align_labeled_obj(sp_norm, t_dims, vdim),
+            _align_labeled_obj(sp_norm, t_dims, vdim, template=da),
             None,
             height_obj,
         )
     if pressure is not None:
-        p_obj = (
-            pressure_to_pa_obj(pressure, dim_name=vdim)
+        p_in = (
+            _align_labeled_obj(pressure, t_dims, vdim, template=da)
             if is_dataarray(pressure)
-            else np.asarray(pressure)
+            else pressure
         )
-        if is_dataarray(p_obj):
-            p_obj = _align_labeled_obj(p_obj, t_dims, vdim)
+        p_obj = (
+            pressure_to_pa_obj(p_in, dim_name=vdim)
+            if is_dataarray(p_in)
+            else np.asarray(p_in)
+        )
         return ("pressure", None, None, None, p_obj, height_obj)
     if vdim in da.coords and (
         vdim in _PRESSURE_DIM_CANDIDATES
@@ -872,9 +879,9 @@ def _freezing_level(
 ) -> Any:
     t_dims = tuple(t_da.dims)
     ax = t_dims.index(vdim)
-    q_obj = _align_labeled_obj(specific_humidity, t_dims, vdim)
-    gh_obj = _align_labeled_obj(geopotential_height, t_dims, vdim)
-    zs_aligned = _align_labeled_obj(zs_obj, t_dims, vdim)
+    q_obj = _align_labeled_obj(specific_humidity, t_dims, vdim, template=t_da)
+    gh_obj = _align_labeled_obj(geopotential_height, t_dims, vdim, template=t_da)
+    zs_aligned = _align_labeled_obj(zs_obj, t_dims, vdim, template=t_da)
     coord_mode, ak_np, bk_np, sp_obj, p_obj, _ = _resolve_weather_da_coords(
         t_da,
         vdim=vdim,
@@ -1401,15 +1408,15 @@ def diagnose_wind_gust(
                     use_streaming_acc=True,
                     auto_stream=auto_stream,
                 )
-                v_blk_da = _align_labeled_obj(v_in, u_dims, vdim)
-                u10_obj = _align_labeled_obj(u10_in, u_dims, vdim)
-                v10_obj = _align_labeled_obj(v10_in, u_dims, vdim)
-                ust_obj = _align_labeled_obj(ust_in, u_dims, vdim)
-                z0_obj = _align_labeled_obj(z0_in, u_dims, vdim)
-                ob_obj = _align_labeled_obj(ob_in, u_dims, vdim)
-                t2_obj = _align_labeled_obj(t2_in, u_dims, vdim)
-                ts_obj = _align_labeled_obj(ts_in, u_dims, vdim)
-                cp_obj = _align_labeled_obj(cp_in, u_dims, vdim)
+                v_blk_da = _align_labeled_obj(v_in, u_dims, vdim, template=u_in)
+                u10_obj = _align_labeled_obj(u10_in, u_dims, vdim, template=u_in)
+                v10_obj = _align_labeled_obj(v10_in, u_dims, vdim, template=u_in)
+                ust_obj = _align_labeled_obj(ust_in, u_dims, vdim, template=u_in)
+                z0_obj = _align_labeled_obj(z0_in, u_dims, vdim, template=u_in)
+                ob_obj = _align_labeled_obj(ob_in, u_dims, vdim, template=u_in)
+                t2_obj = _align_labeled_obj(t2_in, u_dims, vdim, template=u_in)
+                ts_obj = _align_labeled_obj(ts_in, u_dims, vdim, template=u_in)
+                cp_obj = _align_labeled_obj(cp_in, u_dims, vdim, template=u_in)
 
                 def _run_gust_block(
                     selection: dict[str, slice], u_blk: Any, b_shape: tuple[int, ...]
@@ -1644,7 +1651,8 @@ def diagnose_wind_gust(
                 )
             )
             aligned_opts = [
-                _align_labeled_obj(item, t_dims, None) for item in opt_inputs
+                _align_labeled_obj(item, t_dims, None, template=template)
+                for item in opt_inputs
             ]
             out = (
                 np.empty(template.shape, dtype=out_dtype)
@@ -2043,9 +2051,9 @@ def _ptype(
 ) -> Any:
     t_dims = tuple(t_da.dims)
     ax = t_dims.index(vdim)
-    q_obj = _align_labeled_obj(specific_humidity, t_dims, vdim)
-    ts_obj = _align_labeled_obj(t_sfc, t_dims, vdim)
-    pr_obj = _align_labeled_obj(precip, t_dims, vdim)
+    q_obj = _align_labeled_obj(specific_humidity, t_dims, vdim, template=t_da)
+    ts_obj = _align_labeled_obj(t_sfc, t_dims, vdim, template=t_da)
+    pr_obj = _align_labeled_obj(precip, t_dims, vdim, template=t_da)
     coord_mode, ak_np, bk_np, sp_obj, p_obj, _ = _resolve_weather_da_coords(
         t_da,
         vdim=vdim,
@@ -2609,10 +2617,10 @@ def _cloud_base(
 ) -> Any:
     cc_dims = tuple(cc_da.dims)
     ax = cc_dims.index(vdim)
-    h_obj = _align_labeled_obj(height, cc_dims, vdim)
-    t_obj = _align_labeled_obj(temperature, cc_dims, vdim)
-    q_obj = _align_labeled_obj(specific_humidity, cc_dims, vdim)
-    zs_aligned = _align_labeled_obj(zs_obj, cc_dims, vdim)
+    h_obj = _align_labeled_obj(height, cc_dims, vdim, template=cc_da)
+    t_obj = _align_labeled_obj(temperature, cc_dims, vdim, template=cc_da)
+    q_obj = _align_labeled_obj(specific_humidity, cc_dims, vdim, template=cc_da)
+    zs_aligned = _align_labeled_obj(zs_obj, cc_dims, vdim, template=cc_da)
     coord_mode, ak_np, bk_np, sp_obj, p_obj, coord_h_obj = _resolve_weather_da_coords(
         cc_da,
         vdim=vdim,

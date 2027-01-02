@@ -19,6 +19,8 @@ from ..grids import GaussianGrid
 from ..metadata import append_history
 from ..native import get_native_module, load_native_fn
 from ._common import (
+    _STANDARD_HORIZ_DIM_NAMES,
+    _STANDARD_VERT_DIM_NAMES,
     normalize_surface_pressure_to_pa,
     pressure_array_in_pa,
     pressure_to_pa_da,
@@ -315,6 +317,100 @@ def _wrap_thermo_field_da(
     )
 
 
+def _infer_vertical_dim(
+    reference: xr.DataArray,
+    *,
+    hybrid_dim: str | None,
+    pressure_dim: str | None,
+    prefer_pressure: bool = False,
+) -> str:
+    """Infer the vertical dimension of ``reference`` without blind axis-0 fallback."""
+    if prefer_pressure:
+        if pressure_dim is not None:
+            return pressure_dim
+        if hybrid_dim is not None:
+            return hybrid_dim
+    else:
+        if hybrid_dim is not None:
+            return hybrid_dim
+        if pressure_dim is not None:
+            return pressure_dim
+
+    if reference.ndim == 1:
+        return str(reference.dims[0])
+
+    known_vert = [str(d) for d in reference.dims if str(d) in _STANDARD_VERT_DIM_NAMES]
+    if len(known_vert) == 1:
+        return known_vert[0]
+    if len(known_vert) > 1:
+        raise ValueError(
+            f"ambiguous vertical dimension in input dims {tuple(reference.dims)!r}; "
+            f"multiple vertical dimension names matched: {known_vert!r}"
+        )
+
+    non_horiz = [
+        str(d) for d in reference.dims if str(d) not in _STANDARD_HORIZ_DIM_NAMES
+    ]
+    if len(non_horiz) == 1:
+        return non_horiz[0]
+
+    raise ValueError(
+        f"cannot infer vertical dimension unambiguously from input dims {tuple(reference.dims)!r}; "
+        "rename the vertical dimension to a standard vertical name or pass a 1-D pressure DataArray"
+    )
+
+
+def _align_pressure_coords(
+    pressure: xr.DataArray,
+    reference: xr.DataArray,
+    dims: tuple[Any, ...],
+) -> xr.DataArray:
+    """Validate and lazily reindex shared 1-D coordinates of ``pressure`` to match ``reference``."""
+    p_coords = pressure.coords
+    ref_coords = reference.coords
+    reindex_map: dict[Any, Any] = {}
+    for dim in dims:
+        if (
+            dim in p_coords
+            and dim in ref_coords
+            and p_coords[dim].ndim == 1
+            and ref_coords[dim].ndim == 1
+        ):
+            ref_coord = ref_coords[dim]
+            p_coord = p_coords[dim]
+            ref_vals = ref_coord.values
+            p_vals = p_coord.values
+            if p_vals is ref_vals and np.issubdtype(ref_vals.dtype, np.integer):
+                continue
+            if np.array_equal(p_vals, ref_vals):
+                continue
+            p_idx = pressure.indexes.get(dim)
+            ref_idx = reference.indexes.get(dim)
+            if (
+                p_idx is None
+                or ref_idx is None
+                or not p_idx.is_unique
+                or not ref_idx.is_unique
+            ):
+                raise ValueError(
+                    f"pressure coordinate {dim!r} does not match input coordinate {dim!r}"
+                )
+            try:
+                indexer = p_idx.get_indexer(ref_idx)
+            except Exception as exc:
+                raise ValueError(
+                    f"pressure coordinate {dim!r} labels do not match input coordinate {dim!r}"
+                ) from exc
+            if np.any(indexer < 0):
+                raise ValueError(
+                    f"pressure coordinate {dim!r} labels do not match input coordinate {dim!r}"
+                )
+            reindex_map[dim] = ref_coord
+    if reindex_map:
+        pressure = pressure.reindex(reindex_map)
+    return pressure
+
+
 def _resolve_vertical_axis_and_pressure(
     reference: xr.DataArray,
     *,
@@ -332,24 +428,43 @@ def _resolve_vertical_axis_and_pressure(
 
     if pressure is not None:
         if is_dataarray(pressure):
-            if pressure.dims == reference.dims and shapes_equal(
-                pressure.shape, reference.shape
+            p_da_in: Any = pressure
+            if (
+                p_da_in.ndim == reference.ndim
+                and set(p_da_in.dims) == set(reference.dims)
+                and all(
+                    dim_sizes_equal(p_da_in.sizes[d], reference.sizes[d])
+                    for d in reference.dims
+                )
             ):
-                vert_dim = hybrid_dim or pressure_dim or str(reference.dims[0])
+                if p_da_in.dims != reference.dims:
+                    p_da_in = p_da_in.transpose(*reference.dims)
+                p_da_in = _align_pressure_coords(p_da_in, reference, reference.dims)
+                vert_dim = _infer_vertical_dim(
+                    reference, hybrid_dim=hybrid_dim, pressure_dim=pressure_dim
+                )
                 return (
                     "pressure_nd",
                     vert_dim,
-                    pressure_to_pa_da(pressure, dim_name=vert_dim),
+                    pressure_to_pa_da(p_da_in, dim_name=vert_dim),
                     None,
                     None,
                     None,
                 )
-            if pressure.ndim == 1 and pressure.dims[0] in reference.dims:
-                vert_dim = str(pressure.dims[0])
+            if p_da_in.ndim == 1 and p_da_in.dims[0] in reference.dims:
+                vert_dim = str(p_da_in.dims[0])
+                if not dim_sizes_equal(
+                    p_da_in.sizes[vert_dim], reference.sizes[vert_dim]
+                ):
+                    raise ValueError(
+                        f"1-D pressure length ({p_da_in.sizes[vert_dim]}) does not match "
+                        f"vertical dimension {vert_dim!r} ({reference.sizes[vert_dim]})"
+                    )
+                p_da_in = _align_pressure_coords(p_da_in, reference, (vert_dim,))
                 return (
                     "pressure_1d",
                     vert_dim,
-                    pressure_coord_in_pa(pressure, vert_dim),
+                    pressure_coord_in_pa(p_da_in, vert_dim),
                     None,
                     None,
                     None,
@@ -363,12 +478,19 @@ def _resolve_vertical_axis_and_pressure(
                 raise ValueError(
                     f"pressure array shape {tuple(p_si.shape)} must be 1-D or match input shape {reference.shape}"
                 )
-            vert_dim = hybrid_dim or pressure_dim or str(reference.dims[0])
+            vert_dim = _infer_vertical_dim(
+                reference, hybrid_dim=hybrid_dim, pressure_dim=pressure_dim
+            )
             p_da = xr_mod.DataArray(p_si, dims=reference.dims, coords=reference.coords)
             return ("pressure_nd", vert_dim, p_da, None, None, None)
         p_arr = np.asarray(p_si, dtype=np.float64)
         if p_arr.ndim == 1:
-            vert_dim = pressure_dim or hybrid_dim or str(reference.dims[0])
+            vert_dim = _infer_vertical_dim(
+                reference,
+                hybrid_dim=hybrid_dim,
+                pressure_dim=pressure_dim,
+                prefer_pressure=True,
+            )
             if p_arr.size != reference.sizes[vert_dim]:
                 raise ValueError(
                     f"1-D pressure length ({p_arr.size}) does not match vertical dimension "
@@ -383,7 +505,9 @@ def _resolve_vertical_axis_and_pressure(
                 None,
             )
         if shapes_equal(p_arr.shape, reference.shape):
-            vert_dim = hybrid_dim or pressure_dim or str(reference.dims[0])
+            vert_dim = _infer_vertical_dim(
+                reference, hybrid_dim=hybrid_dim, pressure_dim=pressure_dim
+            )
             p_da = xr_mod.DataArray(p_arr, dims=reference.dims, coords=reference.coords)
             return ("pressure_nd", vert_dim, p_da, None, None, None)
         raise ValueError(
@@ -2093,6 +2217,66 @@ def diagnose_cape_cin(
 # ---------------------------------------------------------------------------
 
 
+def _wrap_srh_dataset(
+    u: xr.DataArray,
+    out_arrays: dict[str, Any],
+    *,
+    surf_dims: tuple[str, ...],
+    surf_coords: dict[str, Any],
+    resolved_motion: str,
+    top_height: float,
+    keep_attrs: bool,
+    constants: Any,
+    bunkers_config: Any,
+) -> xr.Dataset:
+    native_path = (
+        "FPSTRMM/FPSRH"
+        if resolved_motion in {"fpstrmm", "mean", "openifs"}
+        else f"FPSRH({resolved_motion})"
+    )
+    return _wrap_thermo_dataset(
+        u,
+        out_arrays,
+        field_specs=(
+            (
+                "srh",
+                {
+                    "units": "m**2 s**-2",
+                    "long_name": "storm-relative helicity",
+                    "vertical_native_path": native_path,
+                },
+            ),
+            (
+                "storm_u",
+                {
+                    "units": "m s**-1",
+                    "long_name": "storm motion eastward component",
+                    "vertical_native_path": native_path,
+                },
+            ),
+            (
+                "storm_v",
+                {
+                    "units": "m s**-1",
+                    "long_name": "storm motion northward component",
+                    "vertical_native_path": native_path,
+                },
+            ),
+        ),
+        surf_dims=surf_dims,
+        surf_coords=surf_coords,
+        native_path=native_path,
+        extra_attrs={
+            "srh_top_height_m": float(top_height),
+            "storm_motion": resolved_motion,
+        },
+        history_cmd=f"fullpos diagnose_srh top_height={top_height:g} storm_motion={resolved_motion}",
+        keep_attrs=keep_attrs,
+        constants=constants,
+        history_configs=(("bunkers_config", bunkers_config),),
+    )
+
+
 def diagnose_srh(
     u: xr.DataArray,
     v: xr.DataArray,
@@ -2285,51 +2469,16 @@ def diagnose_srh(
             "storm_u": su_lazy,
             "storm_v": sv_lazy,
         }
-        native_path = (
-            "FPSTRMM/FPSRH"
-            if resolved_motion in {"fpstrmm", "mean", "openifs"}
-            else f"FPSRH({resolved_motion})"
-        )
-        return _wrap_thermo_dataset(
+        return _wrap_srh_dataset(
             u,
             out_arrays,
-            field_specs=(
-                (
-                    "srh",
-                    {
-                        "units": "m**2 s**-2",
-                        "long_name": "storm-relative helicity",
-                        "vertical_native_path": native_path,
-                    },
-                ),
-                (
-                    "storm_u",
-                    {
-                        "units": "m s**-1",
-                        "long_name": "storm motion eastward component",
-                        "vertical_native_path": native_path,
-                    },
-                ),
-                (
-                    "storm_v",
-                    {
-                        "units": "m s**-1",
-                        "long_name": "storm motion northward component",
-                        "vertical_native_path": native_path,
-                    },
-                ),
-            ),
             surf_dims=surf_dims,
             surf_coords=surf_coords,
-            native_path=native_path,
-            extra_attrs={
-                "srh_top_height_m": float(top_height),
-                "storm_motion": resolved_motion,
-            },
-            history_cmd=f"fullpos diagnose_srh top_height={top_height:g} storm_motion={resolved_motion}",
+            resolved_motion=resolved_motion,
+            top_height=top_height,
             keep_attrs=keep_attrs,
             constants=tc,
-            history_configs=(("bunkers_config", bcfg),),
+            bunkers_config=bcfg,
         )
     with _budget_ctx(max_mem), scoped_threads(num_threads):
         should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
@@ -2544,51 +2693,16 @@ def diagnose_srh(
             block_fn=_run_srh_block,
         )
 
-    native_path = (
-        "FPSTRMM/FPSRH"
-        if resolved_motion in {"fpstrmm", "mean", "openifs"}
-        else f"FPSRH({resolved_motion})"
-    )
-    return _wrap_thermo_dataset(
+    return _wrap_srh_dataset(
         u,
         out_arrays,
-        field_specs=(
-            (
-                "srh",
-                {
-                    "units": "m**2 s**-2",
-                    "long_name": "storm-relative helicity",
-                    "vertical_native_path": native_path,
-                },
-            ),
-            (
-                "storm_u",
-                {
-                    "units": "m s**-1",
-                    "long_name": "storm motion eastward component",
-                    "vertical_native_path": native_path,
-                },
-            ),
-            (
-                "storm_v",
-                {
-                    "units": "m s**-1",
-                    "long_name": "storm motion northward component",
-                    "vertical_native_path": native_path,
-                },
-            ),
-        ),
         surf_dims=surf_dims,
         surf_coords=surf_coords,
-        native_path=native_path,
-        extra_attrs={
-            "srh_top_height_m": float(top_height),
-            "storm_motion": resolved_motion,
-        },
-        history_cmd=f"fullpos diagnose_srh top_height={top_height:g} storm_motion={resolved_motion}",
+        resolved_motion=resolved_motion,
+        top_height=top_height,
         keep_attrs=keep_attrs,
         constants=tc,
-        history_configs=(("bunkers_config", bcfg),),
+        bunkers_config=bcfg,
     )
 
 

@@ -323,3 +323,185 @@ def test_cubed_sphere_weights_esmf_and_scrip_roundtrip(
         np.testing.assert_allclose(
             rg_sc(field), ref_out, rtol=1e-12, atol=1e-13, equal_nan=True
         )
+
+
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+def test_signed_csr_and_quadratic12_fpw_renormalization_cancellation_guard(
+    tmp_path: Path,
+) -> None:
+    from fullpos import Regridder
+    from fullpos._fullpos_rs import csr_apply_batch
+
+    # 1. Direct csr_apply_batch: negative wsum, severely cancelled positive wsum,
+    #    all-zero remaining weights, well-conditioned signed stencil, and non-negative stencil.
+    row_ptr = np.array([0, 3, 6, 8, 11, 13], dtype=np.uint64)
+    col_idx = np.array([0, 1, 2, 0, 1, 2, 0, 1, 0, 1, 2, 0, 1], dtype=np.uint32)
+    weights = np.array(
+        [
+            1.2,
+            0.1,
+            -0.3,  # row 0: rem wsum = -0.2 < 0 -> NaN
+            0.5,
+            1.0,
+            -1.0 + 1.0e-11,  # row 1: rem wsum = 1e-11 <= 1e-11 * ~2.0 -> NaN
+            1.0,
+            0.0,  # row 2: rem wsum = 0.0 -> NaN
+            0.4,
+            0.8,
+            -0.2,  # row 3: well-conditioned signed stencil -> (0.8*10 - 0.2*20)/0.6
+            0.4,
+            0.6,  # row 4: non-negative stencil -> 10.0
+        ],
+        dtype=np.float64,
+    )
+    vals_nan = np.array([np.nan, 10.0, 20.0], dtype=np.float64)
+    vals_fin = np.array([12.0, 10.0, 20.0], dtype=np.float64)
+    mask = np.array([False, True, True], dtype=bool)
+
+    out_nan = csr_apply_batch(
+        vals_nan, row_ptr, col_idx, weights, 3, missing_mode="renormalize"
+    )
+    out_mask = csr_apply_batch(
+        vals_fin,
+        row_ptr,
+        col_idx,
+        weights,
+        3,
+        src_mask=mask,
+        missing_mode="renormalize",
+    )
+    for out in (out_nan, out_mask):
+        assert np.isnan(out[0])
+        assert np.isnan(out[1])
+        assert np.isnan(out[2])
+        assert out[3] == pytest.approx((0.8 * 10.0 - 0.2 * 20.0) / 0.6, rel=1e-12)
+        assert out[4] == pytest.approx(10.0, rel=1e-12)
+
+    # 2. Saved O8 -> O16 Quadratic12 .fpw Regridder: masking positive entries of a signed row
+    #    leaves negative remaining wsum and must yield NaN instead of extreme blowup.
+    rg = Regridder("O8", "O16", method="quadratic12", shape_preserving=False)
+    fpw_path = tmp_path / "o8_to_o16_q12.fpw"
+    rg.save_weights(fpw_path)
+    loaded = Regridder.from_weights(fpw_path, missing_policy="renormalize")
+
+    rp, ci, ws, _ = loaded.weights_csr()
+    n_src = int(rg.source_grid.size)
+    n_tgt = len(rp) - 1
+    signed_row = next(
+        r
+        for r in range(n_tgt)
+        if np.any(ws[rp[r] : rp[r + 1]] < 0.0) and np.any(ws[rp[r] : rp[r + 1]] > 0.0)
+    )
+    s, e = int(rp[signed_row]), int(rp[signed_row + 1])
+    field = 10.0 + (np.arange(n_src, dtype=np.float64) % 11)
+    for p in range(s, e):
+        if ws[p] > 0.0:
+            field[int(ci[p])] = np.nan
+
+    res = loaded(field)
+    assert np.isnan(res[signed_row])
+
+
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+@pytest.mark.parametrize(
+    ("target_grid", "method", "kwargs"),
+    [
+        ("LL15", "bilinear", {}),
+        ("LL15", "linear", {}),
+        ("LL15", "quadratic12", {}),
+        ("LL15", "quadratic12", {"shape_preserving": True}),
+        ("LL5", "fe", {}),
+    ],
+)
+def test_regular_latlon_and_fe_fpw_missing_mode_parity(
+    tmp_path: Path,
+    target_grid: str,
+    method: str,
+    kwargs: dict[str, object],
+) -> None:
+    from fullpos import Regridder
+    from fullpos.grids import is_regular_latlon_grid, parse_grid
+
+    src_grid = parse_grid("LL10")
+    lats = np.deg2rad(src_grid.lat_values())[:, None]
+    lons = np.deg2rad(src_grid.lon_values())[None, :]
+    field = (280.0 + 15.0 * np.cos(lats) + 5.0 * np.sin(lons)).astype(np.float64)
+    field_min = float(np.min(field))
+    field_max = float(np.max(field))
+    field[3, 5] = np.nan
+    field[9, 18] = np.nan
+    # Also include an all-NaN patch so both live and .fpw emit NaN where all stencil points are missing.
+    field[12:16, 20:24] = np.nan
+
+    rg_live = Regridder("LL10", target_grid, method=method, **kwargs)
+    fpw_path = tmp_path / f"ll10_{target_grid}_{method}_{len(kwargs)}.fpw"
+    rg_live.save_weights(fpw_path)
+    rg_loaded = Regridder.from_weights(fpw_path)
+
+    assert is_regular_latlon_grid(rg_loaded.source_grid)
+    expected_mode = "missing_if_heaviest_missing" if method == "fe" else "renormalize"
+    assert rg_loaded._effective_csr_missing_mode() == expected_mode
+
+    live_out = rg_live(field)
+    loaded_out = rg_loaded(field)
+    if method == "quadratic12":
+        # Live SUHOWLSM falls back to lower-order positive weights when all positive inner
+        # 12-point weights are masked, whereas static CSR renormalization guards non-positive
+        # remaining signed weight sums with NaN.
+        assert np.all(np.isnan(loaded_out)[np.isnan(live_out)])
+        if not kwargs.get("shape_preserving"):
+            rp, ci, ws, _ = rg_loaded.weights_csr()
+            flat_field = field.ravel()
+            non_pos_wsum = np.array(
+                [
+                    bool(
+                        (
+                            fin := np.isfinite(
+                                flat_field[ci[int(rp[i]) : int(rp[i + 1])]]
+                            )
+                        ).any()
+                        and float(ws[int(rp[i]) : int(rp[i + 1])][fin].sum()) <= 0.0
+                    )
+                    for i in range(loaded_out.size)
+                ],
+                dtype=bool,
+            ).reshape(loaded_out.shape)
+            np.testing.assert_array_equal(
+                np.isnan(loaded_out) != np.isnan(live_out),
+                non_pos_wsum,
+            )
+    else:
+        np.testing.assert_array_equal(np.isnan(loaded_out), np.isnan(live_out))
+
+    if method == "fe":
+        np.testing.assert_allclose(
+            loaded_out, live_out, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+    else:
+        # Strict mode isolates points whose stencil touches any NaN; all other points match bit-tight.
+        rg_strict = Regridder.from_weights(fpw_path, nonlinear="missing_if_any_missing")
+        strict_out = rg_strict(field)
+        unaffected = ~np.isnan(strict_out)
+        assert int(unaffected.sum()) > 0
+        np.testing.assert_allclose(
+            loaded_out[unaffected],
+            live_out[unaffected],
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        # Partially-missing stencils renormalize to finite values rather than turning into NaN.
+        assert int(np.isnan(strict_out).sum()) > int(np.isnan(loaded_out).sum())
+        finite_loaded = loaded_out[~np.isnan(loaded_out)]
+        assert float(np.min(finite_loaded)) >= field_min - 5.0
+        assert float(np.max(finite_loaded)) <= field_max + 5.0
+
+    # Explicit nonlinear override still takes precedence over default CSR missing mode.
+    rg_strict_all = Regridder.from_weights(fpw_path, nonlinear="missing_if_any_missing")
+    strict_all_out = rg_strict_all(field)
+    assert int(np.isnan(strict_all_out).sum()) > int(np.isnan(loaded_out).sum())

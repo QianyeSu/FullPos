@@ -59,7 +59,7 @@ use crate::spatial::{
     approx_eq_d2, chord_m_to_unit_chord2, latlon_to_unit_xyz, unit_chord2_to_chord_m, KdScratch,
     SphereKdTree, EARTH_RADIUS_M,
 };
-use crate::weights::eval_csr_row_missing;
+use crate::weights::{eval_csr_row_missing, eval_csr_row_missing_is_stable, RENORM_WSUM_REL_EPS};
 
 /// Earth radius squared [m^2] for exact MIR `Point3::distance2` scaling.
 const EARTH_RADIUS_M2: f64 = EARTH_RADIUS_M * EARTH_RADIUS_M;
@@ -644,7 +644,7 @@ impl LsmWeightConfig {
 #[derive(Debug, Clone)]
 pub(crate) enum KnnKernel {
     /// Zero-weight direct gather map (`4 B/tgt`, `u32::MAX` sentinel = unhit -> `NaN`).
-    NearestMap(Vec<u32>),
+    NearestMap { map: Vec<u32>, has_unmapped: bool },
     /// Zero-weight uniform-average CSR (`4 B/tgt + 4 B/nnz`, 3x smaller than weighted CSR)
     /// used automatically for unmasked `NoWeighting` / `Shepard { power: 0.0 }`.
     UniformCsr {
@@ -674,7 +674,7 @@ impl KnnPlan {
     pub fn estimated_bytes(&self) -> usize {
         use crate::plan::vec_bytes;
         let kernel_bytes = match &self.kernel {
-            KnnKernel::NearestMap(v) => vec_bytes(v),
+            KnnKernel::NearestMap { map, .. } => vec_bytes(map),
             KnnKernel::UniformCsr { row_ptr, col_idx } => vec_bytes(row_ptr) + vec_bytes(col_idx),
             KnnKernel::SparseCsr {
                 row_ptr,
@@ -1512,7 +1512,10 @@ impl KnnPlan {
             return Ok(Self {
                 n_src,
                 n_tgt,
-                kernel: KnnKernel::NearestMap(vec![u32::MAX; n_tgt]),
+                kernel: KnnKernel::NearestMap {
+                    map: vec![u32::MAX; n_tgt],
+                    has_unmapped: n_tgt > 0,
+                },
             });
         }
 
@@ -1586,7 +1589,10 @@ impl KnnPlan {
             return Ok(Self {
                 n_src,
                 n_tgt,
-                kernel: KnnKernel::NearestMap(map),
+                kernel: KnnKernel::NearestMap {
+                    has_unmapped: map.contains(&u32::MAX),
+                    map,
+                },
             });
         }
 
@@ -1618,7 +1624,10 @@ impl KnnPlan {
                     return Ok(Self {
                         n_src,
                         n_tgt,
-                        kernel: KnnKernel::NearestMap(vec![u32::MAX; n_tgt]),
+                        kernel: KnnKernel::NearestMap {
+                            map: vec![u32::MAX; n_tgt],
+                            has_unmapped: n_tgt > 0,
+                        },
                     });
                 }
                 let total_nnz = n_tgt.checked_mul(k_eff).ok_or_else(|| {
@@ -1748,7 +1757,10 @@ impl KnnPlan {
                 return Ok(Self {
                     n_src,
                     n_tgt,
-                    kernel: KnnKernel::NearestMap(map),
+                    kernel: KnnKernel::NearestMap {
+                        has_unmapped: map.contains(&u32::MAX),
+                        map,
+                    },
                 });
             }
             let total_nnz: usize = slabs.iter().map(|s| s.col_idx.len()).sum();
@@ -1878,7 +1890,10 @@ impl KnnPlan {
             return Ok(Self {
                 n_src,
                 n_tgt,
-                kernel: KnnKernel::NearestMap(map),
+                kernel: KnnKernel::NearestMap {
+                    has_unmapped: map.contains(&u32::MAX),
+                    map,
+                },
             });
         }
 
@@ -1940,7 +1955,7 @@ impl KnnPlan {
     /// Return internal kernel representation name (`"nearest_map"`, `"uniform_csr"`, or `"sparse_csr"`).
     pub fn engine_name(&self) -> &'static str {
         match self.kernel {
-            KnnKernel::NearestMap(_) => "nearest_map",
+            KnnKernel::NearestMap { .. } => "nearest_map",
             KnnKernel::UniformCsr { .. } => "uniform_csr",
             KnnKernel::SparseCsr { .. } => "sparse_csr",
         }
@@ -1949,7 +1964,7 @@ impl KnnPlan {
     /// Return total stored non-zero entries (`nnz`).
     pub fn nnz(&self) -> usize {
         match &self.kernel {
-            KnnKernel::NearestMap(m) => m.iter().filter(|&&c| c != u32::MAX).count(),
+            KnnKernel::NearestMap { map, .. } => map.iter().filter(|&&c| c != u32::MAX).count(),
             KnnKernel::UniformCsr { col_idx, .. } | KnnKernel::SparseCsr { col_idx, .. } => {
                 col_idx.len()
             }
@@ -1972,25 +1987,49 @@ impl KnnPlan {
         let nan = T::from_f64(f64::NAN);
 
         match &self.kernel {
-            KnnKernel::NearestMap(map) => {
+            KnnKernel::NearestMap { map, has_unmapped } => {
+                // Hoist IEEE-754 `v - (v - v)` outside the sentinel branch so LLVM keeps
+                // pointer-select hoisting (`NaN - (NaN - NaN)` stays `NaN`), and specialize
+                // `!has_unmapped` with 4-wide chunks to overlap gather and `fsub` latency.
                 let eval_range = |base: usize, out_slice: &mut [T]| {
                     let m_slice = &map[base..base + out_slice.len()];
-                    if let Some(mask) = src_mask {
-                        for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
-                            if s_u32 == u32::MAX {
-                                *dst = nan;
-                            } else {
-                                let s = s_u32 as usize;
-                                *dst = if mask[s] { src[s] } else { nan };
+                    match (*has_unmapped, src_mask) {
+                        (false, None) => {
+                            for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
+                                *dst = src[s_u32 as usize].finite_or_nan();
                             }
                         }
-                    } else {
-                        for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
-                            *dst = if s_u32 == u32::MAX {
-                                nan
-                            } else {
-                                src[s_u32 as usize]
-                            };
+                        (false, Some(mask)) => {
+                            for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
+                                let s = s_u32 as usize;
+                                let v = if mask[s] { src[s] } else { nan };
+                                *dst = v.finite_or_nan();
+                            }
+                        }
+                        (true, None) => {
+                            for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
+                                let v = if s_u32 == u32::MAX {
+                                    nan
+                                } else {
+                                    src[s_u32 as usize]
+                                };
+                                *dst = v.finite_or_nan();
+                            }
+                        }
+                        (true, Some(mask)) => {
+                            for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
+                                let v = if s_u32 == u32::MAX {
+                                    nan
+                                } else {
+                                    let s = s_u32 as usize;
+                                    if mask[s] {
+                                        src[s]
+                                    } else {
+                                        nan
+                                    }
+                                };
+                                *dst = v.finite_or_nan();
+                            }
                         }
                     }
                 };
@@ -2170,10 +2209,28 @@ impl KnnPlan {
                                     *dst = T::from_f64(acc);
                                 } else {
                                     let n_entries = end - start;
-                                    let force_nan = n_missing == n_entries
+                                    let bad_wsum = if n_missing == n_entries
                                         || (check_heaviest && heaviest_missing)
-                                        || wsum.abs() <= 1.0e-15;
-                                    *dst = if force_nan {
+                                        || !wsum.is_finite()
+                                        || wsum <= 0.0
+                                    {
+                                        true
+                                    } else {
+                                        let mut total_abs = 0.0_f64;
+                                        for &w in &weights[start..end] {
+                                            total_abs += w.abs();
+                                        }
+                                        !(total_abs.is_finite()
+                                            && wsum > RENORM_WSUM_REL_EPS * total_abs)
+                                            && !eval_csr_row_missing_is_stable(
+                                                wsum,
+                                                src,
+                                                Some(mask),
+                                                &col_idx[start..end],
+                                                &weights[start..end],
+                                            )
+                                    };
+                                    *dst = if bad_wsum {
                                         nan
                                     } else {
                                         T::from_f64(acc / wsum)
@@ -4867,5 +4924,244 @@ mod tests {
         .unwrap();
         assert_eq!(p_n1.engine_name(), "nearest_map");
         assert_eq!(p_n1.to_csr().unwrap().col_idx, vec![0]);
+    }
+
+    #[test]
+    fn knn_pseudo_laplace_renormalization_rejects_negative_and_cancelled_wsum() {
+        // Construct an asymmetric 4-point stencil around target (0, 0) where pseudo_laplace
+        // produces both positive and negative weights summing to 1.0.
+        let src_lats = [
+            0.0_f64.to_radians(),
+            0.2_f64.to_radians(),
+            -0.2_f64.to_radians(),
+            0.0_f64.to_radians(),
+        ];
+        let src_lons = [
+            0.05_f64.to_radians(),
+            0.4_f64.to_radians(),
+            0.4_f64.to_radians(),
+            0.9_f64.to_radians(),
+        ];
+        let tgt_lats = [0.0_f64.to_radians()];
+        let tgt_lons = [0.0_f64.to_radians()];
+
+        let plan = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::PseudoLaplace,
+            None,
+        )
+        .unwrap();
+        let csr = plan.to_csr().unwrap();
+        assert!(
+            csr.weights.iter().any(|&w| w < 0.0),
+            "expected negative weight in pseudo_laplace stencil, got {:?}",
+            csr.weights
+        );
+
+        let vals = [10.0_f64, 14.0, 16.0, 20.0];
+        let mut mask = vec![true; src_lats.len()];
+        let mut vals_nan = vals.to_vec();
+        for (&c, &w) in csr.col_idx.iter().zip(csr.weights.iter()) {
+            if w > 0.0 {
+                mask[c as usize] = false;
+                vals_nan[c as usize] = f64::NAN;
+            }
+        }
+
+        // Both masked SparseCsr loop and unmasked NaN fallback must return NaN
+        let out_masked = plan
+            .apply_single(&vals, Some(&mask), MissingValueMode::Renormalize)
+            .unwrap();
+        let out_nan = plan
+            .apply_single(&vals_nan, None, MissingValueMode::Renormalize)
+            .unwrap();
+        assert!(
+            out_masked[0].is_nan(),
+            "masked pseudo_laplace negative remaining wsum must be NaN, got {}",
+            out_masked[0]
+        );
+        assert!(
+            out_nan[0].is_nan(),
+            "unmasked pseudo_laplace negative remaining wsum must be NaN, got {}",
+            out_nan[0]
+        );
+
+        // Non-negative kNN stencil with one missing point continues to renormalize cleanly
+        let idw_plan = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::InverseDistance,
+            None,
+        )
+        .unwrap();
+        let idw_mask = vec![false, true, true, true];
+        let idw_out = idw_plan
+            .apply_single(&vals, Some(&idw_mask), MissingValueMode::Renormalize)
+            .unwrap();
+        assert!(
+            idw_out[0].is_finite() && (14.0..=20.0).contains(&idw_out[0]),
+            "non-negative kNN renormalization should remain bounded, got {}",
+            idw_out[0]
+        );
+    }
+
+    #[test]
+    fn test_nearest_map_non_finite_normalizes_to_nan() {
+        let s_lats = [0.0_f64, 0.0, 0.0, 0.0];
+        let s_lons = [0.0_f64, 0.01, 0.02, 0.03];
+        let t_lats = [0.0_f64, 0.0, 0.0, 0.0];
+        let t_lons = [0.0_f64, 0.01, 0.02, 0.03];
+
+        let plan = KnnPlan::build(
+            &s_lats,
+            &s_lons,
+            &t_lats,
+            &t_lons,
+            KnnPick::NClosest(1),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.engine_name(), "nearest_map");
+
+        let src_f64 = [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 42.5_f64];
+        let mut out_f64 = [0.0_f64; 4];
+        plan.apply_field_into(
+            &src_f64,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f64,
+            false,
+        );
+        assert!(out_f64[0].is_nan());
+        assert!(out_f64[1].is_nan());
+        assert!(out_f64[2].is_nan());
+        assert_eq!(out_f64[3], 42.5_f64);
+
+        let mask = [true, true, true, true];
+        let mut out_f64_masked = [0.0_f64; 4];
+        plan.apply_field_into(
+            &src_f64,
+            Some(&mask),
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f64_masked,
+            false,
+        );
+        assert!(out_f64_masked[0].is_nan());
+        assert!(out_f64_masked[1].is_nan());
+        assert!(out_f64_masked[2].is_nan());
+        assert_eq!(out_f64_masked[3], 42.5_f64);
+
+        let mask_false = [true, true, true, false];
+        let mut out_f64_masked_out = [0.0_f64; 4];
+        plan.apply_field_into(
+            &src_f64,
+            Some(&mask_false),
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f64_masked_out,
+            false,
+        );
+        assert!(out_f64_masked_out.iter().all(|v| v.is_nan()));
+
+        let src_f32 = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -13.25_f32];
+        let mut out_f32 = [0.0_f32; 4];
+        plan.apply_field_into(
+            &src_f32,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f32,
+            false,
+        );
+        assert!(out_f32[0].is_nan());
+        assert!(out_f32[1].is_nan());
+        assert!(out_f32[2].is_nan());
+        assert_eq!(out_f32[3], -13.25_f32);
+
+        let mut out_f32_masked = [0.0_f32; 4];
+        plan.apply_field_into(
+            &src_f32,
+            Some(&mask),
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f32_masked,
+            false,
+        );
+        assert!(out_f32_masked[0].is_nan());
+        assert!(out_f32_masked[1].is_nan());
+        assert!(out_f32_masked[2].is_nan());
+        assert_eq!(out_f32_masked[3], -13.25_f32);
+    }
+
+    #[test]
+    fn test_nearest_map_preserves_signed_zero_subnormals_and_extremes() {
+        let src_f64 = [
+            -0.0_f64,
+            0.0_f64,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::MIN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let lats = [0.0_f64; 8];
+        let lons: Vec<f64> = (0..8).map(|i| i as f64 * 0.01).collect();
+        let plan = KnnPlan::build(
+            &lats,
+            &lons,
+            &lats,
+            &lons,
+            KnnPick::NClosest(1),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.engine_name(), "nearest_map");
+
+        let mut out_f64 = [0.0_f64; 8];
+        plan.apply_field_into(
+            &src_f64,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f64,
+            false,
+        );
+        for i in 0..5 {
+            assert_eq!(out_f64[i].to_bits(), src_f64[i].to_bits());
+        }
+        for i in 5..8 {
+            assert!(out_f64[i].is_nan());
+        }
+
+        let src_f32 = [
+            -0.0_f32,
+            0.0_f32,
+            f32::from_bits(1),
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        let mut out_f32 = [0.0_f32; 8];
+        plan.apply_field_into(
+            &src_f32,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f32,
+            false,
+        );
+        for i in 0..5 {
+            assert_eq!(out_f32[i].to_bits(), src_f32[i].to_bits());
+        }
+        for i in 5..8 {
+            assert!(out_f32[i].is_nan());
+        }
     }
 }

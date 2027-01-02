@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
+from .._dataset_dispatch import project_chunks_for_var, validate_dataset_chunks
 from .._grid_utils import (
     _effective_dataset_var_source_grid,
     _grid_name,
@@ -592,7 +593,7 @@ def _regrid_dataset_with_cache(
             if chunks is not None:
                 out[name] = regridder.apply_chunked(
                     eff_da,
-                    chunks=chunks,
+                    chunks=project_chunks_for_var(eff_da, chunks),
                     keep_attrs=keep_attrs,
                     chunk_size=chunk_size,
                     num_threads=num_threads,
@@ -2097,10 +2098,10 @@ def _regrid_chunked(
     num_threads: int | None = None,
     **method_kwargs,
 ):
-    if chunks:
-        valid_chunks = {k: v for k, v in chunks.items() if k in obj.dims}
-        if valid_chunks:
-            obj = obj.chunk(valid_chunks)
+    if chunks is not None:
+        validate_dataset_chunks(obj, chunks)
+        if chunks:
+            obj = obj.chunk(chunks)
 
     if is_dataarray(obj):
         regular_ll = _parse_regular_latlon_target(target_grid)

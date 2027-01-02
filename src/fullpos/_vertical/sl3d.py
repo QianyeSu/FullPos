@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._column_layout import pack_vertical_2d, unpack_vertical_2d
 from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
 from ..grids import (
@@ -1184,7 +1185,7 @@ def _reorder_comad_for_vertical(
         return s
     if v_axis is None or v_axis == 0:
         return s.reshape(-1)
-    return np.ascontiguousarray(np.moveaxis(s, v_axis, 0)).reshape(-1)
+    return pack_vertical_2d(s, v_axis, s.dtype, layout="lev_col").reshape(-1)
 
 
 def _validate_out_array_buffer(
@@ -1268,14 +1269,14 @@ def _reorder_query_for_vertical(
     if v_axis is None or v_axis == 0:
         return qlat_rad, qlon_rad, qlev_flat, q_shape
     moved_shape = (q_shape[v_axis],) + q_shape[:v_axis] + q_shape[v_axis + 1 :]
-    la = np.ascontiguousarray(
-        np.moveaxis(qlat_rad.reshape(q_shape), v_axis, 0)
+    la = pack_vertical_2d(
+        qlat_rad.reshape(q_shape), v_axis, qlat_rad.dtype, layout="lev_col"
     ).reshape(-1)
-    lo = np.ascontiguousarray(
-        np.moveaxis(qlon_rad.reshape(q_shape), v_axis, 0)
+    lo = pack_vertical_2d(
+        qlon_rad.reshape(q_shape), v_axis, qlon_rad.dtype, layout="lev_col"
     ).reshape(-1)
-    lv = np.ascontiguousarray(
-        np.moveaxis(qlev_flat.reshape(q_shape), v_axis, 0)
+    lv = pack_vertical_2d(
+        qlev_flat.reshape(q_shape), v_axis, qlev_flat.dtype, layout="lev_col"
     ).reshape(-1)
     return la, lo, lv, moved_shape
 
@@ -1291,6 +1292,19 @@ def _restore_vertical_axis(
     if v_axis is None or v_axis == 0:
         return reshaped
     offset = len(batch_shape)
+    nlev_out = int(moved_q_shape[0])
+    q_spatial = moved_q_shape[1:]
+    target_shape = batch_shape + q_spatial[:v_axis] + (nlev_out,) + q_spatial[v_axis:]
+    if math.prod(batch_shape) == 1:
+        ncol_q = math.prod(q_spatial)
+        unpacked = unpack_vertical_2d(
+            reshaped.reshape((nlev_out, ncol_q)), q_spatial, v_axis, layout="lev_col"
+        )
+        return unpacked.reshape(target_shape)
+    if v_axis == len(q_spatial):
+        return pack_vertical_2d(
+            reshaped, offset, reshaped.dtype, layout="col_lev"
+        ).reshape(target_shape)
     return np.ascontiguousarray(np.moveaxis(reshaped, offset, offset + v_axis))
 
 
@@ -1403,34 +1417,25 @@ def apply_qm_limiter(
         else np.float64
     )
 
-    f_moved = np.moveaxis(f_arr, v_axis, 0) if v_axis != 0 else f_arr
-    min_moved = np.moveaxis(min_arr, v_axis, 0) if v_axis != 0 else min_arr
-    max_moved = np.moveaxis(max_arr, v_axis, 0) if v_axis != 0 else max_arr
-
-    moved_shape = f_moved.shape
-    nlev = int(moved_shape[0])
-    ncol = _prod(moved_shape[1:]) if len(moved_shape) > 1 else 1
+    nlev = int(f_arr.shape[v_axis])
+    spatial_shape = f_arr.shape[:v_axis] + f_arr.shape[v_axis + 1 :]
+    ncol = _prod(spatial_shape) if spatial_shape else 1
     if nlev < 1 or ncol < 1:
         raise ValueError(
             f"field vertical and horizontal dimensions must be non-empty, got shape {f_arr.shape}"
         )
 
-    f_2d = np.ascontiguousarray(f_moved, dtype=target_dtype).reshape(nlev, ncol)
-    min_2d = np.ascontiguousarray(min_moved, dtype=target_dtype).reshape(nlev, ncol)
-    max_2d = np.ascontiguousarray(max_moved, dtype=target_dtype).reshape(nlev, ncol)
-
     with scoped_threads(num_threads):
+        f_2d = pack_vertical_2d(f_arr, v_axis, target_dtype, layout="lev_col")
+        min_2d = pack_vertical_2d(min_arr, v_axis, target_dtype, layout="lev_col")
+        max_2d = pack_vertical_2d(max_arr, v_axis, target_dtype, layout="lev_col")
         fn = _native_sl3d("sl3d_apply_qm_limiter")
         limited_2d = np.asarray(
             fn(f_2d, min_2d, max_2d, vetah_arr, bool(conserve_vertical))
         )
-
-    limited_moved = limited_2d.reshape(moved_shape)
-    out_arr = (
-        np.ascontiguousarray(np.moveaxis(limited_moved, 0, v_axis))
-        if v_axis != 0
-        else limited_moved
-    )
+        out_arr = unpack_vertical_2d(
+            limited_2d, spatial_shape, v_axis, layout="lev_col"
+        )
 
     if not is_xr:
         return out_arr
@@ -3243,6 +3248,15 @@ def sample_trajectories(
                 sp_obj = cand_sp
                 sp_has_time = True
 
+        resolve_leading_chunks_arg(chunks, ref.dims, label="input")
+        slice_chunks: Any
+        if isinstance(chunks, Mapping):
+            slice_chunks = {
+                k: v for k, v in chunks.items() if str(k) != str(time_dim)
+            } or None
+        else:
+            slice_chunks = chunks
+
         if is_dataset(data):
             assert selected is not None
             keep_vars = list(selected)
@@ -3281,7 +3295,7 @@ def sample_trajectories(
                     source_pl=source_pl,
                     hybrid_coefficients=hybrid_coefficients,
                     surface_pressure=None,
-                    chunks=chunks,
+                    chunks=slice_chunks,
                     chunk_size=chunk_size,
                     max_mem=None,
                     num_threads=None,
@@ -3388,7 +3402,7 @@ def sample_trajectories(
                     source_pl=source_pl,
                     hybrid_coefficients=hybrid_coefficients,
                     surface_pressure=None,
-                    chunks=chunks,
+                    chunks=slice_chunks,
                     chunk_size=chunk_size,
                     max_mem=None,
                     num_threads=None,

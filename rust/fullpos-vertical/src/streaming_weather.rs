@@ -28,8 +28,8 @@ use crate::pp_chain::{ppsta_t_fast_with_tc, should_parallelize};
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, finite_positive_surface_pressure_range,
     reset_vec_with, take_or_clone_vec, validate_hybrid_coeffs, validate_hybrid_monotonicity_range,
-    ChunkSeamState, FloatSlice, HydrostaticStreamState, RowBuf, StreamDirection,
-    StreamingAccumulator, StreamingMemoryEstimate,
+    validate_top_pressure_pa, ChunkSeamState, FloatSlice, FloatSliceIn, HydrostaticStreamState,
+    RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::weather::{
     cloud_threshold_hits, effective_ptype_temp, freezing_crossing_accept,
@@ -446,11 +446,31 @@ impl StreamingFreezingLevelAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(t_chunk),
+            q_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up chunk `[k_start, k_stop)` using per-field borrowed `f32`/`f64` slices.
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(t_chunk),
-            q_chunk.map(FloatSlice::from_slice),
+            FloatSlice::from(t_chunk),
+            q_chunk.map(FloatSlice::from),
             n_outer,
             n_inner,
         )
@@ -848,6 +868,8 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingFreezingLevelAccumulator::finalize", true)?;
         let mut h = self.out_h.clone();
         let mut h_agl = self.out_h_agl.clone();
         let mut p = self.out_p.clone();
@@ -861,6 +883,8 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingFreezingLevelAccumulator::finalize", true)?;
         if !consume {
             return self.finalize();
         }
@@ -984,12 +1008,35 @@ impl StreamingCloudBaseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(cc_chunk),
+            T::as_float_slice(t_chunk),
+            q_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up chunk `[k_start, k_stop)` using per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        cc_chunk: FloatSliceIn<'_>,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(cc_chunk),
-            FloatSlice::from_slice(t_chunk),
-            q_chunk.map(FloatSlice::from_slice),
+            FloatSlice::from(cc_chunk),
+            FloatSlice::from(t_chunk),
+            q_chunk.map(FloatSlice::from),
             n_outer,
             n_inner,
         )
@@ -1290,6 +1337,8 @@ impl StreamingAccumulator for StreamingCloudBaseAccumulator {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingCloudBaseAccumulator::finalize", true)?;
         Ok(CloudBaseResult {
             cloud_base: self.cloud_base.clone(),
             ceiling: self.ceiling.clone(),
@@ -1302,6 +1351,8 @@ impl StreamingAccumulator for StreamingCloudBaseAccumulator {
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingCloudBaseAccumulator::finalize", true)?;
         let out = CloudBaseResult {
             cloud_base: take_or_clone_vec(&mut self.cloud_base, consume),
             ceiling: take_or_clone_vec(&mut self.ceiling, consume),
@@ -1422,13 +1473,38 @@ impl StreamingSrhAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(u_chunk),
+            T::as_float_slice(v_chunk),
+            T::as_float_slice(t_chunk),
+            q_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up chunk `[k_start, k_stop)` using per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: FloatSliceIn<'_>,
+        v_chunk: FloatSliceIn<'_>,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(u_chunk),
-            FloatSlice::from_slice(v_chunk),
-            FloatSlice::from_slice(t_chunk),
-            q_chunk.map(FloatSlice::from_slice),
+            FloatSlice::from(u_chunk),
+            FloatSlice::from(v_chunk),
+            FloatSlice::from(t_chunk),
+            q_chunk.map(FloatSlice::from),
             n_outer,
             n_inner,
         )
@@ -1780,6 +1856,8 @@ impl StreamingAccumulator for StreamingSrhAccumulator {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingSrhAccumulator::finalize", true)?;
         let _ = self.mode;
         Ok(SrhResult {
             srh: self.srh.clone(),
@@ -1790,6 +1868,8 @@ impl StreamingAccumulator for StreamingSrhAccumulator {
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingSrhAccumulator::finalize", true)?;
         let _ = self.mode;
         let out = SrhResult {
             srh: take_or_clone_vec(&mut self.srh, consume),
@@ -2050,11 +2130,31 @@ impl StreamingWindGustAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(u_chunk),
+            T::as_float_slice(v_chunk),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up `(u, v)` chunks `[k_start, k_stop)` using per-field borrowed `f32`/`f64` slices.
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        u_chunk: FloatSliceIn<'_>,
+        v_chunk: FloatSliceIn<'_>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(u_chunk),
-            FloatSlice::from_slice(v_chunk),
+            FloatSlice::from(u_chunk),
+            FloatSlice::from(v_chunk),
             n_outer,
             n_inner,
         )
@@ -2347,11 +2447,15 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingWindGustAccumulator::finalize", true)?;
         self.compute_gust()
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingWindGustAccumulator::finalize", true)?;
         let out = self.compute_gust()?;
         if consume {
             drop(std::mem::take(&mut self.u950));
@@ -2432,11 +2536,7 @@ impl StreamingPrecipitationTypeAccumulator {
         let thermo = resolve_custom_thermo(Some(&constants))?;
         let thresholds = options.thresholds.unwrap_or_default();
         thresholds.validate()?;
-        if !options.top_pressure_pa.is_finite() || options.top_pressure_pa < 0.0 {
-            return Err(FullposError::InvalidArgument(
-                "top_pressure_pa must be non-negative and finite".to_string(),
-            ));
-        }
+        validate_top_pressure_pa(options.top_pressure_pa)?;
         if !options.precip_threshold.is_finite() {
             return Err(FullposError::InvalidArgument(
                 "precip_threshold must be finite".to_string(),
@@ -2581,11 +2681,35 @@ impl StreamingPrecipitationTypeAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(t_chunk),
+            q_chunk.map(T::as_float_slice),
+            precip_rate,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up temperature and optional specific humidity chunks `[k_start, k_stop)`
+    /// using per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: Option<FloatSliceIn<'_>>,
+        precip_rate: Option<&[f64]>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(t_chunk),
-            q_chunk.map(FloatSlice::from_slice),
+            FloatSlice::from(t_chunk),
+            q_chunk.map(FloatSlice::from),
             precip_rate,
             n_outer,
             n_inner,
@@ -3030,6 +3154,8 @@ impl StreamingAccumulator for StreamingPrecipitationTypeAccumulator {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingPrecipitationTypeAccumulator::finalize", true)?;
         let mut out = self.ptype.clone();
         self.finalize_ptype_in_place(&mut out);
         Ok(out)
@@ -3037,6 +3163,8 @@ impl StreamingAccumulator for StreamingPrecipitationTypeAccumulator {
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingPrecipitationTypeAccumulator::finalize", true)?;
         if !consume {
             return self.finalize();
         }
@@ -3143,6 +3271,7 @@ impl StreamingCapeCinAccumulator {
         }
         let bounds = CapeBounds::from_runtime_config();
         bounds.validate()?;
+        validate_top_pressure_pa(top_pressure_pa)?;
         let hydro = HydrostaticStreamState::new_hybrid_tolerant(ak, bk, ps, orog, constants)?;
         let ncol = hydro.ncol();
         let nlev = hydro.nlev();
@@ -3193,11 +3322,31 @@ impl StreamingCapeCinAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(t_chunk),
+            T::as_float_slice(q_chunk),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up `(t_chunk, q_chunk)` using per-field borrowed `f32`/`f64` slices.
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: FloatSliceIn<'_>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(t_chunk),
-            FloatSlice::from_slice(q_chunk),
+            FloatSlice::from(t_chunk),
+            FloatSlice::from(q_chunk),
             n_outer,
             n_inner,
         )
@@ -3671,12 +3820,16 @@ impl StreamingAccumulator for StreamingCapeCinAccumulator {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingCapeCinAccumulator::finalize", true)?;
         let mut cloned = self.clone();
         Ok(cloned.build_cape_result(false))
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingCapeCinAccumulator::finalize", true)?;
         Ok(self.build_cape_result(consume))
     }
 }
@@ -3800,6 +3953,8 @@ struct TropColHist {
     p2: f64,
     t1: f64,
     t2: f64,
+    phi1: f64,
+    phi2: f64,
     valid: u8,
 }
 
@@ -3811,6 +3966,8 @@ impl Default for TropColHist {
             p2: f64::NAN,
             t1: f64::NAN,
             t2: f64::NAN,
+            phi1: f64::NAN,
+            phi2: f64::NAN,
             valid: 0,
         }
     }
@@ -4377,11 +4534,32 @@ impl StreamingTropopauseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
+        self.update_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(t_chunk),
+            q_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Ingest bottom-up temperature and optional specific humidity chunk `[k_start, k_stop)`
+    /// using per-field borrowed `f32`/`f64` slices.
+    pub fn update_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: Option<FloatSliceIn<'_>>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<bool> {
         self.update_chunk_erased(
             k_start,
             k_stop,
-            FloatSlice::from_slice(t_chunk),
-            q_chunk.map(FloatSlice::from_slice),
+            FloatSlice::from(t_chunk),
+            q_chunk.map(FloatSlice::from),
             n_outer,
             n_inner,
         )
@@ -5157,6 +5335,7 @@ impl TropopauseTileRefs<'_> {
         lj: usize,
         pf: f64,
         tk: f64,
+        phi_f: f64,
         qk_opt: Option<f64>,
         z_k: f64,
         ln_pf: f64,
@@ -5164,8 +5343,10 @@ impl TropopauseTileRefs<'_> {
         let h = &mut self.hist[lj];
         h.p2 = h.p1;
         h.t2 = h.t1;
+        h.phi2 = h.phi1;
         h.p1 = pf;
         h.t1 = tk;
+        h.phi1 = phi_f;
         if MODE == 1 {
             let qk = qk_opt.unwrap_or(0.0);
             let qh = &mut self.q_hist[lj];
@@ -5232,6 +5413,7 @@ impl TropopauseTileRefs<'_> {
         if k_canon == nlev - 1 {
             self.hist[lj].p1 = pf;
             self.hist[lj].t1 = tk;
+            self.hist[lj].phi1 = phi_f;
             if MODE == 1 {
                 self.q_hist[lj][0] = qk_opt.unwrap_or(0.0);
             }
@@ -5279,7 +5461,7 @@ impl TropopauseTileRefs<'_> {
                 wmo4.p1_pow = pk_up;
                 wmo4.phi1 = phi_f;
             }
-            self.shift_history::<MODE>(lj, pf, tk, qk_opt, z_k, ln_pf);
+            self.shift_history::<MODE>(lj, pf, tk, phi_f, qk_opt, z_k, ln_pf);
             return false;
         }
 
@@ -5299,7 +5481,7 @@ impl TropopauseTileRefs<'_> {
             self.record_output(lj, (nlev - 2) as i32, pf, tk, phi_f);
         }
         let h_cur = self.hist[lj];
-        if k_canon <= nlev - 4 && h_cur.p1 > ctx.config.troplev_p_max_pa {
+        if k_canon < nlev - 3 && h_cur.p1 > ctx.config.troplev_p_max_pa {
             self.record_output(lj, (k_canon + 1) as i32, pf, tk, phi_f);
         }
         if (ctx.config.troplev_p_min_pa..=ctx.config.troplev_p_max_pa).contains(&pf) {
@@ -5369,9 +5551,9 @@ impl TropopauseTileRefs<'_> {
                     let (nan_lvl, nan_p, nan_t, nan_phi) = if !pf.is_finite() || !tk.is_finite() {
                         ((k_canon + 1) as i32, pf, tk, phi_f)
                     } else if !p1.is_finite() || !t1.is_finite() {
-                        ((k_canon + 2) as i32, p1, t1, f64::NAN)
+                        ((k_canon + 2) as i32, p1, t1, h_cur.phi1)
                     } else {
-                        ((k_canon + 3) as i32, p2, t2, f64::NAN)
+                        ((k_canon + 3) as i32, p2, t2, h_cur.phi2)
                     };
                     self.record_output(lj, nan_lvl, nan_p, nan_t, nan_phi);
                 } else if eval_troplev_stability_hit(
@@ -5413,7 +5595,7 @@ impl TropopauseTileRefs<'_> {
             return true;
         }
 
-        self.shift_history::<MODE>(lj, pf, tk, qk_opt, z_k, ln_pf);
+        self.shift_history::<MODE>(lj, pf, tk, phi_f, qk_opt, z_k, ln_pf);
         false
     }
 }
@@ -5530,6 +5712,8 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingTropopauseAccumulator::finalize", true)?;
         let mut level_index = self.out_level.clone();
         let mut pressure = self.out_p.clone();
         let mut temperature = self.out_t.clone();
@@ -5550,6 +5734,8 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        self.seam
+            .ensure_finalizable("StreamingTropopauseAccumulator::finalize", true)?;
         let mut level_index = take_or_clone_vec(&mut self.out_level, consume);
         let mut pressure = take_or_clone_vec(&mut self.out_p, consume);
         let mut temperature = take_or_clone_vec(&mut self.out_t, consume);
@@ -6247,6 +6433,192 @@ mod tests {
                                 "f32 p diff col {j} mode={mode}: got={} ref={ref_p}",
                                 got32.pressure[j],
                             );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_tropopause_three_levels_matches_monolithic_all_modes() {
+        use crate::diagnostics::{diagnose_tropopause_hybrid_with_config, TropopauseConfig};
+
+        let nlev = 3usize;
+        let ncol = 3usize;
+        let ps = [101_325.0_f64, 98_500.0, 95_000.0];
+        let orog = [0.0_f64, 1500.0, 3200.0];
+        let tc = ThermodynamicConstants::default();
+        let cfg = TropopauseConfig::default();
+
+        // Case 1: zero-top 3-level hybrid grid with top full-level inside [p_min, p_max]
+        // Case 2: high-pressure 3-level hybrid grid with all full-level pressures > troplev_p_max_pa
+        let grids: [([f64; 4], [f64; 4], &str); 2] = [
+            (
+                [0.0, 30_000.0, 20_000.0, 0.0],
+                [0.0, 0.10, 0.50, 1.0],
+                "standard_nlev3",
+            ),
+            (
+                [50_000.0, 62_000.0, 74_000.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                "high_pressure_nlev3",
+            ),
+        ];
+
+        let t_flat = vec![
+            210.0, 245.0, 285.0, // col 0: standard tropospheric lapse
+            225.0, 222.0, 275.0, // col 1: upper inversion
+            200.0, 255.0, 290.0, // col 2: steep lapse
+        ];
+        let q_flat = vec![
+            5e-5, 1.5e-3, 6e-3, // col 0: moist lower layer
+            1e-6, 2e-5, 5e-4, // col 1: dry upper layer
+            8e-5, 2.0e-3, 9e-3, // col 2: moist column
+        ];
+        let mut t_rev = vec![0.0_f64; ncol * nlev];
+        let mut q_rev = vec![0.0_f64; ncol * nlev];
+        for j in 0..ncol {
+            for k in 0..nlev {
+                t_rev[j * nlev + (nlev - 1 - k)] = t_flat[j * nlev + k];
+                q_rev[j * nlev + (nlev - 1 - k)] = q_flat[j * nlev + k];
+            }
+        }
+
+        for (ak, bk, label) in grids {
+            let ak_rev: Vec<f64> = ak.iter().copied().rev().collect();
+            let bk_rev: Vec<f64> = bk.iter().copied().rev().collect();
+
+            for mode in 0_u8..=4_u8 {
+                for with_orog in [false, true] {
+                    let orog_opt = with_orog.then_some(orog.as_slice());
+                    let mono = diagnose_tropopause_hybrid_with_config(
+                        &t_flat,
+                        Some(&q_flat),
+                        ncol,
+                        nlev,
+                        &ak,
+                        &bk,
+                        &ps,
+                        orog_opt,
+                        mode,
+                        Some(&tc),
+                        &cfg,
+                    )
+                    .unwrap();
+
+                    for cl in [1usize, 2, 3] {
+                        // Ascending hybrid order (bottom-up chunks)
+                        let mut acc = StreamingTropopauseAccumulator::new_hybrid_with_options(
+                            &ak,
+                            &bk,
+                            &ps,
+                            TropopauseOptions {
+                                mode,
+                                config: Some(cfg),
+                                orography_geopotential: orog_opt,
+                                constants: Some(&tc),
+                            },
+                            8,
+                        )
+                        .unwrap();
+
+                        let mut ke = nlev;
+                        while ke > 0 {
+                            let ks = ke.saturating_sub(cl);
+                            let tc_c = u_slice_cols(&t_flat, ncol, nlev, ks, ke);
+                            let qc_c = u_slice_cols(&q_flat, ncol, nlev, ks, ke);
+                            if acc
+                                .update_chunk_with_humidity(ks, ke, &tc_c, Some(&qc_c), ncol, 1)
+                                .unwrap()
+                            {
+                                break;
+                            }
+                            ke = ks;
+                        }
+
+                        let got = acc.finalize_with_consume(true).unwrap();
+                        assert_eq!(
+                            got.level_index, mono.level_index,
+                            "{label} asc mode={mode} cl={cl} orog={with_orog}"
+                        );
+                        assert_close_nan(
+                            &got.pressure,
+                            &mono.pressure,
+                            &format!("{label} asc p mode={mode} cl={cl} orog={with_orog}"),
+                        );
+                        assert_close_nan(
+                            &got.temperature,
+                            &mono.temperature,
+                            &format!("{label} asc t mode={mode} cl={cl} orog={with_orog}"),
+                        );
+                        if let (Some(gz), Some(mz)) = (&got.geopotential, &mono.geopotential) {
+                            assert_close_nan(
+                                gz,
+                                mz,
+                                &format!("{label} asc z mode={mode} cl={cl} orog={with_orog}"),
+                            );
+                        } else {
+                            assert!(got.geopotential.is_none() && mono.geopotential.is_none());
+                        }
+
+                        // Reversed hybrid order (top-down raw chunks correspond to canonical bottom-up)
+                        let mut acc_rev = StreamingTropopauseAccumulator::new_hybrid_with_options(
+                            &ak_rev,
+                            &bk_rev,
+                            &ps,
+                            TropopauseOptions {
+                                mode,
+                                config: Some(cfg),
+                                orography_geopotential: orog_opt,
+                                constants: Some(&tc),
+                            },
+                            8,
+                        )
+                        .unwrap();
+
+                        let mut ks = 0usize;
+                        while ks < nlev {
+                            let ke = (ks + cl).min(nlev);
+                            let tc_c = u_slice_cols(&t_rev, ncol, nlev, ks, ke);
+                            let qc_c = u_slice_cols(&q_rev, ncol, nlev, ks, ke);
+                            if acc_rev
+                                .update_chunk_with_humidity(ks, ke, &tc_c, Some(&qc_c), ncol, 1)
+                                .unwrap()
+                            {
+                                break;
+                            }
+                            ks = ke;
+                        }
+
+                        let got_rev = acc_rev.finalize_with_consume(true).unwrap();
+                        let expected_rev_lvl: Vec<i32> = mono
+                            .level_index
+                            .iter()
+                            .map(|&l| if l >= 1 { nlev as i32 + 1 - l } else { l })
+                            .collect();
+                        assert_eq!(
+                            got_rev.level_index, expected_rev_lvl,
+                            "{label} rev mode={mode} cl={cl} orog={with_orog}"
+                        );
+                        assert_close_nan(
+                            &got_rev.pressure,
+                            &mono.pressure,
+                            &format!("{label} rev p mode={mode} cl={cl} orog={with_orog}"),
+                        );
+                        assert_close_nan(
+                            &got_rev.temperature,
+                            &mono.temperature,
+                            &format!("{label} rev t mode={mode} cl={cl} orog={with_orog}"),
+                        );
+                        if let (Some(gz), Some(mz)) = (&got_rev.geopotential, &mono.geopotential) {
+                            assert_close_nan(
+                                gz,
+                                mz,
+                                &format!("{label} rev z mode={mode} cl={cl} orog={with_orog}"),
+                            );
+                        } else {
+                            assert!(got_rev.geopotential.is_none() && mono.geopotential.is_none());
                         }
                     }
                 }
@@ -7699,5 +8071,479 @@ mod tests {
             2,
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_cape_and_ptype_validate_top_pressure_pa() {
+        let tc = ThermodynamicConstants::default();
+        let ak = [0.0, 20_000.0, 10_000.0, 0.0];
+        let bk = [0.0, 0.1, 0.5, 1.0];
+        let ps = [101_325.0];
+        let cape_cfg = CapeConfig {
+            cape_type: 1,
+            ..CapeConfig::default()
+        };
+
+        for bad_top in [f64::NAN, -1.0, -0.001, f64::INFINITY, f64::NEG_INFINITY] {
+            let err_cape = StreamingCapeCinAccumulator::new_hybrid(
+                &ak, &bk, &ps, None, cape_cfg, bad_top, tc, 8,
+            )
+            .expect_err("StreamingCapeCinAccumulator must reject invalid top_pressure_pa");
+            assert!(
+                matches!(&err_cape, FullposError::InvalidArgument(msg) if msg.contains("top_pressure_pa")),
+                "unexpected CAPE error: {err_cape:?}"
+            );
+
+            let err_ptype = StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+                &ak,
+                &bk,
+                &ps,
+                PtypeOptions {
+                    top_pressure_pa: bad_top,
+                    ..PtypeOptions::default()
+                },
+                8,
+            )
+            .expect_err(
+                "StreamingPrecipitationTypeAccumulator must reject invalid top_pressure_pa",
+            );
+            assert!(
+                matches!(&err_ptype, FullposError::InvalidArgument(msg) if msg.contains("top_pressure_pa")),
+                "unexpected ptype error: {err_ptype:?}"
+            );
+        }
+
+        for good_top in [0.0, 10_000.0, 50_000.0] {
+            assert!(StreamingCapeCinAccumulator::new_hybrid(
+                &ak, &bk, &ps, None, cape_cfg, good_top, tc, 8
+            )
+            .is_ok());
+            assert!(
+                StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+                    &ak,
+                    &bk,
+                    &ps,
+                    PtypeOptions {
+                        top_pressure_pa: good_top,
+                        ..PtypeOptions::default()
+                    },
+                    8,
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_weather_all_seven_finalize_completeness_contract() {
+        let nlev = 6usize;
+        let ncol = 1usize;
+        let ak = [0.0_f64, 10_000.0, 20_000.0, 15_000.0, 8_000.0, 2_000.0, 0.0];
+        let bk = [0.0_f64, 0.05, 0.15, 0.35, 0.60, 0.85, 1.0];
+        let ps = [101_325.0_f64];
+        let orog = [0.0_f64];
+        let t = [210.0_f64, 215.0, 240.0, 265.0, 276.0, 288.0];
+        let q = [1e-5_f64, 1e-4, 1e-3, 4e-3, 8e-3, 1.2e-2];
+        let cc = [0.0_f64, 0.0, 0.0, 0.1, 0.8, 0.0];
+        let u = [35.0_f64, 30.0, 22.0, 16.0, 12.0, 8.0];
+        let v = [0.0_f64, 2.0, 4.0, 6.0, 5.0, 3.0];
+        let tc = ThermodynamicConstants::default();
+
+        // 1. StreamingFreezingLevelAccumulator: 0-chunk (incl. invalid ps pre-marked done), partial, early-exit, post-consume
+        for bad_ps in [-100.0_f64, f64::NAN] {
+            let mut fl_bad = StreamingFreezingLevelAccumulator::new_hybrid(
+                &ak,
+                &bk,
+                &[bad_ps],
+                Some(&orog),
+                273.15,
+                FreezingCrossingMode::Lowest,
+                SubfreezingMode::Surface,
+                tc,
+                8,
+            )
+            .unwrap();
+            assert!(fl_bad.seam.is_all_done());
+            assert!(matches!(
+                fl_bad.finalize(),
+                Err(FullposError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                fl_bad.finalize_with_consume(true),
+                Err(FullposError::InvalidArgument(_))
+            ));
+            // Feeding one partial chunk triggers valid early exit on pre-marked done columns
+            let done_bad = fl_bad
+                .update_chunk(5, 6, &t[5..6], Some(&q[5..6]), ncol, 1)
+                .unwrap();
+            assert!(done_bad);
+            assert!(fl_bad.finalize().unwrap().height[0].is_nan());
+        }
+        let ref_fl = {
+            let mut full = StreamingFreezingLevelAccumulator::new_hybrid(
+                &ak,
+                &bk,
+                &ps,
+                Some(&orog),
+                273.15,
+                FreezingCrossingMode::Lowest,
+                SubfreezingMode::Surface,
+                tc,
+                8,
+            )
+            .unwrap();
+            full.update_chunk(0, nlev, &t, Some(&q), ncol, 1).unwrap();
+            full.finalize().unwrap()
+        };
+        let mut fl = StreamingFreezingLevelAccumulator::new_hybrid(
+            &ak,
+            &bk,
+            &ps,
+            Some(&orog),
+            273.15,
+            FreezingCrossingMode::Lowest,
+            SubfreezingMode::Surface,
+            tc,
+            8,
+        )
+        .unwrap();
+        let err0 = fl.finalize().unwrap_err();
+        assert!(matches!(err0, FullposError::InvalidArgument(_)));
+        assert!(err0
+            .to_string()
+            .contains("StreamingFreezingLevelAccumulator"));
+        assert!(matches!(
+            fl.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let done_p = fl
+            .update_chunk(5, 6, &t[5..6], Some(&q[5..6]), ncol, 1)
+            .unwrap();
+        assert!(!done_p);
+        assert!(matches!(
+            fl.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            fl.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let done_full = fl
+            .update_chunk(0, 5, &t[0..5], Some(&q[0..5]), ncol, 1)
+            .unwrap();
+        assert!(done_full);
+        let out_fl = fl.finalize().unwrap();
+        assert!((out_fl.height[0] - ref_fl.height[0]).abs() <= 1e-10);
+        let out_fl_c = fl.finalize_with_consume(true).unwrap();
+        assert!((out_fl_c.height[0] - ref_fl.height[0]).abs() <= 1e-10);
+        assert!(matches!(
+            fl.finalize(),
+            Err(FullposError::NumericalError(_))
+        ));
+        assert!(matches!(
+            fl.finalize_with_consume(true),
+            Err(FullposError::NumericalError(_))
+        ));
+
+        // 2. StreamingCloudBaseAccumulator (vertical)
+        let ref_cb = {
+            let mut full = StreamingCloudBaseAccumulator::new_hybrid(
+                &ak,
+                &bk,
+                &ps,
+                Some(&orog),
+                0.05,
+                0.5,
+                tc,
+                8,
+            )
+            .unwrap();
+            full.update_chunk(0, nlev, &cc, &t, Some(&q), ncol, 1)
+                .unwrap();
+            full.finalize().unwrap()
+        };
+        let mut cb =
+            StreamingCloudBaseAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), 0.05, 0.5, tc, 8)
+                .unwrap();
+        assert!(matches!(
+            cb.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            cb.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let cb_p = cb
+            .update_chunk(5, 6, &cc[5..6], &t[5..6], Some(&q[5..6]), ncol, 1)
+            .unwrap();
+        assert!(!cb_p);
+        assert!(matches!(
+            cb.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            cb.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let cb_e = cb
+            .update_chunk(4, 5, &cc[4..5], &t[4..5], Some(&q[4..5]), ncol, 1)
+            .unwrap();
+        assert!(cb_e);
+        let out_cb = cb.finalize_with_consume(true).unwrap();
+        assert!((out_cb.cloud_base[0] - ref_cb.cloud_base[0]).abs() <= 1e-10);
+        assert!(matches!(
+            cb.finalize(),
+            Err(FullposError::NumericalError(_))
+        ));
+
+        // 3. StreamingSrhAccumulator (incl. invalid ps pre-marked done with 0 chunks)
+        let storm_u = [10.0_f64];
+        let storm_v = [2.0_f64];
+        let srh_bad = StreamingSrhAccumulator::new_hybrid(
+            &ak,
+            &bk,
+            &[-100.0],
+            Some(&orog),
+            3000.0,
+            &storm_u,
+            &storm_v,
+            tc,
+            8,
+        )
+        .unwrap();
+        assert!(srh_bad.seam.is_all_done());
+        assert!(matches!(
+            srh_bad.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let ref_srh = crate::diagnose_srh_hybrid(
+            &u,
+            &v,
+            &t,
+            Some(&q),
+            ncol,
+            nlev,
+            &ak,
+            &bk,
+            &ps,
+            &orog,
+            3000.0,
+            StormMotionMode::Explicit,
+            Some(&storm_u),
+            Some(&storm_v),
+        )
+        .unwrap();
+        let mut srh = StreamingSrhAccumulator::new_hybrid(
+            &ak,
+            &bk,
+            &ps,
+            Some(&orog),
+            3000.0,
+            &storm_u,
+            &storm_v,
+            tc,
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            srh.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            srh.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let srh_p = srh
+            .update_chunk(5, 6, &u[5..6], &v[5..6], &t[5..6], Some(&q[5..6]), ncol, 1)
+            .unwrap();
+        assert!(!srh_p);
+        assert!(matches!(
+            srh.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            srh.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let srh_e = srh
+            .update_chunk(2, 5, &u[2..5], &v[2..5], &t[2..5], Some(&q[2..5]), ncol, 1)
+            .unwrap();
+        assert!(srh_e);
+        let out_srh = srh.finalize_with_consume(true).unwrap();
+        assert!((out_srh.srh[0] - ref_srh.srh[0]).abs() <= 1e-10);
+        assert!(matches!(
+            srh.finalize(),
+            Err(FullposError::NumericalError(_))
+        ));
+
+        // 4. StreamingWindGustAccumulator
+        let u10 = [8.0_f64];
+        let v10 = [3.0_f64];
+        let ref_gust = {
+            let mut full =
+                StreamingWindGustAccumulator::new_hybrid(&ak, &bk, &ps, &u10, &v10, 0.6, 8)
+                    .unwrap();
+            full.update_chunk(0, nlev, &u, &v, ncol, 1).unwrap();
+            full.finalize().unwrap()
+        };
+        let mut gust =
+            StreamingWindGustAccumulator::new_hybrid(&ak, &bk, &ps, &u10, &v10, 0.6, 8).unwrap();
+        assert!(matches!(
+            gust.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            gust.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let g_p = gust
+            .update_chunk(5, 6, &u[5..6], &v[5..6], ncol, 1)
+            .unwrap();
+        assert!(!g_p);
+        assert!(matches!(
+            gust.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            gust.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let g_e = gust
+            .update_chunk(3, 5, &u[3..5], &v[3..5], ncol, 1)
+            .unwrap();
+        assert!(g_e);
+        let out_gust = gust.finalize_with_consume(true).unwrap();
+        assert!((out_gust[0] - ref_gust[0]).abs() <= 1e-10);
+        assert!(matches!(
+            gust.finalize(),
+            Err(FullposError::NumericalError(_))
+        ));
+
+        // 5. StreamingPrecipitationTypeAccumulator
+        let t_pt = [250.0_f64, 260.0, 268.0, 275.0, 274.0, 271.5];
+        let ref_ptype = {
+            let mut full =
+                StreamingPrecipitationTypeAccumulator::new_hybrid(&ak, &bk, &ps, 60_000.0, tc, 8)
+                    .unwrap();
+            full.update_chunk(0, nlev, &t_pt, None, ncol, 1).unwrap();
+            full.finalize().unwrap()
+        };
+        let mut ptype =
+            StreamingPrecipitationTypeAccumulator::new_hybrid(&ak, &bk, &ps, 60_000.0, tc, 8)
+                .unwrap();
+        assert!(matches!(
+            ptype.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ptype.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let pt_p = ptype
+            .update_chunk(5, 6, &t_pt[5..6], None, ncol, 1)
+            .unwrap();
+        assert!(!pt_p);
+        assert!(matches!(
+            ptype.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ptype.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let pt_e = ptype
+            .update_chunk(2, 5, &t_pt[2..5], None, ncol, 1)
+            .unwrap();
+        assert!(pt_e);
+        let out_ptype = ptype.finalize_with_consume(true).unwrap();
+        assert_eq!(out_ptype, ref_ptype);
+        assert!(matches!(
+            ptype.finalize(),
+            Err(FullposError::NumericalError(_))
+        ));
+
+        // 6. StreamingCapeCinAccumulator
+        let cape_cfg = CapeConfig {
+            cape_type: 1,
+            ..CapeConfig::default()
+        };
+        let ref_cape = fpcica_hybrid(&t, &q, ncol, nlev, &ak, &bk, &ps, None, &cape_cfg).unwrap();
+        let mut cape =
+            StreamingCapeCinAccumulator::new_hybrid(&ak, &bk, &ps, None, cape_cfg, 0.0, tc, 8)
+                .unwrap();
+        assert!(matches!(
+            cape.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            cape.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let c_p = cape
+            .update_chunk(5, 6, &t[5..6], &q[5..6], ncol, 1)
+            .unwrap();
+        assert!(!c_p);
+        assert!(matches!(
+            cape.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            cape.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        cape.update_chunk(0, 5, &t[0..5], &q[0..5], ncol, 1)
+            .unwrap();
+        let out_cape = cape.finalize_with_consume(true).unwrap();
+        assert!((out_cape.cape[0] - ref_cape.cape[0]).abs() <= 1e-10);
+        assert!(matches!(
+            cape.finalize(),
+            Err(FullposError::NumericalError(_))
+        ));
+
+        // 7. StreamingTropopauseAccumulator
+        let ref_trop =
+            crate::diagnose_tropopause_hybrid(&t, None, ncol, nlev, &ak, &bk, &ps, Some(&orog), 2)
+                .unwrap();
+        let mut trop = StreamingTropopauseAccumulator::new_hybrid_with_options(
+            &ak,
+            &bk,
+            &ps,
+            TropopauseOptions {
+                mode: 2,
+                config: None,
+                orography_geopotential: Some(&orog),
+                constants: Some(&tc),
+            },
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            trop.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            trop.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        let tr_p = trop
+            .update_chunk_with_humidity(5, 6, &t[5..6], None, ncol, 1)
+            .unwrap();
+        assert!(!tr_p);
+        assert!(matches!(
+            trop.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            trop.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        trop.update_chunk_with_humidity(0, 5, &t[0..5], None, ncol, 1)
+            .unwrap();
+        let out_trop = trop.finalize_with_consume(true).unwrap();
+        assert_eq!(out_trop.level_index, ref_trop.level_index);
+        assert!(matches!(
+            trop.finalize(),
+            Err(FullposError::NumericalError(_))
+        ));
     }
 }

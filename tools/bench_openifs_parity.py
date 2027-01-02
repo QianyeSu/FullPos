@@ -39,6 +39,7 @@ from bench_openifs_kernels import (  # noqa: E402
     CompiledFortranLib,
     build_synthetic_inputs,
     compile_openifs_bench_libs,
+    describe_openifs_shim_requirements,
     load_grib_inputs,
     prepare_kernel_inputs,
     run_kernel_once,
@@ -921,6 +922,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional output path for JSON summary.",
     )
     parser.add_argument(
+        "--check-fortran-shims",
+        action="store_true",
+        help="Print JSON readiness and missing upstream file manifest for optional live Fortran shims, then exit.",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="Exit non-zero if any regression gate fails.",
@@ -937,6 +943,12 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.check_fortran_shims:
+        report = describe_openifs_shim_requirements(args.openifs_src)
+        print(json.dumps(report, indent=2))
+        if args.check and not all(entry["ready"] for entry in report.values()):
+            return 1
+        return 0
     groups = _parse_groups(args.group)
     kernels = _parse_kernels(args.kernels, groups=groups)
 

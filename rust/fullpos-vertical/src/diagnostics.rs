@@ -123,6 +123,9 @@ fn validate_pressure_mode_dims(
                     ps.len().to_string(),
                 ));
             }
+            validate_hybrid_coeffs(ak, bk, nlev)?;
+            let ((ps_min, ps_max), _) = tolerant_surface_pressure_bounds(ps, ncol)?;
+            let _ = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
         }
     }
     Ok(())
@@ -2193,7 +2196,7 @@ fn ppvvel_run_tile(
     ps: &[f64],
     has_invalid_ps: bool,
     reversed: bool,
-    targets: &[f64],
+    targets: FloatSliceIn<'_>,
     targets_are_1d: bool,
     omega_over_p: bool,
     prefix: &HybridTopPrefix,
@@ -2207,6 +2210,7 @@ fn ppvvel_run_tile(
     let mut tables = PpColTables::new(nlev);
     let mut brackets = Vec::with_capacity(nout);
     let mut v_buf = ColBuf::for_slice(vvel, nlev);
+    let mut tgt_buf = ColBuf::for_slice(targets, nout);
     let mut v_rev = if reversed {
         Vec::with_capacity(nlev)
     } else {
@@ -2227,9 +2231,9 @@ fn ppvvel_run_tile(
         compute_pp_pressures_col_with_prefix(ak, bk, ps_j, prefix, &mut presh, &mut presf);
         tables.fill_linear_p_with_prefix(&presh, &presf, prefix);
         let tgt_p = if targets_are_1d {
-            targets
+            targets.read_col_into(0, nout, &mut tgt_buf)
         } else {
-            &targets[j * nout..(j + 1) * nout]
+            targets.read_col_into(j * nout, nout, &mut tgt_buf)
         };
         brackets.clear();
         for &p in tgt_p {
@@ -2261,7 +2265,7 @@ fn ppvvel_tiled_impl(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
-    targets: &[f64],
+    targets: FloatSliceIn<'_>,
     targets_are_1d: bool,
     omega_over_p: bool,
     is_f32: bool,
@@ -2283,16 +2287,35 @@ fn ppvvel_tiled_impl(
     }
     // Constant levels must be finite and positive; per-column targets may carry `NaN`
     // (propagated to `NaN` outputs) but still reject `+/-inf` and non-positive values.
-    for &p in targets {
-        let bad = if targets_are_1d {
-            !p.is_finite() || p <= 0.0
-        } else {
-            p.is_infinite() || p <= 0.0
-        };
-        if bad {
-            return Err(FullposError::InvalidArgument(format!(
-                "ppvvel: target pressure must be positive and finite, got {p}"
-            )));
+    match targets {
+        FloatSliceIn::F64(s) => {
+            for &p in s {
+                let bad = if targets_are_1d {
+                    !p.is_finite() || p <= 0.0
+                } else {
+                    p.is_infinite() || p <= 0.0
+                };
+                if bad {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "ppvvel: target pressure must be positive and finite, got {p}"
+                    )));
+                }
+            }
+        }
+        FloatSliceIn::F32(s) => {
+            for &v in s {
+                let p = f64::from(v);
+                let bad = if targets_are_1d {
+                    !p.is_finite() || p <= 0.0
+                } else {
+                    p.is_infinite() || p <= 0.0
+                };
+                if bad {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "ppvvel: target pressure must be positive and finite, got {p}"
+                    )));
+                }
+            }
         }
     }
 
@@ -2353,7 +2376,7 @@ pub fn pressure_ppvvel<T: FullposFloat>(
         ak,
         bk,
         ps,
-        levels,
+        FloatSliceIn::F64(levels),
         true,
         omega_over_p,
         is_f32_type::<T>(),
@@ -2383,7 +2406,38 @@ pub fn column_pressure_ppvvel<T: FullposFloat>(
         ak,
         bk,
         ps,
-        targets,
+        FloatSliceIn::F64(targets),
+        false,
+        omega_over_p,
+        is_f32_type::<T>(),
+    )
+    .and_then(FloatVecOut::into_vec)
+}
+
+/// Interpolate pressure vertical velocity `omega` to `f32`/`f64` per-column target pressures via
+/// [`fullpos_core::FloatSliceRef`] with OpenIFS CY49R1 `PPVVEL`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_ppvvel_slices<T: FullposFloat>(
+    vvel: &[T],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: fullpos_core::FloatSliceRef<'_>,
+    omega_over_p: bool,
+) -> Result<Vec<T>> {
+    ppvvel_tiled_impl(
+        FloatSliceIn::from_slice(vvel),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        FloatSliceIn::from_ref(targets),
         false,
         omega_over_p,
         is_f32_type::<T>(),
@@ -11813,5 +11867,64 @@ mod tier1_parity_tests {
         assert_close(&mix_srh.srh, &ref_srh.srh, "srh mix");
         assert_close(&mix_srh.storm_u, &ref_srh.storm_u, "srh su mix");
         assert_close(&mix_srh.storm_v, &ref_srh.storm_v, "srh sv mix");
+    }
+
+    #[test]
+    fn hybrid_rh_and_w_reject_negative_nonmonotonic_and_accept_reversed() {
+        let ak_ok = [0.0_f64, 5_000.0, 15_000.0, 10_000.0, 0.0];
+        let bk_ok = [0.0_f64, 0.05, 0.25, 0.65, 1.0];
+        let mut ak_rev = ak_ok;
+        let mut bk_rev = bk_ok;
+        ak_rev.reverse();
+        bk_rev.reverse();
+
+        let mut ak_neg = ak_ok;
+        ak_neg[0] = -100.0;
+        let mut ak_nonmono = ak_ok;
+        ak_nonmono[2] = 0.0;
+        ak_nonmono[1] = 25_000.0;
+        let mut ak_nan = ak_ok;
+        ak_nan[0] = f64::NAN;
+
+        let t = [220.0_f64, 240.0, 265.0, 285.0, 225.0, 245.0, 268.0, 288.0];
+        let q = [0.002_f64; 8];
+        let vv = [0.1_f64; 8];
+        let ps = [101_000.0_f64, 98_000.0];
+
+        for (ak_bad, bk_bad) in [(&ak_neg, &bk_ok), (&ak_nonmono, &bk_ok), (&ak_nan, &bk_ok)] {
+            assert!(crate::hydrostatic::gprh_hybrid(
+                &t, &q, 2, 4, ak_bad, bk_bad, &ps, true, false, 0.0, 1.0
+            )
+            .is_err());
+            assert!(convert_vertical_velocity_hybrid(
+                &vv,
+                &t,
+                Some(&q),
+                2,
+                4,
+                ak_bad,
+                bk_bad,
+                &ps,
+                true
+            )
+            .is_err());
+        }
+
+        assert!(crate::hydrostatic::gprh_hybrid(
+            &t, &q, 2, 4, &ak_rev, &bk_rev, &ps, true, false, 0.0, 1.0
+        )
+        .is_ok());
+        assert!(convert_vertical_velocity_hybrid(
+            &vv,
+            &t,
+            Some(&q),
+            2,
+            4,
+            &ak_rev,
+            &bk_rev,
+            &ps,
+            true
+        )
+        .is_ok());
     }
 }

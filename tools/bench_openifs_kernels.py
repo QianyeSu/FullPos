@@ -862,6 +862,58 @@ def _compile_omp_driver(build_dir: pathlib.Path) -> ctypes.CDLL | None:
     return lib
 
 
+_FORTRAN_SHIM_SPECS: tuple[tuple[str, str, str, bool], ...] = (
+    ("sim_refl", "gen_openifs_cy50r1_core", "_compile_cy50r1_core_shared", True),
+    (
+        "gpcty",
+        "gen_openifs_cy49r1_hybrid_dynamics",
+        "_compile_cy49r1_hybrid_dynamics_shared",
+        False,
+    ),
+    ("ac_cloud_model", "gen_openifs_cy50r1_cloud_precip", "_compile_shared", True),
+    ("diag_turb", "gen_openifs_cy50r1_turbulence_edr", "_compile_shared", True),
+)
+
+
+def describe_openifs_shim_requirements(
+    openifs_src: pathlib.Path | None,
+) -> dict[str, dict[str, Any]]:
+    """Inspect required upstream Fortran sources for all optional live shims.
+
+    Reports per-shim readiness and any missing relative paths (for example
+    ``parkind1.F90`` or ``codetools.f90``) when ``openifs_src`` is incomplete or
+    omitted.
+    """
+    report: dict[str, dict[str, Any]] = {}
+    for shim_name, mod_name, _fn_name, _zero_init in _FORTRAN_SHIM_SPECS:
+        try:
+            mod = _import_golden_module(mod_name)
+            required = tuple(str(rel) for rel in getattr(mod, "ALL_UPSTREAM_PATHS", ()))
+        except (ImportError, OSError) as exc:
+            report[shim_name] = {
+                "module": mod_name,
+                "ready": False,
+                "required_count": 0,
+                "missing": [],
+                "error": str(exc),
+            }
+            continue
+        if openifs_src is None or not openifs_src.is_dir():
+            missing = list(required)
+        else:
+            missing = [rel for rel in required if not (openifs_src / rel).is_file()]
+        report[shim_name] = {
+            "module": mod_name,
+            "ready": bool(
+                openifs_src is not None and openifs_src.is_dir() and not missing
+            ),
+            "required_count": len(required),
+            "missing": missing,
+            "error": None,
+        }
+    return report
+
+
 def compile_openifs_bench_libs(
     openifs_src: pathlib.Path | None,
     build_dir: pathlib.Path,
@@ -875,18 +927,7 @@ def compile_openifs_bench_libs(
     omp_driver = _compile_omp_driver(build_dir)
     libs: dict[str, CompiledFortranLib] = {}
 
-    builders = (
-        ("sim_refl", "gen_openifs_cy50r1_core", "_compile_cy50r1_core_shared", True),
-        (
-            "gpcty",
-            "gen_openifs_cy49r1_hybrid_dynamics",
-            "_compile_cy49r1_hybrid_dynamics_shared",
-            False,
-        ),
-        ("ac_cloud_model", "gen_openifs_cy50r1_cloud_precip", "_compile_shared", True),
-        ("diag_turb", "gen_openifs_cy50r1_turbulence_edr", "_compile_shared", True),
-    )
-    for shim_name, mod_name, fn_name, zero_init in builders:
+    for shim_name, mod_name, fn_name, zero_init in _FORTRAN_SHIM_SPECS:
         try:
             mod = _import_golden_module(mod_name)
             compile_fn = getattr(mod, fn_name)

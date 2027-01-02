@@ -44,7 +44,7 @@ from .._xarray_compat import (
 from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn
-from ._common import pressure_coord_in_pa
+from ._common import align_labeled_dataarray, pressure_coord_in_pa
 from ._hybrid import (
     _HYBRID_DIM_CANDIDATES,
     _find_hybrid_dim,
@@ -1256,52 +1256,17 @@ def align_surface_pressure(
     surface_pressure: xr.DataArray,
 ) -> xr.DataArray:
     """Align surface pressure to the horizontal grid used by the target field."""
-    ref = reference
-    ps = surface_pressure
-    hybrid_dim = _find_hybrid_dim(ref)
-    if "time" in ref.dims:
-        if "time" not in ps.dims:
-            raise ValueError(
-                "surface_pressure must include a time dimension when the input field has time"
-            )
-        same_time = (
-            "time" not in ps.coords
-            and "time" not in ref.coords
-            and _dim_sizes_equal(ps.sizes["time"], ref.sizes["time"])
-        ) or (
-            "time" in ps.coords
-            and "time" in ref.coords
-            and _dim_sizes_equal(ps.sizes["time"], ref.sizes["time"])
-            and (
-                ps.coords["time"].values is ref.coords["time"].values
-                or np.array_equal(ps.coords["time"].values, ref.coords["time"].values)
-            )
-            and ("time" not in ps.indexes or ps.indexes["time"].is_unique)
-        )
-        if not same_time:
-            try:
-                ps = ps.sel(time=ref["time"])
-            except Exception as exc:
-                raise ValueError(
-                    "surface_pressure time coordinate does not cover the input field times"
-                ) from exc
-
-    ref_horizontal_dims = tuple(
-        dim for dim in ref.dims if dim != hybrid_dim and dim != "time"
+    hybrid_dim = _find_hybrid_dim(reference)
+    target_dims = tuple(str(dim) for dim in reference.dims if dim != hybrid_dim)
+    required_dims = ("time",) if "time" in reference.dims else ()
+    return align_labeled_dataarray(
+        reference,
+        surface_pressure,
+        target_dims=target_dims,
+        name="surface_pressure",
+        allow_broadcast=False,
+        required_dims=required_dims,
     )
-    ps_dims = tuple(dim for dim in ps.dims if dim != "time")
-    if ps_dims != ref_horizontal_dims:
-        raise ValueError(
-            "surface_pressure horizontal dimensions must match the input field after removing the hybrid dimension: "
-            f"expected {ref_horizontal_dims}, got {ps_dims}"
-        )
-    for dim in ps_dims:
-        if not _dim_sizes_equal(ps.sizes[dim], ref.sizes[dim]):
-            raise ValueError(
-                f"surface_pressure dimension {dim!r} has size {ps.sizes[dim]}, expected {ref.sizes[dim]}"
-            )
-    target_dims = tuple(dim for dim in ref.dims if dim != hybrid_dim)
-    return ps if ps.dims == target_dims else ps.transpose(*target_dims)
 
 
 def resolve_surface_pressure(

@@ -204,6 +204,19 @@ impl<'a, T> DisjointMutSlice<'a, T> {
         // SAFETY: Caller guarantees `start <= end <= self.len` and exclusive access to `[start, end)`.
         unsafe { core::slice::from_raw_parts_mut(self.ptr.add(start), count) }
     }
+
+    /// Borrow `&mut T` for element `index`.
+    ///
+    /// # Safety
+    /// The caller must guarantee `index < self.len()` and that no two concurrent calls
+    /// borrow the same `index` of the same [`DisjointMutSlice`].
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn get_mut(&self, index: usize) -> &mut T {
+        debug_assert!(index < self.len);
+        // SAFETY: Caller guarantees `index < self.len` and exclusive access to slot `index`.
+        unsafe { &mut *self.ptr.add(index) }
+    }
 }
 
 /// Write-once uninitialized output buffer allowing disjoint `[start, end)` initialization
@@ -1252,6 +1265,173 @@ pub fn par_for_each_mut<T: Send, F: Fn(usize, &mut T) + Sync>(
     });
 }
 
+/// Non-generic lock-free work-stealing dispatcher over `0..n_items` using `n_workers`
+/// persistent worker slots (`worker_id` in `0..n_workers`).
+#[inline(never)]
+pub fn par_for_each_worker_stealing_dyn(
+    n_items: usize,
+    n_workers: usize,
+    f: &(dyn Fn(usize, usize) + Sync),
+) {
+    if n_items == 0 {
+        return;
+    }
+    let workers = n_workers.max(1).min(n_items);
+    if workers <= 1 {
+        for item_idx in 0..n_items {
+            f(item_idx, 0);
+        }
+        return;
+    }
+    let next_item = core::sync::atomic::AtomicUsize::new(0);
+    (0..workers).into_par_iter().for_each(|worker_id| loop {
+        let item_idx = next_item.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if item_idx >= n_items {
+            break;
+        }
+        f(item_idx, worker_id);
+    });
+}
+
+/// Fallible variant of [`par_for_each_worker_stealing_dyn`]: aborts remaining work on the
+/// first `Err` returned by `f` and returns that error.
+#[inline(never)]
+pub fn try_par_for_each_worker_stealing_dyn(
+    n_items: usize,
+    n_workers: usize,
+    f: &(dyn Fn(usize, usize) -> Result<()> + Sync),
+) -> Result<()> {
+    if n_items == 0 {
+        return Ok(());
+    }
+    let workers = n_workers.max(1).min(n_items);
+    if workers <= 1 {
+        for item_idx in 0..n_items {
+            f(item_idx, 0)?;
+        }
+        return Ok(());
+    }
+    let next_item = core::sync::atomic::AtomicUsize::new(0);
+    let aborted = core::sync::atomic::AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<FullposError>> = std::sync::Mutex::new(None);
+    (0..workers).into_par_iter().for_each(|worker_id| loop {
+        if aborted.load(core::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let item_idx = next_item.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if item_idx >= n_items {
+            break;
+        }
+        if let Err(err) = f(item_idx, worker_id) {
+            aborted.store(true, core::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut guard) = first_err.lock() {
+                if guard.is_none() {
+                    *guard = Some(err);
+                }
+            }
+            break;
+        }
+    });
+    match first_err.into_inner() {
+        Ok(Some(err)) => Err(err),
+        Ok(None) => Ok(()),
+        Err(poisoned) => match poisoned.into_inner() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        },
+    }
+}
+
+/// Process `items` dynamically across a pre-allocated worker-slot `pool` using lock-free
+/// `AtomicUsize::fetch_add(1)` work-stealing (chunk size = 1 item).
+///
+/// Guarantees `n_workers = active_rayon_threads().max(1).min(pool.len()).min(items.len())`
+/// with exclusive `&mut S` slot access per worker and zero heap allocation.
+#[inline]
+pub fn par_for_each_item_with_pool<T, S, F>(items: &mut [T], pool: &mut [S], parallel: bool, f: F)
+where
+    T: Send,
+    S: Send,
+    F: Fn(usize, &mut T, &mut S) + Sync,
+{
+    let n_items = items.len();
+    if n_items == 0 {
+        return;
+    }
+    assert!(
+        !pool.is_empty(),
+        "worker pool must be non-empty when items are non-empty"
+    );
+    let n_workers = crate::thread_pool::active_rayon_threads()
+        .max(1)
+        .min(pool.len())
+        .min(n_items);
+    if !parallel || n_workers <= 1 {
+        let scratch = &mut pool[0];
+        for (idx, item) in items.iter_mut().enumerate() {
+            f(idx, item, scratch);
+        }
+        return;
+    }
+    let items_view = DisjointMutSlice::new(items);
+    let pool_view = DisjointMutSlice::new(&mut pool[..n_workers]);
+    par_for_each_worker_stealing_dyn(n_items, n_workers, &|item_idx, worker_id| {
+        // SAFETY: `par_for_each_worker_stealing_dyn` yields each `item_idx` in `0..n_items`
+        // at most once and hands a unique `worker_id` in `0..n_workers` to each worker task.
+        unsafe {
+            let item = items_view.get_mut(item_idx);
+            let scratch = pool_view.get_mut(worker_id);
+            f(item_idx, item, scratch);
+        }
+    });
+}
+
+/// Fallible variant of [`par_for_each_item_with_pool`].
+#[inline]
+pub fn try_par_for_each_item_with_pool<T, S, F>(
+    items: &mut [T],
+    pool: &mut [S],
+    parallel: bool,
+    f: F,
+) -> Result<()>
+where
+    T: Send,
+    S: Send,
+    F: Fn(usize, &mut T, &mut S) -> Result<()> + Sync,
+{
+    let n_items = items.len();
+    if n_items == 0 {
+        return Ok(());
+    }
+    if pool.is_empty() {
+        return Err(FullposError::InvalidArgument(
+            "worker pool must be non-empty when items are non-empty".to_string(),
+        ));
+    }
+    let n_workers = crate::thread_pool::active_rayon_threads()
+        .max(1)
+        .min(pool.len())
+        .min(n_items);
+    if !parallel || n_workers <= 1 {
+        let scratch = &mut pool[0];
+        for (idx, item) in items.iter_mut().enumerate() {
+            f(idx, item, scratch)?;
+        }
+        return Ok(());
+    }
+    let items_view = DisjointMutSlice::new(items);
+    let pool_view = DisjointMutSlice::new(&mut pool[..n_workers]);
+    try_par_for_each_worker_stealing_dyn(n_items, n_workers, &|item_idx, worker_id| {
+        // SAFETY: `try_par_for_each_worker_stealing_dyn` yields each `item_idx` in `0..n_items`
+        // at most once and hands a unique `worker_id` in `0..n_workers` to each worker task.
+        unsafe {
+            let item = items_view.get_mut(item_idx);
+            let scratch = pool_view.get_mut(worker_id);
+            f(item_idx, item, scratch)
+        }
+    })
+}
+
 #[inline]
 fn col_tile_plan(ncol: usize, work_items: usize) -> (usize, bool) {
     if should_parallelize(work_items) {
@@ -1445,6 +1625,43 @@ pub fn ensure_not_consumed(consumed: bool) -> Result<()> {
         ))
     } else {
         Ok(())
+    }
+}
+
+/// Shared completeness guard for `StreamingAccumulator::finalize` / `finalize_with_consume`.
+///
+/// Rejects zero-chunk finalization unconditionally (even when `all_done` is `true` due to
+/// `ncol == 0` or pre-marked invalid columns) and rejects partial ingestion unless
+/// `allow_early_exit && all_done`.
+#[inline]
+pub fn ensure_stream_complete(
+    caller: &str,
+    direction: StreamDirection,
+    next_k: usize,
+    nlev: usize,
+    allow_early_exit: bool,
+    all_done: bool,
+) -> Result<()> {
+    let (ingested, remaining) = match direction {
+        StreamDirection::TopDown => (next_k, nlev.saturating_sub(next_k)),
+        StreamDirection::BottomUp => (nlev.saturating_sub(next_k), next_k),
+    };
+    if ingested == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "{caller} called before full column ingestion (no chunks ingested; {remaining} level(s) remaining)"
+        )));
+    }
+    if remaining == 0 || (allow_early_exit && all_done) {
+        return Ok(());
+    }
+    if allow_early_exit {
+        Err(FullposError::InvalidArgument(format!(
+            "{caller} called before full column ingestion ({remaining} level(s) remaining and not all columns completed)"
+        )))
+    } else {
+        Err(FullposError::InvalidArgument(format!(
+            "{caller} called before full column ingestion ({remaining} level(s) remaining)"
+        )))
     }
 }
 
@@ -1972,5 +2189,175 @@ mod tests {
         assert!(balanced_chunk_size(18_432, 512, 4_096) <= 4_096);
         assert_eq!(balanced_chunk_size(10, 0, 0), 1);
         assert_eq!(balanced_chunk_size(10_000_000, 4_096, 512), 4_096);
+    }
+
+    #[test]
+    fn item_with_pool_covers_all_items_and_aborts_on_error() {
+        let mut items = vec![0usize; 67];
+        let mut pool = vec![0usize; 3];
+        par_for_each_item_with_pool(&mut items, &mut pool, true, |idx, item, slot| {
+            *slot += 1;
+            *item = idx + 1;
+        });
+        assert_eq!(items, (1..=67).collect::<Vec<_>>());
+        assert_eq!(pool.iter().sum::<usize>(), 67);
+
+        let mut empty_items: Vec<usize> = Vec::new();
+        let mut empty_pool: Vec<usize> = Vec::new();
+        par_for_each_item_with_pool(&mut empty_items, &mut empty_pool, true, |_, _, _| {
+            panic!("empty items must not invoke callback");
+        });
+        assert!(try_par_for_each_item_with_pool(
+            &mut empty_items,
+            &mut empty_pool,
+            true,
+            |_, _, _| Ok(())
+        )
+        .is_ok());
+        let mut one = vec![0usize; 1];
+        assert!(
+            try_par_for_each_item_with_pool(&mut one, &mut empty_pool, true, |_, _, _| Ok(()))
+                .is_err()
+        );
+
+        let mut fail_items = vec![0usize; 40];
+        let mut fail_pool = vec![0usize; 4];
+        let res =
+            try_par_for_each_item_with_pool(&mut fail_items, &mut fail_pool, true, |idx, _, _| {
+                if idx == 13 {
+                    return Err(FullposError::InvalidArgument("pool abort".to_string()));
+                }
+                Ok(())
+            });
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn ensure_stream_complete_enforces_ingestion_and_early_exit() {
+        // Zero-chunk ingestion is always rejected, even when allow_early_exit && all_done.
+        for dir in [StreamDirection::TopDown, StreamDirection::BottomUp] {
+            let start_k = match dir {
+                StreamDirection::TopDown => 0,
+                StreamDirection::BottomUp => 6,
+            };
+            for allow_early_exit in [false, true] {
+                for all_done in [false, true] {
+                    let err = ensure_stream_complete(
+                        "TestAcc::finalize",
+                        dir,
+                        start_k,
+                        6,
+                        allow_early_exit,
+                        all_done,
+                    )
+                    .unwrap_err();
+                    assert!(matches!(err, FullposError::InvalidArgument(_)));
+                    let msg = err.to_string();
+                    assert!(msg.contains("TestAcc::finalize"), "unexpected msg: {msg}");
+                    assert!(
+                        msg.contains("before full column ingestion"),
+                        "unexpected msg: {msg}"
+                    );
+                    assert!(msg.contains("no chunks ingested"), "unexpected msg: {msg}");
+                    assert!(
+                        msg.contains("6 level(s) remaining"),
+                        "unexpected msg: {msg}"
+                    );
+                }
+            }
+        }
+
+        // Partial TopDown: next_k = 2 of 6 (4 remaining).
+        let err_no_early = ensure_stream_complete(
+            "TestAcc::finalize",
+            StreamDirection::TopDown,
+            2,
+            6,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err_no_early, FullposError::InvalidArgument(_)));
+        assert!(err_no_early.to_string().contains("4 level(s) remaining"));
+
+        let err_early_not_done = ensure_stream_complete(
+            "TestAcc::finalize",
+            StreamDirection::TopDown,
+            2,
+            6,
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_early_not_done,
+            FullposError::InvalidArgument(_)
+        ));
+        assert!(err_early_not_done
+            .to_string()
+            .contains("4 level(s) remaining"));
+
+        assert!(ensure_stream_complete(
+            "TestAcc::finalize",
+            StreamDirection::TopDown,
+            2,
+            6,
+            true,
+            true,
+        )
+        .is_ok());
+
+        // Partial BottomUp: next_k = 3 of 6 (3 remaining).
+        assert!(matches!(
+            ensure_stream_complete(
+                "TestAcc::finalize",
+                StreamDirection::BottomUp,
+                3,
+                6,
+                false,
+                true,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ensure_stream_complete(
+                "TestAcc::finalize",
+                StreamDirection::BottomUp,
+                3,
+                6,
+                true,
+                false,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(ensure_stream_complete(
+            "TestAcc::finalize",
+            StreamDirection::BottomUp,
+            3,
+            6,
+            true,
+            true,
+        )
+        .is_ok());
+
+        // Full ingestion always succeeds regardless of allow_early_exit / all_done.
+        assert!(ensure_stream_complete(
+            "TestAcc::finalize",
+            StreamDirection::TopDown,
+            6,
+            6,
+            false,
+            false,
+        )
+        .is_ok());
+        assert!(ensure_stream_complete(
+            "TestAcc::finalize",
+            StreamDirection::BottomUp,
+            0,
+            6,
+            false,
+            false,
+        )
+        .is_ok());
     }
 }

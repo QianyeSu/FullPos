@@ -1,0 +1,2 @@
+# Pinned wheel smoke-test dependencies compatible with NumPy 1.x on Python 3.12.
+xarray==2026.9.0

@@ -79,7 +79,7 @@ pub fn is_regular_stencil_safe_lat(plat: f64, source_lats: &[f64]) -> bool {
 /// Deterministic nearest-row + periodic-longitude index for polar guard points when
 /// `monotonic=True`, matching `kernels.py::_nearest_horizontal_values` 1:1.
 #[inline]
-fn nearest_row_index(plat: f64, source_lats: &[f64]) -> usize {
+pub(crate) fn nearest_row_index(plat: f64, source_lats: &[f64]) -> usize {
     let mut best_r = 0_usize;
     let mut best_d = (source_lats[0] - plat).abs();
     for (r, &slat) in source_lats.iter().enumerate().skip(1) {
@@ -104,7 +104,7 @@ fn polar_nearest_mono_col(plon: f64, nloen: usize) -> usize {
 /// Nearest-halo (`SUHOX1` + `FPNEAR`, `kslwide=1`, `nextafter(lon, +inf)`) source row &
 /// `zls_row` for polar guard points when `monotonic=False`.
 #[inline]
-fn polar_halo_nearest_rows(plat: f64, source_lats: &[f64], p4jp: f64) -> (usize, usize) {
+pub(crate) fn polar_halo_nearest_rows(plat: f64, source_lats: &[f64], p4jp: f64) -> (usize, usize) {
     let nlat_i = source_lats.len() as isize;
     let (ila, kla) = suhox1_ila_kla(plat, source_lats, p4jp);
 
@@ -125,7 +125,7 @@ fn polar_halo_nearest_col(plon: f64, zls_nloen: usize, row_nloen: usize) -> usiz
 
 /// Compute direct 0-based flat source index for an `unsafe` polar guard point.
 #[inline]
-fn polar_guard_flat_index(
+pub(crate) fn polar_guard_flat_index(
     grid: &SourceRowGrid,
     source_lats: &[f64],
     plat: f64,
@@ -142,6 +142,42 @@ fn polar_guard_flat_index(
         let col = polar_halo_nearest_col(plon, grid.nloen[zls_r], grid.nloen[row0]);
         (grid.row_offsets[row0] + col) as u32
     }
+}
+
+pub(crate) fn build_polar_lon_tables(
+    polar_keys: &[(usize, usize)],
+    unique_lons: &[f64],
+) -> Vec<Vec<u32>> {
+    polar_keys
+        .iter()
+        .map(|&(zls_n, row_n)| {
+            if zls_n == 0 {
+                // monotonic=True polar nearest columns
+                unique_lons
+                    .iter()
+                    .map(|&lon| {
+                        if lon.is_finite() {
+                            polar_nearest_mono_col(lon, row_n) as u32
+                        } else {
+                            INVALID_HALO_IDX
+                        }
+                    })
+                    .collect()
+            } else {
+                // monotonic=False SUHOX1/FPNEAR(kslwide=1) polar nearest columns
+                unique_lons
+                    .iter()
+                    .map(|&lon| {
+                        if lon.is_finite() {
+                            polar_halo_nearest_col(lon, zls_n, row_n) as u32
+                        } else {
+                            INVALID_HALO_IDX
+                        }
+                    })
+                    .collect()
+            }
+        })
+        .collect()
 }
 
 /// Cache key identifying a regular horizontal interpolation plan (`SUHOW1` + `FPINT4`/`FPINT12`).
@@ -791,36 +827,7 @@ impl RegularHorizontalPlan {
 
         let ring_tables = build_ring_lon_tables(&ring_keys, &norm_lons);
 
-        let polar_lon_tables: Vec<Vec<u32>> = polar_keys
-            .iter()
-            .map(|&(zls_n, row_n)| {
-                if zls_n == 0 {
-                    // monotonic=True polar nearest columns
-                    unique_lons
-                        .iter()
-                        .map(|&lon| {
-                            if lon.is_finite() {
-                                polar_nearest_mono_col(lon, row_n) as u32
-                            } else {
-                                INVALID_HALO_IDX
-                            }
-                        })
-                        .collect()
-                } else {
-                    // monotonic=False SUHOX1/FPNEAR(kslwide=1) polar nearest columns
-                    unique_lons
-                        .iter()
-                        .map(|&lon| {
-                            if lon.is_finite() {
-                                polar_halo_nearest_col(lon, zls_n, row_n) as u32
-                            } else {
-                                INVALID_HALO_IDX
-                            }
-                        })
-                        .collect()
-                }
-            })
-            .collect();
+        let polar_lon_tables = build_polar_lon_tables(&polar_keys, unique_lons);
         let has_nonfinite_polar_lons =
             !polar_lon_tables.is_empty() && unique_lons.iter().any(|&lon| !lon.is_finite());
 

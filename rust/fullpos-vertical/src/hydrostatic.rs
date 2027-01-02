@@ -927,6 +927,35 @@ pub(crate) fn gpgeo_col(
     }
 }
 
+/// Integrate hydrostatic geopotential for a single column (CY49R1 `GPGEO` VFD) and return
+/// `true` iff `phi_half[1..=nlev]` is finite and non-increasing
+/// (`phi_half[1] >= phi_half[2] >= ... >= phi_half[nlev]`).
+#[inline]
+pub(crate) fn gpgeo_col_monotonic(
+    temp: &[f64],
+    r_moist: &[f64],
+    lnpr: &[f64],
+    alph: &[f64],
+    orog: f64,
+    phi_half: &mut [f64],
+    phi_full: &mut [f64],
+) -> bool {
+    let nlev = temp.len();
+    let mut non_increasing_finite = orog.is_finite();
+    phi_half[nlev] = orog;
+    for k in (0..nlev).rev() {
+        let rt = r_moist[k] * temp[k];
+        let phi_bot = phi_half[k + 1];
+        let phi_top = phi_bot + rt * lnpr[k];
+        phi_half[k] = phi_top;
+        phi_full[k] = phi_bot + alph[k] * rt;
+        if k >= 1 {
+            non_increasing_finite &= phi_top >= phi_bot && phi_top < f64::INFINITY;
+        }
+    }
+    non_increasing_finite
+}
+
 /// Integrate hydrostatic geopotential at half and full levels (`GPGEO`, CY49R1).
 ///
 /// Accumulates **bottom-up** (`k = nlev - 1` down to `0`) from `orography_geopotential`
@@ -2271,20 +2300,30 @@ fn gprh_unified_impl(
                 ));
             }
         }
-        GprhPressure::Hybrid { ps, .. } => {
+        GprhPressure::Hybrid { ak, bk, ps } => {
             if ps.len() != ncol {
                 return Err(FullposError::dim_mismatch(
                     format!("ps length {ncol}"),
                     ps.len().to_string(),
                 ));
             }
+            let mut ps_min = f64::INFINITY;
+            let mut ps_max = f64::NEG_INFINITY;
             for (j, &p_s) in ps.iter().enumerate() {
                 if !p_s.is_finite() || p_s <= 0.0 {
                     return Err(FullposError::InvalidArgument(format!(
                         "gprh_hybrid: surface pressure must be positive and finite at col {j}, got {p_s}"
                     )));
                 }
+                if p_s < ps_min {
+                    ps_min = p_s;
+                }
+                if p_s > ps_max {
+                    ps_max = p_s;
+                }
             }
+            validate_hybrid_coeffs(ak, bk, nlev)?;
+            let _ = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
         }
     }
     if clip && (!rh_min.is_finite() || !rh_max.is_finite() || rh_min > rh_max) {
