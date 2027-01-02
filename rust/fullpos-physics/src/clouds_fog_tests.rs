@@ -1,5 +1,6 @@
 use fullpos_core::constants::RG;
 use fullpos_core::streaming::{StreamDirection, StreamingAccumulator};
+use fullpos_core::thermo_constants::{default_custom_thermo, DefaultThermo};
 use fullpos_core::PAR_WORK_THRESHOLD;
 
 use super::*;
@@ -917,17 +918,19 @@ fn cloud_fog_new_constants_validation_and_sensitivity() {
     };
     let rc_custom = ResolvedCloudFogConstants::new(custom_cf).unwrap();
     let src_custom = CustomCloudFog(rc_custom);
+    let def_cf = default_custom_cloud_fog();
+    let def_tc = default_custom_thermo();
     assert_ne!(
-        eval_decorr_len_km(0.5, DecorrLatMode::LinearLat, DefaultCloudFog),
-        eval_decorr_len_km(0.5, DecorrLatMode::LinearLat, src_custom),
+        eval_decorr_len_km(0.5, DecorrLatMode::LinearLat, &def_cf),
+        eval_decorr_len_km(0.5, DecorrLatMode::LinearLat, &src_custom),
     );
     assert_ne!(
-        eval_decorr_len_km(0.5, DecorrLatMode::CosineSqLat, DefaultCloudFog),
-        eval_decorr_len_km(0.5, DecorrLatMode::CosineSqLat, src_custom),
+        eval_decorr_len_km(0.5, DecorrLatMode::CosineSqLat, &def_cf),
+        eval_decorr_len_km(0.5, DecorrLatMode::CosineSqLat, &src_custom),
     );
     assert_ne!(
-        eval_diag_clouds_twetb_c(95_000.0, 275.0, 0.004, DefaultThermo, DefaultCloudFog),
-        eval_diag_clouds_twetb_c(95_000.0, 275.0, 0.004, DefaultThermo, src_custom),
+        eval_diag_clouds_twetb_c(95_000.0, 275.0, 0.004, &def_tc, &def_cf),
+        eval_diag_clouds_twetb_c(95_000.0, 275.0, 0.004, &def_tc, &src_custom),
     );
     // Rayleigh + IFS radiation extinction reflect zlogneta & ifsrad_k_*
     assert_ne!(rc_custom.zrayext, DefaultCloudFog.zrayext());
@@ -1313,18 +1316,18 @@ fn sea_fog_nan_poisoning_no_dp_lwp_and_wmo_rh_continuity() {
     assert!(sst_none.t_sfc_minus_sst_k.iter().all(|v| v.is_nan()));
 
     // 4. WMO liquid-only saturation (FOG-2): continuous across 273.16 K and invalid t <= r4les -> (NaN, NaN)
+    let def_tc = default_custom_thermo();
     let (rh_below, td_below) =
-        eval_surface_rh_and_td_dep(273.159, 0.0038, 100_000.0, DefaultThermo, None);
+        eval_surface_rh_and_td_dep(273.159, 0.0038, 100_000.0, &def_tc, None);
     let (rh_above, td_above) =
-        eval_surface_rh_and_td_dep(273.161, 0.0038, 100_000.0, DefaultThermo, None);
+        eval_surface_rh_and_td_dep(273.161, 0.0038, 100_000.0, &def_tc, None);
     assert!((rh_below - rh_above).abs() < 5.0e-4);
     assert!((td_below - td_above).abs() < 5.0e-3);
     // Just below freezing and near liquid saturation, td_dep must approach 0 continuously
-    let (rh_cold, td_cold) =
-        eval_surface_rh_and_td_dep(268.16, 0.0025, 100_000.0, DefaultThermo, None);
+    let (rh_cold, td_cold) = eval_surface_rh_and_td_dep(268.16, 0.0025, 100_000.0, &def_tc, None);
     assert!(rh_cold > 0.9 && td_cold >= 0.0 && td_cold < 2.0);
     let (rh_bad, td_bad) =
-        eval_surface_rh_and_td_dep(DefaultThermo.r4les(), 0.001, 100_000.0, DefaultThermo, None);
+        eval_surface_rh_and_td_dep(def_tc.r4les(), 0.001, 100_000.0, &def_tc, None);
     assert!(rh_bad.is_nan() && td_bad.is_nan());
 }
 

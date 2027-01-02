@@ -20,13 +20,11 @@ mod lightning_tests;
 mod tests;
 
 use fullpos_core::constants::RG;
-use fullpos_core::thermo_constants::ThermodynamicConstants;
+use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
 
 use crate::execution::{validate_top_down_fields, VerticalOrder};
-use crate::moist_thermo::{
-    cuadjtq_conv_point, cuadjtqs_env_init, CuadjtqMode, MoistThermoSource, RLPTRC,
-};
+use crate::moist_thermo::{cuadjtq_conv_point, cuadjtqs_env_init, CuadjtqMode, RLPTRC};
 
 /// Sentinel `u32` value indicating no convective/cloud level (`-1` in OpenIFS Fortran).
 pub const NO_LEVEL_U32: u32 = u32::MAX;
@@ -665,14 +663,14 @@ impl ResolvedConvectionConstants {
     /// Resolve the linearized mixed-phase critical temperature `RLPTRC` \[K\] for `t_ref`.
     #[inline(always)]
     pub fn resolved_rlptrc(&self, t_ref: f64) -> f64 {
-        resolved_rlptrc_with(t_ref, CustomConvection(*self))
+        resolved_rlptrc_with(t_ref, &CustomConvection(*self))
     }
 }
 
 /// Resolve the linearized mixed-phase critical temperature `RLPTRC` \[K\] from
-/// `t_ref` and a [`ConvectionConstSource`] without losing the default fast path.
+/// `t_ref` and a [`CustomConvection`] bundle.
 #[inline(always)]
-pub(crate) fn resolved_rlptrc_with<K: ConvectionConstSource>(t_ref: f64, cc: K) -> f64 {
+pub(crate) fn resolved_rlptrc_with(t_ref: f64, cc: &CustomConvection) -> f64 {
     let c_rlptrc = cc.rlptrc();
     if c_rlptrc != RLPTRC {
         c_rlptrc
@@ -695,32 +693,38 @@ pub fn use_default_convection(constants: Option<&ConvectionConstants>) -> bool {
     }
 }
 
+/// Precomputed [`CustomConvection`] matching OpenIFS CY49R1 defaults bit-for-bit.
+#[inline]
+pub const fn default_custom_convection() -> CustomConvection {
+    CustomConvection(ResolvedConvectionConstants {
+        c: DEFAULT_CONVECTION_CONSTANTS,
+        rticecu_offset: GLACIATED_RTICECU_OFFSET,
+        inv_rticecu_span: 1.0 / GLACIATED_RTICECU_OFFSET,
+        rtbercu_offset: DEFAULT_CONVECTION_CONSTANTS.rtbercu_offset,
+    })
+}
+
 /// Resolve optional [`ConvectionConstants`] into a validated [`CustomConvection`].
 #[inline]
 pub fn resolve_custom_convection(
     constants: Option<&ConvectionConstants>,
 ) -> Result<CustomConvection> {
+    if use_default_convection(constants) {
+        return Ok(default_custom_convection());
+    }
     let c = constants.copied().unwrap_or_default();
     Ok(CustomConvection(ResolvedConvectionConstants::new(c)?))
 }
 
-/// Monomorphized zero-overhead dispatch over `(DefaultThermo, DefaultConvection)` vs
-/// `(CustomThermo, CustomConvection)`.
+/// Resolve optional thermodynamic and convection constants into concrete
+/// `(&CustomThermo, &CustomConvection)` bundles.
 macro_rules! dispatch_conv {
     ($thermo:expr, $conv:expr, |$tc:ident, $cc:ident| $body:expr) => {{
-        if fullpos_core::thermo_constants::use_default_thermo($thermo)
-            && crate::convection::use_default_convection($conv)
-        {
-            let $tc = fullpos_core::thermo_constants::DefaultThermo;
-            let $cc = crate::convection::DefaultConvection;
-            $body
-        } else {
-            let tc_val = fullpos_core::thermo_constants::resolve_custom_thermo($thermo)?;
-            let cc_val = crate::convection::resolve_custom_convection($conv)?;
-            let $tc = tc_val;
-            let $cc = cc_val;
-            $body
-        }
+        let tc_val = fullpos_core::thermo_constants::resolve_custom_thermo($thermo)?;
+        let cc_val = crate::convection::resolve_custom_convection($conv)?;
+        let $tc = &tc_val;
+        let $cc = &cc_val;
+        $body
     }};
 }
 pub(crate) use dispatch_conv;
@@ -938,12 +942,7 @@ impl LevelReader for ColLevels<'_> {
 
 /// Column-level `CUININ` kernel writing into caller-provided `nlev`-length scratch buffers.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn cuinin_col<
-    C: MoistThermoSource,
-    K: ConvectionConstSource,
-    T: FullposFloat,
-    Q: LevelReader,
->(
+pub(crate) fn cuinin_col<T: FullposFloat, Q: LevelReader>(
     t_en: &[T],
     q_en: &[T],
     q_sen: Q,
@@ -955,8 +954,8 @@ pub(crate) fn cuinin_col<
     j: usize,
     njkt2: usize,
     ldphylin: bool,
-    tc: C,
-    cc: K,
+    tc: &CustomThermo,
+    cc: &CustomConvection,
     t_enh_col: &mut [f64],
     q_enh_col: &mut [f64],
     q_senh_col: &mut [f64],
@@ -987,7 +986,7 @@ pub(crate) fn cuinin_col<
         } else {
             let ph = p_h[idx].to_f64();
             let (t_adj, qs_adj) = if ldphylin {
-                cuadjtqs_env_init(ph, th, qsh, tc)
+                cuadjtqs_env_init(ph, th, qsh, *tc)
             } else {
                 cuadjtq_conv_point(
                     ph,
@@ -998,7 +997,7 @@ pub(crate) fn cuinin_col<
                     false,
                     rticecu_off,
                     inv_rticecu,
-                    tc,
+                    *tc,
                 )
             };
             th = t_adj;

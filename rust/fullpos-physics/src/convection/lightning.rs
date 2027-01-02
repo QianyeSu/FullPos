@@ -19,7 +19,7 @@ use fullpos_core::streaming::{
     ensure_not_consumed, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
     STREAM_TILE_COLS,
 };
-use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
+use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
 
 use crate::execution::{
@@ -30,7 +30,7 @@ use crate::moist_thermo::foealfcu_with_span;
 
 use super::{
     adaptive_tile_plan, dispatch_conv, verify_all_lens, verify_len, verify_nlev_min,
-    ConvectionConstSource, ConvectionConstants, NO_LEVEL_U32,
+    ConvectionConstSource, ConvectionConstants, CustomConvection, NO_LEVEL_U32,
 };
 
 /// Inactive sentinel value for `PCTOPH` and `PWMFU` in `culight.F90:203,207`.
@@ -602,7 +602,7 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
             |tc, cc| {
                 macro_rules! run_mode {
                     ($m:expr) => {
-                        feed_lightning_mode::<$m, true, _, _, T>(
+                        feed_lightning_mode::<$m, true, T>(
                             &mut self.cols,
                             self.nlev,
                             self.ncol,
@@ -621,7 +621,7 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
                     LightningMode::Meijer2001 => run_mode!(4),
                     LightningMode::PriceRind1993 => run_mode!(5),
                     LightningMode::Lopez2016 if cc.lmfpen() => run_mode!(6),
-                    LightningMode::Lopez2016 => feed_lightning_mode::<6, false, _, _, T>(
+                    LightningMode::Lopez2016 => feed_lightning_mode::<6, false, T>(
                         &mut self.cols,
                         self.nlev,
                         self.ncol,
@@ -655,21 +655,15 @@ struct ChunkSlices<'a, T> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn feed_lightning_mode<
-    const MODE: u8,
-    const LMFPEN: bool,
-    C: ThermoConstSource,
-    K: ConvectionConstSource,
-    T: FullposFloat,
->(
+fn feed_lightning_mode<const MODE: u8, const LMFPEN: bool, T: FullposFloat>(
     cols: &mut [LightningColState],
     nlev: usize,
     ncol: usize,
     s: ChunkSlices<'_, T>,
     k_start: usize,
     chunk_levels: usize,
-    tc: C,
-    cc: K,
+    tc: &CustomThermo,
+    cc: &CustomConvection,
 ) -> usize {
     let (z1g, rd, rtt) = (1.0 / tc.g(), tc.rd(), tc.t_ref());
     let (zgeo2km, t_m15, t_m25) = (0.001 * z1g, rtt - 15.0, rtt - 25.0);
@@ -830,11 +824,11 @@ fn feed_lightning_mode<
 }
 
 #[inline]
-fn finalize_column<C: ThermoConstSource, K: ConvectionConstSource>(
+fn finalize_column(
     c: &LightningColState,
     mode: LightningMode,
-    tc: C,
-    cc: K,
+    tc: &CustomThermo,
+    cc: &CustomConvection,
 ) -> (bool, f64, f64, f64, f64, f64, f64, f64, f64) {
     if (c.flags & FLAG_POISONED) != 0 {
         let n = f64::NAN;
@@ -1210,7 +1204,7 @@ pub fn diagnose_lightning_batch<T: FullposFloat>(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: FullposFloat>(
+fn run_culinox_kernel<T: FullposFloat>(
     lat_rad: &[T],
     p_half: &[T],
     geoh: &[T],
@@ -1223,8 +1217,8 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
     flash_ctg: &[T],
     nlev: usize,
     ncol: usize,
-    tc: C,
-    cc: K,
+    tc: &CustomThermo,
+    cc: &CustomConvection,
     out_3d: &mut [T],
     out_2d: &mut [T],
 ) -> Result<()> {

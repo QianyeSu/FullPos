@@ -27,8 +27,7 @@ use fullpos_core::streaming::{
 };
 use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::thermo_constants::{
-    resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
-    ThermodynamicConstants,
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
@@ -660,9 +659,27 @@ pub fn use_default_cloud_fog(constants: Option<&CloudFogConstants>) -> bool {
     }
 }
 
+/// Precomputed [`CustomCloudFog`] matching OpenIFS CY49R1 defaults bit-for-bit.
+#[inline]
+pub const fn default_custom_cloud_fog() -> CustomCloudFog {
+    CustomCloudFog(ResolvedCloudFogConstants {
+        c: DEFAULT_CLOUD_FOG_CONSTANTS,
+        zlogneta: DEFAULT_ZLOGNETA,
+        zrayext: DEFAULT_ZRAYEXT,
+        obsfit_liq_prefactor: DEFAULT_OBSFIT_LIQ_PREFACTOR,
+        ifsrad_k_liq: DEFAULT_IFSRAD_K_LIQ,
+        ifsrad_k_ice: DEFAULT_IFSRAD_K_ICE,
+        ifsrad_k_rain: DEFAULT_IFSRAD_K_RAIN,
+        ifsrad_k_snow: DEFAULT_IFSRAD_K_SNOW,
+    })
+}
+
 /// Resolve optional [`CloudFogConstants`] into a validated [`CustomCloudFog`].
 #[inline]
 pub fn resolve_custom_cloud_fog(constants: Option<&CloudFogConstants>) -> Result<CustomCloudFog> {
+    if use_default_cloud_fog(constants) {
+        return Ok(default_custom_cloud_fog());
+    }
     let c = constants.copied().unwrap_or_default();
     Ok(CustomCloudFog(ResolvedCloudFogConstants::new(c)?))
 }
@@ -713,7 +730,6 @@ fn pow_pos_fast(x: f64, exp: f64) -> f64 {
 
 #[derive(Debug, Clone)]
 struct CloudFogConstState {
-    is_default: bool,
     custom_tc: CustomThermo,
     custom_cf: CustomCloudFog,
 }
@@ -723,11 +739,9 @@ impl CloudFogConstState {
         constants: Option<&ThermodynamicConstants>,
         cf_constants: Option<&CloudFogConstants>,
     ) -> Result<Self> {
-        let is_default = use_default_thermo(constants) && use_default_cloud_fog(cf_constants);
         let custom_tc = resolve_custom_thermo(constants)?;
         let custom_cf = resolve_custom_cloud_fog(cf_constants)?;
         Ok(Self {
-            is_default,
             custom_tc,
             custom_cf,
         })
@@ -736,27 +750,19 @@ impl CloudFogConstState {
 
 macro_rules! dispatch_cf {
     ($constants:expr, $cf_constants:expr, |$tc:ident, $cf:ident| $body:expr) => {{
-        if use_default_thermo($constants) && use_default_cloud_fog($cf_constants) {
-            let $tc = DefaultThermo;
-            let $cf = DefaultCloudFog;
-            $body
-        } else {
-            let $tc = resolve_custom_thermo($constants)?;
-            let $cf = resolve_custom_cloud_fog($cf_constants)?;
-            $body
-        }
+        let tc_val = resolve_custom_thermo($constants)?;
+        let cf_val = resolve_custom_cloud_fog($cf_constants)?;
+        let $tc = &tc_val;
+        let $cf = &cf_val;
+        $body
     }};
 }
 
 macro_rules! dispatch_acc {
     ($acc:expr, $method:ident($($arg:expr),*)) => {{
-        if $acc.consts.is_default {
-            $acc.$method($($arg,)* DefaultThermo, DefaultCloudFog);
-        } else {
-            let tc = $acc.consts.custom_tc;
-            let cf = $acc.consts.custom_cf;
-            $acc.$method($($arg,)* tc, cf);
-        }
+        let tc = $acc.consts.custom_tc;
+        let cf = $acc.consts.custom_cf;
+        $acc.$method($($arg,)* &tc, &cf);
     }};
 }
 
@@ -950,7 +956,7 @@ impl CloudCoverColState {
 }
 
 #[inline(always)]
-fn eval_decorr_len_km<CF: CloudFogConstSource>(lat_rad: f64, mode: DecorrLatMode, cf: CF) -> f64 {
+fn eval_decorr_len_km(lat_rad: f64, mode: DecorrLatMode, cf: &CustomCloudFog) -> f64 {
     match mode {
         DecorrLatMode::Constant => cf.rdecorr_cf_km(),
         DecorrLatMode::LinearLat => {
@@ -1363,12 +1369,7 @@ pub struct StreamingCloudCoverAccumulator<T: FullposFloat> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn feed_cloud_cover_scheme<
-    const SCHEME: u8,
-    T: FullposFloat,
-    C: ThermoConstSource,
-    F: CloudFogConstSource,
->(
+fn feed_cloud_cover_scheme<const SCHEME: u8, T: FullposFloat>(
     cols: &mut [CloudCoverColState],
     p_half_top: &[T],
     cc: &[T],
@@ -1378,8 +1379,8 @@ fn feed_cloud_cover_scheme<
     chunk_levels: usize,
     ncol: usize,
     any_invalid: bool,
-    tc: C,
-    cf: F,
+    tc: &CustomThermo,
+    cf: &CustomCloudFog,
 ) {
     let retahb = cf.retahb();
     let retamb = cf.retamb();
@@ -1555,11 +1556,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
         let cols = (0..ncol)
             .map(|j| {
                 let lat = lat_f64.as_ref().map_or(0.0, |v| v[j]);
-                let dlen = if consts.is_default {
-                    eval_decorr_len_km(lat, decorr_lat_mode, DefaultCloudFog)
-                } else {
-                    eval_decorr_len_km(lat, decorr_lat_mode, consts.custom_cf)
-                };
+                let dlen = eval_decorr_len_km(lat, decorr_lat_mode, &consts.custom_cf);
                 CloudCoverColState::init(p_sfc_f64[j], dlen)
             })
             .collect();
@@ -1654,7 +1651,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn feed_chunk_typed<C: ThermoConstSource, F: CloudFogConstSource>(
+    fn feed_chunk_typed(
         &mut self,
         p_half_top: &[T],
         cc: &[T],
@@ -1663,12 +1660,12 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
         k_start: usize,
         chunk_levels: usize,
         any_invalid: bool,
-        tc: C,
-        cf: F,
+        tc: &CustomThermo,
+        cf: &CustomCloudFog,
     ) {
         let ncol = self.tracker.ncol;
         match self.scheme {
-            CloudOverlapScheme::MaximumRandom => feed_cloud_cover_scheme::<0, T, C, F>(
+            CloudOverlapScheme::MaximumRandom => feed_cloud_cover_scheme::<0, T>(
                 &mut self.cols,
                 p_half_top,
                 cc,
@@ -1681,7 +1678,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
                 tc,
                 cf,
             ),
-            CloudOverlapScheme::Maximum => feed_cloud_cover_scheme::<1, T, C, F>(
+            CloudOverlapScheme::Maximum => feed_cloud_cover_scheme::<1, T>(
                 &mut self.cols,
                 p_half_top,
                 cc,
@@ -1694,7 +1691,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
                 tc,
                 cf,
             ),
-            CloudOverlapScheme::Random => feed_cloud_cover_scheme::<2, T, C, F>(
+            CloudOverlapScheme::Random => feed_cloud_cover_scheme::<2, T>(
                 &mut self.cols,
                 p_half_top,
                 cc,
@@ -1707,7 +1704,7 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
                 tc,
                 cf,
             ),
-            CloudOverlapScheme::GeneralizedExponential => feed_cloud_cover_scheme::<3, T, C, F>(
+            CloudOverlapScheme::GeneralizedExponential => feed_cloud_cover_scheme::<3, T>(
                 &mut self.cols,
                 p_half_top,
                 cc,
@@ -1750,11 +1747,7 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingCloudCoverAccumulator<T>
         reset_vec_with(&mut self.last_pm, self.tracker.ncol, f64::NAN);
         for (j, col) in self.cols.iter_mut().enumerate() {
             let lat = self.lat_rad.as_ref().map_or(0.0, |v| v[j]);
-            let dlen = if self.consts.is_default {
-                eval_decorr_len_km(lat, self.decorr_lat_mode, DefaultCloudFog)
-            } else {
-                eval_decorr_len_km(lat, self.decorr_lat_mode, self.consts.custom_cf)
-            };
+            let dlen = eval_decorr_len_km(lat, self.decorr_lat_mode, &self.consts.custom_cf);
             *col = CloudCoverColState::init(self.p_sfc[j], dlen);
         }
     }
@@ -1866,13 +1859,7 @@ pub struct CloudBaseLevelsBatch<T> {
 /// Evaluate `diag_clouds.F90:296-301` wet-bulb temperature in degrees Celsius using
 /// `FOEDELTA`, `FOEELIQ`, `FOEEICE` (`saturation_vapor_pressure_scaled` / `fast_exp_f64`).
 #[inline(always)]
-fn eval_diag_clouds_twetb_c<C: ThermoConstSource, CF: CloudFogConstSource>(
-    p: f64,
-    t: f64,
-    q: f64,
-    tc: C,
-    cf: CF,
-) -> f64 {
+fn eval_diag_clouds_twetb_c(p: f64, t: f64, q: f64, tc: &CustomThermo, cf: &CustomCloudFog) -> f64 {
     let t_ref = tc.t_ref();
     let r2es = tc.r2es();
     let ew = if t >= t_ref {
@@ -2062,7 +2049,7 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn feed_chunk_typed<C: ThermoConstSource, F: CloudFogConstSource>(
+    fn feed_chunk_typed(
         &mut self,
         p: &[T],
         t: &[T],
@@ -2073,8 +2060,8 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
         geom: &[T],
         k_start: usize,
         chunk_levels: usize,
-        tc: C,
-        cf: F,
+        tc: &CustomThermo,
+        cf: &CustomCloudFog,
     ) {
         let ncol = self.tracker.ncol;
         let nlev = self.tracker.nlev;
@@ -2316,7 +2303,7 @@ pub struct PrecipTypeBatch<T> {
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn eval_precip_type_point<F: CloudFogConstSource>(
+fn eval_precip_type_point(
     fplcl: f64,
     fplcn: f64,
     fplsl: f64,
@@ -2324,7 +2311,7 @@ fn eval_precip_type_point<F: CloudFogConstSource>(
     rainfrac_toprfz: f64,
     t2m: f64,
     t_ref: f64,
-    cf: F,
+    cf: &CustomCloudFog,
 ) -> (u8, f64) {
     if !fplcl.is_finite() || !fplcn.is_finite() || !fplsl.is_finite() || !fplsn.is_finite() {
         return (0, f64::NAN);
@@ -2451,7 +2438,7 @@ pub struct VisibilityBatch<T> {
 }
 
 #[inline(always)]
-fn classify_vis_regime<F: CloudFogConstSource>(vis_all: f64, cf: F) -> u8 {
+fn classify_vis_regime(vis_all: f64, cf: &CustomCloudFog) -> u8 {
     if !vis_all.is_finite() || vis_all >= cf.mist_vis_m() {
         0
     } else if vis_all >= cf.fog_vis_m() {
@@ -2465,7 +2452,7 @@ fn classify_vis_regime<F: CloudFogConstSource>(vis_all: f64, cf: F) -> u8 {
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn eval_radvis_point<C: ThermoConstSource, F: CloudFogConstSource>(
+fn eval_radvis_point(
     p: f64,
     t: f64,
     ql: f64,
@@ -2474,8 +2461,8 @@ fn eval_radvis_point<C: ThermoConstSource, F: CloudFogConstSource>(
     qs: f64,
     aer_ext: f64,
     algorithm: VisibilityAlgorithm,
-    tc: C,
-    cf: F,
+    tc: &CustomThermo,
+    cf: &CustomCloudFog,
 ) -> (f64, f64, f64, f64, f64, u8) {
     if !p.is_finite()
         || !t.is_finite()
@@ -2894,19 +2881,19 @@ enum DpSlice<'a, T> {
 }
 
 #[inline(always)]
-fn eval_surface_rh_and_td_dep<C: ThermoConstSource>(
+fn eval_surface_rh_and_td_dep(
     t: f64,
     q: f64,
     p: f64,
-    tc: C,
+    tc: &CustomThermo,
     mc_opt: Option<&MoistThermoConstants>,
 ) -> (f64, f64) {
-    let (r3les, r4les) = resolve_liquid_tetens(tc, mc_opt);
-    let r2es = resolve_liquid_r2es(tc, mc_opt);
+    let (r3les, r4les) = resolve_liquid_tetens(*tc, mc_opt);
+    let r2es = resolve_liquid_r2es(*tc, mc_opt);
     if !t.is_finite() || !q.is_finite() || !p.is_finite() || p <= 0.0 || t <= r4les {
         return (f64::NAN, f64::NAN);
     }
-    let qs = satur_liquid_qsat_with_moist_opt(t, p, tc, mc_opt);
+    let qs = satur_liquid_qsat_with_moist_opt(t, p, *tc, mc_opt);
     if !qs.is_finite() || qs <= 0.0 {
         return (f64::NAN, f64::NAN);
     }
@@ -2925,11 +2912,11 @@ fn eval_surface_rh_and_td_dep<C: ThermoConstSource>(
 }
 
 #[inline(always)]
-fn finalize_sea_fog_col<F: CloudFogConstSource>(
+fn finalize_sea_fog_col(
     c: &SeaFogColState,
     sst_opt: Option<f64>,
     eis_opt: Option<f64>,
-    cf: F,
+    cf: &CustomCloudFog,
 ) -> (f64, f64, f64, f64, f64, u8) {
     let (base_z, top_z, depth_m, lwp) = if c.poisoned != 0 {
         (f64::NAN, f64::NAN, f64::NAN, f64::NAN)
@@ -3206,7 +3193,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn feed_chunk_typed<C: ThermoConstSource, F: CloudFogConstSource>(
+    fn feed_chunk_typed(
         &mut self,
         t: &[T],
         q: &[T],
@@ -3220,8 +3207,8 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
         dp_src: DpSlice<'_, T>,
         k_start: usize,
         chunk_levels: usize,
-        tc: C,
-        cf: F,
+        tc: &CustomThermo,
+        cf: &CustomCloudFog,
     ) {
         let ncol = self.tracker.ncol;
         let nlev = self.tracker.nlev;
@@ -3377,7 +3364,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
         }
     }
 
-    fn finalize_typed<F: CloudFogConstSource>(&self, cf: F) -> SeaFogBatch<T> {
+    fn finalize_typed(&self, cf: &CustomCloudFog) -> SeaFogBatch<T> {
         let ncol = self.tracker.ncol;
         let mut out = SeaFogBatch {
             vis_all_sfc: Vec::with_capacity(ncol),
@@ -3436,11 +3423,7 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingSeaFogAccumulator<T> {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.tracker.consumed)?;
-        if self.consts.is_default {
-            Ok(self.finalize_typed(DefaultCloudFog))
-        } else {
-            Ok(self.finalize_typed(self.consts.custom_cf))
-        }
+        Ok(self.finalize_typed(&self.consts.custom_cf))
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {

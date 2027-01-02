@@ -23,7 +23,7 @@ use fullpos_core::streaming::{
 };
 use fullpos_core::streaming::{par_chunks_mut, par_chunks_mut_2, par_for_each_vec};
 use fullpos_core::thermo_constants::{
-    resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
+    default_custom_thermo, resolve_custom_thermo, CustomThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
 use fullpos_core::{
@@ -605,9 +605,23 @@ pub fn use_default_pbl(constants: Option<&PblConstants>) -> bool {
     }
 }
 
+/// Precomputed [`CustomPbl`] matching OpenIFS CY49R1 defaults bit-for-bit.
+#[inline]
+pub const fn default_custom_pbl() -> CustomPbl {
+    CustomPbl(ResolvedPblConstants {
+        p: DEFAULT_PBL_CONSTANTS,
+        tofd_zfact2: DEFAULT_TOFD_ZFACT2,
+        edr_zea: DEFAULT_EDR_ZEA,
+        edr_zb: DEFAULT_EDR_ZB,
+    })
+}
+
 /// Resolve optional [`PblConstants`] into a validated [`CustomPbl`].
 #[inline]
 pub fn resolve_custom_pbl(constants: Option<&PblConstants>) -> Result<CustomPbl> {
+    if use_default_pbl(constants) {
+        return Ok(default_custom_pbl());
+    }
     let p = constants.copied().unwrap_or_default();
     Ok(CustomPbl(ResolvedPblConstants::new(p)?))
 }
@@ -700,7 +714,7 @@ fn pow_pos_fast(x: f64, exp: f64) -> f64 {
 }
 
 trait PblDispatch {
-    fn run<C: ThermoConstSource, P: PblConstSource>(self, tc: C, pc: P) -> Result<()>;
+    fn run(self, tc: &CustomThermo, pc: &CustomPbl) -> Result<()>;
 }
 
 fn dispatch_pbl<K: PblDispatch>(
@@ -708,18 +722,13 @@ fn dispatch_pbl<K: PblDispatch>(
     pbl_constants: Option<&PblConstants>,
     kernel: K,
 ) -> Result<()> {
-    if use_default_thermo(constants) && use_default_pbl(pbl_constants) {
-        kernel.run(DefaultThermo, DefaultPbl)
-    } else {
-        let tc = resolve_custom_thermo(constants)?;
-        let pc = resolve_custom_pbl(pbl_constants)?;
-        kernel.run(tc, pc)
-    }
+    let tc = resolve_custom_thermo(constants)?;
+    let pc = resolve_custom_pbl(pbl_constants)?;
+    kernel.run(&tc, &pc)
 }
 
 #[derive(Debug, Clone)]
 struct ConstState {
-    is_default: bool,
     custom_tc: CustomThermo,
     custom_pc: CustomPbl,
 }
@@ -729,11 +738,9 @@ impl ConstState {
         constants: Option<&ThermodynamicConstants>,
         pbl_constants: Option<&PblConstants>,
     ) -> Result<Self> {
-        let is_default = use_default_thermo(constants) && use_default_pbl(pbl_constants);
         let custom_tc = resolve_custom_thermo(constants)?;
         let custom_pc = resolve_custom_pbl(pbl_constants)?;
         Ok(Self {
-            is_default,
             custom_tc,
             custom_pc,
         })
@@ -948,28 +955,14 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
         if self.tracker.all_done() {
             return Ok(true);
         }
-        if self.consts.is_default {
-            self.feed_chunk_typed(
-                u,
-                v,
-                t,
-                q,
-                geom,
-                k_start,
-                chunk_levels,
-                DefaultThermo,
-                DefaultPbl,
-            );
-        } else {
-            let tc = self.consts.custom_tc;
-            let pc = self.consts.custom_pc;
-            self.feed_chunk_typed(u, v, t, q, geom, k_start, chunk_levels, tc, pc);
-        }
+        let tc = self.consts.custom_tc;
+        let pc = self.consts.custom_pc;
+        self.feed_chunk_typed(u, v, t, q, geom, k_start, chunk_levels, &tc, &pc);
         Ok(self.tracker.all_done())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn feed_chunk_typed<C: ThermoConstSource, P: PblConstSource>(
+    fn feed_chunk_typed(
         &mut self,
         u: &[T],
         v: &[T],
@@ -978,8 +971,8 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
         geom: &[T],
         k_start: usize,
         chunk_levels: usize,
-        tc: C,
-        pc: P,
+        tc: &CustomThermo,
+        pc: &CustomPbl,
     ) {
         let ncol = self.tracker.ncol;
         let nlev = self.tracker.nlev;
@@ -1290,7 +1283,7 @@ pub struct InversionStrengthBatch<T> {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn eval_eis_point<C: ThermoConstSource, P: PblConstSource>(
+pub(crate) fn eval_eis_point(
     t_sfc: f64,
     q_sfc: f64,
     p_sfc: f64,
@@ -1299,8 +1292,8 @@ pub(crate) fn eval_eis_point<C: ThermoConstSource, P: PblConstSource>(
     geom_upper: f64,
     p_mid: f64,
     lcl_opt: Option<f64>,
-    tc: C,
-    pc: P,
+    tc: &CustomThermo,
+    pc: &CustomPbl,
     mc_opt: Option<&MoistThermoConstants>,
 ) -> (f64, f64, f64, f64, bool) {
     if !t_sfc.is_finite()
@@ -1319,7 +1312,7 @@ pub(crate) fn eval_eis_point<C: ThermoConstSource, P: PblConstSource>(
         return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, false);
     }
 
-    let (r3les, r4les) = resolve_liquid_tetens(tc, mc_opt);
+    let (r3les, r4les) = resolve_liquid_tetens(*tc, mc_opt);
     let lcl_m = match lcl_opt {
         Some(v) => v,
         None => {
@@ -1342,7 +1335,7 @@ pub(crate) fn eval_eis_point<C: ThermoConstSource, P: PblConstSource>(
         - t_sfc * fast_exp_f64(rkappa * fast_ln_f64(p_ref / p_sfc));
 
     let t_bar = 0.5 * (t_sfc + t_upper);
-    let qs_850 = satur_qsat_with_moist_opt(t_bar, p_mid, tc, mc_opt);
+    let qs_850 = satur_qsat_with_moist_opt(t_bar, p_mid, *tc, mc_opt);
 
     let g = tc.g();
     let cp_d = tc.cp_dry();
@@ -1376,7 +1369,7 @@ struct EisBatchKernel<'a, T: FullposFloat> {
 }
 
 impl<T: FullposFloat> PblDispatch for EisBatchKernel<'_, T> {
-    fn run<C: ThermoConstSource, P: PblConstSource>(self, tc: C, pc: P) -> Result<()> {
+    fn run(self, tc: &CustomThermo, pc: &CustomPbl) -> Result<()> {
         struct EisTile<'a, T> {
             start: usize,
             eis: &'a mut [T],
@@ -1699,21 +1692,12 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
             ],
         )?;
         self.tracker.expected_k_stop = k_start;
-        let (inv_g, p_upper_target, p_mid_target, inv_max_z) = if self.consts.is_default {
-            (
-                1.0 / DefaultThermo.g(),
-                DefaultPbl.eis_p_upper_pa(),
-                DefaultPbl.eis_p_mid_pa(),
-                DefaultPbl.inversion_search_max_z_m(),
-            )
-        } else {
-            (
-                1.0 / self.consts.custom_tc.g(),
-                self.consts.custom_pc.eis_p_upper_pa(),
-                self.consts.custom_pc.eis_p_mid_pa(),
-                self.consts.custom_pc.inversion_search_max_z_m(),
-            )
-        };
+        let (inv_g, p_upper_target, p_mid_target, inv_max_z) = (
+            1.0 / self.consts.custom_tc.g(),
+            self.consts.custom_pc.eis_p_upper_pa(),
+            self.consts.custom_pc.eis_p_mid_pa(),
+            self.consts.custom_pc.inversion_search_max_z_m(),
+        );
         if has_invalid_p {
             self.feed_chunk_inner::<true>(
                 t,
@@ -1893,11 +1877,7 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
         });
     }
 
-    fn finalize_typed<C: ThermoConstSource, P: PblConstSource>(
-        &self,
-        tc: C,
-        pc: P,
-    ) -> InversionStrengthBatch<T> {
+    fn finalize_typed(&self, tc: &CustomThermo, pc: &CustomPbl) -> InversionStrengthBatch<T> {
         struct InvFinTile<'a, T> {
             start: usize,
             eis: &'a mut [T],
@@ -2046,11 +2026,7 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingInversionAccumulator<T> 
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.tracker.consumed)?;
-        if self.consts.is_default {
-            Ok(self.finalize_typed(DefaultThermo, DefaultPbl))
-        } else {
-            Ok(self.finalize_typed(self.consts.custom_tc, self.consts.custom_pc))
-        }
+        Ok(self.finalize_typed(&self.consts.custom_tc, &self.consts.custom_pc))
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
@@ -2142,7 +2118,10 @@ pub fn convective_velocity_scale_point(
 ) -> (f64, f64) {
     let (g, retv) = match constants {
         Some(c) => (c.g, c.retv),
-        None => (DefaultThermo.g(), DefaultThermo.retv()),
+        None => {
+            let def = default_custom_thermo();
+            (def.g(), def.retv())
+        }
     };
     let khvfl = khfl + retv * t_bot * kqfl;
     let w_star = eval_w_star_from_flux(khfl, kqfl, t_bot, q_bot, blh, g, retv);
@@ -2160,7 +2139,7 @@ struct ConvVelKernel<'a, T: FullposFloat> {
 }
 
 impl<T: FullposFloat> PblDispatch for ConvVelKernel<'_, T> {
-    fn run<C: ThermoConstSource, P: PblConstSource>(mut self, tc: C, _pc: P) -> Result<()> {
+    fn run(mut self, tc: &CustomThermo, _pc: &CustomPbl) -> Result<()> {
         let ncol = self.khfl.len();
         let g = tc.g();
         let retv = tc.retv();
@@ -2255,7 +2234,7 @@ struct LayerRiKernel<'a, T: FullposFloat> {
 }
 
 impl<T: FullposFloat> PblDispatch for LayerRiKernel<'_, T> {
-    fn run<C: ThermoConstSource, P: PblConstSource>(self, tc: C, pc: P) -> Result<()> {
+    fn run(self, tc: &CustomThermo, pc: &CustomPbl) -> Result<()> {
         if self.nlev <= 1 || self.ncol == 0 {
             return Ok(());
         }
@@ -2425,7 +2404,7 @@ struct TurbEdrKernel<'a, T: FullposFloat> {
 }
 
 impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
-    fn run<C: ThermoConstSource, P: PblConstSource>(self, tc: C, pc: P) -> Result<()> {
+    fn run(self, tc: &CustomThermo, pc: &CustomPbl) -> Result<()> {
         if self.ncol == 0 {
             return Ok(());
         }
@@ -2665,7 +2644,7 @@ struct CatEllrodKernel<'a, T: FullposFloat> {
 }
 
 impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
-    fn run<C: ThermoConstSource, P: PblConstSource>(self, tc: C, pc: P) -> Result<()> {
+    fn run(self, tc: &CustomThermo, pc: &CustomPbl) -> Result<()> {
         struct EllrodTile<'a, T> {
             shear: ColTileMut<'a, T>,
             deformation: ColTileMut<'a, T>,
@@ -3169,25 +3148,14 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
         if refr_out.is_none() && self.tracker.all_done() {
             return Ok(true);
         }
-        let (inv_g, retv, c1, c2, curv, zmax) = if self.consts.is_default {
-            (
-                1.0 / DefaultThermo.g(),
-                DefaultThermo.retv(),
-                DefaultPbl.duct_c1(),
-                DefaultPbl.duct_c2(),
-                DefaultPbl.duct_earth_curvature(),
-                DefaultPbl.duct_zmax_m(),
-            )
-        } else {
-            (
-                1.0 / self.consts.custom_tc.g(),
-                self.consts.custom_tc.retv(),
-                self.consts.custom_pc.duct_c1(),
-                self.consts.custom_pc.duct_c2(),
-                self.consts.custom_pc.duct_earth_curvature(),
-                self.consts.custom_pc.duct_zmax_m(),
-            )
-        };
+        let (inv_g, retv, c1, c2, curv, zmax) = (
+            1.0 / self.consts.custom_tc.g(),
+            self.consts.custom_tc.retv(),
+            self.consts.custom_pc.duct_c1(),
+            self.consts.custom_pc.duct_c2(),
+            self.consts.custom_pc.duct_earth_curvature(),
+            self.consts.custom_pc.duct_zmax_m(),
+        );
         if has_invalid_p {
             self.feed_chunk_inner::<true>(
                 t,
@@ -3431,11 +3399,7 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
             )));
         }
         let ncol = self.tracker.ncol;
-        let miss = if self.consts.is_default {
-            DefaultPbl.duct_missing_value()
-        } else {
-            self.consts.custom_pc.duct_missing_value()
-        };
+        let miss = self.consts.custom_pc.duct_missing_value();
         let mut dndz_min = vec![T::from_f64(miss); ncol];
         let mut dndz_avg = vec![T::from_f64(miss); ncol];
         let mut duct_base_height = vec![T::from_f64(miss); ncol];
@@ -3551,11 +3515,7 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingDuctingAccumulator<T> {
 
     fn reset(&mut self) {
         let ncol = self.tracker.ncol;
-        let miss = if self.consts.is_default {
-            DefaultPbl.duct_missing_value()
-        } else {
-            self.consts.custom_pc.duct_missing_value()
-        };
+        let miss = self.consts.custom_pc.duct_missing_value();
         self.tracker.reset();
         reset_vec_with(&mut self.cols, ncol, DuctColState::init(miss));
         reset_vec_with(&mut self.last_finite_geom, ncol, f64::NAN);
@@ -3640,7 +3600,7 @@ struct TofdKernel<'a, T: FullposFloat> {
 }
 
 impl<T: FullposFloat> PblDispatch for TofdKernel<'_, T> {
-    fn run<C: ThermoConstSource, P: PblConstSource>(self, tc: C, pc: P) -> Result<()> {
+    fn run(self, tc: &CustomThermo, pc: &CustomPbl) -> Result<()> {
         let ncol = self.ncol;
         if ncol == 0 {
             return Ok(());

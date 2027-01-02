@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from .._grid_utils import _leading_coords
+from .._grid_utils import _leading_coords, _resolve_regular_grid_orient
 from .._resource_budget import (
     active_num_threads,
     map_blocks_with_context,
@@ -35,36 +35,8 @@ def _resolve_regular_gaussian_orient(
     source_grid: GaussianGrid,
 ) -> tuple[bool, bool, bool, int]:
     """Detect latitude/longitude orientation flips and longitude origin shift on regular Gaussian DataArrays."""
-    if source_grid.is_reduced or len(horizontal_dims) != 2:
-        return False, False, False, 0
-    lat_dim, lon_dim = horizontal_dims
-    if lat_dim not in obj.coords or lon_dim not in obj.coords:
-        return False, False, False, 0
-    lat_coord = obj.coords[lat_dim]
-    lon_coord = obj.coords[lon_dim]
-    if lat_coord.ndim != 1 or lon_coord.ndim != 1:
-        return False, False, False, 0
-    if not (
-        np.issubdtype(lat_coord.dtype, np.number)
-        and np.issubdtype(lon_coord.dtype, np.number)
-    ):
-        return False, False, False, 0
-
-    from .kernels import _normalize_regular_axes_meta
-
-    src_lats = np.asarray(lat_coord.values, dtype=np.float64)
-    src_lons = np.asarray(lon_coord.values, dtype=np.float64)
-    flip_lat, flip_lon, drop_seam, _, lon0, nlon = _normalize_regular_axes_meta(
-        src_lats, src_lons
-    )
-    lon_shift = 0
-    if nlon > 0 and abs(lon0) > 1.0e-12:
-        dlon = 360.0 / float(nlon)
-        shift_f = lon0 / dlon
-        shift_i = round(shift_f)
-        if abs(shift_f - shift_i) <= 1.0e-4:
-            lon_shift = int(shift_i) % nlon
-    return flip_lat, flip_lon, drop_seam, lon_shift
+    orient = _resolve_regular_grid_orient(obj, horizontal_dims, source_grid)
+    return orient.flip_lat, orient.flip_lon, orient.drop_seam, orient.lon_shift
 
 
 def _lazy_spectral_regrid_block(

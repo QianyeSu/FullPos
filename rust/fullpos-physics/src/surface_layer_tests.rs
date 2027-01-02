@@ -1,3 +1,4 @@
+use fullpos_core::thermo_constants::DefaultThermo;
 use fullpos_core::PAR_WORK_THRESHOLD;
 
 use super::*;

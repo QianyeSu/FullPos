@@ -3,10 +3,11 @@ Implementation Status
 
 This page tracks the implementation and verification boundary of the standalone
 Pure-Rust ECMWF OpenIFS CY49R1 / CY50R1 ``fullpos`` backend (through
-``v0.8.0``, including ECMWF ``MIR 2.0`` parity, vertical/planner/runtime
-governance, dynamic streaming / wheel-size / accessor parity, full
-CY49R1/CY50R1 ``fullpos-physics``, ``arpifs/adiab`` hybrid dynamics, CY50R1
-VFE, and ``GPMASSCOR`` global mass conservation).
+``v0.8.1``, including type-erased parallel dispatch, concrete ``&Custom*``
+physics/vertical kernels, bounded 3-stage Zarr streaming, First-Law column
+energy moments, ECMWF ``MIR 2.0`` parity, full CY49R1/CY50R1
+``fullpos-physics``, ``arpifs/adiab`` hybrid dynamics, CY50R1 VFE, and
+``GPMASSCOR`` global mass conservation).
 
 Current Architecture
 --------------------
@@ -722,8 +723,35 @@ v0.8.0 ECMWF MIR 2.0 Parity, Projection Acceleration & Full-Stack Hardening
   ingestion, CF-1.8 ``to_cf_grid_mapping`` parity across all 9 projections,
   off-domain ``Albers``/``LAEA`` masking, ``mass_streamfunction`` for
   ``space_view``/``rotated_latlon``/``irregular_ll``/custom radius,
-  ``bool``-like scalar/array FFI rejection, size-1 ndarray scalar extraction,
-  zero-size byte overflow & ``uint64`` CSR ``row_ptr`` guards, tunable
-  constant & derived-constant single-source alignment, reversed-hybrid / ``hPa``
-  / NaN / streaming vertical parity, ocean/Zarr alignment, and physics edge-case
-  hardening.
+  diagonal/CSR ``row_ptr`` validation, tunable constant & derived-constant single-source
+  alignment, reversed-hybrid / ``hPa`` / NaN / streaming vertical parity, ocean/Zarr
+  alignment, and physics edge-case hardening.
+
+v0.8.1 Type-Erased Parallelism, Custom-Kernel Collapse & Streaming Hardening
+-----------------------------------------------------------------------------
+
+* **Cross-platform verification (``v0.8.1``)**: **``787``** Pure-Rust
+  workspace tests pass (``0 failed``); **``194``** compiled Golden Reference
+  parity tests across **``16``** suites (**``23``** JSON fixtures) and
+  **``4,703 passed, 41 skipped``** Python tests on Linux ``x86_64``
+  (``cp312`` ``7.20 MiB`` wheel / ``cp310``) and **``4,702 passed, 42
+  skipped``** on Windows ``x86_64`` (``cp312`` ``7.14 MiB`` wheel).
+* **Binary diet & hot-path speedups (``#509``–``#511``, ``#516``, ``#612``–``#616``, ``#618``, ``#622``, ``#624``, ``#633``)**:
+  routed parallel loops through ``fullpos_core::streaming`` type-erased range
+  dispatchers (``23,736 -> 322`` Rayon symbols, ``-23.01%`` ``.text``,
+  ``-1.60 MiB``), collapsed 10 ``*ConstSource`` families onto concrete
+  ``&Custom*`` structs (``-243 KiB``), added Fenwick ACRANEB sweep, packed-view
+  stretched spectral filters, single-pass Schmidt Wigner balancing, parallel
+  Sinkhorn/CSR & ``nabla`` assembly (``4x``), parallel 4D layout transpose
+  (``10x–40x``), budget-driven vertical chunking, Dask worker auto-scoping,
+  and a bounded 3-stage Zarr I/O pipeline with thread restoration (``1.38x``).
+* **Ecosystem features & reliability (``#497``, ``#503``–``#526``, ``#544``, ``#546``, ``#583``, ``#626``–``#655``)**:
+  added First-Law energy storage moments on ``StreamingBudgetAccumulator``, lazy
+  ``.fp`` accessor auto-registration & 90/90 physics registry, CF-1.8 grid
+  parsing, lazy Dask ``map_blocks``, reversed-hybrid support, zero-dependency
+  CF unit engine, ``FullposError`` hierarchy, CLI ``fullpos doctor``, compiled
+  OpenIFS CY49R1 stretched-filter & tilted-Schmidt Golden fixtures, LFRic
+  AVX512F ``arctan2`` fix, empty Dask validation, ``Ppuv`` finalize guard,
+  masked ``NaN`` propagation in ``fpps_terrain_ps``, explicit zero/one budget
+  override precedence with ``bool`` rejection, and ``mypy.stubtest`` / Ruff
+  ``0.17.6`` CI gates.

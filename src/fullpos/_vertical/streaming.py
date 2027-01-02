@@ -28,6 +28,8 @@ from typing import Any, Generic, Literal, TypeVar
 import numpy as np
 
 from .._resource_budget import (
+    _parse_positive_int,
+    _validate_non_negative_int,
     active_num_threads,
     coerce_planner_policy,
     get_active_resource_budget,
@@ -2899,14 +2901,17 @@ class AdaptiveVerticalChunker:
     ) -> AdaptiveVerticalChunker:
         """Construct an :class:`AdaptiveVerticalChunker` directly from an accumulator."""
         budget = get_active_resource_budget()
-        eff_extra = int(
-            resolve_budget_value(extra_private_bytes, budget, "extra_private_bytes", 0)
+        eff_extra = _validate_non_negative_int(
+            resolve_budget_value(extra_private_bytes, budget, "extra_private_bytes", 0),
+            "extra_private_bytes",
         )
-        eff_shared = int(
-            resolve_budget_value(shared_mmap_bytes, budget, "shared_mmap_bytes", 0)
+        eff_shared = _validate_non_negative_int(
+            resolve_budget_value(shared_mmap_bytes, budget, "shared_mmap_bytes", 0),
+            "shared_mmap_bytes",
         )
-        eff_prefetch = int(
-            resolve_budget_value(prefetch_buffers, budget, "prefetch_buffers", 1)
+        eff_prefetch = _parse_positive_int(
+            resolve_budget_value(prefetch_buffers, budget, "prefetch_buffers", 1),
+            "prefetch_buffers",
         )
         eff_sc = resolve_budget_value(
             storage_chunk_levels, budget, "storage_chunk_levels"
@@ -3053,8 +3058,9 @@ def plan_vertical_chunk_levels(
 
     active_budget = get_active_resource_budget()
     eff_budget = budget if budget is not None else active_budget
-    raw_extra = resolve_budget_value(
-        extra_private_bytes, eff_budget, "extra_private_bytes", 0
+    raw_extra = _validate_non_negative_int(
+        resolve_budget_value(extra_private_bytes, eff_budget, "extra_private_bytes", 0),
+        "extra_private_bytes",
     )
     raw_vcl = resolve_budget_value(
         vertical_chunk_levels, eff_budget, "vertical_chunk_levels"
@@ -3083,8 +3089,10 @@ def plan_vertical_chunk_levels(
     with budget_ctx:
         plan = plan_worker_pool(
             task_count=task_count,
-            per_worker_base_bytes=int(per_worker_base_bytes),
-            extra_private_bytes=int(raw_extra),
+            per_worker_base_bytes=_validate_non_negative_int(
+                per_worker_base_bytes, "per_worker_base_bytes"
+            ),
+            extra_private_bytes=raw_extra,
             total_levels=est["nlev"],
             per_level_bytes=max(1, est["per_level_input_bytes"]),
             max_workers=max_workers,
