@@ -3675,6 +3675,9 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
                 T::as_float_slice_mut(&mut spec_buf[..cnt * nspec2]),
                 &mut ws,
             )?;
+            if f1 == nfld {
+                ws = SpectralWorkspace::new();
+            }
             tgt_plan.synthesis_into_with_workspace(
                 T::as_float_slice(&spec_buf[..cnt * nspec2]),
                 cnt,
@@ -3717,6 +3720,9 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
                 &mut spec_src[..cnt * nspec2],
                 &mut ws,
             )?;
+            if f1 == nfld {
+                ws = SpectralWorkspace::new();
+            }
             eval_spectral_at_rings_with_cache(
                 &spec_src[..cnt * nspec2],
                 cnt,
@@ -3768,6 +3774,9 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
                     &mut spec_src[f0 * nspec2..f1 * nspec2],
                     &mut ws,
                 )?;
+                if b1 == nfld && f1 == bcnt {
+                    ws = SpectralWorkspace::new();
+                }
                 f0 = f1;
             }
             let spec_len = bcnt * nspec2;
@@ -3833,6 +3842,9 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
                     &mut spec_src[..cnt * nspec2],
                     &mut ws,
                 )?;
+                if b1 == nfld && f1 == bcnt {
+                    ws = SpectralWorkspace::new();
+                }
                 plan_ds.apply_into(
                     &[&spec_src[..cnt * nspec2]],
                     cnt,
@@ -3905,6 +3917,9 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
             &mut spec_src[..cnt * nspec2],
             &mut ws,
         )?;
+        if f1 == nfld {
+            ws = SpectralWorkspace::new();
+        }
         eval_scalar_at_points_into(
             &spec_src[..cnt * nspec2],
             cnt,
