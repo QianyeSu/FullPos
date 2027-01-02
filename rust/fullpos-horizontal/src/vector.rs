@@ -243,7 +243,7 @@ fn run_tiles_with_scratch<Item: Send, B: Copy + Send + Sync>(
     }
 }
 
-fn build_source_bases(
+pub(crate) fn build_source_bases(
     lats_rad: &[f64],
     lons_rad: &[f64],
     rot: Option<(&[f64], &[f64])>,
@@ -1415,6 +1415,322 @@ fn eval_vector_csr_tile_single_vec3<T: FullposFloat>(
     }
 }
 
+/// Fused target-row-tiled CSR 3D spherical vector regridding kernel using caller-provided
+/// precomputed source and target tangent bases (`src_bases`, `tgt_bases`), writing directly
+/// into caller-owned `(u_out, v_out)` slices with zero trig recomputation and zero per-strip
+/// output buffer allocations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_weights_csr_vector_with_bases_into<T: ZeroAllocFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    n_src: usize,
+    src_bases: &[[f64; 6]],
+    tgt_bases: &[[f64; 6]],
+    u_values: &[T],
+    v_values: &[T],
+    nfields: usize,
+    src_mask: Option<&[bool]>,
+    missing_mode: MissingValueMode,
+    u_out: &mut [T],
+    v_out: &mut [T],
+) -> Result<()> {
+    if row_ptr.is_empty() {
+        return Err(FullposError::InvalidArgument(
+            "row_ptr must have length >= 1".to_string(),
+        ));
+    }
+    if row_ptr[0] != 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "row_ptr[0] must be 0, got {}",
+            row_ptr[0]
+        )));
+    }
+    let n_tgt = row_ptr.len() - 1;
+    let nnz_u64 = row_ptr[n_tgt];
+    let nnz = usize::try_from(nnz_u64)
+        .map_err(|_| FullposError::InvalidArgument("CSR nnz exceeds platform usize".to_string()))?;
+    if col_idx.len() != nnz || weights.len() != nnz {
+        return Err(FullposError::dim_mismatch(
+            format!("col_idx and weights length {nnz}"),
+            format!("({}, {})", col_idx.len(), weights.len()),
+        ));
+    }
+    if src_bases.len() != n_src {
+        return Err(FullposError::dim_mismatch(
+            format!("source tangent bases length {n_src}"),
+            format!("{}", src_bases.len()),
+        ));
+    }
+    if tgt_bases.len() != n_tgt {
+        return Err(FullposError::dim_mismatch(
+            format!("target tangent bases length {n_tgt}"),
+            format!("{}", tgt_bases.len()),
+        ));
+    }
+    if u_values.len() != v_values.len() {
+        let expected_in = n_src.checked_mul(nfields).ok_or_else(|| {
+            FullposError::InvalidArgument("vector CSR input size overflows usize".to_string())
+        })?;
+        return Err(FullposError::dim_mismatch(
+            format!("{expected_in} elements ({nfields} fields x {n_src} source points)"),
+            format!("u={}, v={}", u_values.len(), v_values.len()),
+        ));
+    }
+    let (out_len, per_field_mask) = validate_batch_and_mask(
+        "vector CSR",
+        u_values.len(),
+        n_src,
+        n_tgt,
+        nfields,
+        src_mask,
+        false,
+    )?;
+    if u_out.len() != out_len || v_out.len() != out_len {
+        return Err(FullposError::dim_mismatch(
+            format!("{out_len} elements ({nfields} fields x {n_tgt} target points)"),
+            format!("u_out={}, v_out={}", u_out.len(), v_out.len()),
+        ));
+    }
+    if n_tgt == 0 || nfields == 0 {
+        return Ok(());
+    }
+
+    let oob = AtomicBool::new(false);
+    let bad_rp = AtomicBool::new(false);
+    let nan = T::from_f64(f64::NAN);
+    let use_fast = src_mask.is_none() && missing_mode != MissingValueMode::Heaviest;
+    let tile_size = runtime_config::vector_tile_size();
+
+    if nfields == 1 {
+        let par = should_parallelize(n_tgt);
+        par_chunks_mut_2(u_out, v_out, tile_size, par, |t0, ut, vt| {
+            let tile_len = ut.len();
+            let t_basis_tile = &tgt_bases[t0..t0 + tile_len];
+            let mut u_outs = [ut];
+            let mut v_outs = [vt];
+            if use_fast {
+                eval_vector_csr_tile_strip_const::<T, 1>(
+                    row_ptr,
+                    col_idx,
+                    weights,
+                    nnz_u64,
+                    t0,
+                    tile_len,
+                    src_bases,
+                    t_basis_tile,
+                    [u_values],
+                    [v_values],
+                    &mut u_outs,
+                    &mut v_outs,
+                    missing_mode,
+                    nan,
+                    &oob,
+                    &bad_rp,
+                );
+            } else {
+                eval_vector_csr_tile_masked_or_heaviest(
+                    row_ptr,
+                    col_idx,
+                    weights,
+                    nnz_u64,
+                    t0,
+                    tile_len,
+                    src_bases,
+                    t_basis_tile,
+                    u_values,
+                    v_values,
+                    n_src,
+                    src_mask,
+                    per_field_mask,
+                    &mut u_outs,
+                    &mut v_outs,
+                    missing_mode,
+                    nan,
+                    &oob,
+                    &bad_rp,
+                );
+            }
+        });
+    } else {
+        let eval_tile = |t0: usize, tile_len: usize, tu: &mut [&mut [T]], tv: &mut [&mut [T]]| {
+            let t_basis_tile = &tgt_bases[t0..t0 + tile_len];
+            if use_fast {
+                eval_vector_csr_tile_all_fields(
+                    row_ptr,
+                    col_idx,
+                    weights,
+                    nnz_u64,
+                    t0,
+                    tile_len,
+                    src_bases,
+                    t_basis_tile,
+                    u_values,
+                    v_values,
+                    n_src,
+                    tu,
+                    tv,
+                    missing_mode,
+                    nan,
+                    &oob,
+                    &bad_rp,
+                );
+            } else {
+                eval_vector_csr_tile_masked_or_heaviest(
+                    row_ptr,
+                    col_idx,
+                    weights,
+                    nnz_u64,
+                    t0,
+                    tile_len,
+                    src_bases,
+                    t_basis_tile,
+                    u_values,
+                    v_values,
+                    n_src,
+                    src_mask,
+                    per_field_mask,
+                    tu,
+                    tv,
+                    missing_mode,
+                    nan,
+                    &oob,
+                    &bad_rp,
+                );
+            }
+        };
+
+        if nfields <= 4 {
+            const STACK_TILE_SLOTS: usize = 256;
+            let wave_tiles = (STACK_TILE_SLOTS / nfields).max(1);
+            let mut rem_u: [&mut [T]; 4] = core::array::from_fn(|_| &mut [][..]);
+            let mut rem_v: [&mut [T]; 4] = core::array::from_fn(|_| &mut [][..]);
+            for (dst, chunk) in rem_u[..nfields]
+                .iter_mut()
+                .zip(u_out.chunks_exact_mut(n_tgt))
+            {
+                *dst = chunk;
+            }
+            for (dst, chunk) in rem_v[..nfields]
+                .iter_mut()
+                .zip(v_out.chunks_exact_mut(n_tgt))
+            {
+                *dst = chunk;
+            }
+            let mut u_tile_buf: [&mut [T]; STACK_TILE_SLOTS] =
+                core::array::from_fn(|_| &mut [][..]);
+            let mut v_tile_buf: [&mut [T]; STACK_TILE_SLOTS] =
+                core::array::from_fn(|_| &mut [][..]);
+
+            let mut t0 = 0_usize;
+            while t0 < n_tgt {
+                let wave_start = t0;
+                let mut wave_count = 0_usize;
+                let mut wave_rows = 0_usize;
+                while wave_count < wave_tiles && t0 < n_tgt {
+                    let tile_len = (n_tgt - t0).min(tile_size);
+                    let base = wave_count * nfields;
+                    for f in 0..nfields {
+                        let slice_u = core::mem::take(&mut rem_u[f]);
+                        let (head_u, tail_u) = slice_u.split_at_mut(tile_len);
+                        rem_u[f] = tail_u;
+                        u_tile_buf[base + f] = head_u;
+
+                        let slice_v = core::mem::take(&mut rem_v[f]);
+                        let (head_v, tail_v) = slice_v.split_at_mut(tile_len);
+                        rem_v[f] = tail_v;
+                        v_tile_buf[base + f] = head_v;
+                    }
+                    t0 += tile_len;
+                    wave_count += 1;
+                    wave_rows += tile_len;
+                }
+                let filled = wave_count * nfields;
+                let use_par = wave_count > 1
+                    && (should_parallelize(wave_rows.saturating_mul(nfields))
+                        || should_parallelize(out_len));
+                par_chunks_mut_2(
+                    &mut u_tile_buf[..filled],
+                    &mut v_tile_buf[..filled],
+                    nfields,
+                    use_par,
+                    |start, tu, tv| {
+                        let tile_idx = start / nfields;
+                        let row_start = wave_start + tile_idx * tile_size;
+                        let tile_len = tu[0].len();
+                        eval_tile(row_start, tile_len, tu, tv);
+                    },
+                );
+            }
+        } else {
+            let n_tiles = n_tgt.div_ceil(tile_size);
+            let wave_tiles = fullpos_core::active_rayon_threads()
+                .saturating_mul(4)
+                .clamp(16, 128)
+                .min(n_tiles)
+                .max(1);
+            let mut rem_u: Vec<&mut [T]> = u_out.chunks_exact_mut(n_tgt).collect();
+            let mut rem_v: Vec<&mut [T]> = v_out.chunks_exact_mut(n_tgt).collect();
+            let mut u_tile_slices: Vec<&mut [T]> = Vec::with_capacity(wave_tiles * nfields);
+            let mut v_tile_slices: Vec<&mut [T]> = Vec::with_capacity(wave_tiles * nfields);
+
+            let mut t0 = 0_usize;
+            while t0 < n_tgt {
+                u_tile_slices.clear();
+                v_tile_slices.clear();
+                let wave_start = t0;
+                let mut wave_count = 0_usize;
+                let mut wave_rows = 0_usize;
+                while wave_count < wave_tiles && t0 < n_tgt {
+                    let tile_len = (n_tgt - t0).min(tile_size);
+                    for row in rem_u.iter_mut() {
+                        let slice = core::mem::take(row);
+                        let (head, tail) = slice.split_at_mut(tile_len);
+                        *row = tail;
+                        u_tile_slices.push(head);
+                    }
+                    for row in rem_v.iter_mut() {
+                        let slice = core::mem::take(row);
+                        let (head, tail) = slice.split_at_mut(tile_len);
+                        *row = tail;
+                        v_tile_slices.push(head);
+                    }
+                    t0 += tile_len;
+                    wave_count += 1;
+                    wave_rows += tile_len;
+                }
+                let use_par = wave_count > 1
+                    && (should_parallelize(wave_rows.saturating_mul(nfields))
+                        || should_parallelize(out_len));
+                par_chunks_mut_2(
+                    &mut u_tile_slices,
+                    &mut v_tile_slices,
+                    nfields,
+                    use_par,
+                    |start, tu, tv| {
+                        let tile_idx = start / nfields;
+                        let row_start = wave_start + tile_idx * tile_size;
+                        let tile_len = tu[0].len();
+                        eval_tile(row_start, tile_len, tu, tv);
+                    },
+                );
+            }
+        }
+    }
+
+    if bad_rp.load(Ordering::Relaxed) {
+        return Err(FullposError::InvalidArgument(
+            "row_ptr must be monotonically non-decreasing and bounded by nnz".to_string(),
+        ));
+    }
+    if oob.load(Ordering::Relaxed) {
+        return Err(FullposError::InvalidArgument(format!(
+            "CSR column index out of bounds for n_src={n_src}"
+        )));
+    }
+    Ok(())
+}
+
 /// Fused target-row-tiled CSR 3D spherical vector regridding kernel.
 ///
 /// Regrids `(nfields, n_src) -> (nfields, n_tgt)` horizontal vector pairs `(u, v)` in
@@ -1514,7 +1830,7 @@ pub fn apply_weights_csr_vector<T: ZeroAllocFloat>(
 
     let mut u_out = T::vec_zeroed(out_len);
     let mut v_out = T::vec_zeroed(out_len);
-    if n_tgt == 0 {
+    if n_tgt == 0 || nfields == 0 {
         return Ok((u_out, v_out));
     }
 
@@ -2149,6 +2465,160 @@ mod tests {
                 u_out[3],
                 v_out[3]
             );
+        }
+    }
+
+    #[test]
+    fn vector_csr_with_bases_into_matches_wrapper_across_field_counts() {
+        let n_src = 16_usize;
+        let n_tgt = 12_usize;
+        let src_lats: Vec<f64> = (0..n_src)
+            .map(|i| (-40.0 + 5.0 * i as f64).to_radians())
+            .collect();
+        let src_lons: Vec<f64> = (0..n_src)
+            .map(|i| (15.0 + 21.0 * i as f64).to_radians())
+            .collect();
+        let tgt_lats: Vec<f64> = (0..n_tgt)
+            .map(|i| (-35.0 + 6.0 * i as f64).to_radians())
+            .collect();
+        let tgt_lons: Vec<f64> = (0..n_tgt)
+            .map(|i| (20.0 + 25.0 * i as f64).to_radians())
+            .collect();
+        let tgt_ca: Vec<f64> = (0..n_tgt).map(|i| (0.13 * i as f64).cos()).collect();
+        let tgt_sa: Vec<f64> = (0..n_tgt).map(|i| (0.13 * i as f64).sin()).collect();
+
+        let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+        let mut col_idx = Vec::new();
+        let mut weights = Vec::new();
+        row_ptr.push(0_u64);
+        for t in 0..n_tgt {
+            col_idx.push((t % n_src) as u32);
+            col_idx.push(((t + 3) % n_src) as u32);
+            weights.push(0.65);
+            weights.push(0.35);
+            row_ptr.push(col_idx.len() as u64);
+        }
+        let mask: Vec<bool> = (0..n_src).map(|i| i % 5 != 0).collect();
+
+        let src_bases = build_source_bases(&src_lats, &src_lons, None);
+        let tgt_bases = build_source_bases(&tgt_lats, &tgt_lons, Some((&tgt_ca, &tgt_sa)));
+
+        let mut empty_u: Vec<f64> = Vec::new();
+        let mut empty_v: Vec<f64> = Vec::new();
+        assert!(apply_weights_csr_vector_with_bases_into(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n_src,
+            &src_bases,
+            &tgt_bases,
+            &[],
+            &[],
+            0,
+            None,
+            MissingValueMode::Renormalize,
+            &mut empty_u,
+            &mut empty_v,
+        )
+        .is_err());
+
+        for nfields in [1_usize, 2, 3, 4, 5, 9] {
+            let u_f64: Vec<f64> = (0..nfields * n_src)
+                .map(|k| ((k * 17) % 53) as f64 * 0.25 - 5.0)
+                .collect();
+            let v_f64: Vec<f64> = (0..nfields * n_src)
+                .map(|k| ((k * 29) % 47) as f64 * 0.2 - 4.0)
+                .collect();
+            let u_f32: Vec<f32> = u_f64.iter().map(|&x| x as f32).collect();
+            let v_f32: Vec<f32> = v_f64.iter().map(|&x| x as f32).collect();
+
+            for src_mask in [None, Some(mask.as_slice())] {
+                let (ref_u64, ref_v64) = apply_weights_csr_vector(
+                    &row_ptr,
+                    &col_idx,
+                    &weights,
+                    n_src,
+                    &src_lats,
+                    &src_lons,
+                    &tgt_lats,
+                    &tgt_lons,
+                    &u_f64,
+                    &v_f64,
+                    nfields,
+                    src_mask,
+                    MissingValueMode::Renormalize,
+                    None,
+                    Some((&tgt_ca, &tgt_sa)),
+                )
+                .unwrap();
+                let mut out_u64 = vec![0.0_f64; nfields * n_tgt];
+                let mut out_v64 = vec![0.0_f64; nfields * n_tgt];
+                apply_weights_csr_vector_with_bases_into(
+                    &row_ptr,
+                    &col_idx,
+                    &weights,
+                    n_src,
+                    &src_bases,
+                    &tgt_bases,
+                    &u_f64,
+                    &v_f64,
+                    nfields,
+                    src_mask,
+                    MissingValueMode::Renormalize,
+                    &mut out_u64,
+                    &mut out_v64,
+                )
+                .unwrap();
+                for (&a, &b) in out_u64.iter().zip(ref_u64.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+                for (&a, &b) in out_v64.iter().zip(ref_v64.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+
+                let (ref_u32, ref_v32) = apply_weights_csr_vector(
+                    &row_ptr,
+                    &col_idx,
+                    &weights,
+                    n_src,
+                    &src_lats,
+                    &src_lons,
+                    &tgt_lats,
+                    &tgt_lons,
+                    &u_f32,
+                    &v_f32,
+                    nfields,
+                    src_mask,
+                    MissingValueMode::Renormalize,
+                    None,
+                    Some((&tgt_ca, &tgt_sa)),
+                )
+                .unwrap();
+                let mut out_u32 = vec![0.0_f32; nfields * n_tgt];
+                let mut out_v32 = vec![0.0_f32; nfields * n_tgt];
+                apply_weights_csr_vector_with_bases_into(
+                    &row_ptr,
+                    &col_idx,
+                    &weights,
+                    n_src,
+                    &src_bases,
+                    &tgt_bases,
+                    &u_f32,
+                    &v_f32,
+                    nfields,
+                    src_mask,
+                    MissingValueMode::Renormalize,
+                    &mut out_u32,
+                    &mut out_v32,
+                )
+                .unwrap();
+                for (&a, &b) in out_u32.iter().zip(ref_u32.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+                for (&a, &b) in out_v32.iter().zip(ref_v32.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
         }
     }
 }
