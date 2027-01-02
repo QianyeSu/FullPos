@@ -71,7 +71,7 @@ updates:
       - "ci"
 
   - package-ecosystem: "docker"
-    directory: "/.github/docker"
+    directory: "/docker"
     schedule:
       interval: "weekly"
       day: "monday"
