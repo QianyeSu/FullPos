@@ -977,6 +977,61 @@ fn overlap_cubed_quad_with_latlon(
     clip_lune_poly_z_band(&p0, z_lo, z_hi)
 }
 
+const CELL_TILE: usize = 256;
+
+enum EmitTarget<'a> {
+    Row(&'a mut Vec<(u32, f64)>),
+    Triplets(&'a mut Vec<(u32, u32, f64)>),
+}
+
+impl EmitTarget<'_> {
+    #[inline]
+    fn push(&mut self, row: u32, col: u32, weight: f64) {
+        match self {
+            Self::Row(out) => out.push((col, weight)),
+            Self::Triplets(out) => out.push((row, col, weight)),
+        }
+    }
+}
+
+fn collect_cell_tile_chunks<F>(
+    total_cs: usize,
+    prealloc_per_cell: usize,
+    eval_cell: F,
+) -> Vec<Vec<(u32, u32, f64)>>
+where
+    F: Fn(usize, &mut EmitTarget<'_>) + Sync,
+{
+    if should_parallelize(total_cs) {
+        let n_tiles = total_cs.div_ceil(CELL_TILE);
+        par_map_collect(n_tiles, 1, true, |tile_idx| {
+            let start = tile_idx * CELL_TILE;
+            let end = (start + CELL_TILE).min(total_cs);
+            let mut local = if prealloc_per_cell > 0 {
+                Vec::with_capacity((end - start) * prealloc_per_cell)
+            } else {
+                Vec::new()
+            };
+            let mut target = EmitTarget::Triplets(&mut local);
+            for cs_idx in start..end {
+                eval_cell(cs_idx, &mut target);
+            }
+            local
+        })
+    } else {
+        let mut all = if prealloc_per_cell > 0 {
+            Vec::with_capacity(total_cs * prealloc_per_cell)
+        } else {
+            Vec::new()
+        };
+        let mut target = EmitTarget::Triplets(&mut all);
+        for cs_idx in 0..total_cs {
+            eval_cell(cs_idx, &mut target);
+        }
+        vec![all]
+    }
+}
+
 fn build_cubed_vs_ring_csr(
     cs: &CubedSphereSpec,
     ring: &RingGridDesc,
@@ -989,7 +1044,7 @@ fn build_cubed_vs_ring_csr(
     let eval_cubed_cell_into = |cs_idx: usize,
                                 z_filter: Option<(f64, f64)>,
                                 row_filter: Option<(usize, usize)>,
-                                local: &mut Vec<(u32, u32, f64)>| {
+                                out: &mut EmitTarget<'_>| {
         let p = cs_idx / (n * n);
         let rem = cs_idx % (n * n);
         let j = rem / n;
@@ -1041,15 +1096,15 @@ fn build_cubed_vs_ring_csr(
             return;
         }
 
-        let push_pair = |ring_idx: usize, area: f64, local: &mut Vec<(u32, u32, f64)>| {
+        let push_pair = |ring_idx: usize, area: f64, out: &mut EmitTarget<'_>| {
             if cubed_is_target {
-                local.push((cs_idx as u32, ring_idx as u32, area));
+                out.push(cs_idx as u32, ring_idx as u32, area);
             } else if let Some((r0, r1)) = row_filter {
                 if ring_idx >= r0 && ring_idx < r1 {
-                    local.push(((ring_idx - r0) as u32, cs_idx as u32, area));
+                    out.push((ring_idx - r0) as u32, cs_idx as u32, area);
                 }
             } else {
-                local.push((ring_idx as u32, cs_idx as u32, area));
+                out.push(ring_idx as u32, cs_idx as u32, area);
             }
         };
 
@@ -1102,7 +1157,7 @@ fn build_cubed_vs_ring_csr(
                             clip_lune_poly_z_band(&p0, r_zlo, r_zhi)
                         };
                         if area > 1.0e-18 {
-                            push_pair(ring.user_row_offsets[r] + c, area, local);
+                            push_pair(ring.user_row_offsets[r] + c, area, out);
                         }
                     }
                 }
@@ -1119,7 +1174,7 @@ fn build_cubed_vs_ring_csr(
                     let (lw, le, c_user) = ring.cell_lon_bounds(r, c);
                     let area = overlap_cubed_quad_with_latlon(q, lw, le, r_zlo, r_zhi);
                     if area > 1.0e-18 {
-                        push_pair(ring.user_row_offsets[r] + c_user, area, local);
+                        push_pair(ring.user_row_offsets[r] + c_user, area, out);
                     }
                 }
             } else {
@@ -1135,7 +1190,7 @@ fn build_cubed_vs_ring_csr(
                             let (lw, le, c_user) = ring.cell_lon_bounds(r, c);
                             let area = overlap_cubed_quad_with_latlon(q, lw, le, r_zlo, r_zhi);
                             if area > 1.0e-18 {
-                                push_pair(ring.user_row_offsets[r] + c_user, area, local);
+                                push_pair(ring.user_row_offsets[r] + c_user, area, out);
                             }
                         }
                     }
@@ -1151,7 +1206,7 @@ fn build_cubed_vs_ring_csr(
                             }
                             let area = overlap_cubed_quad_with_latlon(q, lw, le, r_zlo, r_zhi);
                             if area > 1.0e-18 {
-                                push_pair(ring.user_row_offsets[r] + c_user, area, local);
+                                push_pair(ring.user_row_offsets[r] + c_user, area, out);
                             }
                         }
                     }
@@ -1162,30 +1217,17 @@ fn build_cubed_vs_ring_csr(
 
     if cubed_is_target {
         return build_row_tiled_csr(total_cs, |cs_idx, row_out| {
-            let mut tmp = Vec::with_capacity(8);
-            eval_cubed_cell_into(cs_idx, None, None, &mut tmp);
-            for &(_, s_u, w) in &tmp {
-                row_out.push((s_u, w));
-            }
+            let mut target = EmitTarget::Row(row_out);
+            eval_cubed_cell_into(cs_idx, None, None, &mut target);
         });
     }
 
     let n_tgt = ring.npoints;
     let max_rows_per_slab = (csr_slab_budget_bytes() / 64).max(256);
     if n_tgt <= max_rows_per_slab || ring.nlat <= 1 {
-        let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(total_cs) {
-            par_map_collect(total_cs, 256, true, |cs_idx| {
-                let mut local = Vec::with_capacity(8);
-                eval_cubed_cell_into(cs_idx, None, None, &mut local);
-                local
-            })
-        } else {
-            let mut all = Vec::with_capacity(total_cs * 4);
-            for cs_idx in 0..total_cs {
-                eval_cubed_cell_into(cs_idx, None, None, &mut all);
-            }
-            vec![all]
-        };
+        let chunks = collect_cell_tile_chunks(total_cs, 4, |cs_idx, out| {
+            eval_cubed_cell_into(cs_idx, None, None, out);
+        });
         return chunks_to_csr(n_tgt, chunks);
     }
 
@@ -1216,24 +1258,47 @@ fn build_cubed_vs_ring_csr(
         }
         let z_filt = Some((z_lo, z_hi));
         let row_filt = Some((base_row, base_row + slab_pts));
-        let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(total_cs) {
-            par_map_collect(total_cs, 256, true, |cs_idx| {
-                let mut local = Vec::new();
-                eval_cubed_cell_into(cs_idx, z_filt, row_filt, &mut local);
-                local
-            })
-        } else {
-            let mut all = Vec::new();
-            for cs_idx in 0..total_cs {
-                eval_cubed_cell_into(cs_idx, z_filt, row_filt, &mut all);
-            }
-            vec![all]
-        };
+        let chunks = collect_cell_tile_chunks(total_cs, 0, |cs_idx, out| {
+            eval_cubed_cell_into(cs_idx, z_filt, row_filt, out);
+        });
         let (srp, sci, sw) = chunks_to_csr(slab_pts, chunks);
         append_csr_slab(&mut row_ptr, &mut col_idx, &mut weights, &srp, sci, sw);
         idx = end_idx;
     }
     (row_ptr, col_idx, weights)
+}
+
+const LON_Z_SUB: usize = 12;
+const LON_Z_MAX_PTS: usize = 4 * (LON_Z_SUB + 3);
+const _: () = assert!(LON_Z_MAX_PTS >= 4 * (LON_Z_SUB + 3));
+
+struct LonZPolys {
+    pts: [[f64; 2]; LON_Z_MAX_PTS],
+    offsets: [usize; 5],
+    n_polys: usize,
+    touches_pole: bool,
+}
+
+impl LonZPolys {
+    #[inline]
+    fn new(touches_pole: bool) -> Self {
+        Self {
+            pts: [[0.0; 2]; LON_Z_MAX_PTS],
+            offsets: [0; 5],
+            n_polys: 0,
+            touches_pole,
+        }
+    }
+
+    #[inline]
+    fn poly(&self, idx: usize) -> &[[f64; 2]] {
+        &self.pts[self.offsets[idx]..self.offsets[idx + 1]]
+    }
+
+    #[inline]
+    fn all_pts(&self) -> &[[f64; 2]] {
+        &self.pts[..self.offsets[self.n_polys]]
+    }
 }
 
 fn cubed_quad_to_lon_z_polys(
@@ -1243,8 +1308,7 @@ fn cubed_quad_to_lon_z_polys(
     x1: f64,
     y0: f64,
     y1: f64,
-) -> (Vec<Vec<[f64; 2]>>, bool) {
-    const SUB: usize = 12;
+) -> LonZPolys {
     let touches_pole = (panel == 4 || panel == 5)
         && x0 <= 1.0e-9
         && x1 >= -1.0e-9
@@ -1253,7 +1317,8 @@ fn cubed_quad_to_lon_z_polys(
 
     if touches_pole {
         let z_pole = if panel == 4 { 1.0 } else { -1.0 };
-        let mut out = Vec::with_capacity(4);
+        let mut out = LonZPolys::new(true);
+        let mut total_pts = 0_usize;
         for k in 0..4 {
             let a = q[k];
             let b = q[(k + 1) & 3];
@@ -1261,11 +1326,12 @@ fn cubed_quad_to_lon_z_polys(
             if (a[0] * a[0] + a[1] * a[1]) < 1.0e-24 || (b[0] * b[0] + b[1] * b[1]) < 1.0e-24 {
                 continue;
             }
-            let mut pts = Vec::with_capacity(SUB + 3);
+            let start = total_pts;
+            let mut len = 0_usize;
             let mut lam_ref = 0.0_f64;
             let mut has_ref = false;
-            for s in 0..=SUB {
-                let f = (s as f64) / (SUB as f64);
+            for s in 0..=LON_Z_SUB {
+                let f = (s as f64) / (LON_Z_SUB as f64);
                 let p = norm3([
                     a[0] + f * (b[0] - a[0]),
                     a[1] + f * (b[1] - a[1]),
@@ -1281,19 +1347,22 @@ fn cubed_quad_to_lon_z_polys(
                 } else {
                     lam = lam_ref + wrap_pm_pi(lam - lam_ref);
                 }
-                pts.push([lam, p[2]]);
+                out.pts[start + len] = [lam, p[2]];
+                len += 1;
             }
-            if let &[first, .., last] = pts.as_slice() {
-                let lam_last = last[0];
-                let lam_first = first[0];
+            if len >= 2 {
+                let lam_first = out.pts[start][0];
+                let lam_last = out.pts[start + len - 1][0];
                 if (lam_last - lam_first).abs() > 1.0e-12 {
-                    pts.push([lam_last, z_pole]);
-                    pts.push([lam_first, z_pole]);
-                    out.push(pts);
+                    out.pts[start + len] = [lam_last, z_pole];
+                    out.pts[start + len + 1] = [lam_first, z_pole];
+                    total_pts = start + len + 2;
+                    out.n_polys += 1;
+                    out.offsets[out.n_polys] = total_pts;
                 }
             }
         }
-        return (out, true);
+        return out;
     }
 
     let ctr = norm3([
@@ -1302,22 +1371,26 @@ fn cubed_quad_to_lon_z_polys(
         q[0][2] + q[1][2] + q[2][2] + q[3][2],
     ]);
     let lon_ref = ctr[1].atan2(ctr[0]);
-    let mut pts = Vec::with_capacity(4 * SUB);
+    let mut out = LonZPolys::new(false);
+    let mut idx = 0_usize;
     for k in 0..4 {
         let a = q[k];
         let b = q[(k + 1) & 3];
-        for s in 0..SUB {
-            let f = (s as f64) / (SUB as f64);
+        for s in 0..LON_Z_SUB {
+            let f = (s as f64) / (LON_Z_SUB as f64);
             let p = norm3([
                 a[0] + f * (b[0] - a[0]),
                 a[1] + f * (b[1] - a[1]),
                 a[2] + f * (b[2] - a[2]),
             ]);
             let lam = lon_ref + wrap_pm_pi(p[1].atan2(p[0]) - lon_ref);
-            pts.push([lam, p[2]]);
+            out.pts[idx] = [lam, p[2]];
+            idx += 1;
         }
     }
-    (vec![pts], false)
+    out.n_polys = 1;
+    out.offsets[1] = idx;
+    out
 }
 
 fn build_cubed_vs_healpix_csr(
@@ -1337,7 +1410,7 @@ fn build_cubed_vs_healpix_csr(
     let eval_cs_into = |cs_idx: usize,
                         z_filter: Option<(f64, f64)>,
                         row_filter: Option<(usize, usize)>,
-                        local: &mut Vec<(u32, u32, f64)>| {
+                        out: &mut EmitTarget<'_>| {
         let p = cs_idx / (n * n);
         let rem = cs_idx % (n * n);
         let j = rem / n;
@@ -1349,18 +1422,16 @@ fn build_cubed_vs_healpix_csr(
                 return;
             }
         }
-        let (polys, touches_pole) =
+        let polys =
             cubed_quad_to_lon_z_polys(q, p, edge_1d[i], edge_1d[i + 1], edge_1d[j], edge_1d[j + 1]);
 
         let mut sx_min = f64::INFINITY;
         let mut sx_max = f64::NEG_INFINITY;
-        for poly in &polys {
-            for pt in poly {
-                sx_min = sx_min.min(pt[0]);
-                sx_max = sx_max.max(pt[0]);
-            }
+        for pt in polys.all_pts() {
+            sx_min = sx_min.min(pt[0]);
+            sx_max = sx_max.max(pt[0]);
         }
-        let full_lon = touches_pole || (sx_max - sx_min) > PI;
+        let full_lon = polys.touches_pole || (sx_max - sx_min) > PI;
 
         let rt_start = ring_z_min.partition_point(|&zm| zm >= z_max);
         for (jr, &zmax_r) in ring_z_max.iter().enumerate().skip(rt_start) {
@@ -1398,17 +1469,18 @@ fn build_cubed_vs_healpix_csr(
                     if hg.pix.x_max + shift <= sx_min || hg.pix.x_min + shift >= sx_max {
                         continue;
                     }
-                    for poly in &polys {
+                    for p_idx in 0..polys.n_polys {
+                        let poly = polys.poly(p_idx);
                         area += poly_lon_z_vs_healpix_pixel_area(poly, hp_ns_f, &hg.pix, shift);
                     }
                 }
                 if area > area_eps {
                     if cubed_is_target {
-                        local.push((cs_idx as u32, hg.user_idx, area));
+                        out.push(cs_idx as u32, hg.user_idx, area);
                     } else if let Some((r0, _)) = row_filter {
-                        local.push((hg.user_idx - r0 as u32, cs_idx as u32, area));
+                        out.push(hg.user_idx - r0 as u32, cs_idx as u32, area);
                     } else {
-                        local.push((hg.user_idx, cs_idx as u32, area));
+                        out.push(hg.user_idx, cs_idx as u32, area);
                     }
                 }
             }
@@ -1417,30 +1489,17 @@ fn build_cubed_vs_healpix_csr(
 
     if cubed_is_target {
         return build_row_tiled_csr(total_cs, |cs_idx, row_out| {
-            let mut tmp = Vec::with_capacity(8);
-            eval_cs_into(cs_idx, None, None, &mut tmp);
-            for &(_, s_u, w) in &tmp {
-                row_out.push((s_u, w));
-            }
+            let mut target = EmitTarget::Row(row_out);
+            eval_cs_into(cs_idx, None, None, &mut target);
         });
     }
 
     let n_tgt = hp.npoints;
     let max_rows_per_slab = (csr_slab_budget_bytes() / 64).max(256);
     if n_tgt <= max_rows_per_slab {
-        let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(total_cs) {
-            par_map_collect(total_cs, 256, true, |cs_idx| {
-                let mut local = Vec::with_capacity(8);
-                eval_cs_into(cs_idx, None, None, &mut local);
-                local
-            })
-        } else {
-            let mut all = Vec::with_capacity(total_cs * 4);
-            for cs_idx in 0..total_cs {
-                eval_cs_into(cs_idx, None, None, &mut all);
-            }
-            vec![all]
-        };
+        let chunks = collect_cell_tile_chunks(total_cs, 4, |cs_idx, out| {
+            eval_cs_into(cs_idx, None, None, out);
+        });
         return chunks_to_csr(n_tgt, chunks);
     }
 
@@ -1468,19 +1527,9 @@ fn build_cubed_vs_healpix_csr(
                 .fold(f64::NEG_INFINITY, f64::max);
             let z_filt = Some((z_lo, z_hi));
             let row_filt = Some((off0, off0 + slab_pts));
-            let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(total_cs) {
-                par_map_collect(total_cs, 256, true, |cs_idx| {
-                    let mut local = Vec::new();
-                    eval_cs_into(cs_idx, z_filt, row_filt, &mut local);
-                    local
-                })
-            } else {
-                let mut all = Vec::new();
-                for cs_idx in 0..total_cs {
-                    eval_cs_into(cs_idx, z_filt, row_filt, &mut all);
-                }
-                vec![all]
-            };
+            let chunks = collect_cell_tile_chunks(total_cs, 0, |cs_idx, out| {
+                eval_cs_into(cs_idx, z_filt, row_filt, out);
+            });
             let (srp, sci, sw) = chunks_to_csr(slab_pts, chunks);
             append_csr_slab(&mut row_ptr, &mut col_idx, &mut weights, &srp, sci, sw);
             jr0 = jr1;
@@ -1507,19 +1556,9 @@ fn build_cubed_vs_healpix_csr(
                 .fold(f64::NEG_INFINITY, f64::max);
             let z_filt = Some((z_lo, z_hi));
             let row_filt = Some((t0, t0 + slab_pts));
-            let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(total_cs) {
-                par_map_collect(total_cs, 256, true, |cs_idx| {
-                    let mut local = Vec::new();
-                    eval_cs_into(cs_idx, z_filt, row_filt, &mut local);
-                    local
-                })
-            } else {
-                let mut all = Vec::new();
-                for cs_idx in 0..total_cs {
-                    eval_cs_into(cs_idx, z_filt, row_filt, &mut all);
-                }
-                vec![all]
-            };
+            let chunks = collect_cell_tile_chunks(total_cs, 0, |cs_idx, out| {
+                eval_cs_into(cs_idx, z_filt, row_filt, out);
+            });
             let (srp, sci, sw) = chunks_to_csr(slab_pts, chunks);
             append_csr_slab(&mut row_ptr, &mut col_idx, &mut weights, &srp, sci, sw);
         }
@@ -2130,6 +2169,117 @@ mod tests {
                 assert!(
                     (mass_src - mass_tgt).abs() < 1.0e-12,
                     "n={n} layout={layout:?}: mass_src={mass_src}, mass_tgt={mass_tgt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cubed_quad_to_lon_z_polys_handles_polar_and_non_polar_cells() {
+        for n in [1_usize, 2, 3, 4] {
+            let cs = CubedSphereSpec::new(n, CubedSphereLayout::Equiangular, RA).unwrap();
+            let (_, edge_1d) = gnomonic_1d_axes(n, cs.layout);
+            let mut saw_polar = false;
+            let mut saw_non_polar = false;
+            for p in 0..6 {
+                for j in 0..n {
+                    for i in 0..n {
+                        let q = cubed_cell_quad(&edge_1d, p, j, i);
+                        let polys = cubed_quad_to_lon_z_polys(
+                            q,
+                            p,
+                            edge_1d[i],
+                            edge_1d[i + 1],
+                            edge_1d[j],
+                            edge_1d[j + 1],
+                        );
+                        assert!(polys.n_polys <= 4);
+                        assert!(polys.offsets[polys.n_polys] <= LON_Z_MAX_PTS);
+                        if polys.touches_pole {
+                            saw_polar = true;
+                            assert!(p == 4 || p == 5);
+                            assert!(polys.n_polys >= 1);
+                            for k in 0..polys.n_polys {
+                                let poly = polys.poly(k);
+                                assert!(poly.len() >= 4 && poly.len() <= LON_Z_SUB + 3);
+                                assert!(poly
+                                    .iter()
+                                    .all(|pt| pt[0].is_finite() && pt[1].is_finite()));
+                            }
+                        } else {
+                            saw_non_polar = true;
+                            assert_eq!(polys.n_polys, 1);
+                            assert_eq!(polys.poly(0).len(), 4 * LON_Z_SUB);
+                            assert!(polys
+                                .all_pts()
+                                .iter()
+                                .all(|pt| pt[0].is_finite() && pt[1].is_finite()));
+                        }
+                    }
+                }
+            }
+            assert!(saw_polar, "C{n} should contain polar-touching cells");
+            assert!(saw_non_polar, "C{n} should contain non-polar cells");
+        }
+    }
+
+    #[test]
+    fn cubed_sphere_csr_small_grid_and_target_parity() {
+        let cs = CubedSphereSpec::new(16, CubedSphereLayout::Equiangular, RA).unwrap();
+        let nlat = 48_usize;
+        let nlon = 96_usize;
+        let ring = ConservativeGrid::GaussianRings {
+            lats_rad: (0..nlat)
+                .map(|j| HALF_PI - ((j as f64) + 0.5) * PI / (nlat as f64))
+                .collect(),
+            nloen: vec![nlon; nlat],
+            lon0_rad: 0.0,
+            lat_bounds_rad: None,
+        };
+        let hp_ring = HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap();
+        let hp_nest = HealpixGridSpec::new(16, HealpixOrder::Nested).unwrap();
+
+        let cs_ref = CubedSphereOrConservative::CubedSphere(cs);
+        let ring_ref = CubedSphereOrConservative::Conservative(ring);
+        let hp_ring_ref =
+            CubedSphereOrConservative::Conservative(ConservativeGrid::Healpix(hp_ring));
+        let hp_nest_ref =
+            CubedSphereOrConservative::Conservative(ConservativeGrid::Healpix(hp_nest));
+
+        let cs_small = CubedSphereSpec::new(4, CubedSphereLayout::Equiangular, RA).unwrap();
+        assert!(cs_small.npoints() < CELL_TILE);
+        let cs_small_ref = CubedSphereOrConservative::CubedSphere(cs_small);
+
+        for (label, src, tgt) in [
+            ("C16 -> Ring", &cs_ref, &ring_ref),
+            ("C16 -> H16(Ring)", &cs_ref, &hp_ring_ref),
+            ("C16 -> H16(Nested)", &cs_ref, &hp_nest_ref),
+            ("Ring -> C16", &ring_ref, &cs_ref),
+            ("H16(Ring) -> C16", &hp_ring_ref, &cs_ref),
+            ("H16(Nested) -> C16", &hp_nest_ref, &cs_ref),
+            ("C4 -> Ring", &cs_small_ref, &ring_ref),
+            ("Ring -> C4", &ring_ref, &cs_small_ref),
+            ("C4 -> H16(Ring)", &cs_small_ref, &hp_ring_ref),
+            ("H16(Ring) -> C4", &hp_ring_ref, &cs_small_ref),
+            ("C4 -> H16(Nested)", &cs_small_ref, &hp_nest_ref),
+        ] {
+            let csr = build_cubed_sphere_conservative_csr(src, tgt).unwrap();
+            let ones = vec![1.0_f64; csr.n_src];
+            let out = apply_csr_batch(
+                &csr.row_ptr,
+                &csr.col_idx,
+                &csr.weights,
+                csr.n_src,
+                &ones,
+                1,
+                None,
+                MissingValueMode::MissingIfAll,
+            )
+            .unwrap();
+            for (idx, &v) in out.iter().enumerate() {
+                assert!(
+                    (v - 1.0).abs() < 1.0e-11,
+                    "{label}: constant field mismatch at row {idx}: {v}"
                 );
             }
         }

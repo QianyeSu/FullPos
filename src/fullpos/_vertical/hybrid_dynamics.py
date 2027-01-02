@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
+from .._column_layout import pack_vertical_2d
 from .._physics._column_batch import (
     _align_column_sfc,
     _apply_field_attrs,
@@ -1403,12 +1404,12 @@ def _reshape_chunk_to_2d(
             raise ValueError(
                 f"cannot infer vertical axis for chunk shape {arr.shape!r} with chunk_nlev={chunk_nlev}"
             )
-    moved = arr if ax == arr.ndim - 1 else np.moveaxis(arr, ax, -1)
-    if math.prod(moved.shape[:-1]) != ncol:
+    spatial_size = math.prod(s for i, s in enumerate(arr.shape) if i != ax)
+    if spatial_size != ncol:
         raise ValueError(
-            f"chunk spatial size {math.prod(moved.shape[:-1])} does not match ncol={ncol}"
+            f"chunk spatial size {spatial_size} does not match ncol={ncol}"
         )
-    return np.ascontiguousarray(moved, dtype=dt).reshape(ncol, chunk_nlev)
+    return pack_vertical_2d(arr, ax, dt, layout="col_lev")
 
 
 class StreamingColumnTracerAccumulator:

@@ -2510,3 +2510,302 @@ fn cloud_cover_poisons_negative_p_half_and_nonpositive_p_mid() {
         assert!(out_ok.tcc[0].is_finite() && (0.0..=1.0).contains(&out_ok.tcc[0]));
     }
 }
+
+#[test]
+fn streaming_cloud_cover_base_sea_fog_finalize_completeness_contract() {
+    let nlev = 4;
+    let ncol = 1;
+
+    // 1. StreamingCloudCoverAccumulator: TopDown, no early exit; reject 0-chunk incl. invalid p_sfc & ncol==0
+    for bad_ps in [-100.0_f64, f64::NAN] {
+        let mut cc_bad = StreamingCloudCoverAccumulator::<f64>::new(
+            nlev,
+            ncol,
+            &[bad_ps],
+            CloudOverlapScheme::MaximumRandom,
+            DecorrLatMode::Constant,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = cc_bad.finalize().unwrap_err();
+        assert!(matches!(err, FullposError::InvalidArgument(_)));
+        assert!(err.to_string().contains("StreamingCloudCoverAccumulator"));
+        assert!(matches!(
+            cc_bad.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+    }
+
+    let cc_empty = StreamingCloudCoverAccumulator::<f64>::new(
+        nlev,
+        0,
+        &[],
+        CloudOverlapScheme::MaximumRandom,
+        DecorrLatMode::Constant,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        cc_empty.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    let p_half = [10_000.0_f64, 30_000.0, 60_000.0, 85_000.0, 100_000.0];
+    let cc_vals = [0.2_f64, 0.4, 0.6, 0.3];
+    let ref_cc = diagnose_cloud_cover_batch_with_constants(
+        &p_half,
+        &cc_vals,
+        nlev,
+        ncol,
+        CloudOverlapScheme::MaximumRandom,
+        DecorrLatMode::Constant,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let mut acc_cc = StreamingCloudCoverAccumulator::<f64>::new(
+        nlev,
+        ncol,
+        &[p_half[nlev]],
+        CloudOverlapScheme::MaximumRandom,
+        DecorrLatMode::Constant,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        acc_cc.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_cc.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    // Partial TopDown [0, 2) -> rejected, remains usable
+    acc_cc
+        .feed_chunk(&p_half[0..2], &cc_vals[0..2], None, None, 0, 2)
+        .unwrap();
+    assert!(matches!(
+        acc_cc.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_cc.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    // Complete [2, 4) -> succeeds and matches reference
+    acc_cc
+        .feed_chunk(&p_half[2..4], &cc_vals[2..4], None, None, 2, 4)
+        .unwrap();
+    let out_cc = acc_cc.finalize_with_consume(true).unwrap();
+    assert!((out_cc.tcc[0] - ref_cc.tcc[0]).abs() <= 1e-12);
+    assert!(matches!(
+        acc_cc.finalize(),
+        Err(FullposError::NumericalError(_))
+    ));
+    assert!(matches!(
+        acc_cc.finalize_with_consume(true),
+        Err(FullposError::NumericalError(_))
+    ));
+
+    // 2. StreamingCloudBaseAccumulator: BottomUp with early exit
+    let p_cb = [2_000.0_f64, 5_000.0, 88_000.0, 99_000.0];
+    let t_cb = [255.0_f64, 260.0, 270.0, 290.0];
+    let q_cb = [0.001_f64, 0.002, 0.005, 0.012];
+    let ql_cb = [0.0_f64, 0.0, 2e-4, 2e-4];
+    let qi_cb = [0.0_f64; 4];
+    let cld_cb = [0.0_f64, 0.0, 0.8, 0.8];
+    let geom_cb = [6000.0 * RG, 3000.0 * RG, 1000.0 * RG, 100.0 * RG];
+    let ref_cb = diagnose_cloud_base_and_levels_batch_with_constants(
+        &p_cb, &t_cb, &q_cb, &ql_cb, &qi_cb, &cld_cb, &geom_cb, nlev, ncol, None, None, None,
+    )
+    .unwrap();
+
+    let cb_empty = StreamingCloudBaseAccumulator::<f64>::new(nlev, 0, None, None).unwrap();
+    assert!(matches!(
+        cb_empty.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    let mut acc_cb = StreamingCloudBaseAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+    assert!(matches!(
+        acc_cb.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_cb.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    let done_partial = acc_cb
+        .feed_chunk(
+            &p_cb[3..4],
+            &t_cb[3..4],
+            &q_cb[3..4],
+            &ql_cb[3..4],
+            &qi_cb[3..4],
+            &cld_cb[3..4],
+            &geom_cb[3..4],
+            3,
+            4,
+        )
+        .unwrap();
+    assert!(!done_partial);
+    assert!(matches!(
+        acc_cb.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_cb.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    // Feeding [1, 3) reaches -10 C and finds all levels -> early exit before k=0
+    let done_early = acc_cb
+        .feed_chunk(
+            &p_cb[1..3],
+            &t_cb[1..3],
+            &q_cb[1..3],
+            &ql_cb[1..3],
+            &qi_cb[1..3],
+            &cld_cb[1..3],
+            &geom_cb[1..3],
+            1,
+            3,
+        )
+        .unwrap();
+    assert!(done_early);
+    let out_cb_early = acc_cb.finalize().unwrap();
+    assert!((out_cb_early.cbase_m[0] - ref_cb.cbase_m[0]).abs() <= 1e-12);
+    assert!((out_cb_early.zero_deg_level_m[0] - ref_cb.zero_deg_level_m[0]).abs() <= 1e-12);
+    let out_cb_c = acc_cb.finalize_with_consume(true).unwrap();
+    assert!((out_cb_c.cbase_m[0] - ref_cb.cbase_m[0]).abs() <= 1e-12);
+    assert!(matches!(
+        acc_cb.finalize(),
+        Err(FullposError::NumericalError(_))
+    ));
+
+    // 3. StreamingSeaFogAccumulator: BottomUp with early exit once above z_top
+    let t_fog = [275.0_f64, 280.0, 281.0, 282.0];
+    let q_fog = [0.004_f64, 0.006, 0.0065, 0.007];
+    let p_fog = [70_000.0_f64, 85_000.0, 99_000.0, 101_000.0];
+    let geom_fog = [5000.0 * RG, 3000.0 * RG, 120.0 * RG, 10.0 * RG];
+    let ql_fog = [0.0_f64, 0.0, 1e-4, 1e-4];
+    let qi_fog = [0.0_f64; 4];
+    let qr_fog = [0.0_f64; 4];
+    let qs_fog = [0.0_f64; 4];
+    let cc_fog = [0.0_f64, 0.0, 0.8, 0.8];
+    let ref_fog = diagnose_sea_fog_batch_with_constants(
+        &t_fog,
+        &q_fog,
+        &p_fog,
+        &geom_fog,
+        &ql_fog,
+        &qi_fog,
+        &qr_fog,
+        &qs_fog,
+        &cc_fog,
+        nlev,
+        ncol,
+        None,
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::default(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let fog_empty = StreamingSeaFogAccumulator::<f64>::new(
+        nlev,
+        0,
+        VisibilityAlgorithm::default(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        fog_empty.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    let mut acc_fog = StreamingSeaFogAccumulator::<f64>::new(
+        nlev,
+        ncol,
+        VisibilityAlgorithm::default(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        acc_fog.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_fog.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    // Partial [3, 4) at z=10m -> not done yet
+    let fog_partial = acc_fog
+        .feed_chunk(
+            &t_fog[3..4],
+            &q_fog[3..4],
+            &p_fog[3..4],
+            &geom_fog[3..4],
+            &ql_fog[3..4],
+            &qi_fog[3..4],
+            &qr_fog[3..4],
+            &qs_fog[3..4],
+            &cc_fog[3..4],
+            None,
+            3,
+            4,
+        )
+        .unwrap();
+    assert!(!fog_partial);
+    assert!(matches!(
+        acc_fog.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_fog.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    // Feeding [1, 3) crosses z_top=1000m at k=1 (1500m) -> early exit before k=0
+    let fog_early = acc_fog
+        .feed_chunk(
+            &t_fog[1..3],
+            &q_fog[1..3],
+            &p_fog[1..3],
+            &geom_fog[1..3],
+            &ql_fog[1..3],
+            &qi_fog[1..3],
+            &qr_fog[1..3],
+            &qs_fog[1..3],
+            &cc_fog[1..3],
+            None,
+            1,
+            3,
+        )
+        .unwrap();
+    assert!(fog_early);
+    let out_fog_early = acc_fog.finalize().unwrap();
+    assert!((out_fog_early.vis_all_sfc[0] - ref_fog.vis_all_sfc[0]).abs() <= 1e-12);
+    let out_fog_c = acc_fog.finalize_with_consume(true).unwrap();
+    assert!((out_fog_c.vis_all_sfc[0] - ref_fog.vis_all_sfc[0]).abs() <= 1e-12);
+    assert!(matches!(
+        acc_fog.finalize(),
+        Err(FullposError::NumericalError(_))
+    ));
+}

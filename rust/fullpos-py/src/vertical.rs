@@ -16,12 +16,12 @@ use pyo3::types::PyBool;
 use crate::constants::extract_constants;
 use crate::ffi::{
     apply_f64_mapping_overrides, apply_f64_usize_mapping_overrides, borrow_1d, borrow_1d_or_2d,
-    borrow_2d_c, borrow_float_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_float_nd_c,
+    borrow_float_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_float_nd_c,
     borrow_opt_float_2d_c_checked, check_shape_2d, dispatch_f32_f64, dispatch_float_2pair,
     dispatch_float_2vec, dispatch_float_vec, extract_opt_1d_f64, extract_opt_float_1d,
     into_c_pyarray2, into_pyarray1, into_pyarray_float_1d, into_pyarray_float_2d,
-    into_pyarray_float_dyn, is_f32_ndarray, is_f32_ndim, value_err, Buf1D, Buf1Or2D, Buf2D,
-    FfiFloat, FloatBuf1D, FloatBuf2D, FloatSlice, OwnedFloatVec,
+    into_pyarray_float_dyn, is_f32_ndarray, is_f32_ndim, value_err, Buf1D, Buf1Or2D, FfiFloat,
+    FloatBuf1D, FloatBuf2D, FloatSlice, OwnedFloatVec,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
@@ -145,10 +145,10 @@ fn extract_column_targets<'py>(
     Buf1D<'py, f64>,
     Buf1D<'py, f64>,
     Buf1D<'py, f64>,
-    Buf2D<'py, f64>,
+    FloatBuf2D<'py>,
 )> {
     let (ak_b, bk_b, ps_b) = extract_hybrid_3(py, ak, bk, ps)?;
-    let tgt_b = borrow_2d_c::<f64>(py, targets, "targets", "float64")?;
+    let tgt_b = borrow_float_2d_c(py, targets, "targets", is_f32_ndim(py, targets, 2))?;
     Ok((ak_b, bk_b, ps_b, tgt_b))
 }
 
@@ -422,7 +422,7 @@ macro_rules! column_pp_scalar_body {
             ak_b.as_slice(),
             bk_b.as_slice(),
             ps_b.as_slice(),
-            tgt_b.as_slice(),
+            tgt_b.as_slice_ref(),
         );
         let v_b = borrow_float_2d_c($py, $input, $input_name, is_f32_ndim($py, $input, 2))?;
         let ($ncol, $nlev) = v_b.shape();
@@ -590,7 +590,7 @@ fn apache_pressure_interpolate<'py>(
         ak_b.as_slice(),
         bk_b.as_slice(),
         ps_b.as_slice(),
-        tgt_b.as_slice(),
+        tgt_b.as_slice_ref(),
     );
     let tps_s = tps_b.as_ref().map(Buf1D::as_slice);
 
@@ -609,12 +609,8 @@ fn apache_pressure_interpolate<'py>(
             T::from_2d(&v_b)?,
             T::from_2d(&q_b)?,
         );
-        let res = call_tc!(
-            detach py,
-            tc_opt.as_ref(),
-            fullpos_vertical::apache_pressure_interpolate_with_constants,
-            fullpos_vertical::apache_pressure_interpolate,
-            (
+        let res = detach_scoped(py, || {
+            fullpos_vertical::apache_pressure_interpolate_slices(
                 ncol,
                 nlev,
                 nout,
@@ -628,8 +624,10 @@ fn apache_pressure_interpolate<'py>(
                 tgt_s,
                 tps_s,
                 effective_lescale,
+                tc_opt.as_ref(),
             )
-        );
+        })
+        .map_err(error_to_py)?;
         (
             T::into_owned(res.temperature),
             T::into_owned(res.u),
@@ -665,7 +663,9 @@ fn column_pressure_ppq<'py>(
         ps,
         targets,
         |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
-            fullpos_vertical::column_pressure_ppq(v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
+            fullpos_vertical::column_pressure_ppq_slices(
+                v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s,
+            )
         }
     )
 }
@@ -695,7 +695,7 @@ fn column_pressure_ppt<'py>(
         ps,
         targets,
         |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
-            fullpos_vertical::column_pressure_ppt_with_config(
+            fullpos_vertical::column_pressure_ppt_with_config_slices(
                 v_s,
                 ncol,
                 nlev,
@@ -729,12 +729,14 @@ fn column_pressure_ppuv<'py>(
         ak_b.as_slice(),
         bk_b.as_slice(),
         ps_b.as_slice(),
-        tgt_b.as_slice(),
+        tgt_b.as_slice_ref(),
     );
     let (u_b, v_b, ncol, nlev) = borrow_2d_uv(py, u, v)?;
     check_targets_ncol(tncol, ncol, "u")?;
     let pair = dispatch_float_2pair!(py, u_b.as_slice(), v_b.as_slice(), |u_s, v_s| {
-        fullpos_vertical::column_pressure_ppuv(u_s, v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
+        fullpos_vertical::column_pressure_ppuv_slices(
+            u_s, v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s,
+        )
     });
     pack_float_pair(py, pair, ncol, nout)
 }
@@ -1333,7 +1335,7 @@ fn column_pressure_ppgeop<'py>(
         bk_b.as_slice(),
         ps_b.as_slice(),
         orog_b.as_slice(),
-        tgt_b.as_slice(),
+        tgt_b.as_slice_ref(),
     );
 
     let use_f32 = is_f32_ndim(py, temperature, 2) && is_f32_opt_ndim(py, specific_humidity, 2);
@@ -1351,7 +1353,7 @@ fn column_pressure_ppgeop<'py>(
     let out = dispatch_f32_f64!(use_f32, |T| {
         let (t_s, q_s) = (T::from_2d(&t_b)?, T::opt_2d(&q_b)?);
         let res = detach_scoped(py, || {
-            fullpos_vertical::column_pressure_ppgeop_with_config(
+            fullpos_vertical::column_pressure_ppgeop_with_config_slices(
                 t_s,
                 q_s,
                 ncol,
@@ -1833,7 +1835,7 @@ fn column_pressure_ppvvel<'py>(
         ps,
         targets,
         |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
-            fullpos_vertical::column_pressure_ppvvel(
+            fullpos_vertical::column_pressure_ppvvel_slices(
                 v_s,
                 ncol,
                 nlev,
@@ -2494,7 +2496,7 @@ fn column_pressure_pp2dint<'py>(
         ps,
         targets,
         |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
-            fullpos_vertical::column_pressure_pp2dint(
+            fullpos_vertical::column_pressure_pp2dint_slices(
                 v_s,
                 ncol,
                 nlev,

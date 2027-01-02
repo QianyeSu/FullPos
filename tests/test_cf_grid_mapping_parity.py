@@ -224,7 +224,12 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
         sv_tilted.to_cf_grid_mapping()
 
 
-def test_spherical_projections_omit_ellipsoid_keys_when_constructed_directly() -> None:
+def test_ellipsoidal_lambert_mercator_polar_cf_and_pyproj_parity() -> None:
+    pyproj = pytest.importorskip("pyproj")
+    wgs_a = 6_378_137.0
+    wgs_b = 6_356_752.314_245_179
+
+    # 1. Direct ProjectedGrid construction with WGS84 axes emits ellipsoid keys & matches pyproj
     for proj in ("lambert_conformal", "lambert_lam", "mercator", "polar_stereographic"):
         g = ProjectedGrid(
             projection=proj,
@@ -236,10 +241,233 @@ def test_spherical_projections_omit_ellipsoid_keys_when_constructed_directly() -
             lat2=45.0,
             lat0=45.0,
             lat_ts=45.0,
-            semi_major_axis=6_378_137.0,
-            semi_minor_axis=6_356_752.314_245,
+            semi_major_axis=wgs_a,
+            semi_minor_axis=wgs_b,
         )
         cf = g.to_cf_grid_mapping()
-        assert "earth_radius" in cf
-        assert "semi_major_axis" not in cf
-        assert "semi_minor_axis" not in cf
+        assert cf["semi_major_axis"] == pytest.approx(wgs_a)
+        assert cf["semi_minor_axis"] == pytest.approx(wgs_b)
+        assert "earth_radius" not in cf
+        _assert_cf_roundtrip(g)
+
+    # 2. WGS84 forward, inverse, and scale factor parity across Lambert, Mercator, Polar Stereographic
+    wgs_grids = [
+        lambert_conformal_grid(
+            nx=5,
+            ny=5,
+            dx=50_000.0,
+            dy=50_000.0,
+            lat1=30.0,
+            lat2=60.0,
+            lat0=45.0,
+            lon0=10.0,
+            semi_major_axis=wgs_a,
+            semi_minor_axis=wgs_b,
+        ),
+        lambert_lam_grid(
+            nx=5,
+            ny=5,
+            dx=50_000.0,
+            dy=50_000.0,
+            lat1=-30.0,
+            lat2=-55.0,
+            lat0=-42.0,
+            lon0=140.0,
+            semi_major_axis=wgs_a,
+            semi_minor_axis=wgs_b,
+        ),
+        mercator_grid(
+            nx=5,
+            ny=5,
+            dx=50_000.0,
+            dy=50_000.0,
+            lat_ts=20.0,
+            lat0=15.0,
+            lon0=-30.0,
+            semi_major_axis=wgs_a,
+            semi_minor_axis=wgs_b,
+        ),
+        polar_stereographic_grid(
+            nx=5,
+            ny=5,
+            dx=50_000.0,
+            dy=50_000.0,
+            north_pole=True,
+            lat_ts=60.0,
+            lon0=-45.0,
+            semi_major_axis=wgs_a,
+            semi_minor_axis=wgs_b,
+        ),
+        polar_stereographic_grid(
+            nx=5,
+            ny=5,
+            dx=50_000.0,
+            dy=50_000.0,
+            north_pole=True,
+            lat_ts=0.0,
+            lon0=10.0,
+            semi_major_axis=wgs_a,
+            semi_minor_axis=wgs_b,
+        ),
+        polar_stereographic_grid(
+            nx=5,
+            ny=5,
+            dx=50_000.0,
+            dy=50_000.0,
+            north_pole=False,
+            lat_ts=-71.0,
+            lon0=0.0,
+            semi_major_axis=wgs_a,
+            semi_minor_axis=wgs_b,
+        ),
+        polar_stereographic_grid(
+            nx=5,
+            ny=5,
+            dx=50_000.0,
+            dy=50_000.0,
+            north_pole=False,
+            lat_ts=0.0,
+            lon0=15.0,
+            semi_major_axis=wgs_a,
+            semi_minor_axis=wgs_b,
+        ),
+    ]
+    for grid in wgs_grids:
+        _assert_cf_roundtrip(grid)
+        cf = grid.to_cf_grid_mapping()
+        crs = pyproj.CRS.from_cf(cf)
+        tf_fwd = pyproj.Transformer.from_crs(crs.source_crs, crs, always_xy=True)
+        lats = grid.lat_values().ravel()
+        lons = grid.lon_values().ravel()
+        xf_fp, yf_fp = grid.forward(lats, lons)
+        xf_p, yf_p = tf_fwd.transform(lons, lats)
+        np.testing.assert_allclose(xf_fp, xf_p, rtol=0.0, atol=1.0e-6)
+        np.testing.assert_allclose(yf_fp, yf_p, rtol=0.0, atol=1.0e-6)
+
+        h_fp, k_fp = grid.scale_factors()
+        mask = np.abs(lats) < 89.999
+        factors = pyproj.Proj(crs).get_factors(lons[mask], lats[mask])
+        np.testing.assert_allclose(
+            h_fp.ravel()[mask], factors.meridional_scale, rtol=0.0, atol=1.0e-9
+        )
+        np.testing.assert_allclose(
+            k_fp.ravel()[mask], factors.parallel_scale, rtol=0.0, atol=1.0e-9
+        )
+
+
+def test_mars_sphere_and_gribx_gridspec_figure_propagation() -> None:
+    from fullpos import from_grid_spec, to_grid_spec
+    from fullpos.grids import _from_gribx_grid_spec
+
+    mars_r = 3_389_500.0
+    wgs_a = 6_378_137.0
+    wgs_b = 6_356_752.314_245_179
+
+    # 1. Mars Lambert with semi_major_axis == semi_minor_axis matches earth_radius to 0.0 deg
+    g_mars_r = lambert_conformal_grid(
+        nx=5,
+        ny=5,
+        dx=25_000.0,
+        dy=25_000.0,
+        lat1=30.0,
+        lat2=60.0,
+        lat0=45.0,
+        lon0=10.0,
+        earth_radius=mars_r,
+    )
+    g_mars_ab = lambert_conformal_grid(
+        nx=5,
+        ny=5,
+        dx=25_000.0,
+        dy=25_000.0,
+        lat1=30.0,
+        lat2=60.0,
+        lat0=45.0,
+        lon0=10.0,
+        semi_major_axis=mars_r,
+        semi_minor_axis=mars_r,
+    )
+    assert float(np.max(np.abs(g_mars_r.lat_values() - g_mars_ab.lat_values()))) == 0.0
+    assert float(np.max(np.abs(g_mars_r.lon_values() - g_mars_ab.lon_values()))) == 0.0
+    assert g_mars_r.to_cf_grid_mapping()["earth_radius"] == mars_r
+    assert g_mars_ab.to_cf_grid_mapping()["semi_major_axis"] == mars_r
+    assert g_mars_ab.to_cf_grid_mapping()["semi_minor_axis"] == mars_r
+
+    # 2. _from_gribx_grid_spec and from_grid_spec preserve earth_radius / semi-axes
+    wgs_earth = {"is_oblate": True, "major_axis_m": wgs_a, "minor_axis_m": wgs_b}
+    gribx_specs = [
+        {
+            "family": "projection",
+            "grid_type": "lambert",
+            "ni": 4,
+            "nj": 4,
+            "dx_m": 10_000.0,
+            "dy_m": 10_000.0,
+            "lat_first": 40.0,
+            "lon_first": 5.0,
+            "latin1": 30.0,
+            "latin2": 60.0,
+            "lad": 45.0,
+            "lov": 10.0,
+            "earth": wgs_earth,
+        },
+        {
+            "family": "projection",
+            "grid_type": "mercator",
+            "ni": 4,
+            "nj": 4,
+            "dx_m": 10_000.0,
+            "dy_m": 10_000.0,
+            "lat_first": 10.0,
+            "lon_first": 5.0,
+            "lad": 20.0,
+            "lov": 10.0,
+            "earth": wgs_earth,
+        },
+        {
+            "family": "projection",
+            "grid_type": "polar_stereographic",
+            "ni": 4,
+            "nj": 4,
+            "dx_m": 10_000.0,
+            "dy_m": 10_000.0,
+            "lat_first": 60.0,
+            "lon_first": 5.0,
+            "lad": 60.0,
+            "lov": 10.0,
+            "earth": wgs_earth,
+        },
+        {
+            "family": "projection",
+            "grid_type": "rotated_ll",
+            "ni": 4,
+            "nj": 4,
+            "di": 1.0,
+            "dj": 1.0,
+            "lat_first": -2.0,
+            "lon_first": -2.0,
+            "lat_south_pole": -35.0,
+            "lon_south_pole": 15.0,
+            "earth": wgs_earth,
+        },
+    ]
+    for gspec in gribx_specs:
+        parsed = _from_gribx_grid_spec(gspec)
+        assert parsed.semi_major_axis == pytest.approx(wgs_a)
+        assert parsed.semi_minor_axis == pytest.approx(wgs_b)
+        rt = from_grid_spec(to_grid_spec(parsed))
+        assert rt == parsed
+
+    # 3. Custom-planet rotated_latlon roundtrip preserves earth_radius
+    rot_mars = rotated_latlon_grid(
+        nx=4,
+        ny=4,
+        dlat=1.0,
+        dlon=1.0,
+        south_pole_lat=-35.0,
+        south_pole_lon=15.0,
+        earth_radius=mars_r,
+    )
+    rot_rt = from_grid_spec(to_grid_spec(rot_mars))
+    assert rot_rt.earth_radius == mars_r
+    assert rot_rt == rot_mars

@@ -19,8 +19,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::{
-    ensure_not_consumed, reset_vec_with, should_parallelize, take_or_clone_vec, StreamDirection,
-    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, ensure_stream_complete, reset_vec_with, should_parallelize,
+    take_or_clone_vec, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    STREAM_TILE_COLS,
 };
 use fullpos_core::streaming::{
     par_chunks_mut, par_chunks_mut_2, par_for_each_vec, try_par_for_each_range,
@@ -816,6 +817,18 @@ impl StreamStateTracker {
 
     fn all_done(&self) -> bool {
         self.ncol == 0 || self.done_count >= self.ncol
+    }
+
+    #[inline]
+    fn ensure_finalizable(&self, caller: &str, allow_early_exit: bool) -> Result<()> {
+        ensure_stream_complete(
+            caller,
+            self.direction,
+            self.next_k,
+            self.nlev,
+            allow_early_exit,
+            self.all_done(),
+        )
     }
 
     fn validate_chunk<T>(
@@ -1754,6 +1767,8 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingCloudCoverAccumulator<T>
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.tracker.consumed)?;
+        self.tracker
+            .ensure_finalizable("StreamingCloudCoverAccumulator::finalize", false)?;
         let ncol = self.tracker.ncol;
         let mut tcc = Vec::with_capacity(ncol);
         let mut hcc = Vec::with_capacity(ncol);
@@ -2233,6 +2248,8 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingCloudBaseAccumulator<T> 
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.tracker.consumed)?;
+        self.tracker
+            .ensure_finalizable("StreamingCloudBaseAccumulator::finalize", true)?;
         let ncol = self.tracker.ncol;
         let rbase0_m = self.consts.custom_cf.rbase0_m();
         let mut out = CloudBaseLevelsBatch {
@@ -3429,6 +3446,8 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingSeaFogAccumulator<T> {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.tracker.consumed)?;
+        self.tracker
+            .ensure_finalizable("StreamingSeaFogAccumulator::finalize", true)?;
         Ok(self.finalize_typed(&self.consts.custom_cf))
     }
 

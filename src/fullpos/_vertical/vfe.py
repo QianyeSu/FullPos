@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, Union
 
 import numpy as np
 
+from .._column_layout import pack_vertical_2d
 from .._resource_budget import (
     PlannerPolicy,
     ResourceBudget,
@@ -206,16 +207,7 @@ def _resolve_work_dtype(arrays: Sequence[Any]) -> np.dtype[Any]:
 
 
 def _to_col_lev(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarray:
-    ax = v_axis + arr.ndim if v_axis < 0 else v_axis
-    moved = arr if ax == arr.ndim - 1 else np.moveaxis(arr, ax, -1)
-    n_v = moved.shape[-1]
-    ncol = moved.size // max(1, n_v)
-    contig = (
-        moved
-        if (moved.dtype == dtype and moved.flags.c_contiguous)
-        else np.ascontiguousarray(moved, dtype=dtype)
-    )
-    return contig.reshape((ncol, n_v))
+    return pack_vertical_2d(arr, v_axis, dtype, layout="col_lev")
 
 
 def _to_lev_col(arr: np.ndarray, dtype: np.dtype[Any]) -> np.ndarray:

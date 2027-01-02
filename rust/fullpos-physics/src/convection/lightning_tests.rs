@@ -412,12 +412,17 @@ fn streaming_lightning_accumulator_parity_early_exit_and_memory() {
             assert!((streamed.charge_rate[j] - batch.charge_rate[j]).abs() <= 1.0e-13);
         }
 
-        acc.reset();
-        let zeroed = acc.finalize_with_consume(true).unwrap();
-        assert!(zeroed.ldlinox.iter().all(|&v| !v));
+        let consumed_out = acc.finalize_with_consume(true).unwrap();
+        assert_eq!(consumed_out.ldlinox, batch.ldlinox);
         assert!(matches!(
             acc.finalize(),
             Err(FullposError::NumericalError(_))
+        ));
+
+        acc.reset();
+        assert!(matches!(
+            acc.finalize_with_consume(true),
+            Err(FullposError::InvalidArgument(_))
         ));
     }
 
@@ -1810,4 +1815,172 @@ fn lightning_nox_poisons_negative_half_pressure_and_rejects_interior_zero() {
         );
         assert!(matches!(err_coupled, Err(FullposError::InvalidArgument(_))));
     }
+}
+
+#[test]
+fn streaming_lightning_finalize_completeness_contract() {
+    let mut fx = build_convective_fixture(2);
+    fx.kctop = vec![10, 11];
+    let nlev = fx.nlev;
+    let ncol = 2;
+
+    let ref_out = diagnose_lightning_batch_with_constants(
+        &fx.p,
+        &fx.p_half,
+        &fx.geoh,
+        &fx.geof,
+        &fx.t,
+        &fx.plu,
+        &fx.pmfu,
+        &fx.pfplcl,
+        &fx.pfplcn,
+        Some(&fx.pqpfroz),
+        &fx.pgaw,
+        &fx.cape,
+        &fx.ldcum,
+        &fx.ldland,
+        &fx.kcbot,
+        &fx.kctop,
+        nlev,
+        ncol,
+        LightningMode::Lopez2016,
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Zero-chunk finalize rejected even when all columns are pre-marked done (ldcum = false)
+    let mut acc_pre_done = StreamingLightningAccumulator::<f64>::new(
+        nlev,
+        ncol,
+        LightningMode::Lopez2016,
+        &fx.p_half[nlev * ncol..],
+        &fx.geoh[nlev * ncol..],
+        &fx.pgaw,
+        &fx.cape,
+        &[false, false],
+        &fx.ldland,
+        &fx.kcbot,
+        &fx.kctop,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(acc_pre_done.all_done());
+    assert!(matches!(
+        acc_pre_done.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_pre_done.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // Zero-chunk finalize rejected when ncol == 0
+    let acc_empty = StreamingLightningAccumulator::<f64>::new(
+        nlev,
+        0,
+        LightningMode::Lopez2016,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        acc_empty.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // Active convective columns: 0-chunk -> partial (usable) -> early-exit -> post-consume
+    let mut acc = StreamingLightningAccumulator::<f64>::new(
+        nlev,
+        ncol,
+        LightningMode::Lopez2016,
+        &fx.p_half[nlev * ncol..],
+        &fx.geoh[nlev * ncol..],
+        &fx.pgaw,
+        &fx.cape,
+        &fx.ldcum,
+        &fx.ldland,
+        &fx.kcbot,
+        &fx.kctop,
+        None,
+        None,
+    )
+    .unwrap();
+    let err0 = acc.finalize().unwrap_err();
+    assert!(matches!(err0, FullposError::InvalidArgument(_)));
+    assert!(err0.to_string().contains("StreamingLightningAccumulator"));
+
+    // Partial chunk [16, 20) does not reach kctop=[10, 11] -> rejected and stays usable
+    let s1 = 16 * ncol;
+    let e1 = 20 * ncol;
+    let done_partial = acc
+        .feed_chunk(
+            &fx.p[s1..e1],
+            &fx.t[s1..e1],
+            &fx.plu[s1..e1],
+            &fx.pmfu[s1..e1],
+            &fx.p_half[s1..e1],
+            &fx.geoh[s1..e1],
+            &fx.geof[s1..e1],
+            &fx.pfplcl[s1 + ncol..e1 + ncol],
+            &fx.pfplcn[s1 + ncol..e1 + ncol],
+            Some(&fx.pqpfroz[s1..e1]),
+            16,
+            20,
+        )
+        .unwrap();
+    assert!(!done_partial);
+    assert!(matches!(
+        acc.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // Next chunk [9, 16) finishes all columns -> valid early exit before k=0
+    let s2 = 9 * ncol;
+    let e2 = 16 * ncol;
+    let done_early = acc
+        .feed_chunk(
+            &fx.p[s2..e2],
+            &fx.t[s2..e2],
+            &fx.plu[s2..e2],
+            &fx.pmfu[s2..e2],
+            &fx.p_half[s2..e2],
+            &fx.geoh[s2..e2],
+            &fx.geof[s2..e2],
+            &fx.pfplcl[s2 + ncol..e2 + ncol],
+            &fx.pfplcn[s2 + ncol..e2 + ncol],
+            Some(&fx.pqpfroz[s2..e2]),
+            9,
+            16,
+        )
+        .unwrap();
+    assert!(done_early);
+    let out_early = acc.finalize().unwrap();
+    assert_eq!(out_early.ldlinox, ref_out.ldlinox);
+    for j in 0..ncol {
+        assert!((out_early.flash_total[j] - ref_out.flash_total[j]).abs() <= 1e-12);
+    }
+    let out_consumed = acc.finalize_with_consume(true).unwrap();
+    assert_eq!(out_consumed.ldlinox, ref_out.ldlinox);
+    assert!(matches!(
+        acc.finalize(),
+        Err(FullposError::NumericalError(_))
+    ));
+    assert!(matches!(
+        acc.finalize_with_consume(true),
+        Err(FullposError::NumericalError(_))
+    ));
 }

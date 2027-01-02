@@ -16,8 +16,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use fullpos_core::constants::{RA, RDAYI, RNAVO, RPI};
 use fullpos_core::streaming::par_chunks_mut;
 use fullpos_core::streaming::{
-    ensure_not_consumed, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
-    STREAM_TILE_COLS,
+    ensure_not_consumed, ensure_stream_complete, StreamDirection, StreamingAccumulator,
+    StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
@@ -1029,6 +1029,14 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingLightningAccumulator<T> 
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        ensure_stream_complete(
+            "StreamingLightningAccumulator::finalize",
+            StreamDirection::BottomUp,
+            self.expected_k_stop,
+            self.nlev,
+            true,
+            self.all_done(),
+        )?;
         let n = self.ncol;
         let mut out = LightningBatch {
             ldlinox: Vec::with_capacity(n),
