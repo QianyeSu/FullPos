@@ -1628,6 +1628,43 @@ pub fn ensure_not_consumed(consumed: bool) -> Result<()> {
     }
 }
 
+/// Shared completeness guard for `StreamingAccumulator::finalize` / `finalize_with_consume`.
+///
+/// Rejects zero-chunk finalization unconditionally (even when `all_done` is `true` due to
+/// `ncol == 0` or pre-marked invalid columns) and rejects partial ingestion unless
+/// `allow_early_exit && all_done`.
+#[inline]
+pub fn ensure_stream_complete(
+    caller: &str,
+    direction: StreamDirection,
+    next_k: usize,
+    nlev: usize,
+    allow_early_exit: bool,
+    all_done: bool,
+) -> Result<()> {
+    let (ingested, remaining) = match direction {
+        StreamDirection::TopDown => (next_k, nlev.saturating_sub(next_k)),
+        StreamDirection::BottomUp => (nlev.saturating_sub(next_k), next_k),
+    };
+    if ingested == 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "{caller} called before full column ingestion (no chunks ingested; {remaining} level(s) remaining)"
+        )));
+    }
+    if remaining == 0 || (allow_early_exit && all_done) {
+        return Ok(());
+    }
+    if allow_early_exit {
+        Err(FullposError::InvalidArgument(format!(
+            "{caller} called before full column ingestion ({remaining} level(s) remaining and not all columns completed)"
+        )))
+    } else {
+        Err(FullposError::InvalidArgument(format!(
+            "{caller} called before full column ingestion ({remaining} level(s) remaining)"
+        )))
+    }
+}
+
 /// Take ownership of `buf` via `std::mem::take` (`O(1)`, zero alloc, zero copy) when
 /// `consume == true`, or clone it when `consume == false`.
 #[inline]
@@ -2193,5 +2230,134 @@ mod tests {
                 Ok(())
             });
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn ensure_stream_complete_enforces_ingestion_and_early_exit() {
+        // Zero-chunk ingestion is always rejected, even when allow_early_exit && all_done.
+        for dir in [StreamDirection::TopDown, StreamDirection::BottomUp] {
+            let start_k = match dir {
+                StreamDirection::TopDown => 0,
+                StreamDirection::BottomUp => 6,
+            };
+            for allow_early_exit in [false, true] {
+                for all_done in [false, true] {
+                    let err = ensure_stream_complete(
+                        "TestAcc::finalize",
+                        dir,
+                        start_k,
+                        6,
+                        allow_early_exit,
+                        all_done,
+                    )
+                    .unwrap_err();
+                    assert!(matches!(err, FullposError::InvalidArgument(_)));
+                    let msg = err.to_string();
+                    assert!(msg.contains("TestAcc::finalize"), "unexpected msg: {msg}");
+                    assert!(
+                        msg.contains("before full column ingestion"),
+                        "unexpected msg: {msg}"
+                    );
+                    assert!(msg.contains("no chunks ingested"), "unexpected msg: {msg}");
+                    assert!(
+                        msg.contains("6 level(s) remaining"),
+                        "unexpected msg: {msg}"
+                    );
+                }
+            }
+        }
+
+        // Partial TopDown: next_k = 2 of 6 (4 remaining).
+        let err_no_early = ensure_stream_complete(
+            "TestAcc::finalize",
+            StreamDirection::TopDown,
+            2,
+            6,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err_no_early, FullposError::InvalidArgument(_)));
+        assert!(err_no_early.to_string().contains("4 level(s) remaining"));
+
+        let err_early_not_done = ensure_stream_complete(
+            "TestAcc::finalize",
+            StreamDirection::TopDown,
+            2,
+            6,
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_early_not_done,
+            FullposError::InvalidArgument(_)
+        ));
+        assert!(err_early_not_done
+            .to_string()
+            .contains("4 level(s) remaining"));
+
+        assert!(ensure_stream_complete(
+            "TestAcc::finalize",
+            StreamDirection::TopDown,
+            2,
+            6,
+            true,
+            true,
+        )
+        .is_ok());
+
+        // Partial BottomUp: next_k = 3 of 6 (3 remaining).
+        assert!(matches!(
+            ensure_stream_complete(
+                "TestAcc::finalize",
+                StreamDirection::BottomUp,
+                3,
+                6,
+                false,
+                true,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ensure_stream_complete(
+                "TestAcc::finalize",
+                StreamDirection::BottomUp,
+                3,
+                6,
+                true,
+                false,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(ensure_stream_complete(
+            "TestAcc::finalize",
+            StreamDirection::BottomUp,
+            3,
+            6,
+            true,
+            true,
+        )
+        .is_ok());
+
+        // Full ingestion always succeeds regardless of allow_early_exit / all_done.
+        assert!(ensure_stream_complete(
+            "TestAcc::finalize",
+            StreamDirection::TopDown,
+            6,
+            6,
+            false,
+            false,
+        )
+        .is_ok());
+        assert!(ensure_stream_complete(
+            "TestAcc::finalize",
+            StreamDirection::BottomUp,
+            0,
+            6,
+            false,
+            false,
+        )
+        .is_ok());
     }
 }

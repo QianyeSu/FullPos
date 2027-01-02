@@ -29,11 +29,11 @@ pub mod vfe;
 pub use constants::ThermodynamicConstants;
 
 pub use apache::{
-    apache, apache_pressure_interpolate, apache_pressure_interpolate_with_constants,
-    apache_remap_927, apache_remap_927_strided, apache_remap_927_strided_with_constants,
-    apache_remap_927_with_constants, apache_with_constants, fpps_terrain_ps_strided,
-    fpps_terrain_ps_strided_with_constants, lescale, Apache927Result, ApacheConfig, ApacheResult,
-    ApacheTarget,
+    apache, apache_pressure_interpolate, apache_pressure_interpolate_slices,
+    apache_pressure_interpolate_with_constants, apache_remap_927, apache_remap_927_strided,
+    apache_remap_927_strided_with_constants, apache_remap_927_with_constants,
+    apache_with_constants, fpps_terrain_ps_strided, fpps_terrain_ps_strided_with_constants,
+    lescale, Apache927Result, ApacheConfig, ApacheResult, ApacheTarget,
 };
 pub use column_cumsum::{
     column_cumsum, column_cumsum_strided, column_cumsum_strided_with_constants,
@@ -60,10 +60,10 @@ pub use conservative_remap::{
 pub use diagnostics::{
     cap_saturation_humidity, cap_saturation_humidity_hybrid,
     cap_saturation_humidity_hybrid_with_constants, cap_saturation_humidity_with_constants,
-    column_pressure_ppvvel, convert_vertical_velocity, convert_vertical_velocity_hybrid,
-    convert_vertical_velocity_hybrid_with_constants, convert_vertical_velocity_with_constants,
-    ctvtot, ctvtot_point, ctvtot_point_with_constants, ctvtot_with_constants,
-    diagnose_srh_geopotential, diagnose_srh_geopotential_with_bunkers,
+    column_pressure_ppvvel, column_pressure_ppvvel_slices, convert_vertical_velocity,
+    convert_vertical_velocity_hybrid, convert_vertical_velocity_hybrid_with_constants,
+    convert_vertical_velocity_with_constants, ctvtot, ctvtot_point, ctvtot_point_with_constants,
+    ctvtot_with_constants, diagnose_srh_geopotential, diagnose_srh_geopotential_with_bunkers,
     diagnose_srh_geopotential_with_constants, diagnose_srh_geopotential_with_options,
     diagnose_srh_hybrid, diagnose_srh_hybrid_with_bunkers, diagnose_srh_hybrid_with_constants,
     diagnose_srh_hybrid_with_options, diagnose_tropopause_hybrid,
@@ -107,9 +107,11 @@ pub use hydrostatic::{
     HalfFullPressures, MoistThermoProfile, PotentialVorticityDiagnostics,
 };
 pub use pp_chain::{
-    column_pressure_pp2dint, column_pressure_ppgeop, column_pressure_ppgeop_with_config,
-    column_pressure_ppgeop_with_constants, column_pressure_ppq, column_pressure_ppt,
-    column_pressure_ppt_with_config, column_pressure_ppt_with_constants, column_pressure_ppuv,
+    column_pressure_pp2dint, column_pressure_pp2dint_slices, column_pressure_ppgeop,
+    column_pressure_ppgeop_with_config, column_pressure_ppgeop_with_config_slices,
+    column_pressure_ppgeop_with_constants, column_pressure_ppq, column_pressure_ppq_slices,
+    column_pressure_ppt, column_pressure_ppt_with_config, column_pressure_ppt_with_config_slices,
+    column_pressure_ppt_with_constants, column_pressure_ppuv, column_pressure_ppuv_slices,
     ctstar_point, ctstar_point_with_constants, diagnose_msl, diagnose_msl_with_config,
     diagnose_msl_with_constants, hybrid_pressure_ppq, hybrid_pressure_ppt,
     hybrid_pressure_ppt_with_config, hybrid_pressure_ppt_with_constants, hybrid_pressure_ppuv,

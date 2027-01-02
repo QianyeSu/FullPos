@@ -15,8 +15,9 @@ use fullpos_core::streaming::{
     balanced_chunk_size, par_chunks_mut, par_chunks_mut_2, par_for_each_vec, should_parallelize,
 };
 pub(crate) use fullpos_core::streaming::{
-    ensure_not_consumed, eval_gphpre_layer_fast, finalize_scalar, fmax_fast, fmin_fast,
-    layer_overlap, reset_vec_with, take_or_clone_vec, Row4Buf, RowBuf, StackScratchBuf,
+    ensure_not_consumed, ensure_stream_complete, eval_gphpre_layer_fast, finalize_scalar,
+    fmax_fast, fmin_fast, layer_overlap, reset_vec_with, take_or_clone_vec, Row4Buf, RowBuf,
+    StackScratchBuf,
 };
 pub use fullpos_core::streaming::{
     MergeableAccumulator, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
@@ -558,7 +559,7 @@ pub(crate) fn validate_hybrid_monotonicity_range(
     let rev_max = check_at(ps_max)?;
     if rev_min != rev_max {
         return Err(invalid_arg(format!(
-            "hybrid half-level ordering reverses across surface pressure range [{ps_min}, {ps_max}]"
+            "hybrid half-level ordering reverses across surface pressure range [{ps_min}, {ps_max}] (differs across columns)"
         )));
     }
     Ok(rev_min)
@@ -2537,6 +2538,20 @@ impl ChunkSeamState {
             StreamDirection::TopDown => self.next_k == self.nlev,
             StreamDirection::BottomUp => self.next_k == 0,
         }
+    }
+
+    /// Validate that all vertical levels have been ingested, or that at least one chunk has
+    /// been ingested and all columns are marked done when `allow_early_exit` is `true`.
+    #[inline]
+    pub fn ensure_finalizable(&self, caller: &str, allow_early_exit: bool) -> Result<()> {
+        ensure_stream_complete(
+            caller,
+            self.direction,
+            self.next_k,
+            self.nlev,
+            allow_early_exit,
+            self.is_all_done(),
+        )
     }
 
     /// Total heap memory occupied by `ChunkSeamState` in bytes.

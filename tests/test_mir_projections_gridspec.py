@@ -1243,6 +1243,124 @@ def test_regular_latlon_and_healpix_parser_predicate_parity_and_regrid() -> None
     assert out_from_ll.shape == (4, 8)
 
 
+def test_named_shorthand_overrides_across_grid_spec_parsers() -> None:
+    from fullpos.grids import (
+        HealpixGrid,
+        named_grid,
+        parse_healpix_grid,
+        parse_regular_latlon_grid,
+        regular_latlon_grid,
+    )
+
+    # HEALPix ordering overrides across dicts, JSON strings, and nested specs
+    for key in ("order", "orderingConvention", "GRIB_orderingConvention", "ordering"):
+        hp_dict: dict[str, object] = {"grid": "H64", key: "nested"}
+        hp_json = json.dumps(hp_dict)
+        expected_nested = HealpixGrid(nside=64, order="nested")
+        for spec in (hp_dict, hp_json):
+            assert from_grid_spec(spec) == expected_nested
+            assert parse_healpix_grid(spec) == expected_nested
+            assert parse_grid(spec) == expected_nested
+
+        # Explicit ordering override wins over conflicting shorthand suffix (HN64 -> ring)
+        conflict_dict: dict[str, object] = {"grid": "HN64", key: "ring"}
+        conflict_json = json.dumps(conflict_dict)
+        expected_ring = HealpixGrid(nside=64, order="ring")
+        for spec in (conflict_dict, conflict_json):
+            assert from_grid_spec(spec) == expected_ring
+            assert parse_healpix_grid(spec) == expected_ring
+            assert parse_grid(spec) == expected_ring
+
+    nested_hp_override = {
+        "grid": json.dumps({"grid": "H64", "order": "nested"}),
+        "ordering": "ring",
+    }
+    assert parse_healpix_grid(nested_hp_override) == HealpixGrid(nside=64, order="ring")
+
+    # Regular lat/lon overrides across dicts, JSON strings, and nested specs
+    ll_dict: dict[str, object] = {
+        "grid": "LL1.0",
+        "include_poles": True,
+        "lon_start": -180.0,
+        "name": "custom",
+    }
+    ll_json = json.dumps(ll_dict)
+    expected_ll = regular_latlon_grid(
+        resolution=1.0,
+        include_poles=True,
+        lon_start=-180.0,
+        name="custom",
+    )
+    for spec in (ll_dict, ll_json):
+        for parsed in (
+            from_grid_spec(spec),
+            parse_regular_latlon_grid(spec),
+            parse_grid(spec),
+        ):
+            assert parsed == expected_ll
+            assert parsed.nlat == 181
+            assert parsed.lat_values()[0] == pytest.approx(90.0)
+            assert parsed.lon_values()[0] == pytest.approx(-180.0)
+            assert parsed.name == "custom"
+
+    # Anisotropic shorthand with partial override
+    ll_aniso_dict: dict[str, object] = {
+        "type": "regular_ll",
+        "grid": "LL15x30",
+        "lon_start": -180.0,
+    }
+    expected_aniso = regular_latlon_grid(lat_step=15.0, lon_step=30.0, lon_start=-180.0)
+    for spec in (ll_aniso_dict, json.dumps(ll_aniso_dict)):
+        assert from_grid_spec(spec) == expected_aniso
+        assert parse_regular_latlon_grid(spec) == expected_aniso
+        assert parse_grid(spec) == expected_aniso
+
+    # Name-only override preserves existing include_poles and lon_start (including nested JSON)
+    nested_ll_name_only = {
+        "grid": json.dumps(
+            {"grid": "LL30", "include_poles": True, "lon_start": -180.0}
+        ),
+        "name": "renamed_poles",
+    }
+    parsed_nested_name = parse_regular_latlon_grid(nested_ll_name_only)
+    assert parsed_nested_name == regular_latlon_grid(
+        resolution=30.0,
+        include_poles=True,
+        lon_start=-180.0,
+        name="renamed_poles",
+    )
+
+    # Partial geometry override on nested JSON preserves remaining geometry and name
+    nested_ll_lon_only = {
+        "grid": json.dumps(
+            {"grid": "LL30", "include_poles": True, "name": "inner_name"}
+        ),
+        "lon_start": -180.0,
+    }
+    assert parse_regular_latlon_grid(nested_ll_lon_only) == regular_latlon_grid(
+        resolution=30.0,
+        include_poles=True,
+        lon_start=-180.0,
+        name="inner_name",
+    )
+
+    # Name-only override on flat shorthand dict/JSON preserves defaults
+    ll_name_only = {"grid": "LL30", "name": "custom_ll30"}
+    expected_name_only = regular_latlon_grid(resolution=30.0, name="custom_ll30")
+    for spec in (ll_name_only, json.dumps(ll_name_only)):
+        assert from_grid_spec(spec) == expected_name_only
+        assert parse_regular_latlon_grid(spec) == expected_name_only
+        assert parse_grid(spec) == expected_name_only
+
+    # Non-HEALPix / non-regular_ll named grids keep existing behavior
+    assert from_grid_spec({"grid": "O32"}) == parse_grid("O32")
+    assert from_grid_spec({"grid": "LAEA-EFAS-5km"}) == named_grid("LAEA-EFAS-5km")
+    assert from_grid_spec({"grid": "SMUFF-OPERA-2km"}) == named_grid("SMUFF-OPERA-2km")
+    assert from_grid_spec(
+        {"grid": "CS-LFR-4-C", "equatorial_latitude": 30.0}
+    ) == named_grid("CS-LFR-4-C", equatorial_latitude=30.0)
+
+
 def test_unstructured_grid_spec_roundtrips_preserve_areas_and_connectivity() -> None:
     from fullpos.grids import unstructured_grid
 

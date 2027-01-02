@@ -23,8 +23,8 @@ use fullpos_horizontal::{
     apply_knn_single_with_options as rs_apply_knn_single_with_options,
     apply_mass_weighted_conservative_batch as rs_apply_mass_weighted_conservative_batch,
     apply_quadratic12_monotonic_stencil_batch as rs_apply_quadratic12_monotonic_stencil_batch,
-    apply_restructure_batch as rs_apply_restructure_batch,
-    apply_restructure_single as rs_apply_restructure_single,
+    apply_restructure_batch_with_radius as rs_apply_restructure_batch_with_radius,
+    apply_restructure_single_with_radius as rs_apply_restructure_single_with_radius,
     apply_voronoi_batch_with_mode as rs_apply_voronoi_batch_with_mode,
     apply_voronoi_single_with_mode as rs_apply_voronoi_single_with_mode,
     apply_voronoi_stats_batch_with_mode as rs_apply_voronoi_stats_batch_with_mode,
@@ -63,7 +63,7 @@ use fullpos_horizontal::{
     MassWeightDpInput, MissingValueMode, MonotonicMode, OrographyCorrectionOptions,
     PhysicalFieldKind, PolarMode, ProjectionSpec, SimRefMaxOptions, SimReflectivityConfig,
     SlopeLimiter, SourceRowGrid, SpaceViewSweep, VoronoiConfig, VoronoiStat, ZeroAllocFloat,
-    DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT,
+    DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT, EARTH_RADIUS_M,
 };
 use numpy::{
     PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
@@ -74,14 +74,14 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::ffi::{
-    borrow_1d, borrow_2d_c, borrow_2d_fortran, borrow_3d_fortran, borrow_mut_c_array, borrow_nd_c,
-    borrow_opt_nd_c, borrow_optional_bool_mask_1d, borrow_optional_bool_mask_batch,
+    borrow_1d, borrow_2d_c, borrow_2d_fortran, borrow_3d_fortran, borrow_mut_c_array_disjoint,
+    borrow_nd_c, borrow_opt_nd_c, borrow_optional_bool_mask_1d, borrow_optional_bool_mask_batch,
     can_borrow_contiguous, coerce_contiguous_ndim, copy_1d_c, copy_2d_row_major, copy_nd_c,
-    dispatch_f32_f64, extract_mapping_items, extract_opt_1d_f64, extract_opt_f64,
-    extract_opt_usize, extract_req_nonneg_usize, into_c_pyarray2, into_fortran_pyarray2,
-    into_pyarray1, into_pyarray_1d_or_2d, into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray,
-    is_f32_ndim, normalize_axis, reject_bool_like, unknown_key_err, value_err, Buf1D, Buf2D,
-    BufBoolMask, FfiFloat,
+    dispatch_f32_f64, extract_dict_opt_bool, extract_mapping_items, extract_opt_1d_f64,
+    extract_opt_f64, extract_opt_usize, extract_req_nonneg_usize, into_c_pyarray2,
+    into_fortran_pyarray2, into_pyarray1, into_pyarray_1d_or_2d,
+    into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, is_f32_ndim, normalize_axis,
+    reject_bool_like, unknown_key_err, value_err, Buf1D, Buf2D, BufBoolMask, ByteSpan, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
@@ -783,11 +783,22 @@ fn run_regular_batch_field_major_into_typed<'py, T: FfiFloat>(
     let expected_out_len = nfields
         .checked_mul(ntarget)
         .ok_or_else(|| PyValueError::new_err("output buffer length overflows usize"))?;
-    let mut out_rw = borrow_mut_c_array::<T>(out, T::DTYPE_NAME, "out", expected_out_len)?;
+    let vals = vals_b.as_slice();
+    let mut out_rw = borrow_mut_c_array_disjoint::<T>(
+        out,
+        T::DTYPE_NAME,
+        "out",
+        expected_out_len,
+        &[
+            ByteSpan::from_slice("values", vals),
+            ByteSpan::from_slice("source_lats", src_lats),
+            ByteSpan::from_slice("target_lats", tgt_lats),
+            ByteSpan::from_slice("target_lons", tgt_lons),
+        ],
+    )?;
     let out_slice = out_rw
         .as_slice_mut()
         .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
-    let vals = vals_b.as_slice();
 
     detach_scoped(py, move || {
         let plan = global_horizontal_cache().get_or_build_regular_for_grid_with_polar_mode(
@@ -1398,7 +1409,8 @@ fn build_projection_spec(
                 dy,
                 x0,
                 y0,
-                earth_radius,
+                semi_major_axis: eff_a,
+                semi_minor_axis: eff_b,
             })
         }
         "mercator" | "merc" => Ok(ProjectionSpec::Mercator {
@@ -1411,7 +1423,8 @@ fn build_projection_spec(
             dy,
             x0,
             y0,
-            earth_radius,
+            semi_major_axis: eff_a,
+            semi_minor_axis: eff_b,
         }),
         "polar_stereographic" | "polar" | "stereographic" | "ps" => {
             Ok(ProjectionSpec::PolarStereographic {
@@ -1424,7 +1437,8 @@ fn build_projection_spec(
                 dy,
                 x0,
                 y0,
-                earth_radius,
+                semi_major_axis: eff_a,
+                semi_minor_axis: eff_b,
             })
         }
         "rotated_latlon" | "rotated_ll" | "rotated" => Ok(ProjectionSpec::RotatedLatLon {
@@ -2865,13 +2879,7 @@ pub(crate) fn parse_conservative_grid<'py>(
                 extract_opt_1d_f64(py, dict.get_item("lat_bounds_rad")?.as_ref(), "array")?
                     .map(|b| b.as_slice().to_vec());
             if lat_bounds_rad.is_none() {
-                let use_weights: Option<bool> = match dict
-                    .get_item("use_gaussian_weights")?
-                    .filter(|v| !v.is_none())
-                {
-                    Some(v) => Some(v.is_truthy()?),
-                    None => None,
-                };
+                let use_weights = extract_dict_opt_bool(dict, "use_gaussian_weights")?;
                 let lats_s = lats_b.as_slice();
                 if use_weights != Some(false) && lats_s.len() >= 2 && lats_s.len() == nloen.len() {
                     let symmetric_global =
@@ -4027,6 +4035,7 @@ fn parse_knn_args(
     stable_ties: bool,
     distance_tolerance_m: Option<&Bound<'_, PyAny>>,
     weight_prune_epsilon: Option<&Bound<'_, PyAny>>,
+    planet_radius_m: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(KnnPick, DistanceWeighting, KnnOptions)> {
     let radius_m = extract_opt_f64(radius_m, "radius_m")?;
     let weight_radius_m = extract_opt_f64(weight_radius_m, "weight_radius_m")?;
@@ -4035,6 +4044,7 @@ fn parse_knn_args(
     let delta_m = extract_opt_f64(delta_m, "delta_m")?;
     let distance_tolerance_m = extract_opt_f64(distance_tolerance_m, "distance_tolerance_m")?;
     let weight_prune_epsilon = extract_opt_f64(weight_prune_epsilon, "weight_prune_epsilon")?;
+    let planet_radius_m = extract_opt_f64(planet_radius_m, "planet_radius_m")?;
     let pick_enum = parse_knn_pick(pick, k, radius_m)?;
     let weight_enum = parse_distance_weighting(
         weighting,
@@ -4048,6 +4058,7 @@ fn parse_knn_args(
         distance_tolerance_m,
         stable_ties,
         weight_prune_epsilon,
+        radius_m: planet_radius_m.unwrap_or(EARTH_RADIUS_M),
     };
     Ok((pick_enum, weight_enum, options))
 }
@@ -4076,7 +4087,8 @@ fn parse_knn_args(
     cressman_fallback_nearest=true,
     stable_ties=true,
     distance_tolerance_m=None,
-    weight_prune_epsilon=None
+    weight_prune_epsilon=None,
+    planet_radius_m=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn knn_interpolate_batch<'py>(
@@ -4103,6 +4115,7 @@ fn knn_interpolate_batch<'py>(
     stable_ties: bool,
     distance_tolerance_m: Option<&Bound<'py, PyAny>>,
     weight_prune_epsilon: Option<&Bound<'py, PyAny>>,
+    planet_radius_m: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (pick_enum, weight_enum, options) = parse_knn_args(
         pick,
@@ -4117,6 +4130,7 @@ fn knn_interpolate_batch<'py>(
         stable_ties,
         distance_tolerance_m,
         weight_prune_epsilon,
+        planet_radius_m,
     )?;
     let (s_lats_b, s_lons_b, t_lats_b, t_lons_b) = borrow_src_tgt_coords(
         py,
@@ -4165,6 +4179,7 @@ fn restructure_typed<'py, T: FfiFloat>(
     max_distance_m: Option<f64>,
     src_mask: Option<&Bound<'py, PyAny>>,
     fill_value: f64,
+    planet_radius_m: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let n_src = src_lats.len();
     let n_tgt = tgt_lats.len();
@@ -4179,7 +4194,7 @@ fn restructure_typed<'py, T: FfiFloat>(
     let mask_b = borrow_src_mask_for_shape(py, src_mask, nfields_opt, n_src)?;
     let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
     let out = detach_scoped(py, || match nfields_opt {
-        None => rs_apply_restructure_single(
+        None => rs_apply_restructure_single_with_radius(
             val_s,
             src_lats,
             src_lons,
@@ -4188,8 +4203,9 @@ fn restructure_typed<'py, T: FfiFloat>(
             max_distance_m,
             mask_s,
             fill_value,
+            planet_radius_m,
         ),
-        Some(nf) => rs_apply_restructure_batch(
+        Some(nf) => rs_apply_restructure_batch_with_radius(
             val_s,
             nf,
             src_lats,
@@ -4199,6 +4215,7 @@ fn restructure_typed<'py, T: FfiFloat>(
             max_distance_m,
             mask_s,
             fill_value,
+            planet_radius_m,
         ),
     })
     .map_err(error_to_py)?;
@@ -4222,7 +4239,8 @@ fn restructure_typed<'py, T: FfiFloat>(
     *,
     max_distance_m=None,
     src_mask=None,
-    fill_value=f64::NAN
+    fill_value=f64::NAN,
+    planet_radius_m=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn restructure_batch<'py>(
@@ -4235,8 +4253,11 @@ fn restructure_batch<'py>(
     max_distance_m: Option<&Bound<'py, PyAny>>,
     src_mask: Option<&Bound<'py, PyAny>>,
     #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] fill_value: f64,
+    planet_radius_m: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let max_distance_m = extract_opt_f64(max_distance_m, "max_distance_m")?;
+    let planet_radius_m =
+        extract_opt_f64(planet_radius_m, "planet_radius_m")?.unwrap_or(EARTH_RADIUS_M);
     let (s_lats_b, s_lons_b, t_lats_b, t_lons_b) = borrow_src_tgt_coords(
         py,
         src_lats_rad,
@@ -4258,6 +4279,7 @@ fn restructure_batch<'py>(
             max_distance_m,
             src_mask,
             fill_value,
+            planet_radius_m,
         )
     )
 }
@@ -4269,6 +4291,7 @@ fn build_voronoi_config(
     lsm_weight_adjustment: Option<f64>,
     disambiguate_max: Option<bool>,
     mir_default: bool,
+    planet_radius_m: Option<f64>,
 ) -> VoronoiConfig {
     let mut cfg = if mir_default {
         VoronoiConfig::mir_default()
@@ -4289,6 +4312,9 @@ fn build_voronoi_config(
     }
     if let Some(dm) = disambiguate_max {
         cfg.disambiguate_max = dm;
+    }
+    if let Some(r) = planet_radius_m {
+        cfg.radius_m = r;
     }
     cfg
 }
@@ -4321,10 +4347,12 @@ fn prepare_voronoi_inputs<'py>(
     lsm_weight_adjustment: Option<&Bound<'py, PyAny>>,
     disambiguate_max: Option<bool>,
     mir_default: bool,
+    planet_radius_m: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<VoronoiPrepared<'py>> {
     let max_distance_m = extract_opt_f64(max_distance_m, "max_distance_m")?;
     let mir_tie_tolerance_m = extract_opt_f64(mir_tie_tolerance_m, "mir_tie_tolerance_m")?;
     let lsm_weight_adjustment = extract_opt_f64(lsm_weight_adjustment, "lsm_weight_adjustment")?;
+    let planet_radius_m = extract_opt_f64(planet_radius_m, "planet_radius_m")?;
     let (s_lats, s_lons, t_lats, t_lons) = borrow_src_tgt_coords(
         py,
         src_lats_rad,
@@ -4347,6 +4375,7 @@ fn prepare_voronoi_inputs<'py>(
         lsm_weight_adjustment,
         disambiguate_max,
         mir_default,
+        planet_radius_m,
     );
     Ok(VoronoiPrepared {
         s_lats,
@@ -4479,6 +4508,7 @@ fn execute_voronoi_batch<'py>(
     lsm_weight_adjustment: Option<&Bound<'py, PyAny>>,
     disambiguate_max: Option<bool>,
     mir_default: bool,
+    planet_radius_m: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let miss_enum = parse_missing_value_mode(missing_mode)?;
     let parsed_stat = stat
@@ -4500,6 +4530,7 @@ fn execute_voronoi_batch<'py>(
         lsm_weight_adjustment,
         disambiguate_max,
         mir_default,
+        planet_radius_m,
     )?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, values),
@@ -4583,7 +4614,8 @@ macro_rules! define_voronoi_batch_pyfn {
             mir_tie_tolerance_m=None,
             lsm_weight_adjustment=None,
             disambiguate_max=None,
-            mir_default=false
+            mir_default=false,
+            planet_radius_m=None
         ))]
         #[allow(clippy::too_many_arguments)]
         fn $fn_name<$lt>(
@@ -4606,6 +4638,7 @@ macro_rules! define_voronoi_batch_pyfn {
             lsm_weight_adjustment: Option<&Bound<$lt, PyAny>>,
             disambiguate_max: Option<bool>,
             mir_default: bool,
+            planet_radius_m: Option<&Bound<$lt, PyAny>>,
         ) -> PyResult<Bound<$lt, PyAny>> {
             execute_voronoi_batch(
                 py,
@@ -4627,6 +4660,7 @@ macro_rules! define_voronoi_batch_pyfn {
                 lsm_weight_adjustment,
                 disambiguate_max,
                 mir_default,
+                planet_radius_m,
             )
         }
     };
@@ -6065,7 +6099,19 @@ fn csr_apply_into_typed<'py, T: FfiFloat>(
         }
         let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
         let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
-        let mut out_rw = borrow_mut_c_array::<T>(out, T::DTYPE_NAME, "out", n_tgt)?;
+        let mut out_rw = borrow_mut_c_array_disjoint::<T>(
+            out,
+            T::DTYPE_NAME,
+            "out",
+            n_tgt,
+            &[
+                ByteSpan::from_slice("values", vals),
+                ByteSpan::from_slice("row_ptr", row_ptr),
+                ByteSpan::from_slice("col_idx", col_idx),
+                ByteSpan::from_slice("weights", weights),
+                ByteSpan::from_slice("src_mask", mask_s.unwrap_or(&[])),
+            ],
+        )?;
         let out_slice = out_rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
@@ -6103,7 +6149,19 @@ fn csr_apply_into_typed<'py, T: FfiFloat>(
         let expected_out = nfields
             .checked_mul(n_tgt)
             .ok_or_else(|| PyValueError::new_err("output buffer length overflows usize"))?;
-        let mut out_rw = borrow_mut_c_array::<T>(out, T::DTYPE_NAME, "out", expected_out)?;
+        let mut out_rw = borrow_mut_c_array_disjoint::<T>(
+            out,
+            T::DTYPE_NAME,
+            "out",
+            expected_out,
+            &[
+                ByteSpan::from_slice("values", vals),
+                ByteSpan::from_slice("row_ptr", row_ptr),
+                ByteSpan::from_slice("col_idx", col_idx),
+                ByteSpan::from_slice("weights", weights),
+                ByteSpan::from_slice("src_mask", mask_s.unwrap_or(&[])),
+            ],
+        )?;
         let out_slice = out_rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
@@ -6441,7 +6499,8 @@ fn csr_extract_healpix_to_healpix<'py>(
     cressman_fallback_nearest=true,
     stable_ties=true,
     distance_tolerance_m=None,
-    weight_prune_epsilon=None
+    weight_prune_epsilon=None,
+    planet_radius_m=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn csr_extract_knn<'py>(
@@ -6465,6 +6524,7 @@ fn csr_extract_knn<'py>(
     stable_ties: bool,
     distance_tolerance_m: Option<&Bound<'py, PyAny>>,
     weight_prune_epsilon: Option<&Bound<'py, PyAny>>,
+    planet_radius_m: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let (pick_enum, weight_enum, options) = parse_knn_args(
         pick,
@@ -6479,6 +6539,7 @@ fn csr_extract_knn<'py>(
         stable_ties,
         distance_tolerance_m,
         weight_prune_epsilon,
+        planet_radius_m,
     )?;
     let (s_lats_b, s_lons_b, t_lats_b, t_lons_b) = borrow_src_tgt_coords(
         py,
@@ -6521,7 +6582,7 @@ fn csr_extract_knn<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (src_lats_rad, src_lons_rad, tgt_lats_rad, tgt_lons_rad, max_distance_m=None))]
+#[pyo3(signature = (src_lats_rad, src_lons_rad, tgt_lats_rad, tgt_lons_rad, max_distance_m=None, planet_radius_m=None))]
 fn csr_extract_restructure<'py>(
     py: Python<'py>,
     src_lats_rad: &Bound<'py, PyAny>,
@@ -6529,8 +6590,11 @@ fn csr_extract_restructure<'py>(
     tgt_lats_rad: &Bound<'py, PyAny>,
     tgt_lons_rad: &Bound<'py, PyAny>,
     max_distance_m: Option<&Bound<'py, PyAny>>,
+    planet_radius_m: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let max_distance_m = extract_opt_f64(max_distance_m, "max_distance_m")?;
+    let planet_radius_m =
+        extract_opt_f64(planet_radius_m, "planet_radius_m")?.unwrap_or(EARTH_RADIUS_M);
     let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "array", "float64")?;
     let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "array", "float64")?;
     let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "array", "float64")?;
@@ -6540,12 +6604,13 @@ fn csr_extract_restructure<'py>(
     let t_lats = t_lats_b.as_slice();
     let t_lons = t_lons_b.as_slice();
     let csr = detach_scoped(py, || {
-        let plan = global_restructure_cache().get_or_build(
+        let plan = global_restructure_cache().get_or_build_with_radius(
             s_lats,
             s_lons,
             t_lats,
             t_lons,
             max_distance_m,
+            planet_radius_m,
         )?;
         plan.to_csr()
     })
@@ -6568,7 +6633,8 @@ fn csr_extract_restructure<'py>(
     mir_tie_tolerance_m=None,
     lsm_weight_adjustment=None,
     disambiguate_max=None,
-    mir_default=false
+    mir_default=false,
+    planet_radius_m=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn csr_extract_voronoi<'py>(
@@ -6587,6 +6653,7 @@ fn csr_extract_voronoi<'py>(
     lsm_weight_adjustment: Option<&Bound<'py, PyAny>>,
     disambiguate_max: Option<bool>,
     mir_default: bool,
+    planet_radius_m: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let prep = prepare_voronoi_inputs(
         py,
@@ -6604,6 +6671,7 @@ fn csr_extract_voronoi<'py>(
         lsm_weight_adjustment,
         disambiguate_max,
         mir_default,
+        planet_radius_m,
     )?;
     let s_lats = prep.s_lats.as_slice();
     let s_lons = prep.s_lons.as_slice();

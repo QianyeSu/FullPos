@@ -2196,7 +2196,7 @@ fn ppvvel_run_tile(
     ps: &[f64],
     has_invalid_ps: bool,
     reversed: bool,
-    targets: &[f64],
+    targets: FloatSliceIn<'_>,
     targets_are_1d: bool,
     omega_over_p: bool,
     prefix: &HybridTopPrefix,
@@ -2210,6 +2210,7 @@ fn ppvvel_run_tile(
     let mut tables = PpColTables::new(nlev);
     let mut brackets = Vec::with_capacity(nout);
     let mut v_buf = ColBuf::for_slice(vvel, nlev);
+    let mut tgt_buf = ColBuf::for_slice(targets, nout);
     let mut v_rev = if reversed {
         Vec::with_capacity(nlev)
     } else {
@@ -2230,9 +2231,9 @@ fn ppvvel_run_tile(
         compute_pp_pressures_col_with_prefix(ak, bk, ps_j, prefix, &mut presh, &mut presf);
         tables.fill_linear_p_with_prefix(&presh, &presf, prefix);
         let tgt_p = if targets_are_1d {
-            targets
+            targets.read_col_into(0, nout, &mut tgt_buf)
         } else {
-            &targets[j * nout..(j + 1) * nout]
+            targets.read_col_into(j * nout, nout, &mut tgt_buf)
         };
         brackets.clear();
         for &p in tgt_p {
@@ -2264,7 +2265,7 @@ fn ppvvel_tiled_impl(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
-    targets: &[f64],
+    targets: FloatSliceIn<'_>,
     targets_are_1d: bool,
     omega_over_p: bool,
     is_f32: bool,
@@ -2286,16 +2287,35 @@ fn ppvvel_tiled_impl(
     }
     // Constant levels must be finite and positive; per-column targets may carry `NaN`
     // (propagated to `NaN` outputs) but still reject `+/-inf` and non-positive values.
-    for &p in targets {
-        let bad = if targets_are_1d {
-            !p.is_finite() || p <= 0.0
-        } else {
-            p.is_infinite() || p <= 0.0
-        };
-        if bad {
-            return Err(FullposError::InvalidArgument(format!(
-                "ppvvel: target pressure must be positive and finite, got {p}"
-            )));
+    match targets {
+        FloatSliceIn::F64(s) => {
+            for &p in s {
+                let bad = if targets_are_1d {
+                    !p.is_finite() || p <= 0.0
+                } else {
+                    p.is_infinite() || p <= 0.0
+                };
+                if bad {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "ppvvel: target pressure must be positive and finite, got {p}"
+                    )));
+                }
+            }
+        }
+        FloatSliceIn::F32(s) => {
+            for &v in s {
+                let p = f64::from(v);
+                let bad = if targets_are_1d {
+                    !p.is_finite() || p <= 0.0
+                } else {
+                    p.is_infinite() || p <= 0.0
+                };
+                if bad {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "ppvvel: target pressure must be positive and finite, got {p}"
+                    )));
+                }
+            }
         }
     }
 
@@ -2356,7 +2376,7 @@ pub fn pressure_ppvvel<T: FullposFloat>(
         ak,
         bk,
         ps,
-        levels,
+        FloatSliceIn::F64(levels),
         true,
         omega_over_p,
         is_f32_type::<T>(),
@@ -2386,7 +2406,38 @@ pub fn column_pressure_ppvvel<T: FullposFloat>(
         ak,
         bk,
         ps,
-        targets,
+        FloatSliceIn::F64(targets),
+        false,
+        omega_over_p,
+        is_f32_type::<T>(),
+    )
+    .and_then(FloatVecOut::into_vec)
+}
+
+/// Interpolate pressure vertical velocity `omega` to `f32`/`f64` per-column target pressures via
+/// [`fullpos_core::FloatSliceRef`] with OpenIFS CY49R1 `PPVVEL`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_ppvvel_slices<T: FullposFloat>(
+    vvel: &[T],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: fullpos_core::FloatSliceRef<'_>,
+    omega_over_p: bool,
+) -> Result<Vec<T>> {
+    ppvvel_tiled_impl(
+        FloatSliceIn::from_slice(vvel),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        FloatSliceIn::from_ref(targets),
         false,
         omega_over_p,
         is_f32_type::<T>(),

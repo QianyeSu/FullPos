@@ -109,7 +109,8 @@ def test_space_view_valid_solid_angles_and_off_disk_zero(
         bin_edges=np.array([-90.0, 90.0], dtype=np.float64),
         below_surface="clamp",
     )
-    expected_psi = (EARTH_RADIUS_ECMWF / math.pi) * total_got * 100_000.0
+    expected_radius = math.sqrt(_projected_authalic_radius_sq(sv))
+    expected_psi = (expected_radius / math.pi) * total_got * 100_000.0
     assert np.isfinite(psi[0, 0])
     assert abs(float(psi[0, 0]) - expected_psi) / expected_psi < 1e-12
 

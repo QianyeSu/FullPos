@@ -16,8 +16,8 @@ use pyo3::types::PyDict;
 
 use crate::ffi::{
     borrow_1d, borrow_nd_c, borrow_nonneg_usize_1d, borrow_opt_nd_c, dispatch_f32_f64,
-    extract_opt_1d_f64, extract_opt_f64, extract_req_nonneg_usize, into_c_pyarray3, into_pyarray1,
-    into_pyarray_dyn, is_f32_ndarray, value_err, BufND, FfiFloat,
+    extract_dict_bool_or, extract_opt_1d_f64, extract_opt_f64, extract_req_nonneg_usize,
+    into_c_pyarray3, into_pyarray1, into_pyarray_dyn, is_f32_ndarray, value_err, BufND, FfiFloat,
 };
 use crate::horizontal::parse_missing_value_mode;
 use crate::{detach_scoped, error_to_py};
@@ -110,13 +110,7 @@ fn parse_cs_or_conservative_grid(
             )?
             .map(|b| b.as_slice().to_vec());
             if lat_bounds_rad.is_none() {
-                let use_weights: bool = match spec
-                    .get_item("use_gaussian_weights")?
-                    .filter(|v| !v.is_none())
-                {
-                    Some(v) => v.is_truthy()?,
-                    None => true,
-                };
+                let use_weights = extract_dict_bool_or(spec, "use_gaussian_weights", true)?;
                 if use_weights && lats_rad.len() >= 2 && lats_rad.len() % 2 == 0 {
                     let w = get_gauss_weights(py, lats_rad.len())?;
                     return Ok(CubedSphereOrConservative::Conservative(

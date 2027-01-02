@@ -8,8 +8,8 @@
 
 use fullpos_core::runtime_config::stream_tile_cols;
 use fullpos_core::streaming::{
-    eval_gphpre_layer_fast, par_chunks_mut, par_chunks_mut_2, par_for_each_vec,
-    try_par_for_each_vec,
+    balanced_chunk_size, eval_gphpre_layer_fast, par_chunks_mut, par_chunks_mut_2,
+    par_for_each_vec, try_par_for_each_range_dyn,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
 
@@ -64,14 +64,6 @@ enum SrcHalfPressure<'a> {
 #[inline]
 fn dispatch_tiles<T: Send>(tiles: Vec<T>, use_par: bool, f: impl Fn(T) + Sync + Send) {
     par_for_each_vec(tiles, use_par, f);
-}
-
-fn dispatch_tiles_try<T: Send>(
-    tiles: Vec<T>,
-    use_par: bool,
-    f: impl Fn(T) -> Result<()> + Sync + Send,
-) -> Result<()> {
-    try_par_for_each_vec(tiles, use_par, f)
 }
 
 /// Cross-chunk conservative pressure-thickness vertical remapping accumulator (`1st-order` and `PPM`).
@@ -589,6 +581,15 @@ impl StreamingConservativeRemapAccumulator {
         } else {
             SrcHalfPressure::NotNeeded
         };
+        self.validate_remap_chunk_pressures(
+            k_start,
+            chunk_levels,
+            src_half_p,
+            n_outer,
+            n_inner,
+            tile_w,
+        )?;
+
         let ctx = RemapCtx {
             nout: self.nout,
             is_ppm: self.config.method == ConservativeRemapMethod::Ppm,
@@ -638,7 +639,7 @@ impl StreamingConservativeRemapAccumulator {
             eff_inner,
             tile_w,
         );
-        dispatch_tiles_try(tiles, use_par, |(o, ci_start, tile)| {
+        dispatch_tiles(tiles, use_par, |(o, ci_start, tile)| {
             if n_inner == 1 {
                 process_remap_tile_1d(
                     ci_start,
@@ -648,7 +649,7 @@ impl StreamingConservativeRemapAccumulator {
                     q_chunk,
                     src_half_p,
                     &ctx,
-                )
+                );
             } else {
                 process_remap_tile_strided(
                     o,
@@ -660,13 +661,181 @@ impl StreamingConservativeRemapAccumulator {
                     q_chunk,
                     src_half_p,
                     &ctx,
-                )
+                );
             }
-        })?;
+        });
 
         self.seam
             .commit_chunk_range(k_start, k_stop, self.seam.overlap_levels)?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_remap_chunk_pressures(
+        &self,
+        k_start: usize,
+        chunk_levels: usize,
+        src_half_p: SrcHalfPressure<'_>,
+        n_outer: usize,
+        n_inner: usize,
+        tile_w: usize,
+    ) -> Result<()> {
+        let use_par = should_parallelize(self.ncol.saturating_mul(chunk_levels));
+        if !self.src_ak.is_empty() {
+            // Hybrid half-level pressures are affine in ps and already validated
+            // strictly finite, non-negative, and monotonic across [ps_min, ps_max]
+            // at construction time.
+            return Ok(());
+        }
+        if !self.src_p_half_1d.is_empty() {
+            let mut desc = self.src_desc[0];
+            let mut p_top = self.p_all_top[0];
+            let mut p_bot = self.p_all_bot[0];
+            for lk in 0..chunk_levels {
+                let k_glob = k_start + lk;
+                let (a, b, next_desc) = order_src_cell(
+                    self.src_p_half_1d[k_glob],
+                    self.src_p_half_1d[k_glob + 1],
+                    desc,
+                    p_top,
+                    p_bot,
+                    k_glob > 0,
+                )?;
+                desc = next_desc;
+                if a < p_top {
+                    p_top = a;
+                }
+                if b > p_bot {
+                    p_bot = b;
+                }
+            }
+            return Ok(());
+        }
+        match src_half_p {
+            SrcHalfPressure::Chunked1d(buf) => {
+                if k_start > 0 {
+                    try_par_for_each_range_dyn(self.ncol, tile_w, use_par, &|j0, j1| {
+                        for j in j0..j1 {
+                            order_src_cell(
+                                buf[0],
+                                buf[1],
+                                self.src_desc[j],
+                                self.p_all_top[j],
+                                self.p_all_bot[j],
+                                true,
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                let mut desc = self.src_desc[0];
+                let mut p_top = self.p_all_top[0];
+                let mut p_bot = self.p_all_bot[0];
+                for lk in 0..chunk_levels {
+                    let k_glob = k_start + lk;
+                    let (a, b, next_desc) =
+                        order_src_cell(buf[lk], buf[lk + 1], desc, p_top, p_bot, k_glob > 0)?;
+                    desc = next_desc;
+                    if a < p_top {
+                        p_top = a;
+                    }
+                    if b > p_bot {
+                        p_bot = b;
+                    }
+                }
+                Ok(())
+            }
+            SrcHalfPressure::ChunkedNd(chunk) => {
+                if n_inner == 1 {
+                    try_par_for_each_range_dyn(self.ncol, tile_w, use_par, &|j0, j1| {
+                        let mut p_buf = RowBuf::new();
+                        for j in j0..j1 {
+                            let p_col = chunk.read_slice_f64(
+                                j * (chunk_levels + 1),
+                                chunk_levels + 1,
+                                &mut p_buf,
+                            );
+                            let mut desc = self.src_desc[j];
+                            let mut p_top = self.p_all_top[j];
+                            let mut p_bot = self.p_all_bot[j];
+                            for lk in 0..chunk_levels {
+                                let k_glob = k_start + lk;
+                                let (a, b, next_desc) = order_src_cell(
+                                    p_col[lk],
+                                    p_col[lk + 1],
+                                    desc,
+                                    p_top,
+                                    p_bot,
+                                    k_glob > 0,
+                                )?;
+                                desc = next_desc;
+                                if a < p_top {
+                                    p_top = a;
+                                }
+                                if b > p_bot {
+                                    p_bot = b;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                } else {
+                    let tiles_per_outer = n_inner.div_ceil(tile_w);
+                    let total_tiles = n_outer.saturating_mul(tiles_per_outer);
+                    try_par_for_each_range_dyn(total_tiles, 1, use_par, &|t0, t1| {
+                        let mut p0_buf = RowBuf::new();
+                        let mut p1_buf = RowBuf::new();
+                        let mut desc_buf = Vec::with_capacity(tile_w);
+                        let mut top_buf = Vec::with_capacity(tile_w);
+                        let mut bot_buf = Vec::with_capacity(tile_w);
+                        for t in t0..t1 {
+                            let o = t / tiles_per_outer;
+                            let ci_start = (t % tiles_per_outer) * tile_w;
+                            let tile_cols = (n_inner - ci_start).min(tile_w);
+                            let row_col_start = o * n_inner + ci_start;
+                            desc_buf.clear();
+                            desc_buf.extend_from_slice(
+                                &self.src_desc[row_col_start..row_col_start + tile_cols],
+                            );
+                            top_buf.clear();
+                            top_buf.extend_from_slice(
+                                &self.p_all_top[row_col_start..row_col_start + tile_cols],
+                            );
+                            bot_buf.clear();
+                            bot_buf.extend_from_slice(
+                                &self.p_all_bot[row_col_start..row_col_start + tile_cols],
+                            );
+                            for lk in 0..chunk_levels {
+                                let k_glob = k_start + lk;
+                                let p0_off = (o * (chunk_levels + 1) + lk) * n_inner + ci_start;
+                                let p1_off = p0_off + n_inner;
+                                let p0_row = chunk.read_slice_f64(p0_off, tile_cols, &mut p0_buf);
+                                let p1_row = chunk.read_slice_f64(p1_off, tile_cols, &mut p1_buf);
+                                for lj in 0..tile_cols {
+                                    let (a, b, next_desc) = order_src_cell(
+                                        p0_row[lj],
+                                        p1_row[lj],
+                                        desc_buf[lj],
+                                        top_buf[lj],
+                                        bot_buf[lj],
+                                        k_glob > 0,
+                                    )?;
+                                    desc_buf[lj] = next_desc;
+                                    if a < top_buf[lj] {
+                                        top_buf[lj] = a;
+                                    }
+                                    if b > bot_buf[lj] {
+                                        bot_buf[lj] = b;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                }
+            }
+            SrcHalfPressure::NotNeeded => Ok(()),
+        }
     }
 }
 
@@ -970,6 +1139,15 @@ fn order_src_cell(
     }
 }
 
+#[inline(always)]
+fn order_src_cell_unchecked(p0: f64, p1: f64) -> (f64, f64, u8) {
+    if p1 < p0 {
+        (p1, p0, 2)
+    } else {
+        (p0, p1, 1)
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn process_remap_tile_1d(
@@ -980,7 +1158,7 @@ fn process_remap_tile_1d(
     q_chunk: FloatSlice<'_>,
     src_half_p: SrcHalfPressure<'_>,
     ctx: &RemapCtx<'_>,
-) -> Result<()> {
+) {
     let tile_cols = tile.src_desc.len();
     let mut q_buf = RowBuf::new();
     let mut p_buf = RowBuf::new();
@@ -1039,19 +1217,11 @@ fn process_remap_tile_1d(
                     SrcHalfPressure::NotNeeded => (0.0, 0.0),
                 }
             };
-            let (a, b, desc) = order_src_cell(
-                p0,
-                p1,
-                tile.src_desc[lj],
-                tile.p_all_top[lj],
-                tile.p_all_bot[lj],
-                k_glob > 0,
-            )?;
+            let (a, b, desc) = order_src_cell_unchecked(p0, p1);
             tile.src_desc[lj] = desc;
             process_remap_cell(&mut tile, lj, ctx, qv, a, b, t_lo, t_hi);
         }
     }
-    Ok(())
 }
 
 #[inline(never)]
@@ -1066,7 +1236,7 @@ fn process_remap_tile_strided(
     q_chunk: FloatSlice<'_>,
     src_half_p: SrcHalfPressure<'_>,
     ctx: &RemapCtx<'_>,
-) -> Result<()> {
+) {
     let tile_cols = tile.src_desc.len();
     let row_col_start = o * n_inner + ci_start;
     let ps_tile = if ctx.is_hybrid {
@@ -1102,41 +1272,16 @@ fn process_remap_tile_strided(
         }
     }
 
-    let mut desc_1d_state = tile.src_desc[0];
-    let mut top_1d_state = tile.p_all_top[0];
-    let mut bot_1d_state = tile.p_all_bot[0];
     for lk in 0..chunk_levels {
         let k_glob = k_start + lk;
         let q_off = (o * chunk_levels + lk) * n_inner + ci_start;
         let q_row = q_chunk.read_slice_f64(q_off, tile_cols, &mut q_buf);
         let (a_1d, b_1d, desc_1d) = if !ctx.is_hybrid && ctx.has_src_1d {
-            let res = order_src_cell(
-                ctx.src_p_half_1d[k_glob],
-                ctx.src_p_half_1d[k_glob + 1],
-                desc_1d_state,
-                top_1d_state,
-                bot_1d_state,
-                k_glob > 0,
-            )?;
-            desc_1d_state = res.2;
-            top_1d_state = top_1d_state.min(res.0);
-            bot_1d_state = bot_1d_state.max(res.1);
-            res
+            order_src_cell_unchecked(ctx.src_p_half_1d[k_glob], ctx.src_p_half_1d[k_glob + 1])
         } else if !ctx.is_hybrid && !ctx.has_src_1d {
             match src_half_p {
                 SrcHalfPressure::Chunked1d(p_1d_buf) => {
-                    let res = order_src_cell(
-                        p_1d_buf[lk],
-                        p_1d_buf[lk + 1],
-                        desc_1d_state,
-                        top_1d_state,
-                        bot_1d_state,
-                        k_glob > 0,
-                    )?;
-                    desc_1d_state = res.2;
-                    top_1d_state = top_1d_state.min(res.0);
-                    bot_1d_state = bot_1d_state.max(res.1);
-                    res
+                    order_src_cell_unchecked(p_1d_buf[lk], p_1d_buf[lk + 1])
                 }
                 SrcHalfPressure::ChunkedNd(_) | SrcHalfPressure::NotNeeded => (0.0, 0.0, 0),
             }
@@ -1192,23 +1337,9 @@ fn process_remap_tile_strided(
             let qv = q_row[lj];
             let (a, b, desc) = if ctx.is_hybrid {
                 let ps_j = ps_tile[lj];
-                order_src_cell(
-                    a_k0 + b_k0 * ps_j,
-                    a_k1 + b_k1 * ps_j,
-                    tile.src_desc[lj],
-                    tile.p_all_top[lj],
-                    tile.p_all_bot[lj],
-                    k_glob > 0,
-                )?
+                order_src_cell_unchecked(a_k0 + b_k0 * ps_j, a_k1 + b_k1 * ps_j)
             } else if matches!(src_half_p, SrcHalfPressure::ChunkedNd(_)) && !ctx.has_src_1d {
-                order_src_cell(
-                    p0_row[lj],
-                    p1_row[lj],
-                    tile.src_desc[lj],
-                    tile.p_all_top[lj],
-                    tile.p_all_bot[lj],
-                    k_glob > 0,
-                )?
+                order_src_cell_unchecked(p0_row[lj], p1_row[lj])
             } else {
                 (a_1d, b_1d, desc_1d)
             };
@@ -1216,7 +1347,6 @@ fn process_remap_tile_strided(
             process_remap_cell(&mut tile, lj, ctx, qv, a, b, t_lo, t_hi);
         }
     }
-    Ok(())
 }
 
 struct RemapCtx<'a> {
@@ -1667,107 +1797,6 @@ impl InterpOutBuf {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
-    #[inline]
-    fn byte_len(&self) -> u64 {
-        match self {
-            Self::F64(v) => (v.len() * std::mem::size_of::<f64>()) as u64,
-            Self::F32(v) => (v.len() * std::mem::size_of::<f32>()) as u64,
-        }
-    }
-
-    fn to_f64_vec(&self) -> Vec<f64> {
-        match self {
-            Self::F64(v) => v.clone(),
-            Self::F32(v) => v.iter().map(|&x| x as f64).collect(),
-        }
-    }
-
-    fn into_f64_vec(self) -> Vec<f64> {
-        match self {
-            Self::F64(v) => v,
-            Self::F32(v) => v.into_iter().map(|x| x as f64).collect(),
-        }
-    }
-
-    fn reset_nan(&mut self, len: usize) {
-        match self {
-            Self::F64(v) => reset_vec_with(v, len, f64::NAN),
-            Self::F32(v) => reset_vec_with(v, len, f32::NAN),
-        }
-    }
-
-    fn empty_like(&self) -> Self {
-        match self {
-            Self::F64(_) => Self::F64(Vec::new()),
-            Self::F32(_) => Self::F32(Vec::new()),
-        }
-    }
-
-    fn promote_to_f64(&mut self) {
-        if let Self::F32(v) = self {
-            let promoted: Vec<f64> = v.iter().map(|&x| x as f64).collect();
-            *self = Self::F64(promoted);
-        }
-    }
-
-    fn chunks_exact_mut(&mut self, chunk_size: usize) -> InterpOutChunksExactMut<'_> {
-        match self {
-            Self::F64(v) => InterpOutChunksExactMut::F64(v.chunks_exact_mut(chunk_size)),
-            Self::F32(v) => InterpOutChunksExactMut::F32(v.chunks_exact_mut(chunk_size)),
-        }
-    }
-}
-
-enum InterpOutTile<'a> {
-    F64(&'a mut [f64]),
-    F32(&'a mut [f32]),
-}
-
-impl InterpOutTile<'_> {
-    #[inline(always)]
-    fn set(&mut self, idx: usize, val: f64) {
-        match self {
-            Self::F64(s) => s[idx] = val,
-            Self::F32(s) => s[idx] = val as f32,
-        }
-    }
-}
-
-enum InterpOutChunksMut<'a> {
-    F64(std::slice::ChunksMut<'a, f64>),
-    F32(std::slice::ChunksMut<'a, f32>),
-}
-
-impl<'a> Iterator for InterpOutChunksMut<'a> {
-    type Item = InterpOutTile<'a>;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::F64(it) => it.next().map(InterpOutTile::F64),
-            Self::F32(it) => it.next().map(InterpOutTile::F32),
-        }
-    }
-}
-
-enum InterpOutChunksExactMut<'a> {
-    F64(std::slice::ChunksExactMut<'a, f64>),
-    F32(std::slice::ChunksExactMut<'a, f32>),
-}
-
-impl<'a> InterpOutChunksExactMut<'a> {
-    #[inline]
-    fn next_chunks_mut(&mut self, tile_chunk_size: usize) -> Option<InterpOutChunksMut<'a>> {
-        match self {
-            Self::F64(it) => it
-                .next()
-                .map(|row| InterpOutChunksMut::F64(row.chunks_mut(tile_chunk_size))),
-            Self::F32(it) => it
-                .next()
-                .map(|row| InterpOutChunksMut::F32(row.chunks_mut(tile_chunk_size))),
-        }
-    }
 }
 
 /// Cross-chunk vertical interpolation accumulator for OpenIFS `PPQ`, `PPT`, `PPUV`, and `PPGEOP`.
@@ -1791,8 +1820,8 @@ pub struct StreamingVerticalInterpAccumulator {
     seam: ChunkSeamState,
     constants: ThermodynamicConstants,
     extrap: PpExtrapConfig,
-    out0: InterpOutBuf,
-    out1: InterpOutBuf,
+    out0: Vec<f64>,
+    out1: Vec<f64>,
     cursor: Vec<u32>,
     assigned: Vec<u8>,
     input_itemsize: usize,
@@ -1935,24 +1964,11 @@ impl StreamingVerticalInterpAccumulator {
                 vec![0_u8; out_len],
             )
         };
-        let (out0, out1) = if input_itemsize == 4 {
-            (
-                InterpOutBuf::F32(vec![f32::NAN; out_len]),
-                InterpOutBuf::F32(if need_out1 {
-                    vec![f32::NAN; out_len]
-                } else {
-                    Vec::new()
-                }),
-            )
+        let out0 = vec![f64::NAN; out_len];
+        let out1 = if need_out1 {
+            vec![f64::NAN; out_len]
         } else {
-            (
-                InterpOutBuf::F64(vec![f64::NAN; out_len]),
-                InterpOutBuf::F64(if need_out1 {
-                    vec![f64::NAN; out_len]
-                } else {
-                    Vec::new()
-                }),
-            )
+            Vec::new()
         };
         Ok(Self {
             ncol,
@@ -2058,8 +2074,6 @@ impl StreamingVerticalInterpAccumulator {
         }
         let thermo = self.constants.into_effective_custom()?;
         if f0_s.is_f64() || f1_s.is_some_and(FloatSlice::is_f64) {
-            self.out0.promote_to_f64();
-            self.out1.promote_to_f64();
             self.input_itemsize = self.input_itemsize.max(std::mem::size_of::<f64>());
         }
         self.update_chunk_impl(k_start, k_stop, f0_s, f1_s, n_outer, n_inner, thermo)
@@ -2228,39 +2242,70 @@ impl StreamingVerticalInterpAccumulator {
         Ok(())
     }
 
-    /// Finalize accumulated state, preserving native precision (`F32` when `input_itemsize == 4`,
-    /// `F64` otherwise) and optionally consuming internal buffers for zero-copy transfer.
-    pub fn finalize_typed_with_consume(
-        &mut self,
-        consume: bool,
-    ) -> Result<(InterpOutBuf, Option<InterpOutBuf>)> {
+    fn ensure_finalizable(&self) -> Result<()> {
         ensure_not_consumed(self.consumed)?;
         if !self.seam.is_complete() {
             return Err(FullposError::InvalidArgument(
                 "finalize called before all vertical levels were ingested".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    fn consume_raw_buffers(&mut self) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
+        self.ensure_finalizable()?;
         let is_ppuv = matches!(self.mode, VerticalStreamInterpMode::Ppuv);
-        if !consume {
-            let opt1 = if is_ppuv {
-                Some(self.out1.clone())
-            } else {
-                None
-            };
-            return Ok((self.out0.clone(), opt1));
-        }
-        let empty0 = self.out0.empty_like();
-        let empty1 = self.out1.empty_like();
-        let out0 = std::mem::replace(&mut self.out0, empty0);
-        let out1 = std::mem::replace(&mut self.out1, empty1);
-        let opt1 = if is_ppuv { Some(out1) } else { None };
+        let out0_raw = std::mem::take(&mut self.out0);
+        let out1_raw = std::mem::take(&mut self.out1);
         drop(std::mem::take(&mut self.cursor));
         drop(std::mem::take(&mut self.assigned));
         if let Some(ref mut h) = self.hydro {
             h.release_working_buffers();
         }
         self.consumed = true;
-        Ok((out0, opt1))
+        let opt1 = if is_ppuv {
+            Some(out1_raw)
+        } else {
+            drop(out1_raw);
+            None
+        };
+        Ok((out0_raw, opt1))
+    }
+
+    /// Finalize accumulated state, preserving native precision (`F32` when `input_itemsize == 4`,
+    /// `F64` otherwise) and optionally consuming internal buffers for zero-copy transfer.
+    pub fn finalize_typed_with_consume(
+        &mut self,
+        consume: bool,
+    ) -> Result<(InterpOutBuf, Option<InterpOutBuf>)> {
+        let downcast_f32 = self.input_itemsize == 4;
+        if !consume {
+            if downcast_f32 {
+                self.ensure_finalizable()?;
+                let opt1 = if matches!(self.mode, VerticalStreamInterpMode::Ppuv) {
+                    Some(InterpOutBuf::F32(
+                        self.out1.iter().map(|&x| x as f32).collect(),
+                    ))
+                } else {
+                    None
+                };
+                return Ok((
+                    InterpOutBuf::F32(self.out0.iter().map(|&x| x as f32).collect()),
+                    opt1,
+                ));
+            }
+            let (out0, opt1) = self.finalize()?;
+            return Ok((InterpOutBuf::F64(out0), opt1.map(InterpOutBuf::F64)));
+        }
+        let (out0_raw, opt1_raw) = self.consume_raw_buffers()?;
+        if downcast_f32 {
+            Ok((
+                InterpOutBuf::F32(out0_raw.into_iter().map(|x| x as f32).collect()),
+                opt1_raw.map(|v| InterpOutBuf::F32(v.into_iter().map(|x| x as f32).collect())),
+            ))
+        } else {
+            Ok((InterpOutBuf::F64(out0_raw), opt1_raw.map(InterpOutBuf::F64)))
+        }
     }
 }
 
@@ -2268,15 +2313,15 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
     type Output = (Vec<f64>, Option<Vec<f64>>);
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> Result<StreamingMemoryEstimate> {
-        let mut state_bytes = self.out0.byte_len()
-            + self.out1.byte_len()
-            + ((self.target_p.len()
-                + self.target_lnp.len()
-                + self.target_p_sorted.len()
-                + self.target_lnp_sorted.len()
-                + self.ps.len()
-                + self.orog.len()) as u64)
-                * 8
+        let mut state_bytes = ((self.out0.len()
+            + self.out1.len()
+            + self.target_p.len()
+            + self.target_lnp.len()
+            + self.target_p_sorted.len()
+            + self.target_lnp_sorted.len()
+            + self.ps.len()
+            + self.orog.len()) as u64)
+            * 8
             + (self.target_order.len() * std::mem::size_of::<usize>()) as u64
             + (self.cursor.len() * std::mem::size_of::<u32>()) as u64
             + self.assigned.len() as u64
@@ -2311,8 +2356,12 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
         if let Some(ref mut h) = self.hydro {
             h.reset();
         }
-        self.out0.reset_nan(out_len);
-        self.out1.reset_nan(if need_out1 { out_len } else { 0 });
+        reset_vec_with(&mut self.out0, out_len, f64::NAN);
+        reset_vec_with(
+            &mut self.out1,
+            if need_out1 { out_len } else { 0 },
+            f64::NAN,
+        );
         if self.target_is_1d {
             reset_vec_with(&mut self.cursor, self.ncol, 0);
         } else {
@@ -2322,26 +2371,20 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
     }
 
     fn finalize(&self) -> Result<Self::Output> {
-        ensure_not_consumed(self.consumed)?;
-        if !self.seam.is_complete() {
-            return Err(FullposError::InvalidArgument(
-                "finalize called before all vertical levels were ingested".to_string(),
-            ));
-        }
+        self.ensure_finalizable()?;
         let opt1 = if matches!(self.mode, VerticalStreamInterpMode::Ppuv) {
-            Some(self.out1.to_f64_vec())
+            Some(self.out1.clone())
         } else {
             None
         };
-        Ok((self.out0.to_f64_vec(), opt1))
+        Ok((self.out0.clone(), opt1))
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         if !consume {
             return self.finalize();
         }
-        let (out0, opt1) = self.finalize_typed_with_consume(true)?;
-        Ok((out0.into_f64_vec(), opt1.map(InterpOutBuf::into_f64_vec)))
+        self.consume_raw_buffers()
     }
 }
 
@@ -2370,8 +2413,8 @@ struct InterpCtx<'a> {
 }
 
 struct InterpTile<'a> {
-    out0: InterpOutTile<'a>,
-    out1: Option<InterpOutTile<'a>>,
+    out0: &'a mut [f64],
+    out1: Option<&'a mut [f64]>,
     cursor: &'a mut [u32],
     assigned: &'a mut [u8],
     phi_half: &'a mut [f64],
@@ -2390,8 +2433,8 @@ struct InterpTile<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn collect_interp_tiles<'a>(
-    out0: &'a mut InterpOutBuf,
-    out1: &'a mut InterpOutBuf,
+    out0: &'a mut [f64],
+    out1: &'a mut [f64],
     cursor: &'a mut [u32],
     assigned: &'a mut [u8],
     phi_half: &'a mut [f64],
@@ -2435,7 +2478,7 @@ fn collect_interp_tiles<'a>(
 
     let mut o = 0usize;
     while let (
-        Some(mut it_o0),
+        Some(row_o0),
         Some(row_ppf),
         Some(row_tp1),
         Some(row_tp2),
@@ -2443,7 +2486,7 @@ fn collect_interp_tiles<'a>(
         Some(row_tv01),
         Some(row_tv02),
     ) = (
-        r_o0.next_chunks_mut(tile_w * nout),
+        r_o0.next(),
         r_ppf.next(),
         r_tp1.next(),
         r_tp2.next(),
@@ -2454,7 +2497,8 @@ fn collect_interp_tiles<'a>(
         if o >= n_outer {
             break;
         }
-        let mut it_o1 = r_o1.as_mut().and_then(|r| r.next_chunks_mut(tile_w * nout));
+        let mut it_o0 = row_o0.chunks_mut(tile_w * nout);
+        let mut it_o1 = next_row_chunks(&mut r_o1, tile_w * nout);
         let mut it_cur = next_row_chunks(&mut r_cur, tile_w);
         let mut it_ass = next_row_chunks(&mut r_ass, tile_w * nout);
         let mut it_phi = next_row_chunks(&mut r_phi, tile_w);
@@ -2595,15 +2639,15 @@ fn process_interp_tile_strided(
 
 #[inline]
 fn write_interp_out(
-    out0: &mut InterpOutTile<'_>,
-    out1: &mut Option<InterpOutTile<'_>>,
+    out0: &mut [f64],
+    out1: &mut Option<&mut [f64]>,
     idx: usize,
     val0: f64,
     val1: f64,
 ) {
-    out0.set(idx, val0);
-    if let Some(o1) = out1.as_mut() {
-        o1.set(idx, val1);
+    out0[idx] = val0;
+    if let Some(o1) = out1.as_deref_mut() {
+        o1[idx] = val1;
     }
 }
 
@@ -3028,7 +3072,7 @@ fn step_interp_level(
                         &ctx.extrap,
                     );
                     let lev = order[cur];
-                    write_interp_out(&mut tile.out0, &mut tile.out1, out_base + lev, val0, val1);
+                    write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     cur += 1;
                 }
             }
@@ -3072,13 +3116,7 @@ fn step_interp_level(
                             ctx.thermo,
                         );
                         let lev = order[cur];
-                        write_interp_out(
-                            &mut tile.out0,
-                            &mut tile.out1,
-                            out_base + lev,
-                            val0,
-                            val1,
-                        );
+                        write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     }
                     cur += 1;
                 }
@@ -3119,13 +3157,7 @@ fn step_interp_level(
                             ctx.thermo,
                         );
                         let lev = order[cur];
-                        write_interp_out(
-                            &mut tile.out0,
-                            &mut tile.out1,
-                            out_base + lev,
-                            val0,
-                            val1,
-                        );
+                        write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     }
                     cur += 1;
                 }
@@ -3136,13 +3168,7 @@ fn step_interp_level(
                         if tp[idx] < p.top_pf1 {
                             let (val0, val1) = p.eval(tlnp[idx], v0_k, v1_k);
                             let lev = order[idx];
-                            write_interp_out(
-                                &mut tile.out0,
-                                &mut tile.out1,
-                                out_base + lev,
-                                val0,
-                                val1,
-                            );
+                            write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                         }
                     }
                 }
@@ -3187,7 +3213,7 @@ fn step_interp_level(
                         ctx.thermo,
                         &ctx.extrap,
                     );
-                    write_interp_out(&mut tile.out0, &mut tile.out1, out_base + lev, val0, val1);
+                    write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     tile.assigned[out_base + lev] = 1;
                 }
             }
@@ -3229,7 +3255,7 @@ fn step_interp_level(
                         ctx.icao_zp,
                         ctx.thermo,
                     );
-                    write_interp_out(&mut tile.out0, &mut tile.out1, out_base + lev, val0, val1);
+                    write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     tile.assigned[out_base + lev] = 1;
                 }
             }
@@ -3255,7 +3281,7 @@ fn step_interp_level(
                 if !pt.is_finite() {
                     if tile.assigned[out_base + lev] == 0 {
                         write_interp_out(
-                            &mut tile.out0,
+                            tile.out0,
                             &mut tile.out1,
                             out_base + lev,
                             f64::NAN,
@@ -3286,19 +3312,13 @@ fn step_interp_level(
                         ctx.icao_zp,
                         ctx.thermo,
                     );
-                    write_interp_out(&mut tile.out0, &mut tile.out1, out_base + lev, val0, val1);
+                    write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     tile.assigned[out_base + lev] = 1;
                 }
                 if let Some(ref p) = ppuv_itpq {
                     if pt < p.top_pf1 {
                         let (val0, val1) = p.eval(lnp, v0_k, v1_k);
-                        write_interp_out(
-                            &mut tile.out0,
-                            &mut tile.out1,
-                            out_base + lev,
-                            val0,
-                            val1,
-                        );
+                        write_interp_out(tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     }
                 }
             }
@@ -3482,6 +3502,9 @@ pub struct StreamingOceanVerticalAccumulator {
     sigma_env: Vec<f64>,
     first_coord: Vec<f64>,
     last_coord: Vec<f64>,
+    last_mono_z: Vec<f64>,
+    last_1d_z: f64,
+    sign_1d: i8,
     first_val: Vec<f64>,
     last_val: Vec<f64>,
     has_wet: Vec<u8>,
@@ -3632,6 +3655,9 @@ impl StreamingOceanVerticalAccumulator {
             sigma_env: vec![f64::NEG_INFINITY; ncol],
             first_coord: vec![f64::NAN; ncol],
             last_coord: vec![f64::NAN; ncol],
+            last_mono_z: vec![f64::NAN; ncol],
+            last_1d_z: f64::NAN,
+            sign_1d: 0,
             first_val: vec![f64::NAN; ncol],
             last_val: vec![f64::NAN; ncol],
             has_wet: vec![0; ncol],
@@ -3814,6 +3840,50 @@ impl StreamingOceanVerticalAccumulator {
         } else {
             &[]
         };
+        if coord_is_1d && matches!(self.mode, OceanStreamMode::Depth { .. }) {
+            let mut prev = self.last_1d_z;
+            let mut sign = self.sign_1d;
+            for (lk, &zk) in coord_1d_buf.iter().enumerate() {
+                let k = k_start + lk;
+                if !zk.is_finite() {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "src_z[{k}] must be finite, got {zk}"
+                    )));
+                }
+                if prev.is_finite() {
+                    if sign == 0 {
+                        if zk > prev {
+                            sign = 1;
+                        } else if zk < prev {
+                            sign = -1;
+                        } else {
+                            return Err(FullposError::InvalidArgument(format!(
+                                "src_z must be finite and strictly monotonic (got {prev}, {zk})"
+                            )));
+                        }
+                    } else if (sign as f64) * zk <= (sign as f64) * prev {
+                        return Err(FullposError::InvalidArgument(format!(
+                            "src_z must be strictly monotonic at index {k}"
+                        )));
+                    }
+                }
+                prev = zk;
+            }
+            self.last_1d_z = prev;
+            self.sign_1d = sign;
+        }
+
+        self.validate_ocean_chunk_coords(
+            chunk_levels,
+            is_cons,
+            coord_is_1d,
+            coord_1d_buf,
+            values_chunk,
+            coord_chunk,
+            n_outer,
+            n_inner,
+            tile_w,
+        )?;
 
         let Self {
             mode,
@@ -3830,6 +3900,7 @@ impl StreamingOceanVerticalAccumulator {
             sigma_env,
             first_coord,
             last_coord,
+            last_mono_z,
             first_val,
             last_val,
             has_wet,
@@ -3857,7 +3928,6 @@ impl StreamingOceanVerticalAccumulator {
             &mut []
         };
 
-        let bad_mono = std::sync::atomic::AtomicBool::new(false);
         let ctx = OceanCtx {
             nout,
             mode: *mode,
@@ -3866,7 +3936,7 @@ impl StreamingOceanVerticalAccumulator {
             dst_coords,
             dst_is_1d: *dst_is_1d,
             dst_order: *dst_order,
-            bad_mono: &bad_mono,
+            coord_is_1d,
         };
 
         let (eff_outer, eff_inner) = if n_inner == 1 {
@@ -3882,6 +3952,7 @@ impl StreamingOceanVerticalAccumulator {
             sigma_env,
             first_coord,
             last_coord,
+            last_mono_z,
             first_val,
             last_val,
             has_wet,
@@ -3931,15 +4002,321 @@ impl StreamingOceanVerticalAccumulator {
                 );
             }
         });
-        if bad_mono.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(FullposError::InvalidArgument(
-                "ocean source coordinates must be strictly monotonic and non-overlapping across wet levels"
-                    .to_string(),
-            ));
-        }
 
         seam.commit_chunk_range(k_start, k_stop, 1)?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_ocean_chunk_coords(
+        &self,
+        chunk_levels: usize,
+        is_cons: bool,
+        coord_is_1d: bool,
+        coord_1d_buf: &[f64],
+        values_chunk: FloatSlice<'_>,
+        coord_chunk: FloatSlice<'_>,
+        n_outer: usize,
+        n_inner: usize,
+        tile_w: usize,
+    ) -> Result<()> {
+        if matches!(self.mode, OceanStreamMode::Isopycnal { .. }) || (coord_is_1d && !is_cons) {
+            return Ok(());
+        }
+        let use_par = should_parallelize(self.ncol.saturating_mul(chunk_levels));
+        let bottom_depth = self.bottom_depth.as_deref();
+        if n_inner == 1 {
+            let range_w = balanced_chunk_size(self.ncol, tile_w, 4_096);
+            if is_cons {
+                try_par_for_each_range_dyn(self.ncol, range_w, use_par, &|j0, j1| {
+                    let mut v_buf = RowBuf::new();
+                    let mut c_buf = RowBuf::new();
+                    for j in j0..j1 {
+                        if bottom_depth
+                            .is_some_and(|b| is_land_bathymetry(b[j], self.positive_down))
+                        {
+                            continue;
+                        }
+                        let v_col =
+                            values_chunk.read_slice_f64(j * chunk_levels, chunk_levels, &mut v_buf);
+                        let c_src = if coord_is_1d {
+                            coord_1d_buf
+                        } else {
+                            let c_len = chunk_levels + 1;
+                            coord_chunk.read_slice_f64(j * c_len, c_len, &mut c_buf)
+                        };
+                        let mut hw = self.has_wet[j];
+                        let mut ss = self.src_sign[j];
+                        let mut lc = self.last_coord[j];
+                        for lk in 0..chunk_levels {
+                            if !validate_ocean_cons_step(
+                                v_col[lk],
+                                c_src[lk],
+                                c_src[lk + 1],
+                                &mut hw,
+                                &mut ss,
+                                &mut lc,
+                            ) {
+                                return Err(ocean_mono_err());
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            } else if bottom_depth.is_none() {
+                try_par_for_each_range_dyn(self.ncol, range_w, use_par, &|j0, j1| {
+                    let mut c_buf = RowBuf::new();
+                    for j in j0..j1 {
+                        let c_src =
+                            coord_chunk.read_slice_f64(j * chunk_levels, chunk_levels, &mut c_buf);
+                        let mut ss = self.src_sign[j];
+                        let mut lc = self.last_mono_z[j];
+                        let mut idx = 0usize;
+                        while (ss == 0 || !lc.is_finite()) && idx < c_src.len() {
+                            if !validate_ocean_depth_step_range(
+                                f64::NEG_INFINITY,
+                                f64::INFINITY,
+                                c_src[idx],
+                                &mut ss,
+                                &mut lc,
+                            ) {
+                                return Err(ocean_mono_err());
+                            }
+                            idx += 1;
+                        }
+                        let tail = &c_src[idx..];
+                        if ss > 0 {
+                            for &zk in tail {
+                                if zk > lc {
+                                    if zk.is_finite() {
+                                        lc = zk;
+                                    }
+                                } else if zk.is_finite() {
+                                    return Err(ocean_mono_err());
+                                }
+                            }
+                        } else if ss < 0 {
+                            for &zk in tail {
+                                if zk < lc {
+                                    if zk.is_finite() {
+                                        lc = zk;
+                                    }
+                                } else if zk.is_finite() {
+                                    return Err(ocean_mono_err());
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            } else {
+                try_par_for_each_range_dyn(self.ncol, range_w, use_par, &|j0, j1| {
+                    let mut c_buf = RowBuf::new();
+                    for j in j0..j1 {
+                        let b_depth = bottom_depth.map(|b| b[j]);
+                        if let Some(h) = b_depth {
+                            if is_land_bathymetry(h, self.positive_down) {
+                                continue;
+                            }
+                        }
+                        let (floor_min, floor_max) =
+                            seafloor_valid_range(b_depth, self.positive_down);
+                        let c_src =
+                            coord_chunk.read_slice_f64(j * chunk_levels, chunk_levels, &mut c_buf);
+                        let mut ss = self.src_sign[j];
+                        let mut lc = self.last_mono_z[j];
+                        for &zk in c_src {
+                            if !validate_ocean_depth_step_range(
+                                floor_min, floor_max, zk, &mut ss, &mut lc,
+                            ) {
+                                return Err(ocean_mono_err());
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            }
+        } else {
+            let tiles_per_outer = n_inner.div_ceil(tile_w);
+            let total_tiles = n_outer.saturating_mul(tiles_per_outer);
+            if is_cons {
+                try_par_for_each_range_dyn(total_tiles, 1, use_par, &|t0, t1| {
+                    let mut v_buf = RowBuf::new();
+                    let mut e0_buf = RowBuf::new();
+                    let mut e1_buf = RowBuf::new();
+                    let mut hw_buf = Vec::with_capacity(tile_w);
+                    let mut ss_buf = Vec::with_capacity(tile_w);
+                    let mut lc_buf = Vec::with_capacity(tile_w);
+                    let mut land_buf = Vec::with_capacity(tile_w);
+                    for t in t0..t1 {
+                        let o = t / tiles_per_outer;
+                        let ci_start = (t % tiles_per_outer) * tile_w;
+                        let tile_cols = (n_inner - ci_start).min(tile_w);
+                        let row_col_start = o * n_inner + ci_start;
+                        hw_buf.clear();
+                        hw_buf.extend_from_slice(
+                            &self.has_wet[row_col_start..row_col_start + tile_cols],
+                        );
+                        ss_buf.clear();
+                        ss_buf.extend_from_slice(
+                            &self.src_sign[row_col_start..row_col_start + tile_cols],
+                        );
+                        lc_buf.clear();
+                        lc_buf.extend_from_slice(
+                            &self.last_coord[row_col_start..row_col_start + tile_cols],
+                        );
+                        let has_bathy = bottom_depth.is_some();
+                        if let Some(bd) = bottom_depth {
+                            land_buf.clear();
+                            for &h in &bd[row_col_start..row_col_start + tile_cols] {
+                                land_buf.push(is_land_bathymetry(h, self.positive_down) as u8);
+                            }
+                        }
+                        if coord_is_1d {
+                            for lk in 0..chunk_levels {
+                                let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
+                                let v_row =
+                                    values_chunk.read_slice_f64(row_off, tile_cols, &mut v_buf);
+                                let e0 = coord_1d_buf[lk];
+                                let e1 = coord_1d_buf[lk + 1];
+                                for lj in 0..tile_cols {
+                                    if has_bathy && land_buf[lj] != 0 {
+                                        continue;
+                                    }
+                                    if !validate_ocean_cons_step(
+                                        v_row[lj],
+                                        e0,
+                                        e1,
+                                        &mut hw_buf[lj],
+                                        &mut ss_buf[lj],
+                                        &mut lc_buf[lj],
+                                    ) {
+                                        return Err(ocean_mono_err());
+                                    }
+                                }
+                            }
+                        } else {
+                            for lk in 0..chunk_levels {
+                                let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
+                                let v_row =
+                                    values_chunk.read_slice_f64(row_off, tile_cols, &mut v_buf);
+                                let c0_off = (o * (chunk_levels + 1) + lk) * n_inner + ci_start;
+                                let e0_row =
+                                    coord_chunk.read_slice_f64(c0_off, tile_cols, &mut e0_buf);
+                                let e1_row = coord_chunk.read_slice_f64(
+                                    c0_off + n_inner,
+                                    tile_cols,
+                                    &mut e1_buf,
+                                );
+                                if has_bathy {
+                                    for lj in 0..tile_cols {
+                                        if land_buf[lj] != 0 {
+                                            continue;
+                                        }
+                                        if !validate_ocean_cons_step(
+                                            v_row[lj],
+                                            e0_row[lj],
+                                            e1_row[lj],
+                                            &mut hw_buf[lj],
+                                            &mut ss_buf[lj],
+                                            &mut lc_buf[lj],
+                                        ) {
+                                            return Err(ocean_mono_err());
+                                        }
+                                    }
+                                } else {
+                                    for lj in 0..tile_cols {
+                                        if !validate_ocean_cons_step(
+                                            v_row[lj],
+                                            e0_row[lj],
+                                            e1_row[lj],
+                                            &mut hw_buf[lj],
+                                            &mut ss_buf[lj],
+                                            &mut lc_buf[lj],
+                                        ) {
+                                            return Err(ocean_mono_err());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            } else {
+                try_par_for_each_range_dyn(total_tiles, 1, use_par, &|t0, t1| {
+                    let mut z_buf = RowBuf::new();
+                    let mut ss_buf = Vec::with_capacity(tile_w);
+                    let mut lc_buf = Vec::with_capacity(tile_w);
+                    let mut lo_buf = Vec::with_capacity(tile_w);
+                    let mut hi_buf = Vec::with_capacity(tile_w);
+                    let mut land_buf = Vec::with_capacity(tile_w);
+                    for t in t0..t1 {
+                        let o = t / tiles_per_outer;
+                        let ci_start = (t % tiles_per_outer) * tile_w;
+                        let tile_cols = (n_inner - ci_start).min(tile_w);
+                        let row_col_start = o * n_inner + ci_start;
+                        ss_buf.clear();
+                        ss_buf.extend_from_slice(
+                            &self.src_sign[row_col_start..row_col_start + tile_cols],
+                        );
+                        lc_buf.clear();
+                        lc_buf.extend_from_slice(
+                            &self.last_mono_z[row_col_start..row_col_start + tile_cols],
+                        );
+                        if let Some(bd) = bottom_depth {
+                            lo_buf.clear();
+                            hi_buf.clear();
+                            land_buf.clear();
+                            for &h in &bd[row_col_start..row_col_start + tile_cols] {
+                                let is_land = is_land_bathymetry(h, self.positive_down);
+                                land_buf.push(is_land as u8);
+                                let (lo, hi) = seafloor_valid_range(Some(h), self.positive_down);
+                                lo_buf.push(lo);
+                                hi_buf.push(hi);
+                            }
+                            for lk in 0..chunk_levels {
+                                let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
+                                let z_row =
+                                    coord_chunk.read_slice_f64(row_off, tile_cols, &mut z_buf);
+                                for lj in 0..tile_cols {
+                                    if land_buf[lj] != 0 {
+                                        continue;
+                                    }
+                                    if !validate_ocean_depth_step_range(
+                                        lo_buf[lj],
+                                        hi_buf[lj],
+                                        z_row[lj],
+                                        &mut ss_buf[lj],
+                                        &mut lc_buf[lj],
+                                    ) {
+                                        return Err(ocean_mono_err());
+                                    }
+                                }
+                            }
+                        } else {
+                            for lk in 0..chunk_levels {
+                                let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
+                                let z_row =
+                                    coord_chunk.read_slice_f64(row_off, tile_cols, &mut z_buf);
+                                for lj in 0..tile_cols {
+                                    if !validate_ocean_depth_step_range(
+                                        f64::NEG_INFINITY,
+                                        f64::INFINITY,
+                                        z_row[lj],
+                                        &mut ss_buf[lj],
+                                        &mut lc_buf[lj],
+                                    ) {
+                                        return Err(ocean_mono_err());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            }
+        }
     }
 }
 
@@ -3954,6 +4331,7 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
             + self.sigma_env.len()
             + self.first_coord.len()
             + self.last_coord.len()
+            + self.last_mono_z.len()
             + self.first_val.len()
             + self.last_val.len()
             + self.pchip_z.len()
@@ -4004,6 +4382,9 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
         reset_vec_with(&mut self.sigma_env, self.ncol, f64::NEG_INFINITY);
         reset_vec_with(&mut self.first_coord, self.ncol, f64::NAN);
         reset_vec_with(&mut self.last_coord, self.ncol, f64::NAN);
+        reset_vec_with(&mut self.last_mono_z, self.ncol, f64::NAN);
+        self.last_1d_z = f64::NAN;
+        self.sign_1d = 0;
         reset_vec_with(&mut self.first_val, self.ncol, f64::NAN);
         reset_vec_with(&mut self.last_val, self.ncol, f64::NAN);
         reset_vec_with(&mut self.has_wet, self.ncol, 0);
@@ -4079,6 +4460,7 @@ impl StreamingAccumulator for StreamingOceanVerticalAccumulator {
         drop(std::mem::take(&mut self.sigma_env));
         drop(std::mem::take(&mut self.first_coord));
         drop(std::mem::take(&mut self.last_coord));
+        drop(std::mem::take(&mut self.last_mono_z));
         drop(std::mem::take(&mut self.first_val));
         drop(std::mem::take(&mut self.last_val));
         drop(std::mem::take(&mut self.has_wet));
@@ -4735,6 +5117,101 @@ fn process_ocean_tile_strided(
     }
 }
 
+const OCEAN_MONO_ERR_MSG: &str =
+    "ocean source coordinates must be strictly monotonic and non-overlapping across wet levels";
+
+#[cold]
+#[inline(never)]
+fn ocean_mono_err() -> FullposError {
+    FullposError::InvalidArgument(OCEAN_MONO_ERR_MSG.to_string())
+}
+
+#[inline(always)]
+fn validate_ocean_cons_step(
+    val: f64,
+    e0: f64,
+    e1: f64,
+    has_wet: &mut u8,
+    src_sign: &mut i8,
+    last_coord: &mut f64,
+) -> bool {
+    if !val.is_finite() || !e0.is_finite() || !e1.is_finite() {
+        return true;
+    }
+    let sign = *src_sign;
+    if *has_wet != 0 {
+        let prev_edge = *last_coord;
+        if sign > 0 {
+            if e0 >= prev_edge && e1 >= e0 {
+                *last_coord = e1;
+                return true;
+            }
+        } else if sign < 0 && e0 <= prev_edge && e1 <= e0 {
+            *last_coord = e1;
+            return true;
+        }
+    }
+    let (a_raw, b_raw) = if sign > 0 {
+        (e0, e1)
+    } else if sign < 0 {
+        (e1, e0)
+    } else if e1 > e0 {
+        *src_sign = 1;
+        (e0, e1)
+    } else if e1 < e0 {
+        *src_sign = -1;
+        (e1, e0)
+    } else {
+        (e0, e1)
+    };
+    if b_raw < a_raw {
+        return false;
+    }
+    let cur_sign = *src_sign;
+    if *has_wet != 0 {
+        let prev_edge = *last_coord;
+        let tol = 1.0e-12 * prev_edge.abs().max(1.0);
+        if (cur_sign >= 0 && a_raw < prev_edge - tol) || (cur_sign < 0 && b_raw > prev_edge + tol) {
+            return false;
+        }
+    }
+    if b_raw > a_raw || cur_sign != 0 {
+        *has_wet = 1;
+        *last_coord = if cur_sign < 0 { a_raw } else { b_raw };
+    }
+    true
+}
+
+#[inline(always)]
+fn validate_ocean_depth_step_range(
+    floor_min: f64,
+    floor_max: f64,
+    zk: f64,
+    src_sign: &mut i8,
+    last_mono_z: &mut f64,
+) -> bool {
+    if !zk.is_finite() || zk < floor_min || zk > floor_max {
+        return true;
+    }
+    let prev = *last_mono_z;
+    if prev.is_finite() {
+        let sign = *src_sign;
+        if sign == 0 {
+            if zk > prev {
+                *src_sign = 1;
+            } else if zk < prev {
+                *src_sign = -1;
+            } else {
+                return false;
+            }
+        } else if !((sign as f64) * zk > (sign as f64) * prev) {
+            return false;
+        }
+    }
+    *last_mono_z = zk;
+    true
+}
+
 struct OceanCtx<'a> {
     nout: usize,
     mode: OceanStreamMode,
@@ -4743,7 +5220,7 @@ struct OceanCtx<'a> {
     dst_coords: &'a [f64],
     dst_is_1d: bool,
     dst_order: DstCoordOrder,
-    bad_mono: &'a std::sync::atomic::AtomicBool,
+    coord_is_1d: bool,
 }
 
 fn validate_ocean_edge_grid(edges: &[f64], ncells: usize, label: &str) -> Result<()> {
@@ -4780,33 +5257,17 @@ fn validate_ocean_edge_grid(edges: &[f64], ncells: usize, label: &str) -> Result
     Ok(())
 }
 
-#[inline]
-fn check_ocean_depth_mono(
-    tile: &mut OceanTile<'_>,
-    lj: usize,
-    zk: f64,
-    ctx: &OceanCtx<'_>,
-) -> bool {
-    if tile.has_wet[lj] == 0 {
-        return true;
-    }
-    let prev = tile.last_coord[lj];
-    let sign = tile.src_sign[lj];
-    if sign == 0 {
+#[inline(always)]
+fn update_ocean_depth_mono_state(tile: &mut OceanTile<'_>, lj: usize, zk: f64) {
+    let prev = tile.last_mono_z[lj];
+    if prev.is_finite() && tile.src_sign[lj] == 0 {
         if zk > prev {
             tile.src_sign[lj] = 1;
-            return true;
-        }
-        if zk < prev {
+        } else if zk < prev {
             tile.src_sign[lj] = -1;
-            return true;
         }
-    } else if (sign as f64) * zk > (sign as f64) * prev {
-        return true;
     }
-    ctx.bad_mono
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    false
+    tile.last_mono_z[lj] = zk;
 }
 
 struct OceanTile<'a> {
@@ -4817,6 +5278,7 @@ struct OceanTile<'a> {
     sigma_env: &'a mut [f64],
     first_coord: &'a mut [f64],
     last_coord: &'a mut [f64],
+    last_mono_z: &'a mut [f64],
     first_val: &'a mut [f64],
     last_val: &'a mut [f64],
     has_wet: &'a mut [u8],
@@ -4839,6 +5301,7 @@ fn collect_ocean_tiles<'a>(
     sigma_env: &'a mut [f64],
     first_coord: &'a mut [f64],
     last_coord: &'a mut [f64],
+    last_mono_z: &'a mut [f64],
     first_val: &'a mut [f64],
     last_val: &'a mut [f64],
     has_wet: &'a mut [u8],
@@ -4867,6 +5330,7 @@ fn collect_ocean_tiles<'a>(
     let mut r_sig = sigma_env.chunks_exact_mut(n_inner);
     let mut r_fc = first_coord.chunks_exact_mut(n_inner);
     let mut r_lc = last_coord.chunks_exact_mut(n_inner);
+    let mut r_lmz = last_mono_z.chunks_exact_mut(n_inner);
     let mut r_fv = first_val.chunks_exact_mut(n_inner);
     let mut r_lv = last_val.chunks_exact_mut(n_inner);
     let mut r_hw = has_wet.chunks_exact_mut(n_inner);
@@ -4886,6 +5350,7 @@ fn collect_ocean_tiles<'a>(
         Some(row_sig),
         Some(row_fc),
         Some(row_lc),
+        Some(row_lmz),
         Some(row_fv),
         Some(row_lv),
         Some(row_hw),
@@ -4898,6 +5363,7 @@ fn collect_ocean_tiles<'a>(
         r_sig.next(),
         r_fc.next(),
         r_lc.next(),
+        r_lmz.next(),
         r_fv.next(),
         r_lv.next(),
         r_hw.next(),
@@ -4915,6 +5381,7 @@ fn collect_ocean_tiles<'a>(
         let mut it_sig = row_sig.chunks_mut(tile_w);
         let mut it_fc = row_fc.chunks_mut(tile_w);
         let mut it_lc = row_lc.chunks_mut(tile_w);
+        let mut it_lmz = row_lmz.chunks_mut(tile_w);
         let mut it_fv = row_fv.chunks_mut(tile_w);
         let mut it_lv = row_lv.chunks_mut(tile_w);
         let mut it_hw = row_hw.chunks_mut(tile_w);
@@ -4934,6 +5401,7 @@ fn collect_ocean_tiles<'a>(
             Some(sig),
             Some(fc),
             Some(lc),
+            Some(lmz),
             Some(fv),
             Some(lv),
             Some(hw),
@@ -4946,6 +5414,7 @@ fn collect_ocean_tiles<'a>(
             it_sig.next(),
             it_fc.next(),
             it_lc.next(),
+            it_lmz.next(),
             it_fv.next(),
             it_lv.next(),
             it_hw.next(),
@@ -4964,6 +5433,7 @@ fn collect_ocean_tiles<'a>(
                     sigma_env: sig,
                     first_coord: fc,
                     last_coord: lc,
+                    last_mono_z: lmz,
                     first_val: fv,
                     last_val: lv,
                     has_wet: hw,
@@ -5013,21 +5483,7 @@ fn step_ocean_cons_level(
     } else {
         (e0, e1)
     };
-    if b_raw < a_raw {
-        ctx.bad_mono
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        return;
-    }
     let cur_sign = tile.src_sign[lj];
-    if tile.has_wet[lj] != 0 {
-        let prev_edge = tile.last_coord[lj];
-        let tol = 1.0e-12 * prev_edge.abs().max(1.0);
-        if (cur_sign >= 0 && a_raw < prev_edge - tol) || (cur_sign < 0 && b_raw > prev_edge + tol) {
-            ctx.bad_mono
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
-    }
     if b_raw > a_raw || cur_sign != 0 {
         tile.has_wet[lj] = 1;
         tile.last_coord[lj] = if cur_sign < 0 { a_raw } else { b_raw };
@@ -5102,7 +5558,11 @@ fn step_ocean_depth_linear_level(
     let dst_off = if ctx.dst_is_1d { 0 } else { j * nout };
     let dst_slice = &ctx.dst_coords[dst_off..dst_off + nout];
     let (floor_min, floor_max) = seafloor_valid_range(b_depth, ctx.positive_down);
-    let wet = zk.is_finite() && val.is_finite() && zk >= floor_min && zk <= floor_max;
+    let coord_valid = zk.is_finite() && zk >= floor_min && zk <= floor_max;
+    if !ctx.coord_is_1d && coord_valid {
+        update_ocean_depth_mono_state(tile, lj, zk);
+    }
+    let wet = coord_valid && val.is_finite();
     if !wet {
         if tile.pchip_len[lj] == 1 && tile.prev_z[lj].is_finite() && tile.prev_v[lj].is_finite() {
             emit_single_point_match(
@@ -5120,9 +5580,6 @@ fn step_ocean_depth_linear_level(
         tile.pchip_len[lj] = 0;
         tile.prev_z[lj] = f64::NAN;
         tile.prev_v[lj] = f64::NAN;
-        return;
-    }
-    if !check_ocean_depth_mono(tile, lj, zk, ctx) {
         return;
     }
     if tile.has_wet[lj] == 0 {
@@ -5184,7 +5641,11 @@ fn step_ocean_depth_pchip_level(
     let dst_off = if ctx.dst_is_1d { 0 } else { j * nout };
     let dst_slice = &ctx.dst_coords[dst_off..dst_off + nout];
     let (floor_min, floor_max) = seafloor_valid_range(b_depth, ctx.positive_down);
-    let wet = zk.is_finite() && val.is_finite() && zk >= floor_min && zk <= floor_max;
+    let coord_valid = zk.is_finite() && zk >= floor_min && zk <= floor_max;
+    if !ctx.coord_is_1d && coord_valid {
+        update_ocean_depth_mono_state(tile, lj, zk);
+    }
+    let wet = coord_valid && val.is_finite();
     if !wet {
         let pbase = lj * 4;
         let plen = tile.pchip_len[lj] as usize;
@@ -5205,9 +5666,6 @@ fn step_ocean_depth_pchip_level(
         tile.pchip_len[lj] = 0;
         tile.prev_z[lj] = f64::NAN;
         tile.prev_v[lj] = f64::NAN;
-        return;
-    }
-    if !check_ocean_depth_mono(tile, lj, zk, ctx) {
         return;
     }
     if tile.has_wet[lj] == 0 {
@@ -6410,6 +6868,186 @@ mod streaming_remap_parity_tests {
             assert!(acc_nm
                 .update_chunk(2, 3, &[3.0_f64], &[15.0_f64], true, None, None, 1, 1)
                 .is_err());
+
+            // Inverted and duplicate finite src_z on NaN values (1D & 3D, all-NaN, interior & trailing NaN)
+            for coord_is_1d in [true, false] {
+                for (vals, coords) in [
+                    ([f64::NAN, f64::NAN, f64::NAN], [10.0_f64, 50.0, 30.0]),
+                    ([1.0, f64::NAN, 3.0], [10.0, 50.0, 30.0]),
+                    ([1.0, 2.0, f64::NAN], [10.0, 50.0, 30.0]),
+                    ([1.0, f64::NAN, 3.0], [10.0, 10.0, 30.0]),
+                    ([1.0, 2.0, f64::NAN], [10.0, 20.0, 20.0]),
+                ] {
+                    let mut acc_nan_nm = StreamingOceanVerticalAccumulator::new(
+                        OceanStreamMode::Depth {
+                            method,
+                            extrapolate: OceanExtrapolateMode::Nan,
+                        },
+                        1,
+                        3,
+                        &[20.0],
+                        true,
+                        1,
+                        None,
+                        true,
+                        8,
+                    )
+                    .unwrap();
+                    let err = acc_nan_nm
+                        .update_chunk(0, 3, &vals, &coords, coord_is_1d, None, None, 1, 1)
+                        .unwrap_err();
+                    assert!(matches!(err, FullposError::InvalidArgument(_)));
+                }
+            }
+
+            // Non-finite 1D src_z and invalid 1D src_z on land-masked column must fail
+            for bad_1d in [[10.0_f64, f64::NAN, 30.0], [10.0_f64, 50.0, 30.0]] {
+                let mut acc_land_1d = StreamingOceanVerticalAccumulator::new(
+                    OceanStreamMode::Depth {
+                        method,
+                        extrapolate: OceanExtrapolateMode::Nan,
+                    },
+                    1,
+                    3,
+                    &[20.0],
+                    true,
+                    1,
+                    Some(&[0.0]),
+                    true,
+                    8,
+                )
+                .unwrap();
+                let err = acc_land_1d
+                    .update_chunk(
+                        0,
+                        3,
+                        &[f64::NAN, f64::NAN, f64::NAN],
+                        &bad_1d,
+                        true,
+                        None,
+                        None,
+                        1,
+                        1,
+                    )
+                    .unwrap_err();
+                assert!(matches!(err, FullposError::InvalidArgument(_)));
+            }
+
+            // Non-finite 3D src_z skips monotonicity without poisoning last_mono_z,
+            // and below-seafloor 3D levels stay excluded from per-column monotonicity checks.
+            let mut acc_3d_ok = StreamingOceanVerticalAccumulator::new(
+                OceanStreamMode::Depth {
+                    method,
+                    extrapolate: OceanExtrapolateMode::Nan,
+                },
+                1,
+                6,
+                &[15.0, 25.0],
+                true,
+                2,
+                Some(&[100.0]),
+                true,
+                8,
+            )
+            .unwrap();
+            acc_3d_ok
+                .update_chunk(
+                    0,
+                    6,
+                    &[f64::NAN, 1.0_f64, 3.0, f64::NAN, 5.0, f64::NAN],
+                    &[f64::NAN, 10.0_f64, 20.0, f64::NAN, 30.0, 200.0],
+                    false,
+                    None,
+                    None,
+                    1,
+                    1,
+                )
+                .unwrap();
+            let got_3d_ok = acc_3d_ok.finalize().unwrap();
+            assert!((got_3d_ok[0] - 2.0).abs() < 1.0e-12);
+            assert!(got_3d_ok[1].is_nan());
+
+            // Below-seafloor inverted 3D src_z stays excluded from per-column checks
+            let mut acc_3d_below = StreamingOceanVerticalAccumulator::new(
+                OceanStreamMode::Depth {
+                    method,
+                    extrapolate: OceanExtrapolateMode::Nan,
+                },
+                1,
+                4,
+                &[15.0],
+                true,
+                1,
+                Some(&[100.0]),
+                true,
+                8,
+            )
+            .unwrap();
+            acc_3d_below
+                .update_chunk(
+                    0,
+                    4,
+                    &[1.0_f64, 3.0, f64::NAN, f64::NAN],
+                    &[10.0_f64, 20.0, 300.0, 200.0],
+                    false,
+                    None,
+                    None,
+                    1,
+                    1,
+                )
+                .unwrap();
+            let got_3d_below = acc_3d_below.finalize().unwrap();
+            assert!((got_3d_below[0] - 2.0).abs() < 1.0e-12);
+
+            // Valid monotonic column with trailing NaN under Clamp still clamps to last wet level
+            for coord_is_1d in [true, false] {
+                let mut acc_clamp = StreamingOceanVerticalAccumulator::new(
+                    OceanStreamMode::Depth {
+                        method,
+                        extrapolate: OceanExtrapolateMode::Clamp,
+                    },
+                    1,
+                    3,
+                    &[5.0, 15.0, 25.0, 35.0],
+                    true,
+                    4,
+                    None,
+                    true,
+                    8,
+                )
+                .unwrap();
+                acc_clamp
+                    .update_chunk(
+                        0,
+                        2,
+                        &[10.0_f64, 20.0],
+                        &[10.0_f64, 20.0],
+                        coord_is_1d,
+                        None,
+                        None,
+                        1,
+                        1,
+                    )
+                    .unwrap();
+                acc_clamp
+                    .update_chunk(
+                        2,
+                        3,
+                        &[f64::NAN],
+                        &[30.0_f64],
+                        coord_is_1d,
+                        None,
+                        None,
+                        1,
+                        1,
+                    )
+                    .unwrap();
+                let got_clamp = acc_clamp.finalize().unwrap();
+                assert!((got_clamp[0] - 10.0).abs() < 1.0e-12);
+                assert!((got_clamp[1] - 15.0).abs() < 1.0e-12);
+                assert!((got_clamp[2] - 20.0).abs() < 1.0e-12);
+                assert!((got_clamp[3] - 20.0).abs() < 1.0e-12);
+            }
         }
 
         let mut acc_bad_src_edges = StreamingOceanVerticalAccumulator::new(
@@ -7117,5 +7755,646 @@ mod streaming_remap_parity_tests {
         .expect("reversed target hybrid at ncol==0 should succeed");
         assert_eq!(acc.ncol(), 0);
         assert!(acc.tgt_hybrid_rev);
+    }
+
+    #[test]
+    fn conservative_remap_retry_atomicity_nd_contiguous_and_strided() {
+        let ncol = 4usize;
+        let nlev = 4usize;
+        let nout = 2usize;
+        let tgt_asc = [100.0_f64, 500.0, 900.0];
+
+        // 4 columns x 4 levels
+        let q_c0_contig = [
+            10.0_f64, 20.0, // col 0
+            30.0, 40.0, // col 1
+            50.0, 60.0, // col 2
+            70.0, 80.0, // col 3
+        ];
+        let q_c1_contig = [
+            15.0_f64, 25.0, // col 0
+            35.0, 45.0, // col 1
+            55.0, 65.0, // col 2
+            75.0, 85.0, // col 3
+        ];
+
+        for desc in [false, true] {
+            let (p_c0_good_col, p_c1_good_col) = if !desc {
+                ([100.0_f64, 300.0, 500.0], [500.0_f64, 700.0, 900.0])
+            } else {
+                ([900.0_f64, 700.0, 500.0], [500.0_f64, 300.0, 100.0])
+            };
+            let mut p_c0_contig = Vec::with_capacity(ncol * 3);
+            let mut p_c1_contig = Vec::with_capacity(ncol * 3);
+            for _ in 0..ncol {
+                p_c0_contig.extend_from_slice(&p_c0_good_col);
+                p_c1_contig.extend_from_slice(&p_c1_good_col);
+            }
+
+            for method in [
+                ConservativeRemapMethod::PiecewiseConstant,
+                ConservativeRemapMethod::Ppm,
+            ] {
+                let cfg = ConservativeRemapConfig {
+                    method,
+                    out_of_bounds: OutOfBoundsPolicy::Nan,
+                    positive_definite: false,
+                };
+                for strided in [false, true] {
+                    let (n_outer, n_inner) = if strided { (2, 2) } else { (ncol, 1) };
+                    let to_layout = |src: &[f64], lev_len: usize| -> Vec<f64> {
+                        if !strided {
+                            return src.to_vec();
+                        }
+                        let mut out = vec![0.0_f64; src.len()];
+                        for o in 0..n_outer {
+                            for lk in 0..lev_len {
+                                for ci in 0..n_inner {
+                                    let j = o * n_inner + ci;
+                                    out[(o * lev_len + lk) * n_inner + ci] = src[j * lev_len + lk];
+                                }
+                            }
+                        }
+                        out
+                    };
+
+                    let q0 = to_layout(&q_c0_contig, 2);
+                    let q1 = to_layout(&q_c1_contig, 2);
+                    let p0_good = to_layout(&p_c0_contig, 3);
+                    let p1_good = to_layout(&p_c1_contig, 3);
+
+                    // Clean reference run
+                    let mut ref_acc = StreamingConservativeRemapAccumulator::new_pressures(
+                        ncol, nlev, None, &tgt_asc, true, nout, cfg, 8,
+                    )
+                    .unwrap();
+                    ref_acc
+                        .update_chunk(0, 2, &q0, Some(&p0_good), false, n_outer, n_inner)
+                        .unwrap();
+                    ref_acc
+                        .update_chunk(2, 4, &q1, Some(&p1_good), false, n_outer, n_inner)
+                        .unwrap();
+                    let expected = ref_acc.finalize().unwrap();
+
+                    // Failed chunk 0 (non-monotonic on last column) -> retry chunk 0 -> chunk 1
+                    let mut p0_bad_contig = p_c0_contig.clone();
+                    p0_bad_contig[3 * 3 + 2] = p0_bad_contig[3 * 3]; // equal endpoints / reversed
+                    let p0_bad = to_layout(&p0_bad_contig, 3);
+
+                    let mut acc0 = StreamingConservativeRemapAccumulator::new_pressures(
+                        ncol, nlev, None, &tgt_asc, true, nout, cfg, 8,
+                    )
+                    .unwrap();
+                    assert!(acc0
+                        .update_chunk(0, 2, &q0, Some(&p0_bad), false, n_outer, n_inner)
+                        .is_err());
+                    acc0.update_chunk(0, 2, &q0, Some(&p0_good), false, n_outer, n_inner)
+                        .unwrap();
+                    acc0.update_chunk(2, 4, &q1, Some(&p1_good), false, n_outer, n_inner)
+                        .unwrap();
+                    let got0 = acc0.finalize().unwrap();
+                    assert_slice_close_nan(
+                        &got0,
+                        &expected,
+                        1e-12,
+                        &format!("remap_c0_retry_desc{desc}_{method:?}_strided{strided}"),
+                    );
+
+                    // Valid chunk 0 -> failed chunk 1 (discontinuous seam on last column) -> retry chunk 1
+                    let mut p1_bad_contig = p_c1_contig.clone();
+                    p1_bad_contig[3 * 3] = 550.0; // breaks continuity with 500.0
+                    let p1_bad = to_layout(&p1_bad_contig, 3);
+
+                    let mut acc1 = StreamingConservativeRemapAccumulator::new_pressures(
+                        ncol, nlev, None, &tgt_asc, true, nout, cfg, 8,
+                    )
+                    .unwrap();
+                    acc1.update_chunk(0, 2, &q0, Some(&p0_good), false, n_outer, n_inner)
+                        .unwrap();
+                    assert!(acc1
+                        .update_chunk(2, 4, &q1, Some(&p1_bad), false, n_outer, n_inner)
+                        .is_err());
+                    acc1.update_chunk(2, 4, &q1, Some(&p1_good), false, n_outer, n_inner)
+                        .unwrap();
+                    let got1 = acc1.finalize().unwrap();
+                    assert_slice_close_nan(
+                        &got1,
+                        &expected,
+                        1e-12,
+                        &format!("remap_c1_retry_desc{desc}_{method:?}_strided{strided}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conservative_remap_retry_atomicity_1d_and_hybrid() {
+        let ncol = 2usize;
+        let nlev = 4usize;
+        let nout = 2usize;
+        let tgt = [100.0_f64, 500.0, 900.0];
+        let cfg = ConservativeRemapConfig {
+            method: ConservativeRemapMethod::PiecewiseConstant,
+            out_of_bounds: OutOfBoundsPolicy::Nan,
+            positive_definite: false,
+        };
+        let q0 = [10.0_f64, 20.0, 30.0, 40.0];
+        let q1 = [15.0_f64, 25.0, 35.0, 45.0];
+
+        // 1D chunked pressures (ascending and descending)
+        for (p0_good, p0_bad, p1_good, p1_bad) in [
+            (
+                [100.0_f64, 300.0, 500.0],
+                [100.0_f64, 300.0, 250.0],
+                [500.0_f64, 700.0, 900.0],
+                [520.0_f64, 700.0, 900.0],
+            ),
+            (
+                [900.0_f64, 700.0, 500.0],
+                [900.0_f64, 700.0, 750.0],
+                [500.0_f64, 300.0, 100.0],
+                [480.0_f64, 300.0, 100.0],
+            ),
+        ] {
+            let mut ref_acc = StreamingConservativeRemapAccumulator::new_pressures(
+                ncol, nlev, None, &tgt, true, nout, cfg, 8,
+            )
+            .unwrap();
+            ref_acc
+                .update_chunk(0, 2, &q0, Some(&p0_good), true, ncol, 1)
+                .unwrap();
+            ref_acc
+                .update_chunk(2, 4, &q1, Some(&p1_good), true, ncol, 1)
+                .unwrap();
+            let expected = ref_acc.finalize().unwrap();
+
+            let mut acc = StreamingConservativeRemapAccumulator::new_pressures(
+                ncol, nlev, None, &tgt, true, nout, cfg, 8,
+            )
+            .unwrap();
+            assert!(acc
+                .update_chunk(0, 2, &q0, Some(&p0_bad), true, ncol, 1)
+                .is_err());
+            acc.update_chunk(0, 2, &q0, Some(&p0_good), true, ncol, 1)
+                .unwrap();
+            assert!(acc
+                .update_chunk(2, 4, &q1, Some(&p1_bad), true, ncol, 1)
+                .is_err());
+            acc.update_chunk(2, 4, &q1, Some(&p1_good), true, ncol, 1)
+                .unwrap();
+            let got = acc.finalize().unwrap();
+            assert_slice_close_nan(&got, &expected, 1e-12, "remap_1d_retry");
+        }
+
+        // Hybrid pressures: invalid/non-monotonic ps rejected at construction time
+        let ak = [100.0_f64, 200.0, 300.0, 200.0, 0.0];
+        let bk = [0.0_f64, 0.2, 0.4, 0.7, 1.0];
+        let ps = [1000.0_f64, 1000.0];
+        let tgt_hyb = [100.0_f64, 600.0, 1000.0];
+
+        assert!(
+            StreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
+                &ak,
+                &bk,
+                &[1000.0, -1000.0],
+                &tgt_hyb,
+                true,
+                nout,
+                cfg,
+                8,
+            )
+            .is_err()
+        );
+        assert!(
+            StreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
+                &ak,
+                &bk,
+                &[1000.0, 100.0],
+                &tgt_hyb,
+                true,
+                nout,
+                cfg,
+                8,
+            )
+            .is_err()
+        );
+
+        let mut ref_hyb = StreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
+            &ak, &bk, &ps, &tgt_hyb, true, nout, cfg, 8,
+        )
+        .unwrap();
+        let q_full = [
+            q0[0], q0[1], q1[0], q1[1], // col 0
+            q0[2], q0[3], q1[2], q1[3], // col 1
+        ];
+        ref_hyb
+            .update_chunk::<f64, f64>(0, 4, &q_full, None, false, ncol, 1)
+            .unwrap();
+        let expected_hyb = ref_hyb.finalize().unwrap();
+
+        let mut hyb = StreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
+            &ak, &bk, &ps, &tgt_hyb, true, nout, cfg, 8,
+        )
+        .unwrap();
+        hyb.update_chunk::<f64, f64>(0, 2, &q0, None, false, ncol, 1)
+            .unwrap();
+        hyb.update_chunk::<f64, f64>(2, 4, &q1, None, false, ncol, 1)
+            .unwrap();
+        let got_hyb = hyb.finalize().unwrap();
+        assert_slice_close_nan(&got_hyb, &expected_hyb, 1e-12, "remap_hybrid_chunked");
+    }
+
+    #[test]
+    fn ocean_conservative_depth_retry_atomicity() {
+        let ncol = 4usize;
+        let nlev = 4usize;
+        let nout = 2usize;
+        let dst_edges = [0.0_f64, 50.0, 100.0];
+
+        let v_c0_contig = [10.0_f64, 20.0, 12.0, 22.0, 14.0, 24.0, 16.0, 26.0];
+        let v_c1_contig = [30.0_f64, 40.0, 32.0, 42.0, 34.0, 44.0, 36.0, 46.0];
+        let e0_good_1d = [0.0_f64, 25.0, 50.0];
+        let e1_good_1d = [50.0_f64, 75.0, 100.0];
+
+        let mut e0_good_nd = Vec::with_capacity(ncol * 3);
+        let mut e1_good_nd = Vec::with_capacity(ncol * 3);
+        for _ in 0..ncol {
+            e0_good_nd.extend_from_slice(&e0_good_1d);
+            e1_good_nd.extend_from_slice(&e1_good_1d);
+        }
+
+        for coord_is_1d in [false, true] {
+            for strided in [false, true] {
+                let (n_outer, n_inner) = if strided { (2, 2) } else { (ncol, 1) };
+                let to_layout = |src: &[f64], lev_len: usize| -> Vec<f64> {
+                    if !strided {
+                        return src.to_vec();
+                    }
+                    let mut out = vec![0.0_f64; src.len()];
+                    for o in 0..n_outer {
+                        for lk in 0..lev_len {
+                            for ci in 0..n_inner {
+                                let j = o * n_inner + ci;
+                                out[(o * lev_len + lk) * n_inner + ci] = src[j * lev_len + lk];
+                            }
+                        }
+                    }
+                    out
+                };
+
+                let v0 = to_layout(&v_c0_contig, 2);
+                let v1 = to_layout(&v_c1_contig, 2);
+                let c0_good = if coord_is_1d {
+                    e0_good_1d.to_vec()
+                } else {
+                    to_layout(&e0_good_nd, 3)
+                };
+                let c1_good = if coord_is_1d {
+                    e1_good_1d.to_vec()
+                } else {
+                    to_layout(&e1_good_nd, 3)
+                };
+
+                let mut ref_acc = StreamingOceanVerticalAccumulator::new(
+                    OceanStreamMode::ConservativeDepth,
+                    ncol,
+                    nlev,
+                    &dst_edges,
+                    true,
+                    nout,
+                    None,
+                    true,
+                    8,
+                )
+                .unwrap();
+                ref_acc
+                    .update_chunk::<f64, f64>(
+                        0,
+                        2,
+                        &v0,
+                        &c0_good,
+                        coord_is_1d,
+                        None,
+                        None,
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+                ref_acc
+                    .update_chunk::<f64, f64>(
+                        2,
+                        4,
+                        &v1,
+                        &c1_good,
+                        coord_is_1d,
+                        None,
+                        None,
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+                let expected = ref_acc.finalize().unwrap();
+
+                // Bad chunk 0 (overlapping/reversed edge on last column or 1D)
+                let c0_bad = if coord_is_1d {
+                    vec![0.0_f64, 25.0, 20.0]
+                } else {
+                    let mut bad = e0_good_nd.clone();
+                    bad[3 * 3 + 2] = 20.0;
+                    to_layout(&bad, 3)
+                };
+                // Bad chunk 1 (overlapping previous chunk edge 50.0 -> 40.0)
+                let c1_bad = if coord_is_1d {
+                    vec![40.0_f64, 75.0, 100.0]
+                } else {
+                    let mut bad = e1_good_nd.clone();
+                    bad[3 * 3] = 40.0;
+                    to_layout(&bad, 3)
+                };
+
+                let mut acc = StreamingOceanVerticalAccumulator::new(
+                    OceanStreamMode::ConservativeDepth,
+                    ncol,
+                    nlev,
+                    &dst_edges,
+                    true,
+                    nout,
+                    None,
+                    true,
+                    8,
+                )
+                .unwrap();
+                assert!(acc
+                    .update_chunk::<f64, f64>(
+                        0,
+                        2,
+                        &v0,
+                        &c0_bad,
+                        coord_is_1d,
+                        None,
+                        None,
+                        n_outer,
+                        n_inner,
+                    )
+                    .is_err());
+                acc.update_chunk::<f64, f64>(
+                    0,
+                    2,
+                    &v0,
+                    &c0_good,
+                    coord_is_1d,
+                    None,
+                    None,
+                    n_outer,
+                    n_inner,
+                )
+                .unwrap();
+                assert!(acc
+                    .update_chunk::<f64, f64>(
+                        2,
+                        4,
+                        &v1,
+                        &c1_bad,
+                        coord_is_1d,
+                        None,
+                        None,
+                        n_outer,
+                        n_inner,
+                    )
+                    .is_err());
+                acc.update_chunk::<f64, f64>(
+                    2,
+                    4,
+                    &v1,
+                    &c1_good,
+                    coord_is_1d,
+                    None,
+                    None,
+                    n_outer,
+                    n_inner,
+                )
+                .unwrap();
+                let got = acc.finalize().unwrap();
+                assert_slice_close_nan(
+                    &got,
+                    &expected,
+                    1e-12,
+                    &format!("ocean_cons_retry_1d{coord_is_1d}_strided{strided}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ocean_depth_linear_and_pchip_retry_atomicity() {
+        let ncol = 4usize;
+        let nlev = 6usize;
+        let nout = 3usize;
+        let dst_z = [15.0_f64, 35.0, 55.0];
+        // Column 2 has seafloor at 45.0 so levels > 45.0 are dry (out of seafloor range)
+        let bottom_depth = [100.0_f64, 100.0, 45.0, 100.0];
+
+        let v_c0_contig = [
+            10.0_f64, 20.0, 30.0, // col 0
+            11.0, 21.0, 31.0, // col 1
+            12.0, 22.0, 32.0, // col 2
+            13.0, 23.0, 33.0, // col 3
+        ];
+        let v_c1_contig = [
+            40.0_f64,
+            50.0,
+            60.0, // col 0
+            41.0,
+            51.0,
+            61.0, // col 1
+            42.0,
+            f64::NAN,
+            62.0, // col 2 (dry via seafloor & NaN)
+            43.0,
+            53.0,
+            63.0, // col 3
+        ];
+        let z0_good_1d = [10.0_f64, 20.0, 30.0];
+        let z1_good_1d = [40.0_f64, 50.0, 60.0];
+
+        let mut z0_good_nd = Vec::with_capacity(ncol * 3);
+        let mut z1_good_nd = Vec::with_capacity(ncol * 3);
+        for j in 0..ncol {
+            z0_good_nd.extend_from_slice(&z0_good_1d);
+            if j == 2 {
+                // Non-finite and out-of-order dry levels beyond seafloor (45.0) must be ignored
+                z1_good_nd.extend_from_slice(&[40.0, f64::NAN, 55.0]);
+            } else {
+                z1_good_nd.extend_from_slice(&z1_good_1d);
+            }
+        }
+
+        for method in [OceanDepthMethod::Linear, OceanDepthMethod::Pchip] {
+            let mode = OceanStreamMode::Depth {
+                method,
+                extrapolate: OceanExtrapolateMode::Nan,
+            };
+            for coord_is_1d in [false, true] {
+                for strided in [false, true] {
+                    let (n_outer, n_inner) = if strided { (2, 2) } else { (ncol, 1) };
+                    let to_layout = |src: &[f64], lev_len: usize| -> Vec<f64> {
+                        if !strided {
+                            return src.to_vec();
+                        }
+                        let mut out = vec![0.0_f64; src.len()];
+                        for o in 0..n_outer {
+                            for lk in 0..lev_len {
+                                for ci in 0..n_inner {
+                                    let j = o * n_inner + ci;
+                                    out[(o * lev_len + lk) * n_inner + ci] = src[j * lev_len + lk];
+                                }
+                            }
+                        }
+                        out
+                    };
+
+                    let v0 = to_layout(&v_c0_contig, 3);
+                    let v1 = to_layout(&v_c1_contig, 3);
+                    let c0_good = if coord_is_1d {
+                        z0_good_1d.to_vec()
+                    } else {
+                        to_layout(&z0_good_nd, 3)
+                    };
+                    let c1_good = if coord_is_1d {
+                        z1_good_1d.to_vec()
+                    } else {
+                        to_layout(&z1_good_nd, 3)
+                    };
+
+                    let mut ref_acc = StreamingOceanVerticalAccumulator::new(
+                        mode,
+                        ncol,
+                        nlev,
+                        &dst_z,
+                        true,
+                        nout,
+                        Some(&bottom_depth),
+                        true,
+                        8,
+                    )
+                    .unwrap();
+                    ref_acc
+                        .update_chunk::<f64, f64>(
+                            0,
+                            3,
+                            &v0,
+                            &c0_good,
+                            coord_is_1d,
+                            None,
+                            None,
+                            n_outer,
+                            n_inner,
+                        )
+                        .unwrap();
+                    ref_acc
+                        .update_chunk::<f64, f64>(
+                            3,
+                            6,
+                            &v1,
+                            &c1_good,
+                            coord_is_1d,
+                            None,
+                            None,
+                            n_outer,
+                            n_inner,
+                        )
+                        .unwrap();
+                    let expected = ref_acc.finalize().unwrap();
+
+                    // Bad chunk 0 (non-monotonic wet level on last column or 1D)
+                    let c0_bad = if coord_is_1d {
+                        vec![10.0_f64, 20.0, 15.0]
+                    } else {
+                        let mut bad = z0_good_nd.clone();
+                        bad[3 * 3 + 2] = 15.0;
+                        to_layout(&bad, 3)
+                    };
+                    // Bad chunk 1 (non-monotonic across chunk seam 30.0 -> 25.0)
+                    let c1_bad = if coord_is_1d {
+                        vec![25.0_f64, 50.0, 60.0]
+                    } else {
+                        let mut bad = z1_good_nd.clone();
+                        bad[3 * 3] = 25.0;
+                        to_layout(&bad, 3)
+                    };
+
+                    let mut acc = StreamingOceanVerticalAccumulator::new(
+                        mode,
+                        ncol,
+                        nlev,
+                        &dst_z,
+                        true,
+                        nout,
+                        Some(&bottom_depth),
+                        true,
+                        8,
+                    )
+                    .unwrap();
+                    assert!(acc
+                        .update_chunk::<f64, f64>(
+                            0,
+                            3,
+                            &v0,
+                            &c0_bad,
+                            coord_is_1d,
+                            None,
+                            None,
+                            n_outer,
+                            n_inner,
+                        )
+                        .is_err());
+                    acc.update_chunk::<f64, f64>(
+                        0,
+                        3,
+                        &v0,
+                        &c0_good,
+                        coord_is_1d,
+                        None,
+                        None,
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+                    assert!(acc
+                        .update_chunk::<f64, f64>(
+                            3,
+                            6,
+                            &v1,
+                            &c1_bad,
+                            coord_is_1d,
+                            None,
+                            None,
+                            n_outer,
+                            n_inner,
+                        )
+                        .is_err());
+                    acc.update_chunk::<f64, f64>(
+                        3,
+                        6,
+                        &v1,
+                        &c1_good,
+                        coord_is_1d,
+                        None,
+                        None,
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+                    let got = acc.finalize().unwrap();
+                    assert_slice_close_nan(
+                        &got,
+                        &expected,
+                        1e-12,
+                        &format!("ocean_depth_{method:?}_retry_1d{coord_is_1d}_strided{strided}"),
+                    );
+                }
+            }
+        }
     }
 }

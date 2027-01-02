@@ -11,16 +11,18 @@ across all 7 FullPos grid families), and ``output = "omega" | "w" | "sigma_dot"`
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from .._grid_utils import (
     RegularGridOrient,
+    _chunk_slices,
     _resolve_regular_grid_orient,
     _validate_regular_coord_alignment,
 )
-from .._resource_budget import scoped_threads
+from .._resource_budget import resolve_slab_chunk_size, scoped_threads
 from .._xarray_compat import (
     import_xarray,
     is_dask_array,
@@ -258,18 +260,98 @@ def _compute_divergence_from_uv_da(
         orient = _resolve_regular_grid_orient(u_ord, hdims, grid_obj)
         h_axes = tuple(range(len(lead_dims), len(ordered_dims)))
         axis_arg: int | tuple[int, ...] = h_axes[0] if len(h_axes) == 1 else h_axes
-        u_in = orient.to_canonical(np.asarray(u_ord.values))
-        v_in = orient.to_canonical(np.asarray(v_ord.values))
-        _vor, div_spec = spectral_vordiv(
-            u_in,
-            v_in,
-            grid=grid_obj,
-            ntrunc=ntrunc,
-            axis=axis_arg,
-        )
-        div_vals = orient.from_canonical(
-            spectral_synthesis(div_spec, grid=grid_obj, ntrunc=ntrunc, axis=-1)
-        )
+        u_arr = np.asarray(u_ord.values)
+        v_arr = np.asarray(v_ord.values)
+        lead_shape = tuple(int(u_ord.sizes[d]) for d in lead_dims)
+        caller_hshape = tuple(int(u_ord.sizes[d]) for d in hdims)
+        if orient.is_identity:
+            _vor, div_spec = spectral_vordiv(
+                u_arr,
+                v_arr,
+                grid=grid_obj,
+                ntrunc=ntrunc,
+                axis=axis_arg,
+            )
+            div_vals = spectral_synthesis(
+                div_spec, grid=grid_obj, ntrunc=ntrunc, axis=-1
+            )
+        elif not lead_shape:
+            work_dtype = (
+                np.dtype(np.float32)
+                if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
+                else np.dtype(np.float64)
+            )
+            u_in = orient.to_canonical_into(
+                u_arr, np.empty(horiz_shape, dtype=work_dtype)
+            )
+            v_in = orient.to_canonical_into(
+                v_arr, np.empty(horiz_shape, dtype=work_dtype)
+            )
+            _vor, div_spec = spectral_vordiv(
+                u_in,
+                v_in,
+                grid=grid_obj,
+                ntrunc=ntrunc,
+                axis=axis_arg,
+                chunk_size=None,
+            )
+            div_canon = spectral_synthesis(
+                div_spec, grid=grid_obj, ntrunc=ntrunc, axis=-1, chunk_size=None
+            )
+            div_vals = np.empty(caller_hshape, dtype=div_canon.dtype)
+            orient.from_canonical_into(div_canon, div_vals)
+        else:
+            n_fields = math.prod(lead_shape)
+            work_dtype = (
+                np.dtype(np.float32)
+                if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
+                else np.dtype(np.float64)
+            )
+            if n_fields == 0:
+                div_vals = np.empty((*lead_shape, *caller_hshape), dtype=work_dtype)
+            else:
+                slab_k = resolve_slab_chunk_size(
+                    n_fields,
+                    grid_obj.size,
+                    work_dtype.itemsize,
+                    n_active_fields=3,
+                )
+                u_buf = np.empty((slab_k, *horiz_shape), dtype=work_dtype)
+                v_buf = np.empty((slab_k, *horiz_shape), dtype=work_dtype)
+                div_out: np.ndarray | None = None
+                slab_h_axes: int | tuple[int, ...] = (
+                    1 if len(horiz_shape) == 1 else (1, 2)
+                )
+                for start, stop in _chunk_slices(n_fields, slab_k):
+                    k = stop - start
+                    u_slab = orient.extract_slab_into(
+                        u_arr, start, stop, lead_shape=lead_shape, out=u_buf[:k]
+                    )
+                    v_slab = orient.extract_slab_into(
+                        v_arr, start, stop, lead_shape=lead_shape, out=v_buf[:k]
+                    )
+                    _vor, div_spec = spectral_vordiv(
+                        u_slab,
+                        v_slab,
+                        grid=grid_obj,
+                        ntrunc=ntrunc,
+                        axis=slab_h_axes,
+                        chunk_size=None,
+                    )
+                    div_canon = spectral_synthesis(
+                        div_spec,
+                        grid=grid_obj,
+                        ntrunc=ntrunc,
+                        axis=-1,
+                        chunk_size=None,
+                    )
+                    if div_out is None:
+                        div_out = np.empty(
+                            (n_fields, *caller_hshape), dtype=div_canon.dtype
+                        )
+                    orient.from_canonical_into(div_canon, div_out[start:stop])
+                assert div_out is not None
+                div_vals = div_out.reshape((*lead_shape, *caller_hshape))
         coords = {
             str(k): (c.dims, c.values, dict(c.attrs))
             for k, c in u_ord.coords.items()
@@ -482,29 +564,6 @@ def _single_pass_stream_supported(
         if pressure_levels_reversed(p_1d):
             return False
     return True
-
-
-def _flip_vvel_3d_inputs(
-    div_3d: np.ndarray,
-    ug_3d: np.ndarray | None,
-    fused_kw: dict[str, Any],
-    t_3d: np.ndarray | None,
-    q_3d: np.ndarray | None,
-) -> tuple[
-    np.ndarray, np.ndarray | None, dict[str, Any], np.ndarray | None, np.ndarray | None
-]:
-    """Reverse vertical axis (axis=1) of 3-D ``(n_outer, nlev, n_inner)`` continuity inputs."""
-    div_rev = np.ascontiguousarray(div_3d[:, ::-1, :])
-    ug_rev = None if ug_3d is None else np.ascontiguousarray(ug_3d[:, ::-1, :])
-    if "u" in fused_kw:
-        fused_rev = dict(fused_kw)
-        fused_rev["u"] = np.ascontiguousarray(fused_kw["u"][:, ::-1, :])
-        fused_rev["v"] = np.ascontiguousarray(fused_kw["v"][:, ::-1, :])
-    else:
-        fused_rev = fused_kw
-    t_rev = None if t_3d is None else np.ascontiguousarray(t_3d[:, ::-1, :])
-    q_rev = None if q_3d is None else np.ascontiguousarray(q_3d[:, ::-1, :])
-    return div_rev, ug_rev, fused_rev, t_rev, q_rev
 
 
 def _flatten_surface_dlnps_dt(
@@ -804,10 +863,6 @@ def _vertical_velocity_impl(
                 hybrid_reversed=is_rev_hybrid,
             )
         )
-        if is_rev_hybrid and not can_stream:
-            assert ak is not None and bk is not None
-            ak = ak[::-1].copy()
-            bk = bk[::-1].copy()
         need_stream_grid = (div is None) or (
             coord_mode == "hybrid"
             and u_grad_lnps is None
@@ -1109,10 +1164,6 @@ def _vertical_velocity_impl(
                 p_vdim,
                 sel,
             )
-            if is_rev_hybrid:
-                div_3d, ug_3d, fused_kw, t_3d, q_3d = _flip_vvel_3d_inputs(
-                    div_3d, ug_3d, fused_kw, t_3d, q_3d
-                )
             res = fn(
                 div_3d,
                 u_grad_lnps=ug_3d,
@@ -1129,8 +1180,6 @@ def _vertical_velocity_impl(
             res_nd: np.ndarray = np.asarray(res, dtype=out_dtype).reshape(
                 outer_s + (out_nlev,) + inner_s
             )
-            if is_rev_hybrid:
-                res_nd = np.ascontiguousarray(np.flip(res_nd, axis=len(outer_s)))
             moved = (
                 res_nd
                 if len(outer_s) == v_pos
@@ -1334,17 +1383,6 @@ def _vertical_velocity_impl(
         norm_axis=norm_axis,
         nlev=nlev,
     )
-    is_rev_hybrid_np = False
-    if "ak" in coord_kw and "bk" in coord_kw:
-        is_rev_hybrid_np = hybrid_levels_reversed(
-            coord_kw["ak"], coord_kw["bk"], coord_kw.get("ps")
-        )
-        if is_rev_hybrid_np:
-            coord_kw["ak"] = coord_kw["ak"][::-1].copy()
-            coord_kw["bk"] = coord_kw["bk"][::-1].copy()
-            div_3d, ug_3d, fused_kw, t_3d, q_3d = _flip_vvel_3d_inputs(
-                div_3d, ug_3d, fused_kw, t_3d, q_3d
-            )
     out = _native_col_fn("vertical_velocity_continuity")(
         div_3d,
         u_grad_lnps=ug_3d,
@@ -1362,8 +1400,6 @@ def _vertical_velocity_impl(
     out_arr_np: np.ndarray = np.asarray(out).reshape(
         outer_shape + (out_nlev,) + inner_shape
     )
-    if is_rev_hybrid_np:
-        out_arr_np = np.ascontiguousarray(np.flip(out_arr_np, axis=len(outer_shape)))
     return out_arr_np
 
 

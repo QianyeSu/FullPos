@@ -2809,7 +2809,8 @@ fn regional_projections_roundtrip_and_tangent_rotation_verification() {
                 dy: 50_000.0,
                 x0: -200_000.0,
                 y0: -150_000.0,
-                earth_radius: RA,
+                semi_major_axis: RA,
+                semi_minor_axis: RA,
             },
         ),
         (
@@ -2825,7 +2826,8 @@ fn regional_projections_roundtrip_and_tangent_rotation_verification() {
                 dy: 50_000.0,
                 x0: -150_000.0,
                 y0: -150_000.0,
-                earth_radius: RA,
+                semi_major_axis: RA,
+                semi_minor_axis: RA,
             },
         ),
         (
@@ -2840,7 +2842,8 @@ fn regional_projections_roundtrip_and_tangent_rotation_verification() {
                 dy: 40_000.0,
                 x0: -160_000.0,
                 y0: -120_000.0,
-                earth_radius: RA,
+                semi_major_axis: RA,
+                semi_minor_axis: RA,
             },
         ),
         (
@@ -2855,7 +2858,8 @@ fn regional_projections_roundtrip_and_tangent_rotation_verification() {
                 dy: 60_000.0,
                 x0: -240_000.0,
                 y0: -240_000.0,
-                earth_radius: RA,
+                semi_major_axis: RA,
+                semi_minor_axis: RA,
             },
         ),
         (
@@ -2870,7 +2874,8 @@ fn regional_projections_roundtrip_and_tangent_rotation_verification() {
                 dy: 60_000.0,
                 x0: -180_000.0,
                 y0: -180_000.0,
-                earth_radius: RA,
+                semi_major_axis: RA,
+                semi_minor_axis: RA,
             },
         ),
         (

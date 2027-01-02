@@ -10,6 +10,8 @@ import numpy as np
 
 from .._dataset_dispatch import dispatch_dataset_variables
 from .._grid_utils import (
+    _IDENTITY_ORIENT,
+    RegularGridOrient,
     _chunk_slices,
     _effective_dataset_var_source_grid,
     _horizontal_shape,
@@ -246,6 +248,7 @@ def _resolve_eager_filter_chunk_size(
     chunk_size: int | Literal["auto"] | None,
     op_name: str,
     extra_fixed_bytes: int = 0,
+    orient: RegularGridOrient = _IDENTITY_ORIENT,
 ) -> int:
     """Resolve slab chunk size for eager grid filters, skipping budget planning when monolithic."""
     if nfields <= 1:
@@ -258,7 +261,7 @@ def _resolve_eager_filter_chunk_size(
     ):
         _validate_chunk_size_arg(chunk_size, max(1, nfields))
         return nfields
-    if _can_monolithic_auto_slab(
+    if orient.is_identity and _can_monolithic_auto_slab(
         arr,
         nfield=nfields,
         work_dtype=work_dtype,
@@ -289,6 +292,7 @@ def _run_fused_grid_slabs(
     eff_chunk_size: int,
     missing_policy: str,
     kernel_fn: Any,
+    orient: RegularGridOrient = _IDENTITY_ORIENT,
 ) -> np.ndarray:
     """Run a fused Rust grid kernel over ``arr_moved`` in bounded slabs without full-3D copies."""
     nfields = 1 if not lead_shape else int(np.prod(lead_shape))
@@ -298,26 +302,58 @@ def _run_fused_grid_slabs(
         np.dtype(np.float32) if arr_moved.dtype == np.float32 else np.dtype(np.float64)
     )
     npoints = grid.size
+    caller_shape = orient.caller_shape(horiz_shape)
     slab_k = nfields if nfields <= 1 else min(nfields, eff_chunk_size)
 
     if nfields <= slab_k:
-        slab_in = _slice_batch_contiguous(
-            arr_moved, lead_shape, 0, nfields, work_dtype, flatten_tail=True
+        if orient.is_identity:
+            slab_in = _slice_batch_contiguous(
+                arr_moved, lead_shape, 0, nfields, work_dtype, flatten_tail=True
+            )
+            _validate_grid_batch(slab_in, grid, missing_policy=missing_policy)
+            out_chunk = np.asarray(kernel_fn(slab_in, 0, nfields), dtype=work_dtype)
+            return out_chunk.reshape(lead_shape + horiz_shape)
+        scratch = np.empty(
+            (nfields, *horiz_shape) if lead_shape else horiz_shape,
+            dtype=work_dtype,
         )
+        orient.extract_slab_into(
+            arr_moved, 0, nfields, lead_shape=lead_shape, out=scratch
+        )
+        slab_in = scratch.reshape((nfields, npoints))
         _validate_grid_batch(slab_in, grid, missing_policy=missing_policy)
-        out_chunk = np.asarray(kernel_fn(slab_in, 0, nfields), dtype=work_dtype)
-        return out_chunk.reshape(lead_shape + horiz_shape)
+        out_chunk = np.asarray(
+            kernel_fn(slab_in, 0, nfields), dtype=work_dtype
+        ).reshape(lead_shape + horiz_shape)
+        out = np.empty(lead_shape + caller_shape, dtype=work_dtype)
+        orient.from_canonical_into(out_chunk, out)
+        return out
 
-    out = np.empty(lead_shape + horiz_shape, dtype=work_dtype)
-    out_flat = out.reshape((nfields, npoints))
+    out = np.empty(lead_shape + caller_shape, dtype=work_dtype)
+    if orient.is_identity:
+        out_flat = out.reshape((nfields, npoints))
+        for start, stop in _chunk_slices(nfields, slab_k):
+            slab_in = _slice_batch_contiguous(
+                arr_moved, lead_shape, start, stop, work_dtype, flatten_tail=True
+            )
+            _validate_grid_batch(slab_in, grid, missing_policy=missing_policy)
+            out_flat[start:stop] = np.asarray(
+                kernel_fn(slab_in, start, stop), dtype=work_dtype
+            )
+        return out
+
+    out_view = out.reshape((nfields, *caller_shape))
+    scratch = np.empty((slab_k, *horiz_shape), dtype=work_dtype)
     for start, stop in _chunk_slices(nfields, slab_k):
-        slab_in = _slice_batch_contiguous(
-            arr_moved, lead_shape, start, stop, work_dtype, flatten_tail=True
-        )
+        cnt = stop - start
+        buf = scratch[:cnt]
+        orient.extract_slab_into(arr_moved, start, stop, lead_shape=lead_shape, out=buf)
+        slab_in = buf.reshape((cnt, npoints))
         _validate_grid_batch(slab_in, grid, missing_policy=missing_policy)
-        out_flat[start:stop] = np.asarray(
+        out_chunk = np.asarray(
             kernel_fn(slab_in, start, stop), dtype=work_dtype
-        )
+        ).reshape((cnt, *horiz_shape))
+        orient.from_canonical_into(out_chunk, out_view[start:stop])
     return out
 
 
@@ -331,6 +367,7 @@ def _fused_diagonal_chunks(
     weights: np.ndarray | None,
     eff_chunk_size: int,
     missing_policy: str,
+    orient: RegularGridOrient = _IDENTITY_ORIENT,
 ) -> np.ndarray:
     """Run fused Rust `spectral_filter_fused` over a grid batch in bounded slabs."""
     backend = _import_native_filter_backend()
@@ -382,6 +419,7 @@ def _fused_diagonal_chunks(
         eff_chunk_size=eff_chunk_size,
         missing_policy=missing_policy,
         kernel_fn=_diag_kernel,
+        orient=orient,
     )
 
 
@@ -463,8 +501,6 @@ def _make_lazy_grid_block_fn(
 
         def _grid_block_weighted(blk: np.ndarray, block_info: Any = None) -> np.ndarray:
             b_arr = np.asarray(blk)
-            if orient is not None:
-                b_arr = orient.to_canonical(b_arr)
             lead_b = b_arr.shape[: b_arr.ndim - n_horiz]
             if b_arr.size == 0:
                 return np.empty(b_arr.shape, dtype=work_dtype)
@@ -480,19 +516,19 @@ def _make_lazy_grid_block_fn(
             else:
                 blk_w = weights
             with scoped_threads(num_threads):
-                out_b = chunk_fn(b_arr, lead_b, eff_chunk_size, blk_w)
-            return orient.from_canonical(out_b) if orient is not None else out_b
+                if orient is not None and not orient.is_identity:
+                    return chunk_fn(b_arr, lead_b, eff_chunk_size, blk_w, orient=orient)
+                return chunk_fn(b_arr, lead_b, eff_chunk_size, blk_w)
 
         return _grid_block_weighted
 
     def _grid_block_plain(blk: np.ndarray) -> np.ndarray:
         b_arr = np.asarray(blk)
-        if orient is not None:
-            b_arr = orient.to_canonical(b_arr)
         lead_b = b_arr.shape[: b_arr.ndim - n_horiz]
         with scoped_threads(num_threads):
-            out_b = chunk_fn(b_arr, lead_b, eff_chunk_size)
-        return orient.from_canonical(out_b) if orient is not None else out_b
+            if orient is not None and not orient.is_identity:
+                return chunk_fn(b_arr, lead_b, eff_chunk_size, orient=orient)
+            return chunk_fn(b_arr, lead_b, eff_chunk_size)
 
     return _grid_block_plain
 
@@ -558,7 +594,7 @@ def _filter_data_array_gaussian(
             out_dtype=work_dtype,
         )
     else:
-        vals = orient.to_canonical(np.asarray(transposed.data))
+        vals = np.asarray(transposed.data)
         mono_chunk_size = _resolve_eager_filter_chunk_size(
             vals,
             grid=grid,
@@ -568,10 +604,10 @@ def _filter_data_array_gaussian(
             chunk_size=chunk_size,
             op_name=history_method,
             extra_fixed_bytes=extra_fixed_bytes,
+            orient=orient,
         )
         with scoped_threads(num_threads):
-            stacked = chunk_fn(vals, leading_shape, mono_chunk_size)
-        stacked = orient.from_canonical(stacked)
+            stacked = chunk_fn(vals, leading_shape, mono_chunk_size, orient=orient)
 
     coords = _leading_coords(obj, leading_dims, drop_grid_mapping=not keep_attrs)
     tgt_hdims, tgt_hcoords = _target_horiz_coords(grid)
@@ -641,15 +677,18 @@ def _filter_data_array_fused(
         obj,
         grid=grid,
         ntrunc=ntrunc,
-        chunk_fn=lambda arr_m, lead_s, eff_k, blk_w=weights: _fused_diagonal_chunks(
-            arr_m,
-            lead_shape=lead_s,
-            horiz_shape=h_shape,
-            grid=grid,
-            ntrunc=ntrunc,
-            weights=blk_w,
-            eff_chunk_size=eff_k,
-            missing_policy=missing_policy,
+        chunk_fn=lambda arr_m, lead_s, eff_k, blk_w=weights, orient=_IDENTITY_ORIENT: (
+            _fused_diagonal_chunks(
+                arr_m,
+                lead_shape=lead_s,
+                horiz_shape=h_shape,
+                grid=grid,
+                ntrunc=ntrunc,
+                weights=blk_w,
+                eff_chunk_size=eff_k,
+                missing_policy=missing_policy,
+                orient=orient,
+            )
         ),
         chunk_size=chunk_size,
         keep_attrs=keep_attrs,
@@ -1267,8 +1306,10 @@ def _run_level_specific_outer_batch(
     eff_chunk_size: int,
     missing_policy: str,
     num_threads: int | None,
+    orient: RegularGridOrient = _IDENTITY_ORIENT,
 ) -> np.ndarray:
     n_outer = int(np.prod(outer_shape, dtype=np.int64)) if outer_shape else 1
+    caller_shape = orient.caller_shape(expected_shape)
     with scoped_threads(num_threads):
         if n_outer == 1:
             slice_in = (
@@ -1283,10 +1324,11 @@ def _run_level_specific_outer_batch(
                 weights=prof_2d,
                 eff_chunk_size=eff_chunk_size,
                 missing_policy=missing_policy,
+                orient=orient,
             )
-            return out_lvl.reshape(outer_shape + (nlevels,) + expected_shape)
+            return out_lvl.reshape(outer_shape + (nlevels,) + caller_shape)
 
-        out_buf = np.empty((n_outer, nlevels, *expected_shape), dtype=work_dtype)
+        out_buf = np.empty((n_outer, nlevels, *caller_shape), dtype=work_dtype)
         for outer_idx in range(n_outer):
             idx_tup = np.unravel_index(outer_idx, outer_shape)
             out_buf[outer_idx] = _fused_diagonal_chunks(
@@ -1298,8 +1340,9 @@ def _run_level_specific_outer_batch(
                 weights=prof_2d,
                 eff_chunk_size=eff_chunk_size,
                 missing_policy=missing_policy,
+                orient=orient,
             )
-        return out_buf.reshape(outer_shape + (nlevels,) + expected_shape)
+        return out_buf.reshape(outer_shape + (nlevels,) + caller_shape)
 
 
 @overload
@@ -1495,19 +1538,8 @@ def level_specific_spectral_filter(
         )
         lvl_pos = len(other_dims)
         horiz_axis: int | tuple[int, ...] = -1 if resolved_grid.is_reduced else (-2, -1)
-        raw_in: Any = transposed.data
-        if not orient.is_identity:
-            if is_dask_array(raw_in):
-                raw_in = _lazy_map_tail(
-                    raw_in,
-                    n_tail=len(horizontal_dims),
-                    block_fn=lambda blk: orient.to_canonical(np.asarray(blk)),
-                    out_dtype=np.dtype(raw_in.dtype),
-                )
-            else:
-                raw_in = orient.to_canonical(np.asarray(raw_in))
-        filtered = level_specific_spectral_filter(
-            raw_in,
+        filtered = _level_specific_spectral_filter_array(
+            transposed.data,
             grid=resolved_grid,
             ntrunc=ntrunc,
             profiles=profiles,
@@ -1522,17 +1554,8 @@ def level_specific_spectral_filter(
             chunk_size=chunk_size,
             missing_policy=missing_policy,
             num_threads=num_threads,
+            orient=orient,
         )
-        if not orient.is_identity:
-            if is_dask_array(filtered):
-                filtered = _lazy_map_tail(
-                    filtered,
-                    n_tail=len(horizontal_dims),
-                    block_fn=lambda blk: orient.from_canonical(np.asarray(blk)),
-                    out_dtype=np.dtype(filtered.dtype),
-                )
-            else:
-                filtered = orient.from_canonical(np.asarray(filtered))
         xr = import_xarray()
         out_da = xr.DataArray(
             filtered,
@@ -1556,15 +1579,55 @@ def level_specific_spectral_filter(
             )
         return out_da
 
+    return _level_specific_spectral_filter_array(
+        values,
+        grid=grid,
+        ntrunc=ntrunc,
+        profiles=profiles,
+        cutoffs=cutoffs,
+        filters=filters,
+        filter_kind=filter_kind,
+        selectivity=selectivity,
+        low_pass_exponent=low_pass_exponent,
+        gaussian_exponent=gaussian_exponent,
+        level_axis=level_axis,
+        axis=axis,
+        chunk_size=chunk_size,
+        missing_policy=missing_policy,
+        num_threads=num_threads,
+        orient=_IDENTITY_ORIENT,
+    )
+
+
+def _level_specific_spectral_filter_array(
+    values: Any,
+    *,
+    grid: Any,
+    ntrunc: int | None,
+    profiles: Any,
+    cutoffs: Any,
+    filters: Any,
+    filter_kind: str,
+    selectivity: float | np.ndarray,
+    low_pass_exponent: float,
+    gaussian_exponent: float,
+    level_axis: int | str,
+    axis: int | tuple[int, ...],
+    chunk_size: int | Literal["auto"] | None,
+    missing_policy: str,
+    num_threads: int | None,
+    orient: RegularGridOrient = _IDENTITY_ORIENT,
+) -> Any:
     if grid is None:
         raise ValueError("grid is required when filtering NumPy arrays")
     source_grid = _ensure_grid(grid)
     expected_shape = _horizontal_shape(source_grid)
+    caller_shape = orient.caller_shape(expected_shape)
     is_dask = is_dask_array(values)
     h_axes = (
-        _lazy_resolve_axes(values.ndim, values.shape, expected_shape, axis)
+        _lazy_resolve_axes(values.ndim, values.shape, caller_shape, axis)
         if is_dask
-        else _resolve_horizontal_axes(np.asarray(values), expected_shape, axis)
+        else _resolve_horizontal_axes(np.asarray(values), caller_shape, axis)
     )
 
     if isinstance(level_axis, str):
@@ -1706,6 +1769,7 @@ def level_specific_spectral_filter(
                 eff_chunk_size=eff_chunk_size,
                 missing_policy=missing_policy,
                 num_threads=num_threads,
+                orient=orient,
             )
 
         mapped = _lazy_map_tail(
@@ -1739,6 +1803,7 @@ def level_specific_spectral_filter(
         eff_chunk_size=eff_chunk_size,
         missing_policy=missing_policy,
         num_threads=num_threads,
+        orient=orient,
     )
 
     if inv_perm is not None:
@@ -2307,14 +2372,17 @@ def apply_stretched_filter(
                 values,
                 grid=resolved_grid,
                 ntrunc=resolved_nsmax_g,
-                chunk_fn=lambda arr_m, lead_s, eff_k: _run_fused_grid_slabs(
-                    arr_m,
-                    lead_shape=lead_s,
-                    horiz_shape=expected_shape,
-                    grid=resolved_grid,
-                    eff_chunk_size=eff_k,
-                    missing_policy=missing_policy,
-                    kernel_fn=stretched_kernel,
+                chunk_fn=lambda arr_m, lead_s, eff_k, orient=_IDENTITY_ORIENT: (
+                    _run_fused_grid_slabs(
+                        arr_m,
+                        lead_shape=lead_s,
+                        horiz_shape=expected_shape,
+                        grid=resolved_grid,
+                        eff_chunk_size=eff_k,
+                        missing_policy=missing_policy,
+                        kernel_fn=stretched_kernel,
+                        orient=orient,
+                    )
                 ),
                 chunk_size=chunk_size,
                 keep_attrs=keep_attrs,
@@ -2525,6 +2593,7 @@ def _fused_bandpass_chunks(
     max_n: int,
     eff_chunk_size: int,
     missing_policy: str,
+    orient: RegularGridOrient = _IDENTITY_ORIENT,
 ) -> np.ndarray:
     """Run fused Rust ``bandpass_filter_fused`` over a grid batch in bounded slabs."""
     global _NATIVE_BANDPASS_FUSED_FN
@@ -2549,6 +2618,7 @@ def _fused_bandpass_chunks(
             int(min_n),
             int(max_n),
         ),
+        orient=orient,
     )
 
 
@@ -2571,18 +2641,21 @@ def _filter_data_array_bandpass(
         obj,
         grid=grid,
         ntrunc=ntrunc,
-        chunk_fn=lambda arr_m, lead_s, eff_k: _fused_bandpass_chunks(
-            arr_m,
-            lead_shape=lead_s,
-            horiz_shape=h_shape,
-            grid=grid,
-            ntrunc=ntrunc,
-            min_m=min_m,
-            max_m=max_m,
-            min_n=min_n,
-            max_n=max_n,
-            eff_chunk_size=eff_k,
-            missing_policy=missing_policy,
+        chunk_fn=lambda arr_m, lead_s, eff_k, orient=_IDENTITY_ORIENT: (
+            _fused_bandpass_chunks(
+                arr_m,
+                lead_shape=lead_s,
+                horiz_shape=h_shape,
+                grid=grid,
+                ntrunc=ntrunc,
+                min_m=min_m,
+                max_m=max_m,
+                min_n=min_n,
+                max_n=max_n,
+                eff_chunk_size=eff_k,
+                missing_policy=missing_policy,
+                orient=orient,
+            )
         ),
         chunk_size=chunk_size,
         keep_attrs=keep_attrs,

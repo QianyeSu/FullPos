@@ -755,8 +755,20 @@ fn pbl_rplrg_validation_and_sensitivity() {
 
     let pc_rplrg = PblConstants { rplrg: 2.0, ..def };
     // StreamingPblHeightAccumulator::new + fallback_blh sensitivity
-    let acc_def = StreamingPblHeightAccumulator::<f64>::new(2, 1, None, Some(&def)).unwrap();
-    let acc_cus = StreamingPblHeightAccumulator::<f64>::new(2, 1, None, Some(&pc_rplrg)).unwrap();
+    let mut acc_def = StreamingPblHeightAccumulator::<f64>::new(2, 1, None, Some(&def)).unwrap();
+    let mut acc_cus =
+        StreamingPblHeightAccumulator::<f64>::new(2, 1, None, Some(&pc_rplrg)).unwrap();
+    let u_fb = [10.0, 10.0];
+    let v_fb = [0.0, 0.0];
+    let t_fb = [285.0, 290.0];
+    let q_fb = [0.005, 0.005];
+    let geom_fb = [500.0 * 9.80665, 100.0 * 9.80665];
+    acc_def
+        .feed_chunk(&u_fb, &v_fb, &t_fb, &q_fb, &geom_fb, 0, 2)
+        .unwrap();
+    acc_cus
+        .feed_chunk(&u_fb, &v_fb, &t_fb, &q_fb, &geom_fb, 0, 2)
+        .unwrap();
     assert_eq!(acc_def.finalize().unwrap().blh[0], 1000.0);
     assert_eq!(acc_cus.finalize().unwrap().blh[0], 500.0);
 
@@ -2430,4 +2442,144 @@ fn cat_ellrod_f3d_vanishing_theta_gradient_with_infinite_wind_derivative_returns
     );
     assert_eq!(f3d[3], 0.0);
     assert_eq!(mwt[3], 0.0);
+}
+
+#[test]
+fn streaming_pbl_inversion_ducting_finalize_completeness_contract() {
+    let g = DefaultThermo.g();
+    let nlev = 4;
+    let ncol = 1;
+
+    // 1. StreamingPblHeightAccumulator: 0-chunk (incl. ncol==0), partial, full, early-exit, post-consume
+    let u = [5.0, 5.0, 5.0, 5.0];
+    let v = [0.0, 0.0, 0.0, 0.0];
+    // Strongly stable jump between k=2 and k=1 -> early exit once k=1 is ingested.
+    let t = [310.0, 305.0, 290.0, 290.0];
+    let q = [0.005, 0.005, 0.005, 0.005];
+    let geom = [3000.0 * g, 1500.0 * g, 500.0 * g, 50.0 * g];
+
+    let ref_pbl = diagnose_pbl_height_batch_with_constants(
+        &u, &v, &t, &q, &geom, nlev, ncol, None, None, None, None,
+    )
+    .unwrap();
+
+    let mut pbl_empty = StreamingPblHeightAccumulator::<f64>::new(nlev, 0, None, None).unwrap();
+    assert!(matches!(
+        pbl_empty.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        pbl_empty.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    let mut pbl = StreamingPblHeightAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+    let err0 = pbl.finalize().unwrap_err();
+    assert!(matches!(err0, FullposError::InvalidArgument(_)));
+    assert!(err0.to_string().contains("StreamingPblHeightAccumulator"));
+    assert!(matches!(
+        pbl.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // Partial chunk [3, 4) does not complete column -> rejected and remains usable
+    let done_partial = pbl
+        .feed_chunk(&u[3..4], &v[3..4], &t[3..4], &q[3..4], &geom[3..4], 3, 4)
+        .unwrap();
+    assert!(!done_partial);
+    assert!(matches!(
+        pbl.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        pbl.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // Feed remaining chunks to full ingestion
+    pbl.feed_chunk(&u[0..3], &v[0..3], &t[0..3], &q[0..3], &geom[0..3], 0, 3)
+        .unwrap();
+    let out_full = pbl.finalize_with_consume(true).unwrap();
+    assert!((out_full.blh[0] - ref_pbl.blh[0]).abs() <= 1e-12);
+    assert!(matches!(
+        pbl.finalize(),
+        Err(FullposError::NumericalError(_))
+    ));
+    assert!(matches!(
+        pbl.finalize_with_consume(true),
+        Err(FullposError::NumericalError(_))
+    ));
+
+    // Valid early-exit before k=0
+    let mut pbl_early = StreamingPblHeightAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+    let done_early = pbl_early
+        .feed_chunk(&u[1..4], &v[1..4], &t[1..4], &q[1..4], &geom[1..4], 1, 4)
+        .unwrap();
+    assert!(done_early);
+    let out_early = pbl_early.finalize().unwrap();
+    assert!((out_early.blh[0] - ref_pbl.blh[0]).abs() <= 1e-12);
+    let out_early_c = pbl_early.finalize_with_consume(true).unwrap();
+    assert!((out_early_c.blh[0] - ref_pbl.blh[0]).abs() <= 1e-12);
+    assert!(matches!(
+        pbl_early.finalize(),
+        Err(FullposError::NumericalError(_))
+    ));
+
+    // 2. StreamingInversionAccumulator: requires full ingestion (no early exit)
+    let p_inv = [50_000.0, 70_000.0, 85_000.0, 100_000.0];
+    let t_inv = [260.0, 278.0, 286.0, 290.0];
+    let q_inv = [0.001, 0.003, 0.007, 0.012];
+    let g_inv = [5500.0 * g, 3000.0 * g, 1500.0 * g, 100.0 * g];
+    let ref_inv = diagnose_inversion_strength_batch_with_constants(
+        &t_inv, &q_inv, &p_inv, &g_inv, nlev, ncol, None, None, None, None, None, None,
+    )
+    .unwrap();
+
+    let inv_empty =
+        StreamingInversionAccumulator::<f64>::new(nlev, 0, None, None, None, None, None).unwrap();
+    assert!(matches!(
+        inv_empty.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    let mut inv =
+        StreamingInversionAccumulator::<f64>::new(nlev, ncol, None, None, None, None, None)
+            .unwrap();
+    assert!(matches!(
+        inv.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        inv.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    inv.feed_chunk(&t_inv[2..4], &q_inv[2..4], &p_inv[2..4], &g_inv[2..4], 2, 4)
+        .unwrap();
+    assert!(matches!(
+        inv.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        inv.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    inv.feed_chunk(&t_inv[0..2], &q_inv[0..2], &p_inv[0..2], &g_inv[0..2], 0, 2)
+        .unwrap();
+    let inv_out = inv.finalize_with_consume(true).unwrap();
+    assert!((inv_out.eis[0] - ref_inv.eis[0]).abs() <= 1e-12);
+    assert!(matches!(
+        inv.finalize(),
+        Err(FullposError::NumericalError(_))
+    ));
+
+    // 3. StreamingDuctingAccumulator: zero-chunk with ncol==0 must also be rejected
+    let mut duct_empty = StreamingDuctingAccumulator::<f64>::new(nlev, 0, None, None).unwrap();
+    assert!(matches!(
+        duct_empty.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        duct_empty.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
 }

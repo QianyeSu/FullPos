@@ -12,6 +12,7 @@ from .._dataset_dispatch import (
 )
 from .._grid_utils import (
     _effective_dataset_var_source_grid,
+    _extract_oriented_regular_da_data,
     _infer_dataset_source_grid_fallback,
     _is_invalid_grid_metadata,
     _leading_coords,
@@ -750,6 +751,7 @@ def _extract_target_mask_array(
             candidates = (tuple(f"target_{idx}" for idx in range(len(target_shape))),)
 
         aligned_da = None
+        matched_dims: tuple[str, ...] = ()
         for expected_dims in candidates:
             if target_mask.ndim == len(expected_dims) and set(tm_dims) == set(
                 expected_dims
@@ -759,20 +761,27 @@ def _extract_target_mask_array(
                     if tm_dims == expected_dims
                     else target_mask.transpose(*expected_dims)
                 )
+                matched_dims = expected_dims
                 break
         if aligned_da is None:
             expected_desc = " or ".join(repr(c) for c in candidates)
             raise ValueError(
                 f"target_mask dims {tm_dims} must match target horizontal dims {expected_desc}"
             )
-        if keep_lazy and is_dask_xarray(aligned_da):
-            mask_lazy = coerce_lazy_bool_mask(aligned_da.data, name="target_mask")
+        mask_data, _ = _extract_oriented_regular_da_data(
+            aligned_da,
+            matched_dims,
+            target_grid,
+            keep_lazy=keep_lazy,
+        )
+        if keep_lazy and is_dask_array(mask_data):
+            mask_lazy = coerce_lazy_bool_mask(mask_data, name="target_mask")
             if mask_lazy.shape != target_shape:
                 raise ValueError(
                     f"target_mask must have target horizontal shape {target_shape}, got {mask_lazy.shape}"
                 )
             return mask_lazy
-        mask = coerce_bool_mask(aligned_da.values, name="target_mask")
+        mask = coerce_bool_mask(mask_data, name="target_mask")
         if mask.shape != target_shape:
             raise ValueError(
                 f"target_mask must have target horizontal shape {target_shape}, got {mask.shape}"
@@ -904,7 +913,10 @@ def _apply_target_mask_to_output(
         return out
     tgt_parsed = parse_grid(target_grid)
     t_shape = _grid_horiz_shape(tgt_parsed)
-    t_mask = _extract_target_mask_array(target_mask, t_shape, target_grid=tgt_parsed)
+    keep_mask_lazy = is_dask_xarray(out) or is_dask_array(out)
+    t_mask = _extract_target_mask_array(
+        target_mask, t_shape, target_grid=tgt_parsed, keep_lazy=keep_mask_lazy
+    )
     if t_mask is None:
         return out
     if is_xarray_mode and is_dataarray(out):
@@ -1466,6 +1478,49 @@ def _build_horizontal_slab_runner(
     return _run_slab
 
 
+def _make_horiz_moved_executor(
+    *,
+    run_slab: Any,
+    source_shape: tuple[int, ...],
+    tgt_shape: tuple[int, ...],
+    out_dtype: np.dtype,
+    chunk_size: ChunkSizeSpec,
+    num_threads: int | None,
+    operator_name: str,
+) -> Any:
+    def _exec_moved(
+        arr_in: np.ndarray,
+        lead_shape: tuple[int, ...],
+        mask_arg: np.ndarray | None,
+        tgt_mask_block: np.ndarray | None = None,
+    ) -> np.ndarray:
+        slab_fn = (
+            run_slab
+            if tgt_mask_block is None
+            else (
+                lambda flat_s, mask_s: run_slab(
+                    flat_s, mask_s, tgt_mask_override=tgt_mask_block
+                )
+            )
+        )
+        return _run_horiz_slabbed_moved(
+            arr_in,
+            leading_shape=lead_shape,
+            horiz_shape=source_shape,
+            tgt_shape=tgt_shape,
+            work_dtype=out_dtype,
+            out_dtype=out_dtype,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+            operator_name=operator_name,
+            mask_arg=mask_arg,
+            rust_self_chunked=True,
+            run_slab=slab_fn,
+        )
+
+    return _exec_moved
+
+
 def _horizontal_interpolate(
     values,
     *,
@@ -1547,35 +1602,15 @@ def _horizontal_interpolate(
         _prepared_geom=runner_prepared_geom,
     )
 
-    def _exec_moved(
-        arr_in: np.ndarray,
-        lead_shape: tuple[int, ...],
-        mask_arg: np.ndarray | None,
-        tgt_mask_block: np.ndarray | None = None,
-    ) -> np.ndarray:
-        slab_fn = (
-            run_slab
-            if tgt_mask_block is None
-            else (
-                lambda flat_s, mask_s: run_slab(
-                    flat_s, mask_s, tgt_mask_override=tgt_mask_block
-                )
-            )
-        )
-        return _run_horiz_slabbed_moved(
-            arr_in,
-            leading_shape=lead_shape,
-            horiz_shape=source_shape,
-            tgt_shape=tgt_shape,
-            work_dtype=out_dtype,
-            out_dtype=out_dtype,
-            chunk_size=chunk_size,
-            num_threads=num_threads,
-            operator_name=f"horizontal_{method}",
-            mask_arg=mask_arg,
-            rust_self_chunked=True,
-            run_slab=slab_fn,
-        )
+    _exec_moved = _make_horiz_moved_executor(
+        run_slab=run_slab,
+        source_shape=source_shape,
+        tgt_shape=tgt_shape,
+        out_dtype=out_dtype,
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+        operator_name=f"horizontal_{method}",
+    )
 
     if is_dask or tgt_mask_is_dask:
         if is_dask_xarray(source_mask) or is_dask_array(source_mask):
@@ -1723,35 +1758,15 @@ def _horizontal_interpolate_data_array(
         out_dtype=out_dtype,
     )
 
-    def _exec_da_moved(
-        arr_in: np.ndarray,
-        lead_shape: tuple[int, ...],
-        mask_arg: np.ndarray | None,
-        tgt_mask_block: np.ndarray | None = None,
-    ) -> np.ndarray:
-        slab_fn = (
-            run_slab
-            if tgt_mask_block is None
-            else (
-                lambda flat_s, mask_s: run_slab(
-                    flat_s, mask_s, tgt_mask_override=tgt_mask_block
-                )
-            )
-        )
-        return _run_horiz_slabbed_moved(
-            arr_in,
-            leading_shape=lead_shape,
-            horiz_shape=source_shape,
-            tgt_shape=tgt_shape,
-            work_dtype=out_dtype,
-            out_dtype=out_dtype,
-            chunk_size=chunk_size,
-            num_threads=num_threads,
-            operator_name=f"horizontal_{method}",
-            mask_arg=mask_arg,
-            rust_self_chunked=True,
-            run_slab=slab_fn,
-        )
+    _exec_da_moved = _make_horiz_moved_executor(
+        run_slab=run_slab,
+        source_shape=source_shape,
+        tgt_shape=tgt_shape,
+        out_dtype=out_dtype,
+        chunk_size=chunk_size,
+        num_threads=num_threads,
+        operator_name=f"horizontal_{method}",
+    )
 
     if is_dask_xarray(transposed) or tgt_mask_is_dask:
         if is_dask_xarray(source_mask) or is_dask_array(source_mask):

@@ -36,7 +36,8 @@ use fullpos_core::{runtime_config, FullposError, FullposFloat, Result, PAR_WORK_
 use crate::nonlinear::MissingValueMode;
 use crate::plan::{mix64, should_parallelize, validate_batch_and_mask, BoundedLruCache};
 use crate::spatial::{
-    approx_eq_d2, arc_m_to_unit_chord2, latlon_to_unit_xyz, KdScratch, SphereKdTree, EARTH_RADIUS_M,
+    approx_eq_d2, arc_m_to_unit_chord2_with_radius, latlon_to_unit_xyz, KdScratch, SphereKdTree,
+    EARTH_RADIUS_M,
 };
 use crate::stats_kernels::{eval_stats_range_with_mode, StatKind, StatScratch};
 
@@ -180,6 +181,9 @@ pub struct VoronoiConfig {
     /// Tie-breaking rule for `MedianIntegral`, `Mode`, `ModeIntegral`, and `ModeBoolean`
     /// (`true` = larger value wins, matching `MIR 1.30.2` `mode-disambiguate-max = true`).
     pub disambiguate_max: bool,
+    /// Planet / sphere radius \[m\] used to convert `max_distance_m` and `mir_tie_tolerance_m`
+    /// to unit-sphere chord distances (default [`EARTH_RADIUS_M`]).
+    pub radius_m: f64,
 }
 
 impl Default for VoronoiConfig {
@@ -190,6 +194,7 @@ impl Default for VoronoiConfig {
             mir_tie_tolerance_m: None,
             lsm_weight_adjustment: None,
             disambiguate_max: true,
+            radius_m: EARTH_RADIUS_M,
         }
     }
 }
@@ -205,10 +210,17 @@ impl VoronoiConfig {
             mir_tie_tolerance_m: Some(1.0),
             lsm_weight_adjustment: Some(0.2),
             disambiguate_max: true,
+            radius_m: EARTH_RADIUS_M,
         }
     }
 
     fn validate(&self) -> Result<()> {
+        if !self.radius_m.is_finite() || self.radius_m <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "voronoi radius_m must be finite and > 0, got {}",
+                self.radius_m
+            )));
+        }
         if let Some(d) = self.max_distance_m {
             if !d.is_finite() || d < 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -244,12 +256,9 @@ pub struct VoronoiPlan {
     pub(crate) row_ptr: Vec<u32>,
     /// Compact `u32` source point indices grouped by target cell (sorted ascending per cell).
     pub(crate) src_idx: Vec<u32>,
-    /// Row-normalized per-entry weights (empty when unweighted).
+    /// Row-normalized strictly positive per-entry weights (empty when unweighted).
     pub(crate) weights: Vec<f64>,
-    /// True only when `weights` is non-empty and at least one populated cell has zero total weight
-    /// (allows hoisting the `sum_w > 0.0` guard completely out of the 99.99% fast `WeightedMean` loop).
-    has_zero_weight_row: bool,
-    /// Number of target cells with `>= 1` assigned source point.
+    /// Number of target cells with `>= 1` active positive-weight contributor after compaction.
     n_populated: usize,
     /// Tie-breaking rule carried from [`VoronoiConfig::disambiguate_max`].
     disambiguate_max: bool,
@@ -753,12 +762,12 @@ impl VoronoiPlan {
             }
         }
 
-        let max_chord2 = config
-            .max_distance_m
-            .map_or(f64::INFINITY, arc_m_to_unit_chord2);
+        let max_chord2 = config.max_distance_m.map_or(f64::INFINITY, |d| {
+            arc_m_to_unit_chord2_with_radius(d, config.radius_m)
+        });
         let mir_tol_unit = config
             .mir_tie_tolerance_m
-            .map(|tol_m| tol_m / EARTH_RADIUS_M);
+            .map(|tol_m| tol_m / config.radius_m);
 
         // Strict LSM separation when LSM provided without MIR weight adjustment;
         // unified Voronoi + `MethodWeighted::applyMasks` when `lsm_weight_adjustment.is_some()`.
@@ -915,36 +924,50 @@ impl VoronoiPlan {
             _ => lsm_adj.is_some(),
         };
         let need_weights = src_weights.is_some() || has_lsm_mismatch;
-        let mut has_zero_weight_row = false;
         let weights = if need_weights {
-            let mut w_out = vec![0.0_f64; total_nnz];
+            let mut w_out = Vec::with_capacity(total_nnz);
+            let mut write_pos = 0_usize;
+            let mut compacted_populated = 0_usize;
             for i in 0..n_tgt {
                 let s = row_ptr[i] as usize;
                 let e = row_ptr[i + 1] as usize;
+                row_ptr[i] = write_pos as u32;
                 if s == e {
                     continue;
                 }
+                let row_start = write_pos;
                 let mut row_sum = 0.0_f64;
                 for p in s..e {
-                    let j = src_idx[p] as usize;
+                    let j_u32 = src_idx[p];
+                    let j = j_u32 as usize;
                     let mut w = src_weights.map_or(1.0, |sw| sw[j]);
                     if let (Some((sl, tl)), Some(adj)) = (lsm_pair, lsm_adj) {
                         if sl[j] != tl[i] {
                             w *= adj;
                         }
                     }
-                    w_out[p] = w;
-                    row_sum += w;
-                }
-                if row_sum > 0.0 {
-                    let inv_sum = 1.0 / row_sum;
-                    for wk in &mut w_out[s..e] {
-                        *wk *= inv_sum;
+                    if w > 0.0 {
+                        src_idx[write_pos] = j_u32;
+                        w_out.push(w);
+                        row_sum += w;
+                        write_pos += 1;
                     }
-                } else {
-                    has_zero_weight_row = true;
+                }
+                if write_pos > row_start {
+                    compacted_populated += 1;
+                    if write_pos - row_start == 1 {
+                        w_out[row_start] = 1.0;
+                    } else {
+                        let inv_sum = 1.0 / row_sum;
+                        for wk in &mut w_out[row_start..write_pos] {
+                            *wk *= inv_sum;
+                        }
+                    }
                 }
             }
+            row_ptr[n_tgt] = write_pos as u32;
+            src_idx.truncate(write_pos);
+            n_populated = compacted_populated;
             w_out
         } else {
             Vec::new()
@@ -956,7 +979,6 @@ impl VoronoiPlan {
             row_ptr,
             src_idx,
             weights,
-            has_zero_weight_row,
             n_populated,
             disambiguate_max: config.disambiguate_max,
         })
@@ -974,13 +996,19 @@ impl VoronoiPlan {
         self.n_tgt
     }
 
-    /// Total number of source-to-target CSR assignments.
+    /// Total number of active source-to-target CSR assignments.
+    ///
+    /// For weighted plans, zero-weight entries are compacted out at build time, so this reflects
+    /// only active positive-weight contributors.
     #[inline]
     pub fn nnz(&self) -> usize {
         self.src_idx.len()
     }
 
-    /// Number of target Voronoi cells that received at least one source point.
+    /// Number of target Voronoi cells that received at least one active contributor.
+    ///
+    /// For weighted plans, zero-weight entries are compacted out at build time, so cells whose
+    /// contributors all had weight `0.0` become empty and are not counted.
     #[inline]
     pub fn n_populated(&self) -> usize {
         self.n_populated
@@ -992,25 +1020,35 @@ impl VoronoiPlan {
         !self.weights.is_empty()
     }
 
-    /// CSR row offsets of length `n_tgt + 1`.
+    /// CSR row offsets of length `n_tgt + 1` indexing active contributors after compaction.
+    ///
+    /// For weighted plans, cells whose contributors all had weight `0.0` are compacted into empty
+    /// rows (`row_ptr[i] == row_ptr[i + 1]`).
     #[inline]
     pub fn row_ptr(&self) -> &[u32] {
         &self.row_ptr
     }
 
     /// Compact `u32` source indices grouped by target cell.
+    ///
+    /// For weighted plans, only active positive-weight contributors are retained after compaction.
     #[inline]
     pub fn src_idx(&self) -> &[u32] {
         &self.src_idx
     }
 
     /// Row-normalized per-entry weights (empty when unweighted).
+    ///
+    /// For weighted plans, zero-weight entries are compacted out at build time so every stored
+    /// weight is strictly positive (`w > 0.0`).
     #[inline]
     pub fn weights(&self) -> &[f64] {
         &self.weights
     }
 
-    /// Source indices assigned to target Voronoi cell `tgt_idx`.
+    /// Active source indices assigned to target Voronoi cell `tgt_idx`.
+    ///
+    /// For weighted plans, only active positive-weight contributors are returned after compaction.
     #[inline]
     pub fn cell_sources(&self, tgt_idx: usize) -> &[u32] {
         let s = self.row_ptr[tgt_idx] as usize;
@@ -1160,7 +1198,7 @@ impl VoronoiPlan {
                             &self.row_ptr,
                             &self.src_idx,
                             &self.weights,
-                            self.has_zero_weight_row,
+                            false,
                             src_f,
                             None,
                             out_f,
@@ -1186,7 +1224,7 @@ impl VoronoiPlan {
                     &self.row_ptr,
                     &self.src_idx,
                     &self.weights,
-                    self.has_zero_weight_row,
+                    false,
                     src_f,
                     None,
                     out_f,
@@ -1241,7 +1279,7 @@ impl VoronoiPlan {
                             &self.row_ptr,
                             &self.src_idx,
                             &self.weights,
-                            self.has_zero_weight_row,
+                            false,
                             src,
                             None,
                             chunk,
@@ -1264,7 +1302,7 @@ impl VoronoiPlan {
             &self.row_ptr,
             &self.src_idx,
             &self.weights,
-            self.has_zero_weight_row,
+            false,
             src,
             None,
             out,
@@ -1299,6 +1337,7 @@ struct VoronoiKey {
     mir_tie_bits: Option<u64>,
     lsm_adj_bits: Option<u64>,
     disambiguate_max: bool,
+    radius_m_bits: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1364,6 +1403,8 @@ fn compute_voronoi_key(
         }
     }
 
+    let radius_m_bits = cfg.radius_m.to_bits();
+    h2 = h2.rotate_left(13).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ radius_m_bits;
     VoronoiKey {
         digest: [mix64(h0), mix64(h1), mix64(h2), mix64(h3)],
         n_src_lat: src_lats.len(),
@@ -1378,6 +1419,7 @@ fn compute_voronoi_key(
         mir_tie_bits: cfg.mir_tie_tolerance_m.map(f64::to_bits),
         lsm_adj_bits: cfg.lsm_weight_adjustment.map(f64::to_bits),
         disambiguate_max: cfg.disambiguate_max,
+        radius_m_bits,
     }
 }
 
@@ -2737,5 +2779,253 @@ mod tests {
         .unwrap();
         assert_eq!(plan_far_notie.cell_sources(0), &[0]);
         assert!(plan_far_notie.cell_sources(1).is_empty());
+    }
+
+    #[test]
+    fn test_voronoi_custom_planet_radius_cutoff_tie_cache_and_validation() {
+        const MARS_RADIUS_M: f64 = 3_389_500.0;
+        let half_deg = 0.5_f64.to_radians(); // ~29.6 km on Mars, ~55.6 km on Earth
+        let slat = [0.0];
+        let slon = [0.0];
+        let tlat = [0.0];
+        let tlon = [half_deg];
+
+        let cfg_earth = VoronoiConfig {
+            max_distance_m: Some(40_000.0),
+            fill_unassigned_nearest: false,
+            ..VoronoiConfig::default()
+        };
+        let cfg_mars = VoronoiConfig {
+            max_distance_m: Some(40_000.0),
+            fill_unassigned_nearest: false,
+            radius_m: MARS_RADIUS_M,
+            ..VoronoiConfig::default()
+        };
+
+        let cache = VoronoiPlanCache::new();
+        let plan_earth = cache
+            .get_or_build(&slat, &slon, &tlat, &tlon, None, None, None, &cfg_earth)
+            .unwrap();
+        let plan_mars = cache
+            .get_or_build(&slat, &slon, &tlat, &tlon, None, None, None, &cfg_mars)
+            .unwrap();
+        assert_eq!(
+            cache.len(),
+            2,
+            "distinct planet radii must not collide in cache"
+        );
+        assert!(plan_earth.cell_sources(0).is_empty());
+        assert_eq!(plan_mars.cell_sources(0), &[0]);
+
+        // mir_tie_tolerance_m scales with radius_m: delta ~0.64 m on Mars (~1.20 m on Earth)
+        let base_lon = 1_000.0_f64 / MARS_RADIUS_M;
+        let delta_lon = 0.64_f64 / MARS_RADIUS_M;
+        let cfg_tie_earth = VoronoiConfig {
+            mir_tie_tolerance_m: Some(1.0),
+            ..VoronoiConfig::default()
+        };
+        let cfg_tie_mars = VoronoiConfig {
+            mir_tie_tolerance_m: Some(1.0),
+            radius_m: MARS_RADIUS_M,
+            ..VoronoiConfig::default()
+        };
+        let p_te = VoronoiPlan::build(
+            &[0.0],
+            &[0.0],
+            &[0.0, 0.0],
+            &[base_lon, base_lon + delta_lon],
+            None,
+            None,
+            None,
+            &cfg_tie_earth,
+        )
+        .unwrap();
+        let p_tm = VoronoiPlan::build(
+            &[0.0],
+            &[0.0],
+            &[0.0, 0.0],
+            &[base_lon, base_lon + delta_lon],
+            None,
+            None,
+            None,
+            &cfg_tie_mars,
+        )
+        .unwrap();
+        assert!(p_te.cell_sources(1).is_empty());
+        assert_eq!(p_tm.cell_sources(1), &[0]);
+
+        // Invalid radius_m rejected.
+        for bad_r in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let bad_cfg = VoronoiConfig {
+                radius_m: bad_r,
+                ..VoronoiConfig::default()
+            };
+            assert!(
+                VoronoiPlan::build(&slat, &slon, &tlat, &tlon, None, None, None, &bad_cfg).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn coastal_lsm_zero_weight_adjustment_compacts_opposite_mask_entries() {
+        // Two ocean targets:
+        // - Target 0 at (0, 0) receives land sources 0 and 1 (both opposite LSM -> weight 0.0).
+        // - Target 1 at (0, 10 deg) receives land source 2 (weight 0.0) and ocean source 3 (weight 1.0).
+        let src_lats = [deg2rad(0.1), deg2rad(-0.1), deg2rad(0.1), deg2rad(-0.1)];
+        let src_lons = [deg2rad(0.0), deg2rad(0.0), deg2rad(10.0), deg2rad(10.0)];
+        let tgt_lats = [deg2rad(0.0), deg2rad(0.0)];
+        let tgt_lons = [deg2rad(0.0), deg2rad(10.0)];
+        let src_lsm = [true, true, true, false];
+        let tgt_lsm = [false, false];
+        let vals = [100.0_f64, 200.0, 999.0, 10.0];
+
+        let cfg = VoronoiConfig {
+            lsm_weight_adjustment: Some(0.0),
+            fill_unassigned_nearest: false,
+            ..VoronoiConfig::default()
+        };
+        let plan = VoronoiPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            None,
+            Some(&src_lsm),
+            Some(&tgt_lsm),
+            &cfg,
+        )
+        .unwrap();
+
+        assert!(plan.weights().iter().all(|&w| w > 0.0));
+        assert_eq!(plan.nnz(), 1);
+        assert_eq!(plan.n_populated(), 1);
+        assert!(plan.cell_sources(0).is_empty());
+        assert_eq!(plan.cell_sources(1), &[3]);
+        assert_eq!(plan.weights(), &[1.0]);
+        assert_eq!(plan.row_ptr(), &[0, 0, 1]);
+
+        let expected_by_stat = [
+            (VoronoiStat::Mean, 10.0),
+            (VoronoiStat::WeightedMean, 10.0),
+            (VoronoiStat::Sum, 10.0),
+            (VoronoiStat::Min, 10.0),
+            (VoronoiStat::Max, 10.0),
+            (VoronoiStat::Variance, 0.0),
+            (VoronoiStat::StdDev, 0.0),
+            (VoronoiStat::Median, 10.0),
+            (VoronoiStat::MedianIntegral, 10.0),
+            (VoronoiStat::Mode, 10.0),
+            (VoronoiStat::ModeIntegral, 10.0),
+            (VoronoiStat::ModeBoolean, 1.0),
+        ];
+
+        for mode in [
+            MissingValueMode::Renormalize,
+            MissingValueMode::MissingIfHeaviest,
+            MissingValueMode::Heaviest,
+        ] {
+            let default_out = plan.apply_single_with_mode(&vals, mode).unwrap();
+            assert!(
+                default_out[0].is_nan(),
+                "mode={mode:?} got {:?}",
+                default_out
+            );
+            assert_eq!(default_out[1], 10.0, "mode={mode:?} got {:?}", default_out);
+
+            let count_out = plan
+                .apply_stats_single_with_mode(&vals, VoronoiStat::Count, mode)
+                .unwrap();
+            assert_eq!(count_out, vec![0.0, 1.0], "mode={mode:?}");
+
+            for (stat, expected_t1) in expected_by_stat {
+                let out = plan
+                    .apply_stats_single_with_mode(&vals, stat, mode)
+                    .unwrap();
+                assert!(
+                    out[0].is_nan(),
+                    "stat={stat:?} mode={mode:?} target 0 must be NaN, got {:?}",
+                    out
+                );
+                assert_eq!(
+                    out[1], expected_t1,
+                    "stat={stat:?} mode={mode:?} target 1 mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_src_weights_compacts_entries_and_handles_all_zero_plan() {
+        let src_lats = [deg2rad(0.1), deg2rad(-0.1), deg2rad(0.1), deg2rad(-0.1)];
+        let src_lons = [deg2rad(0.0), deg2rad(0.0), deg2rad(10.0), deg2rad(10.0)];
+        let tgt_lats = [deg2rad(0.0), deg2rad(0.0)];
+        let tgt_lons = [deg2rad(0.0), deg2rad(10.0)];
+        let vals = [100.0_f64, 200.0, 999.0, 10.0];
+        let cfg = VoronoiConfig {
+            fill_unassigned_nearest: false,
+            ..VoronoiConfig::default()
+        };
+
+        // Partial zero src_weights: target 0 becomes empty, target 1 keeps only source 3.
+        let plan = VoronoiPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            Some(&[0.0, 0.0, 0.0, 2.0]),
+            None,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        assert!(plan.weights().iter().all(|&w| w > 0.0));
+        assert_eq!(plan.nnz(), 1);
+        assert_eq!(plan.n_populated(), 1);
+        assert!(plan.cell_sources(0).is_empty());
+        assert_eq!(plan.cell_sources(1), &[3]);
+        assert_eq!(plan.weights(), &[1.0]);
+
+        for mode in [
+            MissingValueMode::Renormalize,
+            MissingValueMode::MissingIfHeaviest,
+            MissingValueMode::Heaviest,
+        ] {
+            let out = plan.apply_single_with_mode(&vals, mode).unwrap();
+            assert!(out[0].is_nan());
+            assert_eq!(out[1], 10.0);
+            let cnt = plan
+                .apply_stats_single_with_mode(&vals, VoronoiStat::Count, mode)
+                .unwrap();
+            assert_eq!(cnt, vec![0.0, 1.0]);
+        }
+
+        // All-zero src_weights: every row compacts to empty.
+        let all_zero = VoronoiPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            Some(&[0.0, 0.0, 0.0, 0.0]),
+            None,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(all_zero.nnz(), 0);
+        assert_eq!(all_zero.n_populated(), 0);
+        assert!(all_zero.weights().is_empty());
+        assert_eq!(all_zero.row_ptr(), &[0, 0, 0]);
+        for mode in [
+            MissingValueMode::Renormalize,
+            MissingValueMode::MissingIfHeaviest,
+            MissingValueMode::Heaviest,
+        ] {
+            let out = all_zero.apply_single_with_mode(&vals, mode).unwrap();
+            assert!(out[0].is_nan() && out[1].is_nan());
+            let cnt = all_zero
+                .apply_stats_single_with_mode(&vals, VoronoiStat::Count, mode)
+                .unwrap();
+            assert_eq!(cnt, vec![0.0, 0.0]);
+        }
     }
 }
