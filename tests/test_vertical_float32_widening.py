@@ -688,3 +688,218 @@ def test_no_full_grid_float64_copy_on_contiguous_float32_inputs(
     )
     assert peak_srh < f64_field_bytes
     assert len(seen_dtypes) >= 12
+
+
+@pytest.mark.parametrize("reversed_levels", [False, True])
+def test_per_column_f32_targets_ffi_parity_and_validation(
+    reversed_levels: bool,
+) -> None:
+    """All per-column target pressure FFI entrypoints borrow float32 targets with exact f64 parity."""
+    native = get_native_module()
+    grid = _make_hybrid_grid(
+        ncol=24, nlev=12, reversed_levels=reversed_levels, with_nan_col=False
+    )
+    ak, bk, ps, orog = grid["ak"], grid["bk"], grid["ps"], grid["orog"]
+    t32 = grid["t_f32"]
+    q32 = grid["q_f32"]
+    rng = np.random.default_rng(77)
+    u32 = rng.uniform(-15.0, 25.0, size=t32.shape).astype(np.float32)
+    v32 = rng.uniform(-10.0, 15.0, size=t32.shape).astype(np.float32)
+    ncol = t32.shape[0]
+    nout = 5
+
+    tgt32 = np.ascontiguousarray(
+        np.geomspace(15_000.0, 95_000.0, nout, dtype=np.float32)[None, :]
+        * rng.uniform(0.95, 1.05, size=(ncol, nout)).astype(np.float32),
+        dtype=np.float32,
+    )
+    tgt32[2, 1] = np.nan
+    tgt64 = tgt32.astype(np.float64)
+
+    # 1. native.apache_pressure_interpolate
+    ap32 = native.apache_pressure_interpolate(t32, u32, v32, q32, ak, bk, ps, tgt32)
+    ap64 = native.apache_pressure_interpolate(t32, u32, v32, q32, ak, bk, ps, tgt64)
+    for a, b in zip(ap32, ap64, strict=True):
+        assert a.dtype == np.float32
+        np.testing.assert_allclose(a, b, rtol=1e-11, atol=1e-12, equal_nan=True)
+        assert np.isnan(a[2, 1])
+
+    # 2. native.apache_remap_927 (2D and 3D strided)
+    r32_2d = native.apache_remap_927(
+        t32, ak, bk, ps, u=u32, v=v32, q=q32, target_pressures=tgt32
+    )
+    r64_2d = native.apache_remap_927(
+        t32, ak, bk, ps, u=u32, v=v32, q=q32, target_pressures=tgt64
+    )
+    for idx in range(4):
+        np.testing.assert_allclose(
+            r32_2d[idx], r64_2d[idx], rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
+    n_outer, n_inner = 4, 6
+    t32_3d = np.ascontiguousarray(
+        np.transpose(t32.reshape(n_outer, n_inner, -1), (0, 2, 1))
+    )
+    u32_3d = np.ascontiguousarray(
+        np.transpose(u32.reshape(n_outer, n_inner, -1), (0, 2, 1))
+    )
+    v32_3d = np.ascontiguousarray(
+        np.transpose(v32.reshape(n_outer, n_inner, -1), (0, 2, 1))
+    )
+    q32_3d = np.ascontiguousarray(
+        np.transpose(q32.reshape(n_outer, n_inner, -1), (0, 2, 1))
+    )
+    tgt32_3d = np.ascontiguousarray(
+        np.transpose(tgt32.reshape(n_outer, n_inner, nout), (0, 2, 1))
+    )
+    tgt64_3d = tgt32_3d.astype(np.float64)
+
+    r32_3d = native.apache_remap_927(
+        t32_3d, ak, bk, ps, u=u32_3d, v=v32_3d, q=q32_3d, target_pressures=tgt32_3d
+    )
+    r64_3d = native.apache_remap_927(
+        t32_3d, ak, bk, ps, u=u32_3d, v=v32_3d, q=q32_3d, target_pressures=tgt64_3d
+    )
+    for idx in range(4):
+        np.testing.assert_allclose(
+            r32_3d[idx], r64_3d[idx], rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
+    # 3. High-level Python fp.apache_pressure_interpolate (3D float32 targets)
+    ps_2d = ps.reshape(n_outer, n_inner)
+    py32 = fp.apache_pressure_interpolate(
+        t32_3d,
+        u32_3d,
+        v32_3d,
+        q32_3d,
+        ak,
+        bk,
+        ps_2d,
+        tgt32_3d,
+        axis=1,
+    )
+    py64 = fp.apache_pressure_interpolate(
+        t32_3d,
+        u32_3d,
+        v32_3d,
+        q32_3d,
+        ak,
+        bk,
+        ps_2d,
+        tgt64_3d,
+        axis=1,
+    )
+    for a, b in zip(py32, py64, strict=True):
+        assert a.dtype == np.float32
+        np.testing.assert_allclose(a, b, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    # 4. column_pressure_ppq, column_pressure_ppt, column_pressure_ppuv, column_pressure_ppgeop
+    q_p32 = native.column_pressure_ppq(q32, ak, bk, ps, tgt32)
+    q_p64 = native.column_pressure_ppq(q32, ak, bk, ps, tgt64)
+    np.testing.assert_allclose(q_p32, q_p64, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    t_p32 = native.column_pressure_ppt(t32, ak, bk, ps, tgt32)
+    t_p64 = native.column_pressure_ppt(t32, ak, bk, ps, tgt64)
+    np.testing.assert_allclose(t_p32, t_p64, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    u_p32, v_p32 = native.column_pressure_ppuv(u32, v32, ak, bk, ps, tgt32)
+    u_p64, v_p64 = native.column_pressure_ppuv(u32, v32, ak, bk, ps, tgt64)
+    np.testing.assert_allclose(u_p32, u_p64, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(v_p32, v_p64, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    z_p32 = native.column_pressure_ppgeop(t32, ak, bk, ps, orog, tgt32, q32)
+    z_p64 = native.column_pressure_ppgeop(t32, ak, bk, ps, orog, tgt64, q32)
+    np.testing.assert_allclose(z_p32, z_p64, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    vv_p32 = native.column_pressure_ppvvel(v32, ak, bk, ps, tgt32, False)
+    vv_p64 = native.column_pressure_ppvvel(v32, ak, bk, ps, tgt64, False)
+    np.testing.assert_allclose(vv_p32, vv_p64, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    for log_p in (False, True):
+        p2d_32 = native.column_pressure_pp2dint(t32, ak, bk, ps, tgt32, log_p)
+        p2d_64 = native.column_pressure_pp2dint(t32, ak, bk, ps, tgt64, log_p)
+        np.testing.assert_allclose(
+            p2d_32, p2d_64, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
+    # 5. Invalid target pressures (0.0, negative, +inf, -inf) raise ValueError for both f32 and f64
+    for bad_dtype in (np.float32, np.float64):
+        for bad_val in (0.0, -50.0, np.inf, -np.inf):
+            bad_tgt = tgt32.astype(bad_dtype).copy()
+            bad_tgt[1, 2] = bad_val
+            bad_tgt_3d = tgt32_3d.astype(bad_dtype).copy()
+            bad_tgt_3d[1, 2, 1] = bad_val
+
+            with pytest.raises(ValueError):
+                native.apache_pressure_interpolate(
+                    t32, u32, v32, q32, ak, bk, ps, bad_tgt
+                )
+            with pytest.raises(ValueError):
+                native.apache_remap_927(t32, ak, bk, ps, target_pressures=bad_tgt)
+            with pytest.raises(ValueError):
+                native.apache_remap_927(t32_3d, ak, bk, ps, target_pressures=bad_tgt_3d)
+            with pytest.raises(ValueError):
+                native.column_pressure_ppq(q32, ak, bk, ps, bad_tgt)
+            with pytest.raises(ValueError):
+                native.column_pressure_ppt(t32, ak, bk, ps, bad_tgt)
+            with pytest.raises(ValueError):
+                native.column_pressure_ppuv(u32, v32, ak, bk, ps, bad_tgt)
+            with pytest.raises(ValueError):
+                native.column_pressure_ppgeop(t32, ak, bk, ps, orog, bad_tgt, q32)
+            with pytest.raises(ValueError):
+                native.column_pressure_ppvvel(v32, ak, bk, ps, bad_tgt, False)
+            with pytest.raises(ValueError):
+                native.column_pressure_pp2dint(t32, ak, bk, ps, bad_tgt, False)
+
+
+def test_per_column_f32_targets_zero_f64_copy_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Passing float32 per-column targets to apache_pressure_interpolate avoids full-grid float64 copies."""
+    from fullpos import _vertical_native
+
+    n_outer, n_inner, nlev, nout = 16, 32, 12, 12
+    ncol = n_outer * n_inner
+    grid = _make_hybrid_grid(ncol=ncol, nlev=nlev, with_nan_col=False)
+    ak, bk, ps = grid["ak"], grid["bk"], grid["ps"].reshape(n_outer, n_inner)
+    t32 = np.ascontiguousarray(
+        np.transpose(grid["t_f32"].reshape(n_outer, n_inner, nlev), (0, 2, 1))
+    )
+    q32 = np.ascontiguousarray(
+        np.transpose(grid["q_f32"].reshape(n_outer, n_inner, nlev), (0, 2, 1))
+    )
+    u32 = np.ones_like(t32, dtype=np.float32) * np.float32(5.0)
+    v32 = np.ones_like(t32, dtype=np.float32) * np.float32(-2.0)
+    tgt32 = np.ascontiguousarray(
+        np.broadcast_to(
+            np.geomspace(15_000.0, 95_000.0, nout, dtype=np.float32)[None, :, None],
+            (n_outer, nout, n_inner),
+        ).copy()
+    )
+
+    seen_target_dtypes: list[np.dtype[Any]] = []
+    orig_remap = _vertical_native.apache_remap_927
+
+    def _spy_remap(*args: Any, **kwargs: Any) -> Any:
+        tp = kwargs.get("target_pressures")
+        if tp is not None:
+            seen_target_dtypes.append(np.asarray(tp).dtype)
+        return orig_remap(*args, **kwargs)
+
+    monkeypatch.setattr(_vertical_native, "apache_remap_927", _spy_remap)
+
+    f64_target_bytes = tgt32.size * 8
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        out = fp.apache_pressure_interpolate(
+            t32, u32, v32, q32, ak, bk, ps, tgt32, axis=1
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert seen_target_dtypes == [np.dtype(np.float32)]
+    assert all(arr.dtype == np.float32 for arr in out)
+    # Python-side allocations must stay well below a full-grid float64 copy of target_pressures
+    assert peak < f64_target_bytes

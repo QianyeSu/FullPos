@@ -224,6 +224,8 @@ def _prepare_lazy_mask_arg(
             if is_dask_m:
                 return None, _pack_static_lazy_mask(m_obj), True
             m_np = coerce_bool_mask(m_obj, name="src_mask")
+            if m_np.shape != expected_shape:
+                m_np = m_np.reshape(expected_shape)
             return m_np, None, False
         raise FullposDimensionError(
             f"src_mask shape {m_shape} does not match source horizontal shape {expected_shape}",
@@ -234,6 +236,8 @@ def _prepare_lazy_mask_arg(
         if is_dask_m:
             return None, _pack_static_lazy_mask(m_obj), True
         m_np = coerce_bool_mask(m_obj, name="src_mask")
+        if m_np.shape != expected_shape:
+            m_np = m_np.reshape(expected_shape)
         return m_np, None, False
 
     nfields = int(math.prod(leading_shape))
@@ -3166,13 +3170,23 @@ class Regridder:
                 grid=self.source_grid,
                 keep_lazy=True,
             )
+            a_shape = tuple(int(s) for s in mask_arr.shape)
+            if not mask_is_leading and a_shape == (n_src,) and a_shape != hshape:
+                mask_arr = mask_arr.reshape(hshape)
+            elif (
+                mask_is_leading
+                and leading_dims
+                and a_shape == (*leading_shape, n_src)
+                and a_shape != u_t.shape
+            ):
+                mask_arr = mask_arr.reshape(u_t.shape)
         elif raw_mask is not None:
             mask_np: Any = (
                 raw_mask if _is_dask_array(raw_mask) else np.asarray(raw_mask)
             )
             m_shape = tuple(int(s) for s in mask_np.shape)
             if m_shape == hshape or m_shape == (n_src,):
-                mask_arr = mask_np
+                mask_arr = mask_np if m_shape == hshape else mask_np.reshape(hshape)
             elif leading_dims and u.dims != target_order and m_shape == u.shape:
                 perm = tuple(u.get_axis_num(d) for d in target_order)
                 mask_arr = mask_np.transpose(perm)
@@ -3183,7 +3197,9 @@ class Regridder:
                 (int(math.prod(leading_shape)), n_src),
                 (int(math.prod(leading_shape)), *hshape),
             }:
-                mask_arr = mask_np
+                mask_arr = (
+                    mask_np if m_shape == u_t.shape else mask_np.reshape(u_t.shape)
+                )
                 mask_is_leading = True
             else:
                 mask_arr = mask_np
@@ -3470,11 +3486,15 @@ class Regridder:
             )
             aligned_shape = tuple(int(s) for s in aligned_raw.shape)
             if aligned_shape == hshape or aligned_shape == (n_src,):
+                if aligned_shape != hshape:
+                    aligned_raw = aligned_raw.reshape(hshape)
                 return aligned_raw, False
             if leading_shape and (
                 aligned_shape == leading_shape + hshape
                 or aligned_shape == (*leading_shape, n_src)
             ):
+                if aligned_shape != leading_shape + hshape:
+                    aligned_raw = aligned_raw.reshape(leading_shape + hshape)
                 return aligned_raw, bool(has_lead or leading_dims)
             raise ValueError(
                 f"src_mask dims {src_mask.dims} do not match DataArray dims {da.dims} or horizontal dims {hdims}"
@@ -3491,6 +3511,8 @@ class Regridder:
                 return np.asarray(m.compute()), False
             return m, bool(leading_shape)
         if m_shape == hshape or m_shape == (n_src,):
+            if m_shape != hshape:
+                m = m.reshape(hshape)
             if not keep_lazy and _is_dask_array(m):
                 return np.asarray(m.compute()), False
             return m, False
@@ -3499,7 +3521,7 @@ class Regridder:
         if leading_shape and (
             m_shape == (nfields, n_src) or m_shape == (*leading_shape, n_src)
         ):
-            return m.reshape((*leading_shape, n_src)), True
+            return m.reshape(full_expected), True
         if leading_shape and m_shape == (nfields, *hshape):
             return m.reshape(full_expected), True
         raise ValueError(
@@ -4054,7 +4076,11 @@ class Regridder:
                     )
                     m_np = np.asarray(m_raw)
                 if m_np.shape == expected_shape or m_np.shape == (n_src,):
-                    mask_moved = m_np
+                    mask_moved = (
+                        m_np
+                        if m_np.shape == expected_shape
+                        else m_np.reshape(expected_shape)
+                    )
                 elif m_np.shape == leading_shape + expected_shape:
                     mask_moved = m_np
                     mask_is_leading = True
@@ -4065,7 +4091,7 @@ class Regridder:
                     *leading_shape,
                     n_src,
                 ):
-                    mask_moved = m_np.reshape((*leading_shape, n_src))
+                    mask_moved = m_np.reshape(leading_shape + expected_shape)
                     mask_is_leading = True
                 else:
                     raise ValueError(

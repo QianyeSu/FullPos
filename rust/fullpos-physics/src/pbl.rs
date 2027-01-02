@@ -18,8 +18,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::{
-    ensure_not_consumed, reset_vec_with, should_parallelize, take_or_clone_vec, StreamDirection,
-    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, ensure_stream_complete, reset_vec_with, should_parallelize,
+    take_or_clone_vec, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    STREAM_TILE_COLS,
 };
 use fullpos_core::streaming::{par_chunks_mut, par_chunks_mut_2, par_for_each_vec};
 use fullpos_core::thermo_constants::{
@@ -781,6 +782,18 @@ impl BottomUpTracker {
         self.ncol == 0 || self.done_count >= self.ncol
     }
 
+    #[inline]
+    fn ensure_finalizable(&self, caller: &str, allow_early_exit: bool) -> Result<()> {
+        ensure_stream_complete(
+            caller,
+            StreamDirection::BottomUp,
+            self.expected_k_stop,
+            self.nlev,
+            allow_early_exit,
+            self.all_done(),
+        )
+    }
+
     fn estimate_bytes(
         &self,
         chunk_levels: usize,
@@ -1173,6 +1186,8 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingPblHeightAccumulator<T> 
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.tracker.consumed)?;
+        self.tracker
+            .ensure_finalizable("StreamingPblHeightAccumulator::finalize", true)?;
         Ok(PblHeightBatch {
             blh: self.blh.clone(),
             w_star: self.w_star.clone(),
@@ -1181,6 +1196,8 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingPblHeightAccumulator<T> 
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.tracker.consumed)?;
+        self.tracker
+            .ensure_finalizable("StreamingPblHeightAccumulator::finalize", true)?;
         if !consume {
             return self.finalize();
         }
@@ -2032,6 +2049,8 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingInversionAccumulator<T> 
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.tracker.consumed)?;
+        self.tracker
+            .ensure_finalizable("StreamingInversionAccumulator::finalize", false)?;
         Ok(self.finalize_typed(&self.consts.custom_tc, &self.consts.custom_pc))
     }
 
@@ -3398,12 +3417,8 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
 
     fn finalize_with_refr(&self, refractivity: Option<Vec<T>>) -> Result<DuctingBatch<T>> {
         ensure_not_consumed(self.tracker.consumed)?;
-        if self.tracker.expected_k_stop > 0 && !self.tracker.all_done() {
-            return Err(FullposError::InvalidArgument(format!(
-                "StreamingDuctingAccumulator::finalize called before full column ingestion ({} level(s) remaining and not all columns completed)",
-                self.tracker.expected_k_stop
-            )));
-        }
+        self.tracker
+            .ensure_finalizable("StreamingDuctingAccumulator::finalize", true)?;
         let ncol = self.tracker.ncol;
         let miss = self.consts.custom_pc.duct_missing_value();
         let mut dndz_min = vec![T::from_f64(miss); ncol];
