@@ -238,3 +238,21 @@ def test_openifs_bench_smoke_integration() -> None:
     assert summary.all_passed is True
     assert all(r.parity.passed for r in summary.results)
     assert len(summary.results) == len(bench.ALL_KERNELS)
+
+
+def test_describe_openifs_shim_requirements_reports_missing_deps(
+    tmp_path: pathlib.Path,
+) -> None:
+    report = bench.describe_openifs_shim_requirements(None)
+    assert set(report) == {"sim_refl", "gpcty", "ac_cloud_model", "diag_turb"}
+    for entry in report.values():
+        assert entry["ready"] is False
+        assert entry["error"] is None
+        assert entry["required_count"] > 0
+        assert any(p.endswith("parkind1.F90") for p in entry["missing"])
+    assert any(p.endswith("codetools.f90") for p in report["gpcty"]["missing"])
+
+    empty_report = bench.describe_openifs_shim_requirements(tmp_path)
+    assert all(entry["ready"] is False for entry in empty_report.values())
+    assert bench.main(["--check-fortran-shims"]) == 0
+    assert bench.main(["--check-fortran-shims", "--check"]) == 1
