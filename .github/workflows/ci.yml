@@ -299,7 +299,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          UNSTRIPPED_SO="$(find "${CARGO_TARGET_DIR:-target}" -maxdepth 3 -path '*/dist/lib_fullpos_rs.so' | head -n 1)"
+          UNSTRIPPED_SO="$(find "${CARGO_TARGET_DIR:-target}" -maxdepth 3 -path '*/dist/lib_fullpos_rs.so' -print -quit)"
           test -n "$UNSTRIPPED_SO"
           WHL="$(python -B -c 'import os, pathlib; print(next(pathlib.Path(os.environ["RUNNER_TEMP"], "wheels").glob("fullpos-*.whl")))')"
           python -B tools/verify_wheels.py --elf-profile "$UNSTRIPPED_SO" --summary "$GITHUB_STEP_SUMMARY" "$WHL"

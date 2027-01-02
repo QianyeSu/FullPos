@@ -1210,6 +1210,13 @@ pub fn uses_central_dispatch(data: &mut [f64]) {
 }
 
 #[cfg(test)]
+fn array_sig_helper(a: [f64; 2]) -> [f64; 2] {
+    use rayon::prelude::*;
+    let _ = (0..2).into_par_iter().sum::<i32>();
+    a
+}
+
+#[cfg(test)]
 mod tests {
     use rayon::prelude::*;
 
@@ -1238,6 +1245,7 @@ use rayon::prelude::*;
 
 pub fn bad_loops(items: &mut [i32]) {
     items.par_iter_mut().for_each(|x| *x += 1);
+    items.par_chunks_exact_mut(4).for_each(|_| {});
     items.par_sort_unstable_by(|a, b| a.cmp(b));
     let _ = rayon::current_num_threads();
 }
@@ -1246,24 +1254,25 @@ pub fn bad_loops(items: &mut [i32]) {
         bad_sample, "rust/fullpos-physics/src/bad.rs", max_allowed=0
     )
     assert len(errs) == 1
-    assert "found 4 > allowed 0" in errs[0]
+    assert "found 5 > allowed 0" in errs[0]
     assert "rayon::prelude" in errs[0]
     assert ".par_iter_mut(...)" in errs[0]
+    assert ".par_chunks_exact_mut(...)" in errs[0]
     assert ".par_sort_unstable_by(...)" in errs[0]
     assert "rayon::current_num_threads" in errs[0]
 
     # Allowlisted count cap still rejects any additional raw Rayon usage.
     assert (
         guardrails.check_rust_rayon_usage_source(
-            bad_sample, "rust/fullpos-horizontal/src/sample.rs", max_allowed=4
+            bad_sample, "rust/fullpos-horizontal/src/sample.rs", max_allowed=5
         )
         == []
     )
     over = guardrails.check_rust_rayon_usage_source(
-        bad_sample, "rust/fullpos-horizontal/src/sample.rs", max_allowed=3
+        bad_sample, "rust/fullpos-horizontal/src/sample.rs", max_allowed=4
     )
     assert len(over) == 1
-    assert "found 4 > allowed 3" in over[0]
+    assert "found 5 > allowed 4" in over[0]
 
 
 def test_live_rust_workspace_passes_rayon_guardrail() -> None:

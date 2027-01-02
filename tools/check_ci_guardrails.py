@@ -60,10 +60,15 @@ RUST_RAW_RAYON_METHODS = frozenset(
         "par_iter_mut",
         "par_chunks",
         "par_chunks_mut",
+        "par_chunks_exact",
+        "par_chunks_exact_mut",
         "par_rchunks",
         "par_rchunks_mut",
+        "par_rchunks_exact",
+        "par_rchunks_exact_mut",
         "par_windows",
         "par_split",
+        "par_split_mut",
         "par_bridge",
         "par_sort",
         "par_sort_by",
@@ -2796,19 +2801,35 @@ def _skip_rust_item(tokens: list[tuple[int, str]], start: int) -> int:
     """Advance past one Rust item (skipping subsequent attributes and `{...}` or `;`)."""
     n = len(tokens)
     idx = start
+    paren_depth = 0
+    bracket_depth = 0
     while idx < n:
         tok = tokens[idx][1]
-        if tok == "#" and idx + 1 < n and tokens[idx + 1][1] == "[":
+        if (
+            paren_depth == 0
+            and bracket_depth == 0
+            and tok == "#"
+            and idx + 1 < n
+            and tokens[idx + 1][1] == "["
+        ):
             idx += 2
-            bracket_depth = 1
-            while idx < n and bracket_depth > 0:
+            attr_depth = 1
+            while idx < n and attr_depth > 0:
                 if tokens[idx][1] == "[":
-                    bracket_depth += 1
+                    attr_depth += 1
                 elif tokens[idx][1] == "]":
-                    bracket_depth -= 1
+                    attr_depth -= 1
                 idx += 1
             continue
-        if tok == "{":
+        if tok == "(":
+            paren_depth += 1
+        elif tok == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif tok == "[":
+            bracket_depth += 1
+        elif tok == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif paren_depth == 0 and bracket_depth == 0 and tok == "{":
             brace_depth = 1
             idx += 1
             while idx < n and brace_depth > 0:
@@ -2818,7 +2839,7 @@ def _skip_rust_item(tokens: list[tuple[int, str]], start: int) -> int:
                     brace_depth -= 1
                 idx += 1
             return idx
-        if tok == ";":
+        elif paren_depth == 0 and bracket_depth == 0 and tok == ";":
             return idx + 1
         idx += 1
     return idx
@@ -2860,7 +2881,9 @@ def scan_rust_rayon_usage(root: pathlib.Path) -> list[str]:
     if not rust_dir.is_dir():
         return []
     errors: list[str] = []
-    for path in sorted(rust_dir.rglob("*.rs")):
+    for path in sorted(_iter_tracked_files(root, ("rust",))):
+        if path.suffix != ".rs":
+            continue
         rel_parts = path.relative_to(root).parts
         if any(part in RUST_RAYON_SKIP_DIRS for part in rel_parts):
             continue
