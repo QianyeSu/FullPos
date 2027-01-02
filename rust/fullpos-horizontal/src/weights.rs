@@ -1342,8 +1342,8 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
     let mut acc = 0.0_f64;
     let mut wsum = 0.0_f64;
     let mut n_missing = 0_usize;
-    let mut heaviest_w = f64::NEG_INFINITY;
-    let mut heaviest_missing = false;
+    let mut heaviest_w = 0.0_f64;
+    let mut heaviest_missing = check_heaviest;
 
     for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
         let c = c_u32 as usize;
@@ -1367,14 +1367,13 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
         }
     }
 
+    if check_heaviest && heaviest_missing {
+        return nan;
+    }
     if n_missing == 0 && !always_normalize {
         return T::from_f64(acc);
     }
-    if n_missing == cols.len()
-        || (check_heaviest && heaviest_missing)
-        || !wsum.is_finite()
-        || wsum <= 0.0
-    {
+    if n_missing == cols.len() || !wsum.is_finite() || wsum <= 0.0 {
         return nan;
     }
     let mut total_abs = 0.0_f64;
@@ -3215,6 +3214,90 @@ mod tests {
         assert_eq!(csr.weights[0].to_bits(), 1.0_f64.to_bits());
         assert_eq!(csr.weights[1], 1.4);
         assert_eq!(csr.weights[2], -0.4);
+    }
+
+    #[test]
+    fn apply_csr_batch_all_zero_weights_heaviest_and_missing_if_heaviest() {
+        let row_ptr = [0_u64, 2];
+        let col_idx = [0_u32, 1];
+        let weights = [0.0_f64, 0.0];
+        let vals_f64 = [42.0_f64, 99.0];
+        let vals_f32 = [42.0_f32, 99.0];
+        let all_true_mask = [true, true];
+
+        let out_h64 = apply_csr_batch(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            2,
+            &vals_f64,
+            1,
+            None,
+            MissingValueMode::Heaviest,
+        )
+        .unwrap();
+        assert_eq!(out_h64.len(), 1);
+        assert!(out_h64[0].is_nan(), "expected NaN, got {:?}", out_h64);
+
+        let out_h32 = apply_csr_batch(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            2,
+            &vals_f32,
+            1,
+            None,
+            MissingValueMode::Heaviest,
+        )
+        .unwrap();
+        assert_eq!(out_h32.len(), 1);
+        assert!(out_h32[0].is_nan(), "expected NaN, got {:?}", out_h32);
+
+        let out_mih_masked = apply_csr_batch(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            2,
+            &vals_f64,
+            1,
+            Some(&all_true_mask),
+            MissingValueMode::MissingIfHeaviest,
+        )
+        .unwrap();
+        assert!(
+            out_mih_masked[0].is_nan(),
+            "expected NaN for masked MissingIfHeaviest on all-zero weights, got {:?}",
+            out_mih_masked
+        );
+
+        let out_mih_nan = apply_csr_batch(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            2,
+            &[42.0_f64, f64::NAN],
+            1,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+        )
+        .unwrap();
+        assert!(
+            out_mih_nan[0].is_nan(),
+            "expected NaN for MissingIfHeaviest with NaN on all-zero weights, got {:?}",
+            out_mih_nan
+        );
+
+        let row_eval_mih = eval_csr_row_missing(
+            &vals_f64,
+            None,
+            &col_idx,
+            &weights,
+            MissingValueMode::MissingIfHeaviest,
+            f64::NAN,
+            None,
+            false,
+        );
+        assert!(row_eval_mih.is_nan());
     }
 
     #[test]

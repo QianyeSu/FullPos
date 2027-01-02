@@ -25,9 +25,10 @@ use fullpos_vertical::{
 use pyo3::prelude::*;
 
 use crate::ffi::{
-    borrow_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_mut_c_array, borrow_nd_c,
-    dispatch_f32_f64, into_c_pyarray2, into_pyarray1, into_pyarray_1d_or_2d, into_pyarray_float_2d,
-    is_f32_ndarray, value_err, Buf1D, BufND, FfiFloat, FloatSlice, OwnedFloatVec,
+    borrow_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_many_mut_c_arrays_disjoint,
+    borrow_mut_c_array_disjoint, borrow_nd_c, dispatch_f32_f64, into_c_pyarray2, into_pyarray1,
+    into_pyarray_1d_or_2d, into_pyarray_float_2d, is_f32_ndarray, value_err, Buf1D, BufND,
+    ByteSpan, FfiFloat, FloatSlice, OwnedFloatVec,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
@@ -168,6 +169,20 @@ struct Sl3dTarget<'a> {
     bounds: Sl3dBounds,
     comad: Sl3dComadWeights<'a>,
     opts: Sl3dApplyOptions<'a>,
+}
+
+impl Sl3dTarget<'_> {
+    fn input_spans(&self) -> [ByteSpan<'static>; 7] {
+        [
+            ByteSpan::from_slice("target_lats_rad", self.qlat),
+            ByteSpan::from_slice("target_lons_rad", self.qlon),
+            ByteSpan::from_slice("target_levels", self.qlev),
+            ByteSpan::from_slice("vetah", self.opts.vetah.unwrap_or(&[])),
+            ByteSpan::from_slice("stddis_u", self.comad.stddis_u.unwrap_or(&[])),
+            ByteSpan::from_slice("stddis_v", self.comad.stddis_v.unwrap_or(&[])),
+            ByteSpan::from_slice("stddis_w", self.comad.stddis_w.unwrap_or(&[])),
+        ]
+    }
 }
 
 fn borrow_opt_vetah<'py>(
@@ -429,7 +444,16 @@ impl PySl3dPlan {
             let expected_len = nbatch
                 .checked_mul(out_pts)
                 .ok_or_else(|| value_err("output buffer length overflows usize".to_string()))?;
-            let mut out_rw = borrow_mut_c_array::<T>(out_arr, T::DTYPE_NAME, "out", expected_len)?;
+            let mut out_rw = borrow_mut_c_array_disjoint::<T>(
+                out_arr,
+                T::DTYPE_NAME,
+                "out",
+                expected_len,
+                &[
+                    ByteSpan::from_slice("data", s),
+                    ByteSpan::from_slice("vetah", opts.vetah.unwrap_or(&[])),
+                ],
+            )?;
             let out_slice = out_rw
                 .as_slice_mut()
                 .map_err(|e| value_err(format!("out buffer error: {e}")))?;
@@ -748,7 +772,24 @@ fn sl3d_pressure_typed<'py, T: FfiFloat>(
         let expected_len = nbatch
             .checked_mul(out_pts)
             .ok_or_else(|| value_err("output buffer length overflows usize".to_string()))?;
-        let mut out_rw = borrow_mut_c_array::<T>(out_arr, T::DTYPE_NAME, "out", expected_len)?;
+        let [qlat, qlon, qlev, vetah, stddis_u, stddis_v, stddis_w] = tgt.input_spans();
+        let mut out_rw = borrow_mut_c_array_disjoint::<T>(
+            out_arr,
+            T::DTYPE_NAME,
+            "out",
+            expected_len,
+            &[
+                ByteSpan::from_slice("data", d_s),
+                ByteSpan::from_slice("levels", lev_s),
+                qlat,
+                qlon,
+                qlev,
+                vetah,
+                stddis_u,
+                stddis_v,
+                stddis_w,
+            ],
+        )?;
         let out_slice = out_rw
             .as_slice_mut()
             .map_err(|e| value_err(format!("out buffer error: {e}")))?;
@@ -958,6 +999,7 @@ fn borrow_many_outs<'py, T: FfiFloat>(
     n_fields: usize,
     nbatch: usize,
     out_pts: usize,
+    inputs: &[ByteSpan<'_>],
 ) -> PyResult<Vec<numpy::PyReadwriteArrayDyn<'py, T>>> {
     if outs.len() != n_fields {
         return Err(value_err(format!(
@@ -968,16 +1010,13 @@ fn borrow_many_outs<'py, T: FfiFloat>(
     let expected_len = nbatch
         .checked_mul(out_pts)
         .ok_or_else(|| value_err("output buffer length overflows usize".to_string()))?;
-    let mut rws = Vec::with_capacity(n_fields);
-    for (idx, arr) in outs.iter().enumerate() {
-        rws.push(borrow_mut_c_array::<T>(
-            arr,
-            T::DTYPE_NAME,
-            &format!("out[{idx}]"),
-            expected_len,
-        )?);
-    }
-    Ok(rws)
+    let names: Vec<String> = (0..n_fields).map(|idx| format!("out[{idx}]")).collect();
+    let specs: Vec<(&Bound<'py, PyAny>, &str, usize)> = outs
+        .iter()
+        .zip(&names)
+        .map(|(arr, name)| (arr, name.as_str(), expected_len))
+        .collect();
+    borrow_many_mut_c_arrays_disjoint::<T>(&specs, T::DTYPE_NAME, inputs)
 }
 
 fn collect_mut_out_slices<'a, T: FfiFloat>(
@@ -1020,7 +1059,13 @@ fn sl3d_pressure_many_typed<'py, T: FfiFloat>(
     let slices = collect_field_slices(&bufs, nbatch, nlev * tgt.grid.npts_horiz);
     if let Some(out_list) = out {
         {
-            let mut rws = borrow_many_outs::<T>(&out_list, fields.len(), nbatch, out_pts)?;
+            let mut inputs = Vec::with_capacity(bufs.len() + 8);
+            for b in &bufs {
+                inputs.push(ByteSpan::from_slice("fields", b.as_slice()));
+            }
+            inputs.push(ByteSpan::from_slice("levels", lev_s));
+            inputs.extend_from_slice(&tgt.input_spans());
+            let mut rws = borrow_many_outs::<T>(&out_list, fields.len(), nbatch, out_pts, &inputs)?;
             let mut out_slices = collect_mut_out_slices(&mut rws, nbatch, out_pts)?;
             detach_scoped(py, || {
                 rs_sl3d_interpolate_pressure_many_into(
@@ -1123,7 +1168,15 @@ fn sl3d_hybrid_many_typed<'py, T: FfiFloat>(
     let slices = collect_field_slices(&bufs, nbatch, nlev * tgt.grid.npts_horiz);
     if let Some(out_list) = out {
         {
-            let mut rws = borrow_many_outs::<T>(&out_list, fields.len(), nbatch, out_pts)?;
+            let mut inputs = Vec::with_capacity(bufs.len() + 10);
+            for b in &bufs {
+                inputs.push(ByteSpan::from_slice("fields", b.as_slice()));
+            }
+            inputs.push(ByteSpan::from_slice("sp", sp_s));
+            inputs.push(ByteSpan::from_slice("ak", ak_s));
+            inputs.push(ByteSpan::from_slice("bk", bk_s));
+            inputs.extend_from_slice(&tgt.input_spans());
+            let mut rws = borrow_many_outs::<T>(&out_list, fields.len(), nbatch, out_pts, &inputs)?;
             let mut out_slices = collect_mut_out_slices(&mut rws, nbatch, out_pts)?;
             detach_scoped(py, || {
                 rs_sl3d_interpolate_hybrid_many_into(
@@ -1223,7 +1276,26 @@ fn sl3d_hybrid_typed<'py, T: FfiFloat>(
         let expected_len = nbatch
             .checked_mul(out_pts)
             .ok_or_else(|| value_err("output buffer length overflows usize".to_string()))?;
-        let mut out_rw = borrow_mut_c_array::<T>(out_arr, T::DTYPE_NAME, "out", expected_len)?;
+        let [qlat, qlon, qlev, vetah, stddis_u, stddis_v, stddis_w] = tgt.input_spans();
+        let mut out_rw = borrow_mut_c_array_disjoint::<T>(
+            out_arr,
+            T::DTYPE_NAME,
+            "out",
+            expected_len,
+            &[
+                ByteSpan::from_slice("data", d_s),
+                ByteSpan::from_slice("sp", sp_s),
+                ByteSpan::from_slice("ak", ak_s),
+                ByteSpan::from_slice("bk", bk_s),
+                qlat,
+                qlon,
+                qlev,
+                vetah,
+                stddis_u,
+                stddis_v,
+                stddis_w,
+            ],
+        )?;
         let out_slice = out_rw
             .as_slice_mut()
             .map_err(|e| value_err(format!("out buffer error: {e}")))?;

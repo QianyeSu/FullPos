@@ -6,15 +6,19 @@ time to preserve PEP 562 lazy startup and zero-xarray NumPy fast paths.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Hashable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .errors import FullposArgumentError
 from .grids import (
+    EARTH_RADIUS_ECMWF,
     CubedSphereGrid,
     GaussianGrid,
+    ProjectedGrid,
     RegularLatLonGrid,
     _native_pl_i32,
     _packed_latitudes_ro,
@@ -435,6 +439,108 @@ def _move_horizontal_from_end(
     return np.transpose(arr, output_order)
 
 
+def _validate_positive_radius(value: object, name: str = "radius") -> float:
+    """Validate that a planet radius is a finite, strictly positive real number (not ``bool``)."""
+    hint = (
+        "Use the default grid/Earth radius or pass a positive finite radius in meters."
+    )
+    if isinstance(value, (bool, np.bool_)):
+        raise FullposArgumentError(
+            f"{name} must be a positive finite float, got bool {value!r}",
+            hint=hint,
+        )
+    try:
+        r = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise FullposArgumentError(
+            f"{name} must be a positive finite float, got {value!r}",
+            hint=hint,
+        ) from exc
+    if not math.isfinite(r) or r <= 0.0:
+        raise FullposArgumentError(
+            f"{name} must be positive and finite, got {value!r}",
+            hint=hint,
+        )
+    return r
+
+
+def _authalic_radius_sq_from_axes(a: float, b: float | None) -> float:
+    """Return squared authalic sphere radius [m^2] from semi-major/minor axes ``(a, b)``."""
+    eff_b = a if b is None else b
+    if eff_b >= a * (1.0 - 1.0e-15):
+        return a * a
+    e2 = 1.0 - (eff_b * eff_b) / (a * a)
+    e = math.sqrt(max(e2, 0.0))
+    if e < 1.0e-8:
+        return a * a
+    qp = 1.0 + ((1.0 - e2) / e) * math.atanh(e)
+    return 0.5 * a * a * qp
+
+
+def _authalic_radius_from_axes(a: float, b: float | None) -> float:
+    """Return authalic sphere radius [m] from semi-major/minor axes ``(a, b)``."""
+    if b is None or b >= a * (1.0 - 1.0e-15):
+        return a
+    return math.sqrt(_authalic_radius_sq_from_axes(a, b))
+
+
+def _projected_authalic_radius_sq(grid: ProjectedGrid) -> float:
+    """Return squared authalic sphere radius [m^2] matching a ProjectedGrid figure."""
+    eff_a = (
+        float(grid.semi_major_axis)
+        if grid.semi_major_axis is not None
+        else float(grid.earth_radius)
+    )
+    eff_b = float(grid.semi_minor_axis) if grid.semi_minor_axis is not None else eff_a
+    return _authalic_radius_sq_from_axes(eff_a, eff_b)
+
+
+def _extract_grid_figure_radius(grid: Any) -> float | None:
+    """Extract planet radius [m] from a grid's figure attributes, or ``None`` if absent."""
+    if grid is None:
+        return None
+    semi_major = getattr(grid, "semi_major_axis", None)
+    semi_minor = getattr(grid, "semi_minor_axis", None)
+    raw_a = (
+        semi_major if semi_major is not None else getattr(grid, "earth_radius", None)
+    )
+    if raw_a is None:
+        return None
+    a_name = "grid.semi_major_axis" if semi_major is not None else "grid.earth_radius"
+    a = _validate_positive_radius(raw_a, a_name)
+    b = (
+        _validate_positive_radius(semi_minor, "grid.semi_minor_axis")
+        if semi_minor is not None
+        else None
+    )
+    return _authalic_radius_from_axes(a, b)
+
+
+def resolve_grid_radius(
+    grid: Any = None,
+    *,
+    radius: float | None = None,
+    default: float = EARTH_RADIUS_ECMWF,
+    fallback_grid: Any = None,
+) -> float:
+    """Resolve planet radius [m] from explicit ``radius``, grid figure, or ``default``.
+
+    Priority:
+    1. Explicit ``radius`` when not ``None`` (validated finite and strictly positive).
+    2. ``grid`` figure (``semi_major_axis`` / ``semi_minor_axis`` authalic radius, or
+       ``earth_radius``).
+    3. ``fallback_grid`` figure when ``grid`` defines no figure.
+    4. ``default`` (defaults to ``EARTH_RADIUS_ECMWF = 6371229.0`` m).
+    """
+    if radius is not None:
+        return _validate_positive_radius(radius, "radius")
+    for candidate in (grid, fallback_grid):
+        r = _extract_grid_figure_radius(candidate)
+        if r is not None:
+            return r
+    return _validate_positive_radius(default, "radius")
+
+
 @dataclass(frozen=True, slots=True)
 class RegularGridOrient:
     """Forward and inverse orientation transform for regular ``(..., lat, lon)`` arrays."""
@@ -561,8 +667,8 @@ def _detect_axis_orient(
     src_lons: np.ndarray | None,
     *,
     require_global_lon: bool,
-) -> tuple[RegularGridOrient, int]:
-    """Detect ``(RegularGridOrient, nlon)`` from 1D numeric latitude/longitude arrays."""
+) -> tuple[RegularGridOrient, int, float | None]:
+    """Detect ``(RegularGridOrient, nlon, global_lon0)`` from 1D numeric latitude/longitude arrays."""
     if src_lats is not None and src_lons is not None and require_global_lon:
         from .interpolation.kernels import _normalize_regular_axes_meta
 
@@ -576,7 +682,11 @@ def _detect_axis_orient(
             shift_i = round(shift_f)
             if abs(shift_f - shift_i) <= 1.0e-4:
                 lon_shift = int(shift_i) % nlon
-        return RegularGridOrient(flip_lat, flip_lon, drop_seam, lon_shift), nlon
+        return (
+            RegularGridOrient(flip_lat, flip_lon, drop_seam, lon_shift),
+            nlon,
+            float(lon0) if nlon > 0 else None,
+        )
 
     flip_lat = False
     if src_lats is not None and src_lats.size >= 2:
@@ -594,6 +704,7 @@ def _detect_axis_orient(
     drop_seam = False
     lon_shift = 0
     nlon = 0
+    global_lon0: float | None = None
     if src_lons is not None and src_lons.size >= 1:
         if not np.all(np.isfinite(src_lons)):
             raise ValueError("source_lons must be finite")
@@ -618,13 +729,17 @@ def _detect_axis_orient(
                     "regular horizontal source_lons must be uniformly spaced over 360 degrees"
                 )
             if is_global:
-                lon0 = float(lons[0])
-                if abs(lon0) > 1.0e-12:
-                    shift_f = lon0 / expected_step
+                global_lon0 = float(lons[0])
+                if require_global_lon and abs(global_lon0) > 1.0e-12:
+                    shift_f = global_lon0 / expected_step
                     shift_i = round(shift_f)
                     if abs(shift_f - shift_i) <= 1.0e-4:
                         lon_shift = int(shift_i) % nlon
-    return RegularGridOrient(flip_lat, flip_lon, drop_seam, lon_shift), nlon
+    return (
+        RegularGridOrient(flip_lat, flip_lon, drop_seam, lon_shift),
+        nlon,
+        global_lon0,
+    )
 
 
 def _extract_numeric_1d_coord(obj: Any, dim: str) -> np.ndarray | None:
@@ -655,7 +770,7 @@ def _resolve_regular_grid_orient(
     if src_lats is None and src_lons is None:
         return _IDENTITY_ORIENT
 
-    da_orient, nlon = _detect_axis_orient(
+    da_orient, nlon, da_lon0 = _detect_axis_orient(
         src_lats, src_lons, require_global_lon=is_reg_gauss
     )
     if is_reg_gauss:
@@ -664,23 +779,35 @@ def _resolve_regular_grid_orient(
     assert isinstance(grid, RegularLatLonGrid)
     g_lats = grid.lat_values()
     g_lons = grid.lon_values()
-    g_orient, g_nlon = _detect_axis_orient(g_lats, g_lons, require_global_lon=False)
-    if da_orient == g_orient:
-        return _IDENTITY_ORIENT
-    if g_orient.is_identity:
-        return da_orient
-    eff_nlon = nlon or g_nlon
-    rel_shift = (da_orient.lon_shift - g_orient.lon_shift) % eff_nlon if eff_nlon else 0
-    return RegularGridOrient(
-        flip_lat=da_orient.flip_lat ^ g_orient.flip_lat,
-        flip_lon=da_orient.flip_lon ^ g_orient.flip_lon,
-        drop_seam=bool(
-            da_orient.drop_seam
-            and not g_orient.drop_seam
-            and (not nlon or nlon == int(grid.nlon))
-        ),
+    g_orient, g_nlon, g_lon0 = _detect_axis_orient(
+        g_lats, g_lons, require_global_lon=False
+    )
+    drop_seam = bool(
+        da_orient.drop_seam
+        and not g_orient.drop_seam
+        and (not nlon or nlon == int(grid.nlon))
+    )
+    rel_shift = 0
+    if da_lon0 is not None and g_lon0 is not None and nlon > 0 and nlon == g_nlon:
+        dlon = 360.0 / float(nlon)
+        shift_f = (da_lon0 - g_lon0) / dlon
+        shift_i = round(shift_f)
+        if abs(shift_f - shift_i) <= 1.0e-4:
+            asc_shift = int(shift_i) % nlon
+            rel_shift = (-asc_shift) % nlon if g_orient.flip_lon else asc_shift
+            if drop_seam and g_orient.flip_lon:
+                rel_shift = (rel_shift - 1) % nlon
+    rel_orient = RegularGridOrient(
+        flip_lat=(da_orient.flip_lat ^ g_orient.flip_lat)
+        if src_lats is not None
+        else False,
+        flip_lon=(da_orient.flip_lon ^ g_orient.flip_lon)
+        if src_lons is not None
+        else False,
+        drop_seam=drop_seam,
         lon_shift=rel_shift,
     )
+    return _IDENTITY_ORIENT if rel_orient.is_identity else rel_orient
 
 
 def _resolve_mask_orient(
@@ -761,45 +888,6 @@ def _apply_regular_grid_orient(arr: Any, orient: RegularGridOrient) -> Any:
         )
 
     return _apply_regular_orient_block(np.asarray(arr), orient=orient)
-
-
-def _apply_regular_orient_inverse_block(
-    block: np.ndarray,
-    *,
-    orient: RegularGridOrient,
-) -> np.ndarray:
-    """Invert a :class:`RegularGridOrient` transform on one eager ndarray block."""
-    return orient.from_canonical(np.asarray(block))
-
-
-def _restore_regular_grid_orient(arr: Any, orient: RegularGridOrient) -> Any:
-    """Restore caller ``(..., lat, lon)`` orientation eagerly (NumPy) or lazily (Dask)."""
-    if orient.is_identity:
-        return arr
-
-    from ._xarray_compat import is_dask_array
-
-    if is_dask_array(arr):
-        from ._resource_budget import map_blocks_with_context
-
-        horiz_start = arr.ndim - 2
-        rechunk_spec = {
-            ax: -1 for ax in range(horiz_start, arr.ndim) if len(arr.chunks[ax]) > 1
-        }
-        d_in = arr.rechunk(rechunk_spec) if rechunk_spec else arr
-        nlat_out = int(d_in.shape[-2])
-        nlon_out = int(d_in.shape[-1]) + (1 if orient.drop_seam else 0)
-        out_chunks = d_in.chunks[:horiz_start] + ((nlat_out,), (nlon_out,))
-        return map_blocks_with_context(
-            _apply_regular_orient_inverse_block,
-            d_in,
-            orient=orient,
-            dtype=d_in.dtype,
-            chunks=out_chunks,
-            meta=np.empty((), dtype=d_in.dtype),
-        )
-
-    return _apply_regular_orient_inverse_block(np.asarray(arr), orient=orient)
 
 
 def _extract_oriented_regular_da_data(

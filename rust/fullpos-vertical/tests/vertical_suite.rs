@@ -11,8 +11,10 @@
 
 use fullpos_core::constants::{RATM, RCPD, RCPV, RD, RDTDZ1, RETV, RG, RHYDR0, RKAPPA, RTT, RV};
 use fullpos_vertical::{
-    apache_pressure_interpolate, apache_remap_927, apache_remap_927_strided,
-    column_pressure_ppgeop, column_pressure_ppq, column_pressure_ppt, column_pressure_ppuv,
+    apache_pressure_interpolate, apache_pressure_interpolate_slices, apache_remap_927,
+    apache_remap_927_strided, column_pressure_ppgeop, column_pressure_ppgeop_with_config_slices,
+    column_pressure_ppq, column_pressure_ppq_slices, column_pressure_ppt,
+    column_pressure_ppt_with_config_slices, column_pressure_ppuv, column_pressure_ppuv_slices,
     column_pressure_ppvvel, convert_vertical_velocity, convert_vertical_velocity_hybrid,
     ctstar_point, diagnose_msl, diagnose_potential_vorticity, diagnose_srh_geopotential,
     diagnose_srh_hybrid, diagnose_tropopause_hybrid, diagnose_tropopause_pressure, eta_pressures,
@@ -3100,7 +3102,7 @@ fn apache_927_poro_diff_hybrid_and_empty_batch() {
         &ak_src,
         &bk_src,
         &ps1,
-        ApacheTarget::PerColumn(&tp),
+        ApacheTarget::PerColumn(fullpos_vertical::FloatSliceIn::F64(&tp)),
         Some(&ps2_unit),
         Some(&poro1),
         Some(&poro2),
@@ -3826,7 +3828,7 @@ fn apache_per_column_nan_targets_propagate_and_reject_bad() {
             &ak,
             &bk,
             &ps1,
-            ApacheTarget::PerColumn(&targets),
+            ApacheTarget::PerColumn(fullpos_vertical::FloatSliceIn::F64(&targets)),
             Some(&ps2),
             Some(&poro1),
             Some(&poro2),
@@ -3847,7 +3849,7 @@ fn apache_per_column_nan_targets_propagate_and_reject_bad() {
             &ak,
             &bk,
             &ps1,
-            ApacheTarget::PerColumn(&ref_targets),
+            ApacheTarget::PerColumn(fullpos_vertical::FloatSliceIn::F64(&ref_targets)),
             Some(&ps2),
             Some(&poro1),
             Some(&poro2),
@@ -3901,7 +3903,7 @@ fn apache_per_column_nan_targets_propagate_and_reject_bad() {
             &ak,
             &bk,
             &ps1,
-            ApacheTarget::PerColumn(&bad_t),
+            ApacheTarget::PerColumn(fullpos_vertical::FloatSliceIn::F64(&bad_t)),
             None,
             None,
             None,
@@ -3911,5 +3913,489 @@ fn apache_per_column_nan_targets_propagate_and_reject_bad() {
         )
         .unwrap_err();
         assert!(err.to_string().contains("target pressure"));
+    }
+}
+
+#[test]
+fn test_f32_per_column_targets_parity_and_validation() {
+    use fullpos_core::FloatSliceRef;
+    use fullpos_vertical::{FloatSliceIn, PpExtrapConfig};
+
+    let n_outer = 3;
+    let n_inner = 4;
+    let ncol = n_outer * n_inner;
+    let nlev = 6;
+    let nout = 4;
+
+    let mut ak = Vec::with_capacity(nlev + 1);
+    let mut bk = Vec::with_capacity(nlev + 1);
+    for k in 0..=nlev {
+        let s = (k as f64) / (nlev as f64);
+        ak.push(20_000.0 * s * (1.0 - s));
+        bk.push(s * s);
+    }
+
+    let ps: Vec<f64> = (0..ncol).map(|j| 96_000.0 + (j as f64) * 500.0).collect();
+    let orog: Vec<f64> = (0..ncol).map(|j| (j as f64) * 250.0).collect();
+
+    let mut t32 = Vec::with_capacity(ncol * nlev);
+    let mut u32 = Vec::with_capacity(ncol * nlev);
+    let mut v32 = Vec::with_capacity(ncol * nlev);
+    let mut q32 = Vec::with_capacity(ncol * nlev);
+    for j in 0..ncol {
+        for k in 0..nlev {
+            let frac = (k as f32) / ((nlev - 1) as f32);
+            t32.push(215.0 + 75.0 * frac + (j as f32) * 0.25);
+            u32.push(20.0 - 15.0 * frac + (j as f32) * 0.1);
+            v32.push(-5.0 + 10.0 * frac - (j as f32) * 0.05);
+            q32.push(1.0e-5 + 1.0e-2 * frac * frac);
+        }
+    }
+
+    let mut tgt32_2d = Vec::with_capacity(ncol * nout);
+    for j in 0..ncol {
+        for l in 0..nout {
+            tgt32_2d.push(20_000.0 + (l as f32) * 22_000.0 + (j as f32) * 150.0);
+        }
+    }
+    tgt32_2d[1] = f32::NAN;
+    let tgt64_2d: Vec<f64> = tgt32_2d.iter().map(|&v| f64::from(v)).collect();
+
+    // 1. APACHE 2D via apache_remap_927 & apache_pressure_interpolate_slices
+    let ap_f32 = apache_remap_927(
+        ncol,
+        nlev,
+        nout,
+        &t32,
+        Some(&u32),
+        Some(&v32),
+        Some(&q32),
+        &[],
+        &ak,
+        &bk,
+        &ps,
+        ApacheTarget::PerColumn(FloatSliceIn::F32(&tgt32_2d)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        ApacheConfig::default(),
+    )
+    .unwrap();
+    let ap_f64 = apache_remap_927(
+        ncol,
+        nlev,
+        nout,
+        &t32,
+        Some(&u32),
+        Some(&v32),
+        Some(&q32),
+        &[],
+        &ak,
+        &bk,
+        &ps,
+        ApacheTarget::PerColumn(FloatSliceIn::F64(&tgt64_2d)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        ApacheConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(ap_f32.temperature.len(), ncol * nout);
+    assert!(ap_f32.temperature[1].is_nan());
+    for i in 0..ncol * nout {
+        if ap_f64.temperature[i].is_nan() {
+            assert!(ap_f32.temperature[i].is_nan());
+        } else {
+            assert_eq!(ap_f32.temperature[i], ap_f64.temperature[i]);
+            assert_eq!(ap_f32.u.as_ref().unwrap()[i], ap_f64.u.as_ref().unwrap()[i]);
+            assert_eq!(ap_f32.v.as_ref().unwrap()[i], ap_f64.v.as_ref().unwrap()[i]);
+            assert_eq!(ap_f32.q.as_ref().unwrap()[i], ap_f64.q.as_ref().unwrap()[i]);
+        }
+    }
+
+    let ap_sl_f32 = apache_pressure_interpolate_slices(
+        ncol,
+        nlev,
+        nout,
+        &t32,
+        &u32,
+        &v32,
+        &q32,
+        &ak,
+        &bk,
+        &ps,
+        FloatSliceRef::F32(&tgt32_2d),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let ap_sl_f64 = apache_pressure_interpolate(
+        ncol, nlev, nout, &t32, &u32, &v32, &q32, &ak, &bk, &ps, &tgt64_2d, None, false,
+    )
+    .unwrap();
+    for i in 0..ncol * nout {
+        if ap_sl_f64.temperature[i].is_nan() {
+            assert!(ap_sl_f32.temperature[i].is_nan());
+        } else {
+            assert_eq!(ap_sl_f32.temperature[i], ap_sl_f64.temperature[i]);
+            assert_eq!(ap_sl_f32.u[i], ap_sl_f64.u[i]);
+            assert_eq!(ap_sl_f32.v[i], ap_sl_f64.v[i]);
+            assert_eq!(ap_sl_f32.q[i], ap_sl_f64.q[i]);
+        }
+    }
+
+    // 2. APACHE 3D strided via apache_remap_927_strided
+    let mut t32_strided = vec![0.0_f32; n_outer * nlev * n_inner];
+    let mut tgt32_strided = vec![0.0_f32; n_outer * nout * n_inner];
+    for o in 0..n_outer {
+        for i in 0..n_inner {
+            let j = o * n_inner + i;
+            for k in 0..nlev {
+                t32_strided[o * nlev * n_inner + k * n_inner + i] = t32[j * nlev + k];
+            }
+            for l in 0..nout {
+                tgt32_strided[o * nout * n_inner + l * n_inner + i] = tgt32_2d[j * nout + l];
+            }
+        }
+    }
+    let tgt64_strided: Vec<f64> = tgt32_strided.iter().map(|&v| f64::from(v)).collect();
+    let s_f32 = apache_remap_927_strided(
+        n_outer,
+        nlev,
+        n_inner,
+        nout,
+        &t32_strided,
+        None,
+        None,
+        None,
+        &[],
+        &ak,
+        &bk,
+        &ps,
+        ApacheTarget::PerColumn(FloatSliceIn::F32(&tgt32_strided)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        ApacheConfig::default(),
+    )
+    .unwrap();
+    let s_f64 = apache_remap_927_strided(
+        n_outer,
+        nlev,
+        n_inner,
+        nout,
+        &t32_strided,
+        None,
+        None,
+        None,
+        &[],
+        &ak,
+        &bk,
+        &ps,
+        ApacheTarget::PerColumn(FloatSliceIn::F64(&tgt64_strided)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        ApacheConfig::default(),
+    )
+    .unwrap();
+    for i in 0..s_f64.temperature.len() {
+        if s_f64.temperature[i].is_nan() {
+            assert!(s_f32.temperature[i].is_nan());
+        } else {
+            assert_eq!(s_f32.temperature[i], s_f64.temperature[i]);
+        }
+    }
+
+    // 3. column_pressure_ppq / ppt / ppuv / ppgeop *_slices parity
+    let q_f32 = column_pressure_ppq_slices(
+        &q32,
+        ncol,
+        nlev,
+        nout,
+        &ak,
+        &bk,
+        &ps,
+        FloatSliceRef::F32(&tgt32_2d),
+    )
+    .unwrap();
+    let q_f64 = column_pressure_ppq(&q32, ncol, nlev, nout, &ak, &bk, &ps, &tgt64_2d).unwrap();
+    let t_f32 = column_pressure_ppt_with_config_slices(
+        &t32,
+        ncol,
+        nlev,
+        nout,
+        &ak,
+        &bk,
+        &ps,
+        FloatSliceRef::F32(&tgt32_2d),
+        None,
+        &PpExtrapConfig::default(),
+    )
+    .unwrap();
+    let t_f64 = column_pressure_ppt(&t32, ncol, nlev, nout, &ak, &bk, &ps, &tgt64_2d).unwrap();
+    let (uo_f32, vo_f32) = column_pressure_ppuv_slices(
+        &u32,
+        &v32,
+        ncol,
+        nlev,
+        nout,
+        &ak,
+        &bk,
+        &ps,
+        FloatSliceRef::F32(&tgt32_2d),
+    )
+    .unwrap();
+    let (uo_f64, vo_f64) =
+        column_pressure_ppuv(&u32, &v32, ncol, nlev, nout, &ak, &bk, &ps, &tgt64_2d).unwrap();
+    let z_f32 = column_pressure_ppgeop_with_config_slices(
+        &t32,
+        Some(&q32),
+        ncol,
+        nlev,
+        nout,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        FloatSliceRef::F32(&tgt32_2d),
+        false,
+        None,
+        &PpExtrapConfig::default(),
+    )
+    .unwrap();
+    let z_f64 = column_pressure_ppgeop(
+        &t32,
+        Some(&q32),
+        ncol,
+        nlev,
+        nout,
+        &ak,
+        &bk,
+        &ps,
+        &orog,
+        &tgt64_2d,
+        false,
+    )
+    .unwrap();
+
+    for i in 0..ncol * nout {
+        if q_f64[i].is_nan() {
+            assert!(q_f32[i].is_nan());
+            assert!(t_f32[i].is_nan());
+            assert!(uo_f32[i].is_nan());
+            assert!(vo_f32[i].is_nan());
+            assert!(z_f32[i].is_nan());
+        } else {
+            assert_eq!(q_f32[i], q_f64[i]);
+            assert_eq!(t_f32[i], t_f64[i]);
+            assert_eq!(uo_f32[i], uo_f64[i]);
+            assert_eq!(vo_f32[i], vo_f64[i]);
+            assert_eq!(z_f32[i], z_f64[i]);
+        }
+    }
+
+    // 4. Invalid f32 target pressures (0.0, negative, +inf, -inf) must fail fast
+    for bad in [0.0_f32, -10.0_f32, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut bad_2d = tgt32_2d.clone();
+        bad_2d[3] = bad;
+        assert!(apache_remap_927(
+            ncol,
+            nlev,
+            nout,
+            &t32,
+            None,
+            None,
+            None,
+            &[],
+            &ak,
+            &bk,
+            &ps,
+            ApacheTarget::PerColumn(FloatSliceIn::F32(&bad_2d)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            ApacheConfig::default(),
+        )
+        .is_err());
+
+        let mut bad_strided = tgt32_strided.clone();
+        bad_strided[2] = bad;
+        assert!(apache_remap_927_strided(
+            n_outer,
+            nlev,
+            n_inner,
+            nout,
+            &t32_strided,
+            None,
+            None,
+            None,
+            &[],
+            &ak,
+            &bk,
+            &ps,
+            ApacheTarget::PerColumn(FloatSliceIn::F32(&bad_strided)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            ApacheConfig::default(),
+        )
+        .is_err());
+
+        assert!(column_pressure_ppq_slices(
+            &q32,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            FloatSliceRef::F32(&bad_2d),
+        )
+        .is_err());
+        assert!(column_pressure_ppt_with_config_slices(
+            &t32,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            FloatSliceRef::F32(&bad_2d),
+            None,
+            &PpExtrapConfig::default(),
+        )
+        .is_err());
+        assert!(column_pressure_ppuv_slices(
+            &u32,
+            &v32,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            FloatSliceRef::F32(&bad_2d),
+        )
+        .is_err());
+        assert!(column_pressure_ppgeop_with_config_slices(
+            &t32,
+            Some(&q32),
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            &orog,
+            FloatSliceRef::F32(&bad_2d),
+            false,
+            None,
+            &PpExtrapConfig::default(),
+        )
+        .is_err());
+        assert!(fullpos_vertical::column_pressure_ppvvel_slices(
+            &v32,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            FloatSliceRef::F32(&bad_2d),
+            false,
+        )
+        .is_err());
+        assert!(fullpos_vertical::column_pressure_pp2dint_slices(
+            &t32,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            FloatSliceRef::F32(&bad_2d),
+            false,
+        )
+        .is_err());
+    }
+
+    // 5. ppvvel & pp2dint f32 vs f64 target parity (including 1D f32 log_pressure=false)
+    let vv_f32 = fullpos_vertical::column_pressure_ppvvel_slices(
+        &v32,
+        ncol,
+        nlev,
+        nout,
+        &ak,
+        &bk,
+        &ps,
+        FloatSliceRef::F32(&tgt32_2d),
+        false,
+    )
+    .unwrap();
+    let vv_f64 = fullpos_vertical::column_pressure_ppvvel_slices(
+        &v32,
+        ncol,
+        nlev,
+        nout,
+        &ak,
+        &bk,
+        &ps,
+        FloatSliceRef::F64(&tgt64_2d),
+        false,
+    )
+    .unwrap();
+    for log_p in [false, true] {
+        let p2d_f32 = fullpos_vertical::column_pressure_pp2dint_slices(
+            &t32,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            FloatSliceRef::F32(&tgt32_2d),
+            log_p,
+        )
+        .unwrap();
+        let p2d_f64 = fullpos_vertical::column_pressure_pp2dint_slices(
+            &t32,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            FloatSliceRef::F64(&tgt64_2d),
+            log_p,
+        )
+        .unwrap();
+        for i in 0..ncol * nout {
+            if p2d_f64[i].is_nan() {
+                assert!(p2d_f32[i].is_nan());
+            } else {
+                assert_eq!(p2d_f32[i].to_bits(), p2d_f64[i].to_bits());
+            }
+        }
+    }
+    for i in 0..ncol * nout {
+        if vv_f64[i].is_nan() {
+            assert!(vv_f32[i].is_nan());
+        } else {
+            assert_eq!(vv_f32[i].to_bits(), vv_f64[i].to_bits());
+        }
     }
 }

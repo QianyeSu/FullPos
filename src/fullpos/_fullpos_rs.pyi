@@ -1063,6 +1063,7 @@ def knn_interpolate_batch(
     stable_ties: bool = True,
     distance_tolerance_m: float | None = None,
     weight_prune_epsilon: float | None = None,
+    planet_radius_m: float | None = None,
 ) -> NDArray[Any]: ...
 def restructure_batch(
     values: Any,
@@ -1074,6 +1075,7 @@ def restructure_batch(
     max_distance_m: float | None = None,
     src_mask: Any | None = None,
     fill_value: float = ...,
+    planet_radius_m: float | None = None,
 ) -> NDArray[Any]: ...
 def voronoi_interpolate_batch(
     values: Any,
@@ -1094,6 +1096,7 @@ def voronoi_interpolate_batch(
     lsm_weight_adjustment: float | None = None,
     disambiguate_max: bool | None = None,
     mir_default: bool = False,
+    planet_radius_m: float | None = None,
 ) -> NDArray[Any]: ...
 def voronoi_stats_batch(
     values: Any,
@@ -1115,6 +1118,7 @@ def voronoi_stats_batch(
     lsm_weight_adjustment: float | None = None,
     disambiguate_max: bool | None = None,
     mir_default: bool = False,
+    planet_radius_m: float | None = None,
 ) -> NDArray[Any]: ...
 def fe_interpolate_batch(
     values: Any,
@@ -1245,6 +1249,7 @@ def csr_extract_knn(
     stable_ties: bool = True,
     distance_tolerance_m: float | None = None,
     weight_prune_epsilon: float | None = None,
+    planet_radius_m: float | None = None,
 ) -> tuple[
     NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]
 ]: ...
@@ -1254,6 +1259,7 @@ def csr_extract_restructure(
     tgt_lats_rad: Any,
     tgt_lons_rad: Any,
     max_distance_m: float | None = None,
+    planet_radius_m: float | None = None,
 ) -> tuple[
     NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]
 ]: ...
@@ -1272,6 +1278,7 @@ def csr_extract_voronoi(
     lsm_weight_adjustment: float | None = None,
     disambiguate_max: bool | None = None,
     mir_default: bool = False,
+    planet_radius_m: float | None = None,
 ) -> tuple[
     NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]
 ]: ...

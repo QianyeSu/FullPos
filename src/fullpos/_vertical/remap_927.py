@@ -877,6 +877,12 @@ def apache_pressure_interpolate(
             and work_dtype == np.dtype(np.float64)
         )
         if is_legacy_2d:
+            tgt_raw_2d = np.asarray(targets_si)
+            tgt_dtype_2d = (
+                tgt_raw_2d.dtype
+                if tgt_raw_2d.dtype in (np.dtype(np.float32), np.dtype(np.float64))
+                else work_dtype
+            )
             return native.apache_pressure_interpolate(
                 t_arr,
                 u_arr,
@@ -885,7 +891,7 @@ def apache_pressure_interpolate(
                 ak,
                 bk,
                 np.asarray(ps_si, dtype=np.float64),
-                np.asarray(targets_si, dtype=np.float64),
+                np.asarray(tgt_raw_2d, dtype=tgt_dtype_2d),
                 None
                 if eff_target_ps_si is None
                 else np.asarray(eff_target_ps_si, dtype=np.float64),
@@ -937,13 +943,19 @@ def apache_pressure_interpolate(
         else:
             if targets_si is None:
                 raise ValueError("targets (or target_ak/target_bk) is required")
-            tgt_arr = np.ascontiguousarray(targets_si, dtype=np.float64)
-            if tgt_arr.ndim == 1:
+            tgt_raw = np.asarray(targets_si)
+            if tgt_raw.ndim == 1:
+                tgt_arr = np.ascontiguousarray(tgt_raw, dtype=np.float64)
                 kw_targets["target_levels"] = tgt_arr
                 nout = tgt_arr.size
             else:
+                tgt_dtype = (
+                    tgt_raw.dtype
+                    if tgt_raw.dtype in (np.dtype(np.float32), np.dtype(np.float64))
+                    else work_dtype
+                )
                 tgt_3d, tgt_outer, tgt_inner, _ = view_nd_strided_3d(
-                    tgt_arr, axis, np.dtype(np.float64)
+                    tgt_raw, axis, tgt_dtype
                 )
                 if tgt_outer != outer_shape or tgt_inner != inner_shape:
                     raise ValueError(
@@ -951,7 +963,7 @@ def apache_pressure_interpolate(
                         f"t non-vertical shape {outer_shape + inner_shape}"
                     )
                 kw_targets["target_pressures"] = tgt_3d
-                nout = tgt_arr.shape[norm_axis]
+                nout = tgt_raw.shape[norm_axis]
 
         t_out, u_out, v_out, q_out, tr_outs, _ = _apache_remap_batched(
             t_3d=t_3d,

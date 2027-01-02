@@ -9,7 +9,6 @@ differential-operator, vertical, ocean, Arakawa-C, and streaming pipelines.
 from __future__ import annotations
 
 import inspect
-import math
 import numbers
 import warnings
 from collections.abc import Mapping, Sequence
@@ -79,7 +78,6 @@ if TYPE_CHECKING:
 _ObjT = TypeVar("_ObjT", bound="xr.DataArray | xr.Dataset")
 
 _DEFAULT_CHUNK_SIZE: Literal["auto"] = "auto"
-_EARTH_RADIUS = 6_371_229.0
 
 _FN_CACHE: dict[tuple[str, str], Any] = {}
 _FN_PARAM_CACHE: dict[tuple[str, str], frozenset[str]] = {}
@@ -551,14 +549,11 @@ def _select_dataset_nabla_targets(
     skip_non_horizontal: bool,
     grid: Any,
     source_grid: Any,
-    radius: float,
+    radius: float | None,
 ) -> tuple[list[tuple[str, Any]], bool]:
     """Validate Dataset nabla arguments upfront and select horizontal variables."""
-    if not math.isfinite(float(radius)) or float(radius) <= 0.0:
-        raise FullposArgumentError(
-            f"radius must be positive and finite, got {radius!r}",
-            hint="Use the default Earth radius (6371229.0 m) or pass a positive finite radius in meters.",
-        )
+    if radius is not None:
+        _get_fn("._grid_utils", "_validate_positive_radius")(radius, "radius")
 
     selected = [str(v) for v in (ds.data_vars if variables is None else variables)]
     missing = [name for name in selected if name not in ds.data_vars]
@@ -618,7 +613,7 @@ def _run_dataset_nabla(
     mask: Any,
     src_mask: Any,
     poles_missing_values: bool,
-    radius: float,
+    radius: float | None,
     axis: int | tuple[int, ...],
     keep_attrs: bool,
     chunk_size: int | Literal["auto"] | None,
@@ -1040,7 +1035,7 @@ class _FullposAccessorBase(Generic[_ObjT]):
         lat_max: float = 5.0,
         n_bins: int | None = None,
         bin_edges: Any = None,
-        radius: float = _EARTH_RADIUS,
+        radius: float | None = None,
         below_surface: str = "mask",
         skipna: bool = False,
         barotropic_wind: Any = None,
@@ -1736,7 +1731,7 @@ class FullposDataArrayAccessor(
         mask: Any = None,
         src_mask: Any = None,
         poles_missing_values: bool = False,
-        radius: float = _EARTH_RADIUS,
+        radius: float | None = None,
         axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
@@ -1771,7 +1766,7 @@ class FullposDataArrayAccessor(
         mask: Any = None,
         src_mask: Any = None,
         poles_missing_values: bool = False,
-        radius: float = _EARTH_RADIUS,
+        radius: float | None = None,
         axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
@@ -1807,7 +1802,7 @@ class FullposDataArrayAccessor(
         mask: Any = None,
         src_mask: Any = None,
         poles_missing_values: bool = False,
-        radius: float = _EARTH_RADIUS,
+        radius: float | None = None,
         axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
@@ -1842,7 +1837,7 @@ class FullposDataArrayAccessor(
         mask: Any = None,
         src_mask: Any = None,
         poles_missing_values: bool = False,
-        radius: float = _EARTH_RADIUS,
+        radius: float | None = None,
         axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
@@ -3326,7 +3321,7 @@ class FullposDatasetAccessor(
         mask: Any = None,
         src_mask: Any = None,
         poles_missing_values: bool = False,
-        radius: float = _EARTH_RADIUS,
+        radius: float | None = None,
         axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
@@ -3382,7 +3377,7 @@ class FullposDatasetAccessor(
         mask: Any = None,
         src_mask: Any = None,
         poles_missing_values: bool = False,
-        radius: float = _EARTH_RADIUS,
+        radius: float | None = None,
         axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
@@ -3422,7 +3417,7 @@ class FullposDatasetAccessor(
         mask: Any = None,
         src_mask: Any = None,
         poles_missing_values: bool = False,
-        radius: float = _EARTH_RADIUS,
+        radius: float | None = None,
         axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
@@ -3462,7 +3457,7 @@ class FullposDatasetAccessor(
         mask: Any = None,
         src_mask: Any = None,
         poles_missing_values: bool = False,
-        radius: float = _EARTH_RADIUS,
+        radius: float | None = None,
         axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,

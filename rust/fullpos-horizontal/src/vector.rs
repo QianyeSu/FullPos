@@ -883,8 +883,8 @@ fn eval_vector_csr_row_cold<T: FullposFloat>(
     let mut acc_vz = 0.0_f64;
     let mut wsum = 0.0_f64;
     let mut n_missing = 0_usize;
-    let mut heaviest_w = f64::NEG_INFINITY;
-    let mut heaviest_missing = false;
+    let mut heaviest_w = 0.0_f64;
+    let mut heaviest_missing = check_heaviest;
 
     for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
         let c = c_u32 as usize;
@@ -910,15 +910,15 @@ fn eval_vector_csr_row_cold<T: FullposFloat>(
         }
     }
 
+    if check_heaviest && heaviest_missing {
+        return (nan, nan);
+    }
     if n_missing == 0 {
         let u_out = acc_vx * t_basis[0] + acc_vy * t_basis[1] + acc_vz * t_basis[2];
         let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
         return (T::from_f64(u_out), T::from_f64(v_out));
     }
-    if n_missing == cols.len()
-        || (check_heaviest && heaviest_missing)
-        || !is_stable_renorm_vector_uv(wsum, u_src, v_src, mask, cols, ws)
-    {
+    if n_missing == cols.len() || !is_stable_renorm_vector_uv(wsum, u_src, v_src, mask, cols, ws) {
         (nan, nan)
     } else {
         let inv_w = 1.0 / wsum;
@@ -1291,8 +1291,8 @@ fn eval_vector_csr_row_cold_vec3<T: FullposFloat>(
     let mut acc_vz = 0.0_f64;
     let mut wsum = 0.0_f64;
     let mut n_missing = 0_usize;
-    let mut heaviest_w = f64::NEG_INFINITY;
-    let mut heaviest_missing = false;
+    let mut heaviest_w = 0.0_f64;
+    let mut heaviest_missing = check_heaviest;
 
     for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
         let c = c_u32 as usize;
@@ -1316,15 +1316,15 @@ fn eval_vector_csr_row_cold_vec3<T: FullposFloat>(
         }
     }
 
+    if check_heaviest && heaviest_missing {
+        return (nan, nan);
+    }
     if n_missing == 0 {
         let u_out = acc_vx * t_basis[0] + acc_vy * t_basis[1] + acc_vz * t_basis[2];
         let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
         return (T::from_f64(u_out), T::from_f64(v_out));
     }
-    if n_missing == cols.len()
-        || (check_heaviest && heaviest_missing)
-        || !is_stable_renorm_vec3(wsum, src_vec3, cols, ws)
-    {
+    if n_missing == cols.len() || !is_stable_renorm_vec3(wsum, src_vec3, cols, ws) {
         (nan, nan)
     } else {
         let inv_w = 1.0 / wsum;

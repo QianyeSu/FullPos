@@ -20,8 +20,9 @@ use pyo3::prelude::*;
 use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d as extract_1d, borrow_1d_or_2d as extract_1d_or_2d,
-    borrow_2d_or_3d as extract_2d_or_3d, dispatch_f32_f64, extract_opt_1d_f64, into_c_pyarray2,
-    into_pyarray1, into_pyarray_2d_or_3d as vec_to_py_values, Buf1Or2D, Buf2Or3D, FfiFloat,
+    borrow_2d_or_3d as extract_2d_or_3d, borrow_float_2d_or_3d, dispatch_f32_f64,
+    extract_opt_1d_f64, into_c_pyarray2, into_pyarray1, into_pyarray_2d_or_3d as vec_to_py_values,
+    Buf1Or2D, Buf2Or3D, FfiFloat,
 };
 use crate::vertical_io::is_f32_values;
 use crate::{detach_scoped, error_to_py};
@@ -292,7 +293,7 @@ fn apache_remap_927<'py>(
 
     let tlv_b = extract_opt_1d_f64(py, target_levels, "target_levels")?;
     let tp_b = target_pressures
-        .map(|obj| extract_2d_or_3d::<f64>(py, obj, "target_pressures", "float64"))
+        .map(|obj| borrow_float_2d_or_3d(py, obj, "target_pressures", is_f32_values(py, obj)))
         .transpose()?;
     let tak_b = match (target_ak, target_bk) {
         (Some(a), Some(b)) => Some((
@@ -313,7 +314,7 @@ fn apache_remap_927<'py>(
             (ApacheTarget::Constant(s), s.len(), None)
         } else if let Some((tp_is_3d, tp_outer, nout_tp, tp_inner, ref b)) = tp_b {
             (
-                ApacheTarget::PerColumn(b.as_slice()),
+                ApacheTarget::PerColumn(b.as_slice_ref()),
                 nout_tp,
                 Some((tp_is_3d, tp_outer, nout_tp, tp_inner)),
             )

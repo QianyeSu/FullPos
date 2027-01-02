@@ -17,7 +17,8 @@ use pyo3::types::{PyDict, PyTuple};
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    dispatch_f32_f64, extract_opt_1d_f64, extract_req_nonneg_usize, mem_est_to_pydict, FfiFloat,
+    dispatch_f32_f64, extract_dict_bool_or, extract_opt_1d_f64, extract_req_nonneg_usize,
+    mem_est_to_pydict, FfiFloat,
 };
 use crate::vertical_io::{
     extract_1d, extract_bound_arg, extract_ps_optional, extract_ps_required,
@@ -92,13 +93,6 @@ fn parse_dtype_is_f32(dtype: &str) -> PyResult<bool> {
 fn dict_req<'py>(dict: &Bound<'py, PyDict>, key: &str, ctx: &str) -> PyResult<Bound<'py, PyAny>> {
     dict.get_item(key)?
         .ok_or_else(|| PyValueError::new_err(format!("{ctx} requires '{key}'")))
-}
-
-fn dict_bool_or(dict: &Bound<'_, PyDict>, key: &str, default: bool) -> PyResult<bool> {
-    match dict.get_item(key)?.filter(|v| !v.is_none()) {
-        Some(v) => v.is_truthy(),
-        None => Ok(default),
-    }
 }
 
 fn extract_opt_values<'py, T: FfiFloat>(
@@ -261,7 +255,7 @@ fn parse_msf_horizontal_map(
                 "cell_areas_sr",
                 "float64",
             )?;
-            let is_global = dict_bool_or(spec, "is_global", true)?;
+            let is_global = extract_dict_bool_or(spec, "is_global", true)?;
             MsfHorizontalMap::from_area_binned(
                 lats.as_slice(),
                 lons.as_slice(),
@@ -1504,8 +1498,8 @@ fn mesh_cell_areas_sr<'py>(
         "curvilinear" => {
             let ny = extract_req_nonneg_usize(&dict_req(grid_spec, "ny", "curvilinear")?, "ny")?;
             let nx = extract_req_nonneg_usize(&dict_req(grid_spec, "nx", "curvilinear")?, "nx")?;
-            let periodic_x = dict_bool_or(grid_spec, "periodic_x", false)?;
-            let tripolar_north = dict_bool_or(grid_spec, "tripolar_north", false)?;
+            let periodic_x = extract_dict_bool_or(grid_spec, "periodic_x", false)?;
+            let tripolar_north = extract_dict_bool_or(grid_spec, "tripolar_north", false)?;
             NablaGrid::Curvilinear {
                 lats_rad,
                 lons_rad,

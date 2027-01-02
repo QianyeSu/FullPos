@@ -29,7 +29,7 @@ import math
 import re
 import warnings
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
@@ -490,6 +490,52 @@ def _parse_regular_latlon_str(spec: str) -> RegularLatLonGrid:
     return regular_latlon_grid(resolution=resolution)
 
 
+def _apply_regular_latlon_overrides(
+    grid: RegularLatLonGrid,
+    spec: Mapping[str, Any],
+) -> RegularLatLonGrid:
+    if grid.kind != "regular_ll":
+        return grid
+    raw_include_poles = spec.get("include_poles")
+    raw_lon_start = spec.get("lon_start")
+    raw_name = spec.get("name")
+    if raw_include_poles is None and raw_lon_start is None and raw_name is None:
+        return grid
+    eff_name = grid.name if raw_name is None else str(raw_name)
+    if raw_include_poles is None and raw_lon_start is None:
+        return replace(grid, name=eff_name)
+    lats, lons = _regular_latlon_axes_ro(grid)
+    existing_include_poles = bool(
+        lats.size >= 2
+        and np.isclose(abs(float(lats[0])), 90.0, rtol=0.0, atol=1.0e-10)
+        and np.isclose(abs(float(lats[-1])), 90.0, rtol=0.0, atol=1.0e-10)
+    )
+    existing_lon_start = float(lons[0]) if lons.size > 0 else 0.0
+    lat_step = (
+        float(grid.lat_step)
+        if grid.lat_step is not None
+        else float(abs(lats[1] - lats[0]))
+    )
+    lon_step = (
+        float(grid.lon_step)
+        if grid.lon_step is not None
+        else float(abs(lons[1] - lons[0]))
+    )
+    return regular_latlon_grid(
+        lat_step=lat_step,
+        lon_step=lon_step,
+        include_poles=(
+            existing_include_poles
+            if raw_include_poles is None
+            else bool(raw_include_poles)
+        ),
+        lon_start=(
+            existing_lon_start if raw_lon_start is None else float(raw_lon_start)
+        ),
+        name=eff_name,
+    )
+
+
 def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
     """Parse an ``LL`` grid string (e.g. ``'LL1.0'``, ``'LL0.25x0.5'``) or mapping descriptor.
 
@@ -545,7 +591,8 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
             )
         grid_inc = spec.get("grid")
         if isinstance(grid_inc, str):
-            return parse_regular_latlon_grid(grid_inc)
+            parsed_ll = parse_regular_latlon_grid(grid_inc)
+            return _apply_regular_latlon_overrides(parsed_ll, spec)
         if isinstance(grid_inc, (list, tuple)):
             if len(grid_inc) == 2:
                 lon_step_inc, lat_step_inc = grid_inc[0], grid_inc[1]
@@ -1827,26 +1874,26 @@ class ProjectedGrid:
         """Return a CF-1.8 compliant ``grid_mapping`` attribute dictionary.
 
         Translates GRIB2 south-pole coordinates on ``rotated_latlon`` into CF-1.8
-        ``grid_north_pole_latitude`` / ``grid_north_pole_longitude``, omits ellipsoid
-        axes on spherical-only projections, and raises ``ValueError`` if ``space_view``
+        ``grid_north_pole_latitude`` / ``grid_north_pole_longitude``, emits
+        ``semi_major_axis`` / ``semi_minor_axis`` when ellipsoid axes are configured
+        (or ``earth_radius`` for spheres), and raises ``ValueError`` if ``space_view``
         has non-zero ``sat_lat`` (since CF-1.8 ``geostationary`` requires an equatorial satellite).
         """
-        sphere_only: dict[str, object] = {"earth_radius": float(self.earth_radius)}
+        eff_a = (
+            float(self.semi_major_axis)
+            if self.semi_major_axis is not None
+            else float(self.earth_radius)
+        )
+        eff_b = (
+            float(self.semi_minor_axis) if self.semi_minor_axis is not None else eff_a
+        )
         ellipsoid: dict[str, object]
         if self.semi_major_axis is not None or self.semi_minor_axis is not None:
-            eff_a = (
-                float(self.semi_major_axis)
-                if self.semi_major_axis is not None
-                else float(self.earth_radius)
-            )
-            eff_b = (
-                float(self.semi_minor_axis)
-                if self.semi_minor_axis is not None
-                else eff_a
-            )
             ellipsoid = {"semi_major_axis": eff_a, "semi_minor_axis": eff_b}
         else:
-            ellipsoid = sphere_only
+            ellipsoid = {"earth_radius": float(self.earth_radius)}
+        e2 = max(0.0, 1.0 - (eff_b / eff_a) ** 2)
+        ecc = math.sqrt(e2)
 
         if self.projection == "laea":
             return {
@@ -1883,7 +1930,7 @@ class ProjectedGrid:
                 "longitude_of_central_meridian": float(self.lon0),
                 "false_easting": 0.0,
                 "false_northing": 0.0,
-                **sphere_only,
+                **ellipsoid,
             }
         if self.projection == "transverse_mercator":
             return {
@@ -1909,12 +1956,14 @@ class ProjectedGrid:
             }
         if self.projection == "mercator":
             if float(self.lat0) != 0.0:
-                rk0 = float(self.earth_radius) * math.cos(
-                    math.radians(float(self.lat_ts))
-                )
-                y_off = rk0 * math.log(
-                    math.tan(0.25 * math.pi + 0.5 * math.radians(float(self.lat0)))
-                )
+                phi_ts = math.radians(float(self.lat_ts))
+                phi0 = math.radians(float(self.lat0))
+                k0_m = math.cos(phi_ts) / math.sqrt(1.0 - e2 * math.sin(phi_ts) ** 2)
+                ak0 = eff_a * k0_m
+                psi0 = math.log(math.tan(0.25 * math.pi + 0.5 * phi0))
+                if ecc >= 1.0e-12:
+                    psi0 -= ecc * math.atanh(ecc * math.sin(phi0))
+                y_off = ak0 * psi0
                 false_northing = 0.0 if y_off == 0.0 else float(-y_off)
             else:
                 false_northing = 0.0
@@ -1924,13 +1973,26 @@ class ProjectedGrid:
                 "longitude_of_projection_origin": float(self.lon0),
                 "false_easting": 0.0,
                 "false_northing": false_northing,
-                **sphere_only,
+                **ellipsoid,
             }
         if self.projection == "polar_stereographic":
             hemi = 1.0 if self.north_pole else -1.0
             ps_scale_param: dict[str, object]
             if hemi * float(self.lat_ts) <= 0.0:
-                k0_ps = 0.5 * (1.0 + hemi * math.sin(math.radians(float(self.lat_ts))))
+                phi_ts = math.radians(float(self.lat_ts))
+                if ecc < 1.0e-12:
+                    k0_ps = 0.5 * (1.0 + hemi * math.sin(phi_ts))
+                else:
+                    sin_ts = math.sin(phi_ts)
+                    m_c = math.cos(phi_ts) / math.sqrt(1.0 - e2 * sin_ts * sin_ts)
+                    es = ecc * hemi * sin_ts
+                    t_c = math.tan(0.25 * math.pi - 0.5 * hemi * phi_ts) / (
+                        (1.0 - es) / (1.0 + es)
+                    ) ** (0.5 * ecc)
+                    e_factor = math.sqrt(
+                        ((1.0 + ecc) ** (1.0 + ecc)) * ((1.0 - ecc) ** (1.0 - ecc))
+                    )
+                    k0_ps = 0.5 * (m_c / t_c) * e_factor
                 ps_scale_param = {"scale_factor_at_projection_origin": float(k0_ps)}
             else:
                 ps_scale_param = {"standard_parallel": float(self.lat_ts)}
@@ -1941,7 +2003,7 @@ class ProjectedGrid:
                 **ps_scale_param,
                 "false_easting": 0.0,
                 "false_northing": 0.0,
-                **sphere_only,
+                **ellipsoid,
             }
         return {
             "grid_mapping_name": "rotated_latitude_longitude",
@@ -2190,9 +2252,11 @@ def lambert_conformal_grid(
     south_pole_lat: float = -90.0,
     south_pole_lon: float = 0.0,
     earth_radius: float = EARTH_RADIUS_ECMWF,
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
     name: str | None = None,
 ) -> ProjectedGrid:
-    """Construct a spherical Lambert Conformal Conic :class:`ProjectedGrid` (tangent if ``lat2 is None``, else secant).
+    """Construct a spherical or ellipsoidal Lambert Conformal Conic :class:`ProjectedGrid` (tangent if ``lat2 is None``, else secant).
 
     ``lat0`` defaults to ``0.5 * (lat1 + lat2)`` and ``x0``/``y0`` default to centering
     around ``(lat0, lon0)``.
@@ -2216,6 +2280,8 @@ def lambert_conformal_grid(
         south_pole_lat=float(south_pole_lat),
         south_pole_lon=float(south_pole_lon),
         earth_radius=float(earth_radius),
+        semi_major_axis=None if semi_major_axis is None else float(semi_major_axis),
+        semi_minor_axis=None if semi_minor_axis is None else float(semi_minor_axis),
         name=name,
     )
 
@@ -2236,6 +2302,8 @@ def lambert_lam_grid(
     south_pole_lon: float = 0.0,
     angle_of_rotation: float = 0.0,
     earth_radius: float = EARTH_RADIUS_ECMWF,
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
     name: str | None = None,
 ) -> ProjectedGrid:
     """Construct a WMO GRIB2 GDT 3.33 ``lambert_lam`` :class:`ProjectedGrid`."""
@@ -2260,6 +2328,8 @@ def lambert_lam_grid(
         south_pole_lon=float(south_pole_lon),
         angle_of_rotation=float(angle_of_rotation),
         earth_radius=float(earth_radius),
+        semi_major_axis=None if semi_major_axis is None else float(semi_major_axis),
+        semi_minor_axis=None if semi_minor_axis is None else float(semi_minor_axis),
         name=name,
     )
 
@@ -2356,9 +2426,11 @@ def mercator_grid(
     x0: float | None = None,
     y0: float | None = None,
     earth_radius: float = EARTH_RADIUS_ECMWF,
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
     name: str | None = None,
 ) -> ProjectedGrid:
-    """Construct a spherical Mercator :class:`ProjectedGrid` with true-scale latitude ``lat_ts`` and centered defaults."""
+    """Construct a spherical or ellipsoidal Mercator :class:`ProjectedGrid` with true-scale latitude ``lat_ts`` and centered defaults."""
     eff_x0 = -0.5 * (int(nx) - 1) * float(dx) if x0 is None else float(x0)
     eff_y0 = -0.5 * (int(ny) - 1) * float(dy) if y0 is None else float(y0)
     return ProjectedGrid(
@@ -2373,6 +2445,8 @@ def mercator_grid(
         lat0=float(lat0),
         lon0=float(lon0),
         earth_radius=float(earth_radius),
+        semi_major_axis=None if semi_major_axis is None else float(semi_major_axis),
+        semi_minor_axis=None if semi_minor_axis is None else float(semi_minor_axis),
         name=name,
     )
 
@@ -2389,9 +2463,11 @@ def polar_stereographic_grid(
     x0: float | None = None,
     y0: float | None = None,
     earth_radius: float = EARTH_RADIUS_ECMWF,
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
     name: str | None = None,
 ) -> ProjectedGrid:
-    """Construct a spherical Polar Stereographic :class:`ProjectedGrid` (default ``lat_ts = +-60`` deg)."""
+    """Construct a spherical or ellipsoidal Polar Stereographic :class:`ProjectedGrid` (default ``lat_ts = +-60`` deg)."""
     eff_lat_ts = (60.0 if north_pole else -60.0) if lat_ts is None else float(lat_ts)
     eff_x0 = -0.5 * (int(nx) - 1) * float(dx) if x0 is None else float(x0)
     eff_y0 = -0.5 * (int(ny) - 1) * float(dy) if y0 is None else float(y0)
@@ -2407,6 +2483,8 @@ def polar_stereographic_grid(
         lat_ts=eff_lat_ts,
         lon0=float(lon0),
         earth_radius=float(earth_radius),
+        semi_major_axis=None if semi_major_axis is None else float(semi_major_axis),
+        semi_minor_axis=None if semi_minor_axis is None else float(semi_minor_axis),
         name=name,
     )
 
@@ -2422,6 +2500,9 @@ def rotated_latlon_grid(
     angle_of_rotation: float = 0.0,
     rlat_start: float | None = None,
     rlon_start: float | None = None,
+    earth_radius: float = EARTH_RADIUS_ECMWF,
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
     name: str | None = None,
 ) -> ProjectedGrid:
     """Construct a WMO GRIB2 / COSMO / HARMONIE Rotated Lat-Lon :class:`ProjectedGrid` in rotated degrees."""
@@ -2442,6 +2523,9 @@ def rotated_latlon_grid(
         rlon_start=eff_rlon_start,
         dlat=float(dlat),
         dlon=float(dlon),
+        earth_radius=float(earth_radius),
+        semi_major_axis=None if semi_major_axis is None else float(semi_major_axis),
+        semi_minor_axis=None if semi_minor_axis is None else float(semi_minor_axis),
         name=name,
     )
 
@@ -2747,6 +2831,22 @@ def _parse_healpix_str(spec: str) -> HealpixGrid:
     return HealpixGrid(nside=int(digits), order=order)
 
 
+def _apply_healpix_overrides(
+    grid: HealpixGrid,
+    spec: Mapping[str, Any],
+) -> HealpixGrid:
+    order_override = _string_attr(
+        spec,
+        "order",
+        "orderingConvention",
+        "GRIB_orderingConvention",
+        "ordering",
+    )
+    if order_override is not None:
+        return HealpixGrid(nside=grid.nside, order=order_override)
+    return grid
+
+
 def parse_healpix_grid(spec: str | HealpixGrid | Mapping) -> HealpixGrid:
     """Parse ``H<N>``, ``HR<N>``, ``H<N>R`` (ring), ``HN<N>``, ``H<N>N`` (nested),
     or a mapping with ``nside`` and optional ``order`` / ``orderingConvention``."""
@@ -2766,16 +2866,7 @@ def parse_healpix_grid(spec: str | HealpixGrid | Mapping) -> HealpixGrid:
         grid_shorthand = spec.get("grid")
         if isinstance(grid_shorthand, str):
             parsed_hp = parse_healpix_grid(grid_shorthand)
-            order_override = _string_attr(
-                spec,
-                "order",
-                "orderingConvention",
-                "GRIB_orderingConvention",
-                "ordering",
-            )
-            if order_override is not None:
-                return HealpixGrid(nside=parsed_hp.nside, order=order_override)
-            return parsed_hp
+            return _apply_healpix_overrides(parsed_hp, spec)
         nside = _int_attr(spec, "nside", "Nside", "GRIB_Nside", "GRIB_nside")
         if nside is None:
             raise ValueError("HEALPix mapping specification requires 'nside'")
@@ -4071,6 +4162,9 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 angle_of_rotation=_get_float(spec, "angle_of_rotation", default=0.0),
                 rlat_start=lat_first,
                 rlon_start=lon_first,
+                earth_radius=earth_r,
+                semi_major_axis=semi_a,
+                semi_minor_axis=semi_b,
             )
 
         if gtype == "space_view":
@@ -4183,6 +4277,8 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 "south_pole_lon": splon,
                 "angle_of_rotation": _get_float(spec, "angle_of_rotation", default=0.0),
                 "earth_radius": earth_r,
+                "semi_major_axis": semi_a,
+                "semi_minor_axis": semi_b,
             }
             x0, y0 = _resolve_projected_origin_from_first_latlon(
                 projection=proj_name,
@@ -4206,6 +4302,8 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                     spec, "lov", "orientation_of_grid", "lon0", default=0.0
                 ),
                 "earth_radius": earth_r,
+                "semi_major_axis": semi_a,
+                "semi_minor_axis": semi_b,
             }
             x0, y0 = _resolve_projected_origin_from_first_latlon(
                 projection="mercator",
@@ -4232,6 +4330,8 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                     spec, "lov", "orientation_of_grid", "lon0", default=0.0
                 ),
                 "earth_radius": earth_r,
+                "semi_major_axis": semi_a,
+                "semi_minor_axis": semi_b,
             }
             x0, y0 = _resolve_projected_origin_from_first_latlon(
                 projection="polar_stereographic",
@@ -4407,13 +4507,21 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
         return _from_gribx_grid_spec(spec)
 
     if isinstance(spec.get("grid"), str):
-        return named_grid(
+        parsed_named = named_grid(
             str(spec["grid"]),
             equatorial_latitude=spec.get("equatorial_latitude"),
             target_north_pole=spec.get("target_north_pole"),
             target_south_pole=spec.get("target_south_pole"),
             target_null_island=spec.get("target_null_island"),
         )
+        if isinstance(parsed_named, HealpixGrid):
+            return _apply_healpix_overrides(parsed_named, spec)
+        if (
+            isinstance(parsed_named, RegularLatLonGrid)
+            and parsed_named.kind == "regular_ll"
+        ):
+            return _apply_regular_latlon_overrides(parsed_named, spec)
+        return parsed_named
 
     raw_type = (
         str(spec.get("type", spec.get("grid_type", spec.get("gridType", ""))))
@@ -4636,6 +4744,9 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
             south_pole_lat=splat,
             south_pole_lon=splon,
             angle_of_rotation=_get_float(p_src, "angle_of_rotation", default=0.0),
+            earth_radius=earth_r,
+            semi_major_axis=semi_a,
+            semi_minor_axis=semi_b,
             name=merged.get("name"),
         )
 
