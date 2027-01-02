@@ -2304,7 +2304,7 @@ impl PreparedProjection {
                 let (sl, cl) = sol.lam.sin_cos();
                 let tol = 1.0e-15 * sol.a;
                 let mf = if sol.c_norm > tol && sol.t > 0.0 && sol.sqrt_disc > 0.0 {
-                    sol.altitude * sol.sqrt_disc.sqrt() / (sol.t * sol.c_norm.sqrt())
+                    sol.altitude * (sol.sqrt_disc / sol.c_norm).sqrt() / sol.t
                 } else {
                     0.0
                 };
@@ -2524,12 +2524,15 @@ impl PreparedProjection {
         let c_q =
             sat_pos[0] * sat_pos[0] + sat_pos[1] * sat_pos[1] + gamma * sat_pos[2] * sat_pos[2]
                 - a * a;
-        let cx_d = sat_pos[1] * d[2] - sat_pos[2] * d[1];
-        let cy_d = sat_pos[2] * d[0] - sat_pos[0] * d[2];
-        let cz_d = sat_pos[0] * d[1] - sat_pos[1] * d[0];
-        let cross_norm = (gamma * (cx_d * cx_d + cy_d * cy_d) + cz_d * cz_d).sqrt();
-        let a_sqrt_aq = a * a_q.sqrt();
-        let disc = (a_sqrt_aq - cross_norm) * (a_sqrt_aq + cross_norm);
+        let mut disc = b_h * b_h - a_q * c_q;
+        if disc < 1.0e-2 * a * a * a_q {
+            let cx_d = sat_pos[1] * d[2] - sat_pos[2] * d[1];
+            let cy_d = sat_pos[2] * d[0] - sat_pos[0] * d[2];
+            let cz_d = sat_pos[0] * d[1] - sat_pos[1] * d[0];
+            let cross_norm = (gamma * (cx_d * cx_d + cy_d * cy_d) + cz_d * cz_d).sqrt();
+            let a_sqrt_aq = a * a_q.sqrt();
+            disc = (a_sqrt_aq - cross_norm) * (a_sqrt_aq + cross_norm);
+        }
         if disc < 0.0 || b_h >= 0.0 {
             return (f64::NAN, f64::NAN);
         }
@@ -2603,12 +2606,15 @@ impl PreparedProjection {
         let c_q =
             sat_pos[0] * sat_pos[0] + sat_pos[1] * sat_pos[1] + gamma * sat_pos[2] * sat_pos[2]
                 - a * a;
-        let cx_d = sat_pos[1] * d[2] - sat_pos[2] * d[1];
-        let cy_d = sat_pos[2] * d[0] - sat_pos[0] * d[2];
-        let cz_d = sat_pos[0] * d[1] - sat_pos[1] * d[0];
-        let cross_norm = (gamma * (cx_d * cx_d + cy_d * cy_d) + cz_d * cz_d).sqrt();
-        let a_sqrt_aq = a * a_q.sqrt();
-        let disc = (a_sqrt_aq - cross_norm) * (a_sqrt_aq + cross_norm);
+        let mut disc = b_h * b_h - a_q * c_q;
+        if disc < 1.0e-2 * a * a * a_q {
+            let cx_d = sat_pos[1] * d[2] - sat_pos[2] * d[1];
+            let cy_d = sat_pos[2] * d[0] - sat_pos[0] * d[2];
+            let cz_d = sat_pos[0] * d[1] - sat_pos[1] * d[0];
+            let cross_norm = (gamma * (cx_d * cx_d + cy_d * cy_d) + cz_d * cz_d).sqrt();
+            let a_sqrt_aq = a * a_q.sqrt();
+            disc = (a_sqrt_aq - cross_norm) * (a_sqrt_aq + cross_norm);
+        }
         if disc < 0.0 || b_h >= 0.0 {
             return None;
         }
@@ -2634,17 +2640,23 @@ impl PreparedProjection {
             sqrt_disc * dd_dy[1] + g_ddy * d[1],
             sqrt_disc * dd_dy[2] + g_ddy * d[2],
         ];
-        // Algebraically factor sqrt_disc out of wx x wy (since d x d == 0):
+        // On the interior disk a single cross3(wx, wy) suffices; near the limb factor
+        // sqrt_disc out of wx x wy algebraically to prevent catastrophic cancellation:
         // wx x wy = sqrt_disc * (sqrt_disc * (dd_dx x dd_dy) + g_ddy * (dd_dx x d) - g_ddx * (dd_dy x d))
-        let c_xy = cross3(dd_dx, dd_dy);
-        let c_xd = cross3(dd_dx, d);
-        let c_yd = cross3(dd_dy, d);
-        let c_red = [
-            sqrt_disc * c_xy[0] + g_ddy * c_xd[0] - g_ddx * c_yd[0],
-            sqrt_disc * c_xy[1] + g_ddy * c_xd[1] - g_ddx * c_yd[1],
-            sqrt_disc * c_xy[2] + g_ddy * c_xd[2] - g_ddx * c_yd[2],
-        ];
-        let c_norm = (c_red[0] * c_red[0] + c_red[1] * c_red[1] + c_red[2] * c_red[2]).sqrt();
+        let c_norm = if sqrt_disc > 1.0e-3 * a {
+            let c = cross3(wx, wy);
+            (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt() / sqrt_disc
+        } else {
+            let c_xy = cross3(dd_dx, dd_dy);
+            let c_xd = cross3(dd_dx, d);
+            let c_yd = cross3(dd_dy, d);
+            let c_red = [
+                sqrt_disc * c_xy[0] + g_ddy * c_xd[0] - g_ddx * c_yd[0],
+                sqrt_disc * c_xy[1] + g_ddy * c_xd[1] - g_ddx * c_yd[1],
+                sqrt_disc * c_xy[2] + g_ddy * c_xd[2] - g_ddx * c_yd[2],
+            ];
+            (c_red[0] * c_red[0] + c_red[1] * c_red[1] + c_red[2] * c_red[2]).sqrt()
+        };
         Some(SpaceViewSolution {
             phi,
             lam,
