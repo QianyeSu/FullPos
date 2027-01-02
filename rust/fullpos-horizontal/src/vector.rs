@@ -49,6 +49,26 @@ fn is_stable_renorm_vector_uv<T: FullposFloat>(
     is_stable_renorm_wsum(wsum, abs_wsum)
 }
 
+#[cold]
+#[inline(never)]
+fn is_stable_renorm_vec3(wsum: f64, src_vec3: &[[f64; 3]], cols: &[u32], ws: &[f64]) -> bool {
+    if !wsum.is_finite() || wsum <= 0.0 {
+        return false;
+    }
+    let total_abs: f64 = ws.iter().map(|w| w.abs()).sum();
+    if total_abs.is_finite() && wsum > RENORM_WSUM_REL_EPS * total_abs {
+        return true;
+    }
+    let mut abs_wsum = 0.0_f64;
+    for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+        let v3 = src_vec3[c_u32 as usize];
+        if v3[0].is_finite() && v3[1].is_finite() && v3[2].is_finite() {
+            abs_wsum += w.abs();
+        }
+    }
+    is_stable_renorm_wsum(wsum, abs_wsum)
+}
+
 type TileSlices3<'a, T> = (
     usize,
     usize,
@@ -1159,6 +1179,242 @@ fn eval_vector_csr_tile_masked_or_heaviest<T: FullposFloat>(
     }
 }
 
+/// Build packed 3D Cartesian source vectors `[vx, vy, vz]` once for a single field (`nfields == 1`),
+/// folding optional grid rotation, coupled `(u, v)` finiteness, and optional `src_mask` into `NaN`.
+fn build_single_field_vec3<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    lats_rad: &[f64],
+    lons_rad: &[f64],
+    rot: Option<(&[f64], &[f64])>,
+    mask: Option<&[bool]>,
+) -> Vec<[f64; 3]> {
+    let n = lats_rad.len();
+    let mut vec3 = vec![[0.0_f64; 3]; n];
+    if n == 0 {
+        return vec3;
+    }
+    let fill_chunk = |start: usize, dst: &mut [[f64; 3]]| {
+        for (j, out) in dst.iter_mut().enumerate() {
+            let c = start + j;
+            if mask.is_some_and(|m| !m[c]) {
+                *out = [f64::NAN, f64::NAN, f64::NAN];
+                continue;
+            }
+            let uf = u[c].to_f64();
+            let vf = v[c].to_f64();
+            if !(uf.is_finite() && vf.is_finite()) {
+                *out = [f64::NAN, f64::NAN, f64::NAN];
+                continue;
+            }
+            let r = rot.map(|(ca, sa)| (ca[c], sa[c]));
+            let b = point_tangent_basis(lats_rad[c], lons_rad[c], r);
+            *out = [
+                uf * b[0] + vf * b[3],
+                uf * b[1] + vf * b[4],
+                uf * b[2] + vf * b[5],
+            ];
+        }
+    };
+    if should_parallelize(n) {
+        let tile_size = runtime_config::vector_tile_size();
+        par_chunks_mut(&mut vec3, tile_size, true, fill_chunk);
+    } else {
+        fill_chunk(0, &mut vec3);
+    }
+    vec3
+}
+
+#[cold]
+#[inline(never)]
+fn eval_vector_csr_row_cold_vec3<T: FullposFloat>(
+    src_vec3: &[[f64; 3]],
+    t_basis: [f64; 6],
+    cols: &[u32],
+    ws: &[f64],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+) -> (T, T) {
+    if cols.is_empty() {
+        return (nan, nan);
+    }
+    let n_src = src_vec3.len();
+
+    if mode == MissingValueMode::Heaviest {
+        let Some(off) = heaviest_weight_index(ws) else {
+            return (nan, nan);
+        };
+        let c = cols[off] as usize;
+        if c >= n_src {
+            oob.store(true, Ordering::Relaxed);
+            return (nan, nan);
+        }
+        let v3 = src_vec3[c];
+        if !(v3[0].is_finite() && v3[1].is_finite() && v3[2].is_finite()) {
+            return (nan, nan);
+        }
+        let u_out = v3[0] * t_basis[0] + v3[1] * t_basis[1] + v3[2] * t_basis[2];
+        let v_out = v3[0] * t_basis[3] + v3[1] * t_basis[4] + v3[2] * t_basis[5];
+        return (T::from_f64(u_out), T::from_f64(v_out));
+    }
+
+    if mode == MissingValueMode::MissingIfAny {
+        let mut acc_vx = 0.0_f64;
+        let mut acc_vy = 0.0_f64;
+        let mut acc_vz = 0.0_f64;
+        for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+            let c = c_u32 as usize;
+            if c >= n_src {
+                oob.store(true, Ordering::Relaxed);
+                return (nan, nan);
+            }
+            if w == 0.0 {
+                continue;
+            }
+            let v3 = src_vec3[c];
+            if !(v3[0].is_finite() && v3[1].is_finite() && v3[2].is_finite()) {
+                return (nan, nan);
+            }
+            acc_vx += w * v3[0];
+            acc_vy += w * v3[1];
+            acc_vz += w * v3[2];
+        }
+        let u_out = acc_vx * t_basis[0] + acc_vy * t_basis[1] + acc_vz * t_basis[2];
+        let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
+        return (T::from_f64(u_out), T::from_f64(v_out));
+    }
+
+    let check_heaviest = mode == MissingValueMode::MissingIfHeaviest;
+    let mut acc_vx = 0.0_f64;
+    let mut acc_vy = 0.0_f64;
+    let mut acc_vz = 0.0_f64;
+    let mut wsum = 0.0_f64;
+    let mut n_missing = 0_usize;
+    let mut heaviest_w = 0.0_f64;
+    let mut heaviest_missing = check_heaviest;
+
+    for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+        let c = c_u32 as usize;
+        if c >= n_src {
+            oob.store(true, Ordering::Relaxed);
+            return (nan, nan);
+        }
+        let v3 = src_vec3[c];
+        let miss = !(v3[0].is_finite() && v3[1].is_finite() && v3[2].is_finite());
+        if miss {
+            n_missing += 1;
+        } else {
+            acc_vx += w * v3[0];
+            acc_vy += w * v3[1];
+            acc_vz += w * v3[2];
+            wsum += w;
+        }
+        if check_heaviest && heaviest_w < w {
+            heaviest_w = w;
+            heaviest_missing = miss;
+        }
+    }
+
+    if check_heaviest && heaviest_missing {
+        return (nan, nan);
+    }
+    if n_missing == 0 {
+        let u_out = acc_vx * t_basis[0] + acc_vy * t_basis[1] + acc_vz * t_basis[2];
+        let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
+        return (T::from_f64(u_out), T::from_f64(v_out));
+    }
+    if n_missing == cols.len() || !is_stable_renorm_vec3(wsum, src_vec3, cols, ws) {
+        (nan, nan)
+    } else {
+        let inv_w = 1.0 / wsum;
+        let vx = acc_vx * inv_w;
+        let vy = acc_vy * inv_w;
+        let vz = acc_vz * inv_w;
+        let u_out = vx * t_basis[0] + vy * t_basis[1] + vz * t_basis[2];
+        let v_out = vx * t_basis[3] + vy * t_basis[4] + vz * t_basis[5];
+        (T::from_f64(u_out), T::from_f64(v_out))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_vector_csr_tile_single_vec3<T: FullposFloat>(
+    row_ptr: &[u64],
+    col_idx: &[u32],
+    weights: &[f64],
+    nnz_u64: u64,
+    t0: usize,
+    src_vec3: &[[f64; 3]],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    tgt_rot_cos_sin: Option<(&[f64], &[f64])>,
+    u_tile: &mut [T],
+    v_tile: &mut [T],
+    mode: MissingValueMode,
+    nan: T,
+    oob: &AtomicBool,
+    bad_rp: &AtomicBool,
+) {
+    let n_src = src_vec3.len();
+    let tile_len = u_tile.len();
+    let fast_mode = mode != MissingValueMode::Heaviest;
+
+    for local_t in 0..tile_len {
+        let t = t0 + local_t;
+        let start_u64 = row_ptr[t];
+        let end_u64 = row_ptr[t + 1];
+        if start_u64 > end_u64 || end_u64 > nnz_u64 {
+            bad_rp.store(true, Ordering::Relaxed);
+            return;
+        }
+        let rot = tgt_rot_cos_sin.map(|(ca, sa)| (ca[t], sa[t]));
+        let tb = point_tangent_basis(tgt_lats_rad[t], tgt_lons_rad[t], rot);
+        let start = start_u64 as usize;
+        let end = end_u64 as usize;
+        if start == end {
+            u_tile[local_t] = nan;
+            v_tile[local_t] = nan;
+            continue;
+        }
+        let cols = &col_idx[start..end];
+        let ws = &weights[start..end];
+        if !fast_mode {
+            let (uo, vo) = eval_vector_csr_row_cold_vec3(src_vec3, tb, cols, ws, mode, nan, oob);
+            u_tile[local_t] = uo;
+            v_tile[local_t] = vo;
+            continue;
+        }
+
+        let mut acc_vx = 0.0_f64;
+        let mut acc_vy = 0.0_f64;
+        let mut acc_vz = 0.0_f64;
+        let mut row_oob = false;
+        for (&col_u32, &w) in cols.iter().zip(ws.iter()) {
+            let c = col_u32 as usize;
+            if c >= n_src {
+                oob.store(true, Ordering::Relaxed);
+                row_oob = true;
+                break;
+            }
+            let v3 = src_vec3[c];
+            acc_vx += w * v3[0];
+            acc_vy += w * v3[1];
+            acc_vz += w * v3[2];
+        }
+        if row_oob {
+            u_tile[local_t] = nan;
+            v_tile[local_t] = nan;
+        } else if acc_vx.is_finite() && acc_vy.is_finite() && acc_vz.is_finite() {
+            u_tile[local_t] = T::from_f64(acc_vx * tb[0] + acc_vy * tb[1] + acc_vz * tb[2]);
+            v_tile[local_t] = T::from_f64(acc_vx * tb[3] + acc_vy * tb[4] + acc_vz * tb[5]);
+        } else {
+            let (uo, vo) = eval_vector_csr_row_cold_vec3(src_vec3, tb, cols, ws, mode, nan, oob);
+            u_tile[local_t] = uo;
+            v_tile[local_t] = vo;
+        }
+    }
+}
+
 /// Fused target-row-tiled CSR 3D spherical vector regridding kernel using caller-provided
 /// precomputed source and target tangent bases (`src_bases`, `tgt_bases`), writing directly
 /// into caller-owned `(u_out, v_out)` slices with zero trig recomputation and zero per-strip
@@ -1562,7 +1818,7 @@ pub fn apply_weights_csr_vector<T: ZeroAllocFloat>(
             format!("u={}, v={}", u_values.len(), v_values.len()),
         ));
     }
-    let (out_len, _) = validate_batch_and_mask(
+    let (out_len, per_field_mask) = validate_batch_and_mask(
         "vector CSR",
         u_values.len(),
         n_src,
@@ -1578,23 +1834,173 @@ pub fn apply_weights_csr_vector<T: ZeroAllocFloat>(
         return Ok((u_out, v_out));
     }
 
-    let src_bases = build_source_bases(src_lats_rad, src_lons_rad, src_rot_cos_sin);
-    let tgt_bases = build_source_bases(tgt_lats_rad, tgt_lons_rad, tgt_rot_cos_sin);
-    apply_weights_csr_vector_with_bases_into(
-        row_ptr,
-        col_idx,
-        weights,
-        n_src,
-        &src_bases,
-        &tgt_bases,
-        u_values,
-        v_values,
-        nfields,
-        src_mask,
-        missing_mode,
-        &mut u_out,
-        &mut v_out,
-    )?;
+    let oob = AtomicBool::new(false);
+    let bad_rp = AtomicBool::new(false);
+    let nan = T::from_f64(f64::NAN);
+
+    if nfields == 1 {
+        let src_vec3 = build_single_field_vec3(
+            u_values,
+            v_values,
+            src_lats_rad,
+            src_lons_rad,
+            src_rot_cos_sin,
+            src_mask,
+        );
+        let tile_size = runtime_config::vector_tile_size();
+        if should_parallelize(n_tgt) {
+            par_chunks_mut_2(&mut u_out, &mut v_out, tile_size, true, |start, ut, vt| {
+                eval_vector_csr_tile_single_vec3(
+                    row_ptr,
+                    col_idx,
+                    weights,
+                    nnz_u64,
+                    start,
+                    &src_vec3,
+                    tgt_lats_rad,
+                    tgt_lons_rad,
+                    tgt_rot_cos_sin,
+                    ut,
+                    vt,
+                    missing_mode,
+                    nan,
+                    &oob,
+                    &bad_rp,
+                );
+            });
+        } else {
+            eval_vector_csr_tile_single_vec3(
+                row_ptr,
+                col_idx,
+                weights,
+                nnz_u64,
+                0,
+                &src_vec3,
+                tgt_lats_rad,
+                tgt_lons_rad,
+                tgt_rot_cos_sin,
+                &mut u_out,
+                &mut v_out,
+                missing_mode,
+                nan,
+                &oob,
+                &bad_rp,
+            );
+        }
+        if bad_rp.load(Ordering::Relaxed) {
+            return Err(FullposError::InvalidArgument(
+                "row_ptr must be monotonically non-decreasing and bounded by nnz".to_string(),
+            ));
+        }
+        if oob.load(Ordering::Relaxed) {
+            return Err(FullposError::InvalidArgument(format!(
+                "CSR column index out of bounds for n_src={n_src}"
+            )));
+        }
+        return Ok((u_out, v_out));
+    }
+
+    let s_basis = build_source_bases(src_lats_rad, src_lons_rad, src_rot_cos_sin);
+
+    let tile_size = runtime_config::vector_tile_size();
+    let n_tiles = n_tgt.div_ceil(tile_size);
+    let mut tiles: Vec<TileSlices2<'_, T>> = Vec::with_capacity(n_tiles);
+    let mut rem_u: Vec<&mut [T]> = u_out.chunks_exact_mut(n_tgt).collect();
+    let mut rem_v: Vec<&mut [T]> = v_out.chunks_exact_mut(n_tgt).collect();
+    for t0 in (0..n_tgt).step_by(tile_size) {
+        let tile_len = (n_tgt - t0).min(tile_size);
+        let mut tu = Vec::with_capacity(nfields);
+        let mut tv = Vec::with_capacity(nfields);
+        for row in rem_u.iter_mut() {
+            let slice = core::mem::take(row);
+            let (head, tail) = slice.split_at_mut(tile_len);
+            *row = tail;
+            tu.push(head);
+        }
+        for row in rem_v.iter_mut() {
+            let slice = core::mem::take(row);
+            let (head, tail) = slice.split_at_mut(tile_len);
+            *row = tail;
+            tv.push(head);
+        }
+        tiles.push((t0, tile_len, tu, tv));
+    }
+
+    let use_fast = src_mask.is_none() && missing_mode != MissingValueMode::Heaviest;
+
+    let run_tile = |(t0, tile_len, mut tu, mut tv): TileSlices2<'_, T>,
+                    t_basis_tile: &mut [[f64; 6]]| {
+        let t1 = t0 + tile_len;
+        let tgt_rot_slice = tgt_rot_cos_sin.map(|(ca, sa)| (&ca[t0..t1], &sa[t0..t1]));
+        fill_basis_slice(
+            &tgt_lats_rad[t0..t1],
+            &tgt_lons_rad[t0..t1],
+            tgt_rot_slice,
+            &mut t_basis_tile[..tile_len],
+        );
+        if use_fast {
+            eval_vector_csr_tile_all_fields(
+                row_ptr,
+                col_idx,
+                weights,
+                nnz_u64,
+                t0,
+                tile_len,
+                &s_basis,
+                &t_basis_tile[..tile_len],
+                u_values,
+                v_values,
+                n_src,
+                &mut tu,
+                &mut tv,
+                missing_mode,
+                nan,
+                &oob,
+                &bad_rp,
+            );
+        } else {
+            eval_vector_csr_tile_masked_or_heaviest(
+                row_ptr,
+                col_idx,
+                weights,
+                nnz_u64,
+                t0,
+                tile_len,
+                &s_basis,
+                &t_basis_tile[..tile_len],
+                u_values,
+                v_values,
+                n_src,
+                src_mask,
+                per_field_mask,
+                &mut tu,
+                &mut tv,
+                missing_mode,
+                nan,
+                &oob,
+                &bad_rp,
+            );
+        }
+    };
+
+    run_tiles_with_scratch(
+        tiles,
+        tile_size,
+        should_parallelize(out_len) || should_parallelize(n_tgt * nfields.max(1)),
+        [0.0_f64; 6],
+        &run_tile,
+    );
+
+    if bad_rp.load(Ordering::Relaxed) {
+        return Err(FullposError::InvalidArgument(
+            "row_ptr must be monotonically non-decreasing and bounded by nnz".to_string(),
+        ));
+    }
+    if oob.load(Ordering::Relaxed) {
+        return Err(FullposError::InvalidArgument(format!(
+            "CSR column index out of bounds for n_src={n_src}"
+        )));
+    }
     Ok((u_out, v_out))
 }
 
