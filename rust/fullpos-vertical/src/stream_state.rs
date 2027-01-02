@@ -2798,7 +2798,7 @@ fn half_seam_inversion_err(
 }
 
 #[inline]
-fn check_half_seam_values(
+pub(crate) fn check_half_seam_values(
     left_v: f64,
     right_v: f64,
     allow_equal: bool,
@@ -3236,7 +3236,10 @@ impl HalfPressureSpan {
     }
 }
 
-fn find_earlier_finite_hi(earlier: &[HalfPressureSpan], j: usize) -> Option<(f64, usize)> {
+pub(crate) fn find_earlier_finite_hi(
+    earlier: &[HalfPressureSpan],
+    j: usize,
+) -> Option<(f64, usize)> {
     for span in earlier.iter().rev() {
         let (v, _) = span.hi.get_with_edge(j);
         if v.is_finite() {
@@ -3256,7 +3259,7 @@ fn find_earlier_finite_hi_refs(earlier: &[&HalfPressureSpan], j: usize) -> Optio
     None
 }
 
-fn find_later_finite_lo(later: &[HalfPressureSpan], j: usize) -> Option<(f64, usize)> {
+pub(crate) fn find_later_finite_lo(later: &[HalfPressureSpan], j: usize) -> Option<(f64, usize)> {
     for span in later {
         let (v, _) = span.lo.get_with_edge(j);
         if v.is_finite() {
@@ -3380,311 +3383,6 @@ fn validate_right_neighbor(
     }
 }
 
-#[inline(always)]
-fn check_append_col<T: FullposFloat>(
-    src: &[T],
-    lv: f64,
-    le: bool,
-    earlier: &[HalfPressureSpan],
-    k_start: usize,
-    j: usize,
-    n_half: usize,
-    o: usize,
-    i: usize,
-    n_inner: usize,
-    reversed: bool,
-) -> Result<()> {
-    let (rv, re) = if n_inner == 1 {
-        first_finite_1d(src, j * n_half, n_half)
-    } else {
-        first_finite_strided(src, o * n_half * n_inner, i, n_half, n_inner)
-    };
-    if !rv.is_finite() {
-        return Ok(());
-    }
-    if lv.is_finite() {
-        check_half_seam_values(lv, rv, le && re, reversed, k_start, k_start)
-    } else if !earlier.is_empty() {
-        if let Some((ev, estop)) = find_earlier_finite_hi(earlier, j) {
-            return check_half_seam_values(ev, rv, false, reversed, estop, k_start);
-        }
-        Ok(())
-    } else {
-        Ok(())
-    }
-}
-
-#[inline(always)]
-fn check_prepend_col<T: FullposFloat>(
-    src: &[T],
-    rv: f64,
-    re: bool,
-    later: &[HalfPressureSpan],
-    k_stop: usize,
-    j: usize,
-    n_half: usize,
-    o: usize,
-    i: usize,
-    n_inner: usize,
-    reversed: bool,
-) -> Result<()> {
-    let (lv, le) = if n_inner == 1 {
-        last_finite_1d(src, j * n_half, n_half)
-    } else {
-        last_finite_strided(src, o * n_half * n_inner, i, n_half, n_inner)
-    };
-    if !lv.is_finite() {
-        return Ok(());
-    }
-    if rv.is_finite() {
-        check_half_seam_values(lv, rv, le && re, reversed, k_stop, k_stop)
-    } else if !later.is_empty() {
-        if let Some((nv, nstart)) = find_later_finite_lo(later, j) {
-            return check_half_seam_values(lv, nv, false, reversed, k_stop, nstart);
-        }
-        Ok(())
-    } else {
-        Ok(())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_neighbor_inplace_nd<T: FullposFloat>(
-    src: &[T],
-    neighbor_vals: &[f64],
-    neighbor_edge: &[u8],
-    fallback_spans: &[HalfPressureSpan],
-    seam_k: usize,
-    n_half: usize,
-    n_outer: usize,
-    n_inner: usize,
-    reversed: bool,
-    is_append: bool,
-    parallelize: bool,
-) -> Result<()> {
-    let ncol = neighbor_vals.len();
-    let chunk = balanced_chunk_size(ncol, 64, 4_096);
-    try_par_for_each_range_dyn(ncol, chunk, parallelize, &|start, end| {
-        if n_inner == 1 {
-            if !reversed {
-                for j in start..end {
-                    let nb = neighbor_vals[j];
-                    let ne = neighbor_edge[j] != 0;
-                    let base = j * n_half;
-                    let v = if is_append {
-                        src[base].to_f64()
-                    } else {
-                        src[base + n_half - 1].to_f64()
-                    };
-                    if ne && v.is_finite() && (if is_append { nb <= v } else { v <= nb }) {
-                        continue;
-                    }
-                    if is_append {
-                        check_append_col(
-                            src,
-                            nb,
-                            ne,
-                            fallback_spans,
-                            seam_k,
-                            j,
-                            n_half,
-                            0,
-                            0,
-                            1,
-                            false,
-                        )?;
-                    } else {
-                        check_prepend_col(
-                            src,
-                            nb,
-                            ne,
-                            fallback_spans,
-                            seam_k,
-                            j,
-                            n_half,
-                            0,
-                            0,
-                            1,
-                            false,
-                        )?;
-                    }
-                }
-            } else {
-                for j in start..end {
-                    let nb = neighbor_vals[j];
-                    let ne = neighbor_edge[j] != 0;
-                    let base = j * n_half;
-                    let v = if is_append {
-                        src[base].to_f64()
-                    } else {
-                        src[base + n_half - 1].to_f64()
-                    };
-                    if ne && v.is_finite() && (if is_append { nb >= v } else { v >= nb }) {
-                        continue;
-                    }
-                    if is_append {
-                        check_append_col(
-                            src,
-                            nb,
-                            ne,
-                            fallback_spans,
-                            seam_k,
-                            j,
-                            n_half,
-                            0,
-                            0,
-                            1,
-                            true,
-                        )?;
-                    } else {
-                        check_prepend_col(
-                            src,
-                            nb,
-                            ne,
-                            fallback_spans,
-                            seam_k,
-                            j,
-                            n_half,
-                            0,
-                            0,
-                            1,
-                            true,
-                        )?;
-                    }
-                }
-            }
-        } else {
-            for j in start..end {
-                let (o, i) = if n_outer == 1 {
-                    (0, j)
-                } else {
-                    (j / n_inner, j % n_inner)
-                };
-                let p_base = o * n_half * n_inner;
-                let nb = neighbor_vals[j];
-                let ne = neighbor_edge[j] != 0;
-                let v = if is_append {
-                    src[p_base + i].to_f64()
-                } else {
-                    src[p_base + (n_half - 1) * n_inner + i].to_f64()
-                };
-                let ok = if !reversed {
-                    if is_append {
-                        nb <= v
-                    } else {
-                        v <= nb
-                    }
-                } else if is_append {
-                    nb >= v
-                } else {
-                    v >= nb
-                };
-                if ne && v.is_finite() && ok {
-                    continue;
-                }
-                if is_append {
-                    check_append_col(
-                        src,
-                        nb,
-                        ne,
-                        fallback_spans,
-                        seam_k,
-                        j,
-                        n_half,
-                        o,
-                        i,
-                        n_inner,
-                        reversed,
-                    )?;
-                } else {
-                    check_prepend_col(
-                        src,
-                        nb,
-                        ne,
-                        fallback_spans,
-                        seam_k,
-                        j,
-                        n_half,
-                        o,
-                        i,
-                        n_inner,
-                        reversed,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn update_boundary_inplace<T: FullposFloat>(
-    src: &[T],
-    vals: &mut [f64],
-    at_edge: &mut [u8],
-    has_nan: &mut bool,
-    n_half: usize,
-    n_outer: usize,
-    n_inner: usize,
-    from_start: bool,
-    parallelize: bool,
-) {
-    let any_nan = AtomicBool::new(false);
-    let chunk = if n_inner == 1 || n_outer == 1 {
-        balanced_chunk_size(vals.len(), 64, 4_096)
-    } else {
-        n_inner
-    };
-    par_chunks_mut_2(vals, at_edge, chunk, parallelize, |chunk_start, vc, ec| {
-        let mut local_nan = false;
-        if n_inner == 1 {
-            for lj in 0..vc.len() {
-                let base = (chunk_start + lj) * n_half;
-                let (v, e) = boundary_finite_1d(src, base, n_half, from_start);
-                if v.is_finite() {
-                    vc[lj] = v;
-                    ec[lj] = u8::from(e);
-                } else {
-                    ec[lj] = 0;
-                    local_nan |= !vc[lj].is_finite();
-                }
-            }
-        } else {
-            let (p_base, i_start) = if n_outer == 1 {
-                (0, chunk_start)
-            } else {
-                (chunk_start * n_half, 0)
-            };
-            let edge_off = if from_start {
-                p_base
-            } else {
-                p_base + (n_half - 1) * n_inner
-            };
-            for lj in 0..vc.len() {
-                let i = i_start + lj;
-                let v_edge = src[edge_off + i].to_f64();
-                if v_edge.is_finite() {
-                    vc[lj] = v_edge;
-                    ec[lj] = 1;
-                } else {
-                    let (v, _) =
-                        boundary_finite_strided(src, p_base, i, n_half, n_inner, from_start);
-                    if v.is_finite() {
-                        vc[lj] = v;
-                    } else {
-                        local_nan |= !vc[lj].is_finite();
-                    }
-                    ec[lj] = 0;
-                }
-            }
-        }
-        if local_nan {
-            any_nan.store(true, Ordering::Relaxed);
-        }
-    });
-    *has_nan = any_nan.into_inner();
-}
-
 #[allow(clippy::too_many_arguments)]
 fn fill_nan_fallback_inplace<T: FullposFloat>(
     src: &[T],
@@ -3750,6 +3448,17 @@ fn fill_nan_fallback_inplace<T: FullposFloat>(
     *has_nan = any_nan.into_inner();
 }
 
+/// Split-borrow view enabling a single fused validation + seam-check + boundary-capture pass.
+pub(crate) struct FusedSeamSpec<'a> {
+    pub(crate) is_append: bool,
+    pub(crate) neighbor_vals: &'a [f64],
+    pub(crate) neighbor_edge: &'a [u8],
+    pub(crate) fallback: &'a [HalfPressureSpan],
+    pub(crate) out_vals: &'a mut [f64],
+    pub(crate) out_edge: &'a mut [u8],
+    pub(crate) out_has_nan: &'a mut bool,
+}
+
 /// Shared cross-chunk half-level pressure boundary-span tracker.
 ///
 /// Tracks ingested contiguous level spans `[k_start, k_stop)` in sorted order,
@@ -3760,6 +3469,9 @@ pub(crate) struct HalfPressureSeamTracker {
     ncol: usize,
     reversed: bool,
     spans: Vec<HalfPressureSpan>,
+    scratch_vals: Vec<f64>,
+    scratch_edge: Vec<u8>,
+    scratch_has_nan: bool,
 }
 
 impl HalfPressureSeamTracker {
@@ -3768,125 +3480,100 @@ impl HalfPressureSeamTracker {
             ncol,
             reversed,
             spans: Vec::new(),
+            scratch_vals: Vec::new(),
+            scratch_edge: Vec::new(),
+            scratch_has_nan: false,
         }
     }
 
-    /// Validate an incoming chunk without mutating state.
+    /// Borrow reusable scratch buffers alongside the adjacent neighbor span for a fused pass.
     ///
-    /// Uses a zero-allocation parallel in-place fast path for sequential
-    /// right-append and left-prepend N-D chunks of matching shape.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn validate_chunk(
-        &self,
+    /// Returns `None` on the first chunk, 1D grids, or non-adjacent/out-of-order ingestion.
+    pub(crate) fn split_for_fused(
+        &mut self,
         k_start: usize,
         k_stop: usize,
-        p_s: FloatSlice<'_>,
         p_is_1d: bool,
         n_half: usize,
-        n_outer: usize,
-        n_inner: usize,
-    ) -> Result<PendingHalfSpan> {
-        let ncol = n_outer.saturating_mul(n_inner);
-        let parallelize = should_parallelize(ncol.saturating_mul(n_half));
-
-        if !p_is_1d && ncol > 0 && n_half > 0 {
-            if let Some(last) = self.spans.last() {
-                if last.k_stop == k_start {
-                    if let SpanBoundary::PerCol {
-                        vals: ref prev_hi,
-                        at_edge: ref prev_hi_edge,
-                        ..
-                    } = last.hi
-                    {
-                        if prev_hi.len() == ncol {
-                            let earlier = &self.spans[..self.spans.len() - 1];
-                            match p_s {
-                                FloatSlice::F32(s) => validate_neighbor_inplace_nd(
-                                    s,
-                                    prev_hi,
-                                    prev_hi_edge,
-                                    earlier,
-                                    k_start,
-                                    n_half,
-                                    n_outer,
-                                    n_inner,
-                                    self.reversed,
-                                    true,
-                                    parallelize,
-                                )?,
-                                FloatSlice::F64(s) => validate_neighbor_inplace_nd(
-                                    s,
-                                    prev_hi,
-                                    prev_hi_edge,
-                                    earlier,
-                                    k_start,
-                                    n_half,
-                                    n_outer,
-                                    n_inner,
-                                    self.reversed,
-                                    true,
-                                    parallelize,
-                                )?,
-                            }
-                            return Ok(PendingHalfSpan::AppendInPlace);
-                        }
-                    }
-                }
-            }
-            if let Some(first) = self.spans.first() {
-                if first.k_start == k_stop {
-                    if let SpanBoundary::PerCol {
-                        vals: ref next_lo,
-                        at_edge: ref next_lo_edge,
-                        ..
-                    } = first.lo
-                    {
-                        if next_lo.len() == ncol {
-                            let later = &self.spans[1..];
-                            match p_s {
-                                FloatSlice::F32(s) => validate_neighbor_inplace_nd(
-                                    s,
-                                    next_lo,
-                                    next_lo_edge,
-                                    later,
-                                    k_stop,
-                                    n_half,
-                                    n_outer,
-                                    n_inner,
-                                    self.reversed,
-                                    false,
-                                    parallelize,
-                                )?,
-                                FloatSlice::F64(s) => validate_neighbor_inplace_nd(
-                                    s,
-                                    next_lo,
-                                    next_lo_edge,
-                                    later,
-                                    k_stop,
-                                    n_half,
-                                    n_outer,
-                                    n_inner,
-                                    self.reversed,
-                                    false,
-                                    parallelize,
-                                )?,
-                            }
-                            return Ok(PendingHalfSpan::PrependInPlace);
-                        }
-                    }
-                }
-            }
+        ncol: usize,
+    ) -> Option<FusedSeamSpec<'_>> {
+        if p_is_1d || ncol == 0 || n_half == 0 {
+            return None;
         }
+        let is_append = if let Some(last) = self.spans.last() {
+            if last.k_stop == k_start {
+                matches!(&last.hi, SpanBoundary::PerCol { vals, .. } if vals.len() == ncol)
+            } else {
+                false
+            }
+        } else {
+            return None;
+        };
+        let is_prepend = if is_append {
+            false
+        } else if let Some(first) = self.spans.first() {
+            if first.k_start == k_stop {
+                matches!(&first.lo, SpanBoundary::PerCol { vals, .. } if vals.len() == ncol)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !is_append && !is_prepend {
+            return None;
+        }
+        if self.scratch_vals.len() != ncol {
+            self.scratch_vals.resize(ncol, f64::NAN);
+            self.scratch_edge.resize(ncol, 0);
+        }
+        self.scratch_has_nan = false;
 
-        let span =
-            HalfPressureSpan::extract(k_start, k_stop, p_s, p_is_1d, n_half, n_outer, n_inner);
-        self.validate_span(&span)?;
-        Ok(PendingHalfSpan::Extracted(span))
+        let spans = self.spans.as_slice();
+        if is_append {
+            let (last, earlier) = spans.split_last()?;
+            let SpanBoundary::PerCol {
+                vals: ref neighbor_vals,
+                at_edge: ref neighbor_edge,
+                ..
+            } = last.hi
+            else {
+                return None;
+            };
+            Some(FusedSeamSpec {
+                is_append: true,
+                neighbor_vals,
+                neighbor_edge,
+                fallback: earlier,
+                out_vals: &mut self.scratch_vals,
+                out_edge: &mut self.scratch_edge,
+                out_has_nan: &mut self.scratch_has_nan,
+            })
+        } else {
+            let (first, later) = spans.split_first()?;
+            let SpanBoundary::PerCol {
+                vals: ref neighbor_vals,
+                at_edge: ref neighbor_edge,
+                ..
+            } = first.lo
+            else {
+                return None;
+            };
+            Some(FusedSeamSpec {
+                is_append: false,
+                neighbor_vals,
+                neighbor_edge,
+                fallback: later,
+                out_vals: &mut self.scratch_vals,
+                out_edge: &mut self.scratch_edge,
+                out_has_nan: &mut self.scratch_has_nan,
+            })
+        }
     }
 
-    /// Commit a chunk previously validated by [`Self::validate_chunk`].
+    /// Commit a chunk previously validated via fused pass or span extraction.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit_chunk(
+    pub(crate) fn commit_pending(
         &mut self,
         pending: PendingHalfSpan,
         k_start: usize,
@@ -3945,30 +3632,10 @@ impl HalfPressureSeamTracker {
                     has_nan: ref mut hi_nan,
                 } = last.hi
                 {
-                    match p_s {
-                        FloatSlice::F32(s) => update_boundary_inplace(
-                            s,
-                            hi_vals,
-                            hi_edge,
-                            hi_nan,
-                            n_half,
-                            n_outer,
-                            n_inner,
-                            false,
-                            parallelize,
-                        ),
-                        FloatSlice::F64(s) => update_boundary_inplace(
-                            s,
-                            hi_vals,
-                            hi_edge,
-                            hi_nan,
-                            n_half,
-                            n_outer,
-                            n_inner,
-                            false,
-                            parallelize,
-                        ),
-                    }
+                    debug_assert_eq!(hi_vals.len(), self.scratch_vals.len());
+                    std::mem::swap(hi_vals, &mut self.scratch_vals);
+                    std::mem::swap(hi_edge, &mut self.scratch_edge);
+                    *hi_nan = self.scratch_has_nan;
                 }
             }
             PendingHalfSpan::PrependInPlace => {
@@ -4017,30 +3684,10 @@ impl HalfPressureSeamTracker {
                     has_nan: ref mut lo_nan,
                 } = first.lo
                 {
-                    match p_s {
-                        FloatSlice::F32(s) => update_boundary_inplace(
-                            s,
-                            lo_vals,
-                            lo_edge,
-                            lo_nan,
-                            n_half,
-                            n_outer,
-                            n_inner,
-                            true,
-                            parallelize,
-                        ),
-                        FloatSlice::F64(s) => update_boundary_inplace(
-                            s,
-                            lo_vals,
-                            lo_edge,
-                            lo_nan,
-                            n_half,
-                            n_outer,
-                            n_inner,
-                            true,
-                            parallelize,
-                        ),
-                    }
+                    debug_assert_eq!(lo_vals.len(), self.scratch_vals.len());
+                    std::mem::swap(lo_vals, &mut self.scratch_vals);
+                    std::mem::swap(lo_edge, &mut self.scratch_edge);
+                    *lo_nan = self.scratch_has_nan;
                 }
             }
             PendingHalfSpan::Extracted(span) => self.commit_span(span),
@@ -4156,15 +3803,26 @@ impl HalfPressureSeamTracker {
 
     pub(crate) fn reset(&mut self) {
         self.spans.clear();
+        self.scratch_vals.clear();
+        self.scratch_edge.clear();
+        self.scratch_has_nan = false;
     }
 
     pub(crate) fn release_working_buffers(&mut self) {
         self.spans = Vec::new();
+        self.scratch_vals = Vec::new();
+        self.scratch_edge = Vec::new();
+        self.scratch_has_nan = false;
     }
 
     pub(crate) fn memory_bytes(&self) -> u64 {
         let mut total = (self.spans.len() as u64)
-            .saturating_mul(std::mem::size_of::<HalfPressureSpan>() as u64);
+            .saturating_mul(std::mem::size_of::<HalfPressureSpan>() as u64)
+            .saturating_add(
+                (self.scratch_vals.capacity() as u64)
+                    .saturating_mul(std::mem::size_of::<f64>() as u64),
+            )
+            .saturating_add(self.scratch_edge.capacity() as u64);
         for span in &self.spans {
             total = total
                 .saturating_add(span.lo.heap_bytes())

@@ -29,7 +29,7 @@ use crate::stream_state::{
     HalfPressureSeamTracker, HydrostaticStreamState, MergeableAccumulator, RowBuf,
     StreamingAccumulator, StreamingMemoryEstimate,
 };
-use crate::streaming_column::validate_chunked_half_pressures;
+use crate::streaming_column::validate_chunked_half_pressures_with_seam;
 
 const NUM_BUDGET_MOMENTS: usize = 18;
 
@@ -861,16 +861,9 @@ impl StreamingBudgetAccumulator {
                 actual: p_s.len().to_string(),
             });
         }
-        validate_chunked_half_pressures(
-            p_s,
-            p_is_1d,
-            chunk_half_levels,
-            n_outer,
-            n_inner,
-            self.hydrostatic.is_reversed(),
-        )?;
-        let pending_half = if let Some(ref seam) = self.half_seam {
-            Some(seam.validate_chunk(
+        let pending_half = if let Some(ref mut seam) = self.half_seam {
+            Some(validate_chunked_half_pressures_with_seam(
+                seam,
                 k_start,
                 k_stop,
                 p_s,
@@ -878,6 +871,7 @@ impl StreamingBudgetAccumulator {
                 chunk_half_levels,
                 n_outer,
                 n_inner,
+                self.hydrostatic.is_reversed(),
             )?)
         } else {
             None
@@ -886,7 +880,7 @@ impl StreamingBudgetAccumulator {
         if self.ncol == 0 {
             self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some())?;
             if let (Some(ref mut seam), Some(pending)) = (&mut self.half_seam, pending_half) {
-                seam.commit_chunk(
+                seam.commit_pending(
                     pending,
                     k_start,
                     k_stop,
@@ -904,7 +898,7 @@ impl StreamingBudgetAccumulator {
         );
         self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some())?;
         if let (Some(ref mut seam), Some(pending)) = (&mut self.half_seam, pending_half) {
-            seam.commit_chunk(
+            seam.commit_pending(
                 pending,
                 k_start,
                 k_stop,

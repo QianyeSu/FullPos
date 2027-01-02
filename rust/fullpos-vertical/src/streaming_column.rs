@@ -3,9 +3,11 @@
 
 use fullpos_core::streaming::{
     balanced_chunk_size, par_chunks_mut, par_chunks_mut_3, par_for_each_vec,
-    par_for_each_vec_with_scratch, try_par_for_each_range_dyn, try_par_for_each_vec_with_scratch,
+    par_for_each_vec_with_scratch, try_par_chunks_mut_2, try_par_for_each_range_dyn,
+    try_par_for_each_vec_with_scratch,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::column_integral::{
     step_energy_layer, step_ivt_coupled_layer, step_scalar_layer, BoundSpec, ColumnEnergyResult,
@@ -14,9 +16,10 @@ use crate::column_integral::{
 use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
-    build_1d_full_pressures, build_1d_half_pressures, ensure_not_consumed, eval_gphpre_layer_fast,
-    fmax_fast, fmin_fast, layer_overlap, reset_vec_with, validate_bound_pair,
-    validate_surface_pressures, ChunkSeamState, FloatSlice, FloatSliceIn, HalfPressureSeamTracker,
+    build_1d_full_pressures, build_1d_half_pressures, check_half_seam_values, ensure_not_consumed,
+    eval_gphpre_layer_fast, find_earlier_finite_hi, find_later_finite_lo, fmax_fast, fmin_fast,
+    layer_overlap, reset_vec_with, validate_bound_pair, validate_surface_pressures, ChunkSeamState,
+    FloatSlice, FloatSliceIn, FusedSeamSpec, HalfPressureSeamTracker, HalfPressureSpan,
     HydrostaticStreamState, MergeableAccumulator, PendingHalfSpan, RowBuf, StreamDirection,
     StreamingAccumulator, StreamingMemoryEstimate,
 };
@@ -994,22 +997,22 @@ impl StreamingColumnIntegralAccumulator {
             return Ok(());
         }
 
-        let incoming_half_span = if let ColCoordKind::HalfPressuresChunked {
-            reversed,
-            ref half_seam,
-            ..
-        } = self.coord
-        {
-            let p_s = self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
-            validate_chunked_half_pressures(
-                p_s,
-                p_is_1d,
-                chunk_levels + 1,
-                n_outer,
-                n_inner,
+        let checked_p_s = if matches!(self.coord, ColCoordKind::HalfPressuresChunked { .. }) {
+            Some(self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?)
+        } else {
+            None
+        };
+        let incoming_half_span = if let (
+            Some(p_s),
+            ColCoordKind::HalfPressuresChunked {
                 reversed,
-            )?;
-            let pending = half_seam.validate_chunk(
+                ref mut half_seam,
+                ..
+            },
+        ) = (checked_p_s, &mut self.coord)
+        {
+            let pending = validate_chunked_half_pressures_with_seam(
+                half_seam,
                 k_start,
                 k_stop,
                 p_s,
@@ -1017,6 +1020,7 @@ impl StreamingColumnIntegralAccumulator {
                 chunk_levels + 1,
                 n_outer,
                 n_inner,
+                *reversed,
             )?;
             Some((pending, p_s))
         } else {
@@ -1302,32 +1306,9 @@ impl StreamingColumnIntegralAccumulator {
     ) -> Result<()> {
         let skipna = self.mode.skipna();
 
-        let incoming_half_span = match &self.coord {
-            ColCoordKind::HalfPressuresChunked {
-                reversed,
-                half_seam,
-                ..
-            } => {
-                let reversed = *reversed;
-                let p_s = self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
-                validate_chunked_half_pressures(
-                    p_s,
-                    p_is_1d,
-                    chunk_levels + 1,
-                    n_outer,
-                    n_inner,
-                    reversed,
-                )?;
-                let pending = half_seam.validate_chunk(
-                    k_start,
-                    k_stop,
-                    p_s,
-                    p_is_1d,
-                    chunk_levels + 1,
-                    n_outer,
-                    n_inner,
-                )?;
-                Some((pending, p_s))
+        let checked_p_s = match &self.coord {
+            ColCoordKind::HalfPressuresChunked { .. } => {
+                Some(self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?)
             }
             ColCoordKind::FullPressuresChunked { .. } => {
                 return Err(FullposError::NotImplemented {
@@ -1336,6 +1317,30 @@ impl StreamingColumnIntegralAccumulator {
                 });
             }
             _ => None,
+        };
+        let incoming_half_span = if let (
+            Some(p_s),
+            ColCoordKind::HalfPressuresChunked {
+                reversed,
+                ref mut half_seam,
+                ..
+            },
+        ) = (checked_p_s, &mut self.coord)
+        {
+            let pending = validate_chunked_half_pressures_with_seam(
+                half_seam,
+                k_start,
+                k_stop,
+                p_s,
+                p_is_1d,
+                chunk_levels + 1,
+                n_outer,
+                n_inner,
+                *reversed,
+            )?;
+            Some((pending, p_s))
+        } else {
+            None
         };
 
         if self.ncol == 0 {
@@ -1470,32 +1475,9 @@ impl StreamingColumnIntegralAccumulator {
     ) -> Result<()> {
         let skipna = self.mode.skipna();
 
-        let incoming_half_span = match &self.coord {
-            ColCoordKind::HalfPressuresChunked {
-                reversed,
-                half_seam,
-                ..
-            } => {
-                let reversed = *reversed;
-                let p_s = self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
-                validate_chunked_half_pressures(
-                    p_s,
-                    p_is_1d,
-                    chunk_levels + 1,
-                    n_outer,
-                    n_inner,
-                    reversed,
-                )?;
-                let pending = half_seam.validate_chunk(
-                    k_start,
-                    k_stop,
-                    p_s,
-                    p_is_1d,
-                    chunk_levels + 1,
-                    n_outer,
-                    n_inner,
-                )?;
-                Some((pending, p_s))
+        let checked_p_s = match &self.coord {
+            ColCoordKind::HalfPressuresChunked { .. } => {
+                Some(self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?)
             }
             ColCoordKind::FullPressuresChunked { .. } => {
                 return Err(FullposError::NotImplemented {
@@ -1504,6 +1486,30 @@ impl StreamingColumnIntegralAccumulator {
                 });
             }
             _ => None,
+        };
+        let incoming_half_span = if let (
+            Some(p_s),
+            ColCoordKind::HalfPressuresChunked {
+                reversed,
+                ref mut half_seam,
+                ..
+            },
+        ) = (checked_p_s, &mut self.coord)
+        {
+            let pending = validate_chunked_half_pressures_with_seam(
+                half_seam,
+                k_start,
+                k_stop,
+                p_s,
+                p_is_1d,
+                chunk_levels + 1,
+                n_outer,
+                n_inner,
+                *reversed,
+            )?;
+            Some((pending, p_s))
+        } else {
+            None
         };
 
         // Validate bottom-up hydrostatic order when `phi_chunk` is omitted.
@@ -2585,7 +2591,7 @@ fn commit_half_seam(
         },
     ) = (pending, coord)
     {
-        half_seam.commit_chunk(p, k_start, k_stop, p_s, n_half, n_outer, n_inner);
+        half_seam.commit_pending(p, k_start, k_stop, p_s, n_half, n_outer, n_inner);
     }
 }
 
@@ -2814,6 +2820,382 @@ impl<'a> ChunkedHalfSource<'a> {
 }
 
 const VALIDATE_HALF_P_TILE_COLS: usize = 64;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_chunked_half_pressures_with_seam(
+    seam: &mut HalfPressureSeamTracker,
+    k_start: usize,
+    k_stop: usize,
+    p_s: FloatSlice<'_>,
+    p_is_1d: bool,
+    n_half: usize,
+    n_outer: usize,
+    n_inner: usize,
+    reversed: bool,
+) -> Result<PendingHalfSpan> {
+    let ncol = n_outer.saturating_mul(n_inner);
+    if let Some(spec) = seam.split_for_fused(k_start, k_stop, p_is_1d, n_half, ncol) {
+        let seam_k = if spec.is_append { k_start } else { k_stop };
+        let is_append = spec.is_append;
+        match p_s {
+            FloatSlice::F32(s) => {
+                validate_half_pressures_fused(s, n_half, n_outer, n_inner, reversed, seam_k, spec)?
+            }
+            FloatSlice::F64(s) => {
+                validate_half_pressures_fused(s, n_half, n_outer, n_inner, reversed, seam_k, spec)?
+            }
+        }
+        return Ok(if is_append {
+            PendingHalfSpan::AppendInPlace
+        } else {
+            PendingHalfSpan::PrependInPlace
+        });
+    }
+    validate_chunked_half_pressures(p_s, p_is_1d, n_half, n_outer, n_inner, reversed)?;
+    let span = HalfPressureSpan::extract(k_start, k_stop, p_s, p_is_1d, n_half, n_outer, n_inner);
+    seam.validate_span(&span)?;
+    Ok(PendingHalfSpan::Extracted(span))
+}
+
+#[cold]
+#[inline(never)]
+fn validate_col_slow_bounds<P: FullposFloat>(
+    col: &[P],
+    reversed: bool,
+) -> Result<(f64, bool, f64, bool)> {
+    let mut prev = f64::NAN;
+    let mut lo = f64::NAN;
+    let mut lo_edge = false;
+    let mut hi = f64::NAN;
+    let mut hi_edge = false;
+    let last_k = col.len().saturating_sub(1);
+    for (k, p) in col.iter().enumerate() {
+        let v = p.to_f64();
+        if v.is_finite() {
+            if v < 0.0 {
+                return Err(neg_half_p_err(v, k));
+            }
+            if prev.is_finite() && ((!reversed && v <= prev) || (reversed && v >= prev)) {
+                return Err(nonmono_half_p_err(k, prev, v));
+            }
+            if !lo.is_finite() {
+                lo = v;
+                lo_edge = k == 0;
+            }
+            hi = v;
+            hi_edge = k == last_k;
+            prev = v;
+        }
+    }
+    Ok((lo, lo_edge, hi, hi_edge))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn validate_tile_slow_bounds<P: FullposFloat>(
+    p_s: &[P],
+    base: usize,
+    n_half: usize,
+    n_inner: usize,
+    w: usize,
+    reversed: bool,
+    lo: &mut [f64],
+    lo_edge: &mut [u8],
+    hi: &mut [f64],
+    hi_edge: &mut [u8],
+) -> Result<()> {
+    let mut prev = [f64::NAN; VALIDATE_HALF_P_TILE_COLS];
+    let last_k = n_half.saturating_sub(1);
+    for lj in 0..w {
+        lo[lj] = f64::NAN;
+        lo_edge[lj] = 0;
+        hi[lj] = f64::NAN;
+        hi_edge[lj] = 0;
+    }
+    for k in 0..n_half {
+        let row = &p_s[base + k * n_inner..base + k * n_inner + w];
+        for (lj, &v_t) in row.iter().enumerate() {
+            let v = v_t.to_f64();
+            if v.is_finite() {
+                if v < 0.0 {
+                    return Err(neg_half_p_err(v, k));
+                }
+                let p = prev[lj];
+                if p.is_finite() && ((!reversed && v <= p) || (reversed && v >= p)) {
+                    return Err(nonmono_half_p_err(k, p, v));
+                }
+                if !lo[lj].is_finite() {
+                    lo[lj] = v;
+                    lo_edge[lj] = u8::from(k == 0);
+                }
+                hi[lj] = v;
+                hi_edge[lj] = u8::from(k == last_k);
+                prev[lj] = v;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn check_col_fast_bounds<P: FullposFloat>(
+    col: &[P],
+    reversed: bool,
+) -> Result<(f64, bool, f64, bool)> {
+    let Some((first, rest)) = col.split_first() else {
+        return Ok((f64::NAN, false, f64::NAN, false));
+    };
+    let v0 = first.to_f64();
+    let mut prev = v0;
+    let mut any_slow = !((v0 >= 0.0) & (v0 < f64::INFINITY));
+    if !any_slow {
+        if !reversed {
+            for &x in rest {
+                let c = x.to_f64();
+                any_slow |= !((c > prev) & (c < f64::INFINITY));
+                prev = c;
+            }
+        } else {
+            for &x in rest {
+                let c = x.to_f64();
+                any_slow |= !((c >= 0.0) & (c < prev));
+                prev = c;
+            }
+        }
+    }
+    if any_slow {
+        return validate_col_slow_bounds(col, reversed);
+    }
+    Ok((v0, true, prev, true))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn check_and_store_fused_col(
+    lo: f64,
+    lo_edge: bool,
+    hi: f64,
+    hi_edge: bool,
+    nb: f64,
+    ne: bool,
+    fallback: &[HalfPressureSpan],
+    j: usize,
+    seam_k: usize,
+    is_append: bool,
+    reversed: bool,
+    out_val: &mut f64,
+    out_edge: &mut u8,
+) -> Result<bool> {
+    let (check_v, check_e, keep_v, keep_e) = if is_append {
+        (lo, lo_edge, hi, hi_edge)
+    } else {
+        (hi, hi_edge, lo, lo_edge)
+    };
+    if check_v.is_finite() {
+        if nb.is_finite() {
+            let (lv, rv) = if is_append {
+                (nb, check_v)
+            } else {
+                (check_v, nb)
+            };
+            check_half_seam_values(lv, rv, ne && check_e, reversed, seam_k, seam_k)?;
+        } else if !fallback.is_empty() {
+            if is_append {
+                if let Some((ev, estop)) = find_earlier_finite_hi(fallback, j) {
+                    check_half_seam_values(ev, check_v, false, reversed, estop, seam_k)?;
+                }
+            } else if let Some((nv, nstart)) = find_later_finite_lo(fallback, j) {
+                check_half_seam_values(check_v, nv, false, reversed, seam_k, nstart)?;
+            }
+        }
+    }
+    if keep_v.is_finite() {
+        *out_val = keep_v;
+        *out_edge = u8::from(keep_e);
+        Ok(false)
+    } else {
+        *out_val = nb;
+        *out_edge = 0;
+        Ok(!nb.is_finite())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_half_pressures_fused<P: FullposFloat>(
+    p_s: &[P],
+    n_half: usize,
+    n_outer: usize,
+    n_inner: usize,
+    reversed: bool,
+    seam_k: usize,
+    spec: FusedSeamSpec<'_>,
+) -> Result<()> {
+    let FusedSeamSpec {
+        is_append,
+        neighbor_vals,
+        neighbor_edge,
+        fallback,
+        out_vals,
+        out_edge,
+        out_has_nan,
+    } = spec;
+    let ncol = out_vals.len();
+    let parallelize = should_parallelize(ncol.saturating_mul(n_half));
+    let any_nan = AtomicBool::new(false);
+
+    if n_inner == 1 {
+        let chunk = balanced_chunk_size(ncol, 64, 4_096);
+        try_par_chunks_mut_2(
+            out_vals,
+            out_edge,
+            chunk,
+            parallelize,
+            |chunk_start, ov, oe| {
+                let mut local_nan = false;
+                for lj in 0..ov.len() {
+                    let j = chunk_start + lj;
+                    let col = &p_s[j * n_half..(j + 1) * n_half];
+                    let (lo, lo_e, hi, hi_e) = check_col_fast_bounds(col, reversed)?;
+                    local_nan |= check_and_store_fused_col(
+                        lo,
+                        lo_e,
+                        hi,
+                        hi_e,
+                        neighbor_vals[j],
+                        neighbor_edge[j] != 0,
+                        fallback,
+                        j,
+                        seam_k,
+                        is_append,
+                        reversed,
+                        &mut ov[lj],
+                        &mut oe[lj],
+                    )?;
+                }
+                if local_nan {
+                    any_nan.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+        )?;
+    } else {
+        let chunk = if n_outer == 1 {
+            balanced_chunk_size(n_inner, 64, 4_096)
+        } else {
+            n_inner
+        };
+        try_par_chunks_mut_2(
+            out_vals,
+            out_edge,
+            chunk,
+            parallelize,
+            |chunk_start, ov, oe| {
+                let (p_base, i_start) = if n_outer == 1 {
+                    (0, chunk_start)
+                } else {
+                    (chunk_start * n_half, 0)
+                };
+                let mut local_nan = false;
+                let mut lo_buf = [0.0_f64; VALIDATE_HALF_P_TILE_COLS];
+                let mut le_buf = [0_u8; VALIDATE_HALF_P_TILE_COLS];
+                let mut hi_buf = [0.0_f64; VALIDATE_HALF_P_TILE_COLS];
+                let mut he_buf = [0_u8; VALIDATE_HALF_P_TILE_COLS];
+                let mut off = 0_usize;
+                while off < ov.len() {
+                    let w = (ov.len() - off).min(VALIDATE_HALF_P_TILE_COLS);
+                    let col_base = p_base + i_start + off;
+                    let row0 = &p_s[col_base..col_base + w];
+                    let mut any_slow = false;
+                    for &x in row0 {
+                        let v = x.to_f64();
+                        any_slow |= !((v >= 0.0) & (v < f64::INFINITY));
+                    }
+                    if !any_slow {
+                        let mut prev_row = row0;
+                        if !reversed {
+                            for k in 1..n_half {
+                                let cur_row =
+                                    &p_s[col_base + k * n_inner..col_base + k * n_inner + w];
+                                for (&cx, &px) in cur_row.iter().zip(prev_row.iter()) {
+                                    let c = cx.to_f64();
+                                    let p = px.to_f64();
+                                    any_slow |= !((c > p) & (c < f64::INFINITY));
+                                }
+                                if any_slow {
+                                    break;
+                                }
+                                prev_row = cur_row;
+                            }
+                        } else {
+                            for k in 1..n_half {
+                                let cur_row =
+                                    &p_s[col_base + k * n_inner..col_base + k * n_inner + w];
+                                for (&cx, &px) in cur_row.iter().zip(prev_row.iter()) {
+                                    let c = cx.to_f64();
+                                    let p = px.to_f64();
+                                    any_slow |= !((c >= 0.0) & (c < p));
+                                }
+                                if any_slow {
+                                    break;
+                                }
+                                prev_row = cur_row;
+                            }
+                        }
+                        if !any_slow {
+                            for lj in 0..w {
+                                lo_buf[lj] = row0[lj].to_f64();
+                                le_buf[lj] = 1;
+                                hi_buf[lj] = prev_row[lj].to_f64();
+                                he_buf[lj] = 1;
+                            }
+                        }
+                    }
+                    if any_slow {
+                        validate_tile_slow_bounds(
+                            p_s,
+                            col_base,
+                            n_half,
+                            n_inner,
+                            w,
+                            reversed,
+                            &mut lo_buf[..w],
+                            &mut le_buf[..w],
+                            &mut hi_buf[..w],
+                            &mut he_buf[..w],
+                        )?;
+                    }
+                    for lj in 0..w {
+                        let j = chunk_start + off + lj;
+                        local_nan |= check_and_store_fused_col(
+                            lo_buf[lj],
+                            le_buf[lj] != 0,
+                            hi_buf[lj],
+                            he_buf[lj] != 0,
+                            neighbor_vals[j],
+                            neighbor_edge[j] != 0,
+                            fallback,
+                            j,
+                            seam_k,
+                            is_append,
+                            reversed,
+                            &mut ov[off + lj],
+                            &mut oe[off + lj],
+                        )?;
+                    }
+                    off += w;
+                }
+                if local_nan {
+                    any_nan.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+        )?;
+    }
+
+    *out_has_nan = any_nan.into_inner();
+    Ok(())
+}
 
 pub(crate) fn validate_chunked_half_pressures(
     p_s: FloatSlice<'_>,
@@ -4600,61 +4982,77 @@ fn validate_full_p_col_1d<T: FullposFloat>(
     let mut st = init_packed_state & 0x3;
     let mut dir = init_packed_state >> 2;
     let mut last_p = init_last_p;
-    let mut step_i = 0_usize;
+    let col = &src[off..off + chunk_levels];
     if st >= 2 && dir != 0 {
-        if dir == 1 {
-            while step_i < chunk_levels {
-                let lk = if top_down {
-                    step_i
-                } else {
-                    chunk_levels - 1 - step_i
-                };
-                let v = src[off + lk].to_f64();
+        if top_down {
+            if dir == 1 {
+                for (lk, &x) in col.iter().enumerate() {
+                    let v = x.to_f64();
+                    if v > last_p {
+                        if v.is_finite() {
+                            last_p = v;
+                        }
+                    } else if !v.is_finite() {
+                        continue;
+                    } else if v < 0.0 {
+                        return Err(neg_full_p_err(v, k_start + lk));
+                    } else {
+                        return Err(nonmono_full_p_err(k_start + lk, last_p, v));
+                    }
+                }
+            } else {
+                for (lk, &x) in col.iter().enumerate() {
+                    let v = x.to_f64();
+                    if v < last_p && v >= 0.0 {
+                        last_p = v;
+                    } else if !v.is_finite() {
+                        continue;
+                    } else if v < 0.0 {
+                        return Err(neg_full_p_err(v, k_start + lk));
+                    } else {
+                        return Err(nonmono_full_p_err(k_start + lk, last_p, v));
+                    }
+                }
+            }
+        } else if dir == 1 {
+            for (lk, &x) in col.iter().enumerate().rev() {
+                let v = x.to_f64();
                 if v > last_p {
                     if v.is_finite() {
                         last_p = v;
                     }
-                    step_i += 1;
                 } else if !v.is_finite() {
-                    step_i += 1;
+                    continue;
                 } else if v < 0.0 {
                     return Err(neg_full_p_err(v, k_start + lk));
                 } else {
                     return Err(nonmono_full_p_err(k_start + lk, last_p, v));
                 }
             }
-            return Ok(());
         } else {
-            while step_i < chunk_levels {
-                let lk = if top_down {
-                    step_i
-                } else {
-                    chunk_levels - 1 - step_i
-                };
-                let v = src[off + lk].to_f64();
+            for (lk, &x) in col.iter().enumerate().rev() {
+                let v = x.to_f64();
                 if v < last_p && v >= 0.0 {
                     last_p = v;
-                    step_i += 1;
                 } else if !v.is_finite() {
-                    step_i += 1;
+                    continue;
                 } else if v < 0.0 {
                     return Err(neg_full_p_err(v, k_start + lk));
                 } else {
                     return Err(nonmono_full_p_err(k_start + lk, last_p, v));
                 }
             }
-            return Ok(());
         }
+        return Ok(());
     }
-    while step_i < chunk_levels {
-        let lk = if top_down {
-            step_i
-        } else {
-            chunk_levels - 1 - step_i
-        };
-        let v = src[off + lk].to_f64();
-        validate_full_pressure_step(v, k_start + lk, &mut st, &mut dir, &mut last_p)?;
-        step_i += 1;
+    if top_down {
+        for (lk, &x) in col.iter().enumerate() {
+            validate_full_pressure_step(x.to_f64(), k_start + lk, &mut st, &mut dir, &mut last_p)?;
+        }
+    } else {
+        for (lk, &x) in col.iter().enumerate().rev() {
+            validate_full_pressure_step(x.to_f64(), k_start + lk, &mut st, &mut dir, &mut last_p)?;
+        }
     }
     Ok(())
 }
@@ -4790,6 +5188,7 @@ fn validate_full_pressure_chunk(
     }
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn step_full_pressure_col(
     p_next: f64,
@@ -4815,60 +5214,49 @@ fn step_full_pressure_col(
     let poisoned = !skipna && *nan0 != 0;
     let packed = *col_state;
     let st = packed & 0x3;
-    match st {
-        0 => {
-            *p_curr = p_next;
-            *v_curr = v_next;
-            *col_state = 1;
-        }
-        1 => {
-            let pc = *p_curr;
-            let dir = if p_next > pc { 1_u8 } else { 2_u8 };
-            if !poisoned {
-                let step_half = 0.5 * (p_next - pc);
-                let (lo, hi, is_bottom_layer) = if dir == 1 {
-                    let e_outer = fmax_fast(0.0, pc - step_half);
-                    (e_outer, 0.5 * (pc + p_next), false)
-                } else {
-                    let e_outer = pc - step_half;
-                    (0.5 * (pc + p_next), e_outer, true)
-                };
-                if let Some(w) =
-                    bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, true, is_bottom_layer)
-                {
-                    if w > 0.0 {
-                        *col_flags |= COL_FLAG_ANY_W;
-                        step_scalar_layer(*v_curr, w, skipna, acc0, any0, nan0);
-                    }
-                } else {
-                    *nan0 = 1;
-                }
+    if st == 0 {
+        *p_curr = p_next;
+        *v_curr = v_next;
+        *col_state = 1;
+        return;
+    }
+    let pc = *p_curr;
+    let next_packed = if st == 1 {
+        let dir = if p_next > pc { 1_u8 } else { 2_u8 };
+        2 | (dir << 2)
+    } else {
+        packed
+    };
+    if !poisoned {
+        let (lo, hi, is_bottom_layer) = if st == 1 {
+            let step_half = 0.5 * (p_next - pc);
+            if p_next > pc {
+                (fmax_fast(0.0, pc - step_half), 0.5 * (pc + p_next), false)
+            } else {
+                (0.5 * (pc + p_next), pc - step_half, true)
             }
-            *p_prev = pc;
-            *p_curr = p_next;
-            *v_curr = v_next;
-            *col_state = 2 | (dir << 2);
-        }
-        _ => {
-            let pc = *p_curr;
-            if !poisoned {
-                let e0 = 0.5 * (*p_prev + pc);
-                let e1 = 0.5 * (pc + p_next);
-                let (lo, hi) = if e0 <= e1 { (e0, e1) } else { (e1, e0) };
-                if let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, true, false) {
-                    if w > 0.0 {
-                        *col_flags |= COL_FLAG_ANY_W;
-                        step_scalar_layer(*v_curr, w, skipna, acc0, any0, nan0);
-                    }
-                } else {
-                    *nan0 = 1;
-                }
+        } else {
+            let e0 = 0.5 * (*p_prev + pc);
+            let e1 = 0.5 * (pc + p_next);
+            if e0 <= e1 {
+                (e0, e1, false)
+            } else {
+                (e1, e0, false)
             }
-            *p_prev = pc;
-            *p_curr = p_next;
-            *v_curr = v_next;
+        };
+        if let Some(w) = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, true, is_bottom_layer) {
+            if w > 0.0 {
+                *col_flags |= COL_FLAG_ANY_W;
+                step_scalar_layer(*v_curr, w, skipna, acc0, any0, nan0);
+            }
+        } else {
+            *nan0 = 1;
         }
     }
+    *p_prev = pc;
+    *p_curr = p_next;
+    *v_curr = v_next;
+    *col_state = next_packed;
 }
 
 #[allow(clippy::too_many_arguments)]
