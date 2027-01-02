@@ -2650,6 +2650,671 @@ impl ChunkSeamMut<'_> {
     }
 }
 
+/// Boundary pressure representation for one edge of a contiguous half-pressure span.
+///
+/// Uses `O(1)` storage (`Scalar`) for 1D `p_half` chunks and `O(ncol)` (`PerColumn`) for
+/// strided N-D `p_half` chunks.
+#[derive(Debug, Clone)]
+enum HalfEdge {
+    Scalar(f64),
+    PerColumn(Vec<f64>),
+}
+
+impl HalfEdge {
+    #[inline]
+    fn get(&self, col: usize) -> f64 {
+        match self {
+            Self::Scalar(v) => *v,
+            Self::PerColumn(v) => v.get(col).copied().unwrap_or(f64::NAN),
+        }
+    }
+
+    #[inline]
+    fn memory_bytes(&self) -> u64 {
+        match self {
+            Self::Scalar(_) => 0,
+            Self::PerColumn(v) => {
+                (v.len() as u64).saturating_mul(std::mem::size_of::<f64>() as u64)
+            }
+        }
+    }
+
+    /// Fill any non-finite entries in `self` from `fallback`, preserving `Scalar` when possible.
+    fn fill_nonfinite_from(&mut self, fallback: &Self, ncol: usize) {
+        match (&*self, fallback) {
+            (Self::Scalar(a), _) if a.is_finite() => {}
+            (Self::Scalar(_), other) => {
+                *self = other.clone();
+            }
+            (Self::PerColumn(_), Self::Scalar(b)) if !b.is_finite() => {}
+            (Self::PerColumn(_), Self::Scalar(b)) => {
+                let b = *b;
+                if let Self::PerColumn(av) = self {
+                    for slot in av.iter_mut() {
+                        if !slot.is_finite() {
+                            *slot = b;
+                        }
+                    }
+                }
+            }
+            (Self::PerColumn(_), Self::PerColumn(bv)) => {
+                if let Self::PerColumn(av) = self {
+                    let len = av.len().min(bv.len()).min(ncol);
+                    for j in 0..len {
+                        if !av[j].is_finite() {
+                            av[j] = bv[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Contiguous ingested level span `[k_start, k_stop)` with its boundary half-level pressures.
+#[derive(Debug, Clone)]
+pub(crate) struct HalfSpan {
+    k_start: usize,
+    k_stop: usize,
+    lo_edge: HalfEdge,
+    hi_edge: HalfEdge,
+}
+
+impl HalfSpan {
+    #[inline]
+    fn memory_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(self.lo_edge.memory_bytes())
+            .saturating_add(self.hi_edge.memory_bytes())
+    }
+}
+
+/// Validated incoming half-pressure span ready to be committed atomically.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedHalfSpan {
+    insert_idx: usize,
+    span: HalfSpan,
+}
+
+#[inline(always)]
+fn half_seam_pair_ok(left: f64, right: f64, reversed: bool, strict: bool) -> bool {
+    if !left.is_finite() || !right.is_finite() {
+        return true;
+    }
+    if !reversed {
+        if strict {
+            left < right
+        } else {
+            left <= right
+        }
+    } else if strict {
+        left > right
+    } else {
+        left >= right
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn half_seam_err(
+    left_k_stop: usize,
+    right_k_start: usize,
+    col: Option<usize>,
+    left: f64,
+    right: f64,
+    reversed: bool,
+    strict: bool,
+) -> FullposError {
+    let op = match (reversed, strict) {
+        (false, false) => "<=",
+        (false, true) => "<",
+        (true, false) => ">=",
+        (true, true) => ">",
+    };
+    match col {
+        Some(j) => invalid_arg(format!(
+            "p_half: cross-chunk seam inversion between levels {left_k_stop} and {right_k_start} \
+             at column {j}: expected {left} {op} {right}"
+        )),
+        None => invalid_arg(format!(
+            "p_half: cross-chunk seam inversion between levels {left_k_stop} and {right_k_start}: \
+             expected {left} {op} {right}"
+        )),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn half_overlap_err(
+    left_start: usize,
+    left_stop: usize,
+    right_start: usize,
+    right_stop: usize,
+) -> FullposError {
+    invalid_arg(format!(
+        "p_half: overlapping level spans [{left_start}, {left_stop}) and [{right_start}, {right_stop})"
+    ))
+}
+
+fn extract_half_edges(
+    p_s: FloatSlice<'_>,
+    p_is_1d: bool,
+    n_half: usize,
+    n_outer: usize,
+    n_inner: usize,
+) -> (HalfEdge, HalfEdge) {
+    if p_is_1d {
+        let mut lo = f64::NAN;
+        for k in 0..n_half {
+            let v = p_s.get_f64(k);
+            if v.is_finite() {
+                lo = v;
+                break;
+            }
+        }
+        let mut hi = f64::NAN;
+        for k in (0..n_half).rev() {
+            let v = p_s.get_f64(k);
+            if v.is_finite() {
+                hi = v;
+                break;
+            }
+        }
+        return (HalfEdge::Scalar(lo), HalfEdge::Scalar(hi));
+    }
+
+    let ncol = n_outer.saturating_mul(n_inner);
+    if ncol == 0 {
+        return (
+            HalfEdge::PerColumn(Vec::new()),
+            HalfEdge::PerColumn(Vec::new()),
+        );
+    }
+
+    let mut lo = vec![f64::NAN; ncol];
+    let mut hi = vec![f64::NAN; ncol];
+
+    if n_inner == 1 {
+        for j in 0..ncol {
+            let base = j * n_half;
+            let first = p_s.get_f64(base);
+            if first.is_finite() {
+                lo[j] = first;
+            } else {
+                for k in 1..n_half {
+                    let v = p_s.get_f64(base + k);
+                    if v.is_finite() {
+                        lo[j] = v;
+                        break;
+                    }
+                }
+            }
+            let last = p_s.get_f64(base + n_half - 1);
+            if last.is_finite() {
+                hi[j] = last;
+            } else {
+                for k in (0..n_half - 1).rev() {
+                    let v = p_s.get_f64(base + k);
+                    if v.is_finite() {
+                        hi[j] = v;
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        let last_k = n_half - 1;
+        for o in 0..n_outer {
+            let p_base = o * n_half * n_inner;
+            let col_base = o * n_inner;
+            let last_row_off = p_base + last_k * n_inner;
+            for i in 0..n_inner {
+                let first = p_s.get_f64(p_base + i);
+                if first.is_finite() {
+                    lo[col_base + i] = first;
+                } else {
+                    for k in 1..n_half {
+                        let v = p_s.get_f64(p_base + k * n_inner + i);
+                        if v.is_finite() {
+                            lo[col_base + i] = v;
+                            break;
+                        }
+                    }
+                }
+                let last = p_s.get_f64(last_row_off + i);
+                if last.is_finite() {
+                    hi[col_base + i] = last;
+                } else {
+                    for k in (0..last_k).rev() {
+                        let v = p_s.get_f64(p_base + k * n_inner + i);
+                        if v.is_finite() {
+                            hi[col_base + i] = v;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (HalfEdge::PerColumn(lo), HalfEdge::PerColumn(hi))
+}
+
+fn validate_left_neighbors(
+    left_spans: &[&HalfSpan],
+    cur: &HalfSpan,
+    ncol: usize,
+    reversed: bool,
+) -> Result<()> {
+    let Some(prev) = left_spans.last() else {
+        return Ok(());
+    };
+    let strict_imm = prev.k_stop < cur.k_start;
+
+    match (&prev.hi_edge, &cur.lo_edge) {
+        (HalfEdge::Scalar(l), HalfEdge::Scalar(r)) => {
+            if !r.is_finite() {
+                return Ok(());
+            }
+            if l.is_finite() {
+                if !half_seam_pair_ok(*l, *r, reversed, strict_imm) {
+                    return Err(half_seam_err(
+                        prev.k_stop,
+                        cur.k_start,
+                        None,
+                        *l,
+                        *r,
+                        reversed,
+                        strict_imm,
+                    ));
+                }
+                return Ok(());
+            }
+            // Immediate predecessor was NaN; scan earlier spans.
+            for earlier in left_spans[..left_spans.len() - 1].iter().rev() {
+                match &earlier.hi_edge {
+                    HalfEdge::Scalar(el) => {
+                        if el.is_finite() {
+                            if !half_seam_pair_ok(*el, *r, reversed, true) {
+                                return Err(half_seam_err(
+                                    earlier.k_stop,
+                                    cur.k_start,
+                                    None,
+                                    *el,
+                                    *r,
+                                    reversed,
+                                    true,
+                                ));
+                            }
+                            return Ok(());
+                        }
+                    }
+                    HalfEdge::PerColumn(elv) => {
+                        for (j, &el) in elv.iter().enumerate() {
+                            if el.is_finite() && !half_seam_pair_ok(el, *r, reversed, true) {
+                                return Err(half_seam_err(
+                                    earlier.k_stop,
+                                    cur.k_start,
+                                    Some(j),
+                                    el,
+                                    *r,
+                                    reversed,
+                                    true,
+                                ));
+                            }
+                        }
+                        if elv.iter().all(|v| v.is_finite()) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            for j in 0..ncol {
+                let r = cur.lo_edge.get(j);
+                if !r.is_finite() {
+                    continue;
+                }
+                let l = prev.hi_edge.get(j);
+                if l.is_finite() {
+                    if !half_seam_pair_ok(l, r, reversed, strict_imm) {
+                        return Err(half_seam_err(
+                            prev.k_stop,
+                            cur.k_start,
+                            Some(j),
+                            l,
+                            r,
+                            reversed,
+                            strict_imm,
+                        ));
+                    }
+                } else {
+                    for earlier in left_spans[..left_spans.len() - 1].iter().rev() {
+                        let el = earlier.hi_edge.get(j);
+                        if el.is_finite() {
+                            if !half_seam_pair_ok(el, r, reversed, true) {
+                                return Err(half_seam_err(
+                                    earlier.k_stop,
+                                    cur.k_start,
+                                    Some(j),
+                                    el,
+                                    r,
+                                    reversed,
+                                    true,
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_right_neighbors(
+    cur: &HalfSpan,
+    right_spans: &[&HalfSpan],
+    ncol: usize,
+    reversed: bool,
+) -> Result<()> {
+    let Some(next) = right_spans.first() else {
+        return Ok(());
+    };
+    let strict_imm = cur.k_stop < next.k_start;
+
+    match (&cur.hi_edge, &next.lo_edge) {
+        (HalfEdge::Scalar(l), HalfEdge::Scalar(r)) => {
+            if !l.is_finite() {
+                return Ok(());
+            }
+            if r.is_finite() {
+                if !half_seam_pair_ok(*l, *r, reversed, strict_imm) {
+                    return Err(half_seam_err(
+                        cur.k_stop,
+                        next.k_start,
+                        None,
+                        *l,
+                        *r,
+                        reversed,
+                        strict_imm,
+                    ));
+                }
+                return Ok(());
+            }
+            for later in &right_spans[1..] {
+                match &later.lo_edge {
+                    HalfEdge::Scalar(lr) => {
+                        if lr.is_finite() {
+                            if !half_seam_pair_ok(*l, *lr, reversed, true) {
+                                return Err(half_seam_err(
+                                    cur.k_stop,
+                                    later.k_start,
+                                    None,
+                                    *l,
+                                    *lr,
+                                    reversed,
+                                    true,
+                                ));
+                            }
+                            return Ok(());
+                        }
+                    }
+                    HalfEdge::PerColumn(lrv) => {
+                        for (j, &lr) in lrv.iter().enumerate() {
+                            if lr.is_finite() && !half_seam_pair_ok(*l, lr, reversed, true) {
+                                return Err(half_seam_err(
+                                    cur.k_stop,
+                                    later.k_start,
+                                    Some(j),
+                                    *l,
+                                    lr,
+                                    reversed,
+                                    true,
+                                ));
+                            }
+                        }
+                        if lrv.iter().all(|v| v.is_finite()) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            for j in 0..ncol {
+                let l = cur.hi_edge.get(j);
+                if !l.is_finite() {
+                    continue;
+                }
+                let r = next.lo_edge.get(j);
+                if r.is_finite() {
+                    if !half_seam_pair_ok(l, r, reversed, strict_imm) {
+                        return Err(half_seam_err(
+                            cur.k_stop,
+                            next.k_start,
+                            Some(j),
+                            l,
+                            r,
+                            reversed,
+                            strict_imm,
+                        ));
+                    }
+                } else {
+                    for later in &right_spans[1..] {
+                        let lr = later.lo_edge.get(j);
+                        if lr.is_finite() {
+                            if !half_seam_pair_ok(l, lr, reversed, true) {
+                                return Err(half_seam_err(
+                                    cur.k_stop,
+                                    later.k_start,
+                                    Some(j),
+                                    l,
+                                    lr,
+                                    reversed,
+                                    true,
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn coalesce_adjacent_span(left: &mut HalfSpan, right: HalfSpan, ncol: usize) {
+    left.k_stop = right.k_stop;
+    left.lo_edge.fill_nonfinite_from(&right.lo_edge, ncol);
+    let mut new_hi = right.hi_edge;
+    new_hi.fill_nonfinite_from(&left.hi_edge, ncol);
+    left.hi_edge = new_hi;
+}
+
+/// Tracks boundary half-level pressures across arbitrarily ordered and merged level spans.
+///
+/// Maintains a sorted list of disjoint, maximally coalesced spans `[k_start, k_stop)` so
+/// 1D `p_half` storage is `O(1)` per span and N-D `p_half` storage collapses to two
+/// `O(ncol)` boundary vectors once adjacent chunks coalesce.
+#[derive(Debug, Clone)]
+pub(crate) struct HalfPressureSeamTracker {
+    ncol: usize,
+    reversed: bool,
+    spans: Vec<HalfSpan>,
+}
+
+impl HalfPressureSeamTracker {
+    pub(crate) fn new(ncol: usize, reversed: bool) -> Self {
+        Self {
+            ncol,
+            reversed,
+            spans: Vec::new(),
+        }
+    }
+
+    /// Validate an incoming chunk `[k_start, k_stop)` against all existing spans without
+    /// mutating `self`, returning a [`PreparedHalfSpan`] to commit once accumulation succeeds.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_chunk(
+        &self,
+        k_start: usize,
+        k_stop: usize,
+        p_s: FloatSlice<'_>,
+        p_is_1d: bool,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<PreparedHalfSpan> {
+        let n_half = k_stop
+            .checked_sub(k_start)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| {
+                invalid_arg(format!("p_half: invalid chunk range [{k_start}, {k_stop})"))
+            })?;
+        let idx = self.spans.partition_point(|sp| sp.k_start < k_start);
+        if idx > 0 && self.spans[idx - 1].k_stop > k_start {
+            let prev = &self.spans[idx - 1];
+            return Err(half_overlap_err(prev.k_start, prev.k_stop, k_start, k_stop));
+        }
+        if idx < self.spans.len() && k_stop > self.spans[idx].k_start {
+            let next = &self.spans[idx];
+            return Err(half_overlap_err(k_start, k_stop, next.k_start, next.k_stop));
+        }
+
+        let (lo_edge, hi_edge) = extract_half_edges(p_s, p_is_1d, n_half, n_outer, n_inner);
+        let span = HalfSpan {
+            k_start,
+            k_stop,
+            lo_edge,
+            hi_edge,
+        };
+
+        if idx > 0 {
+            let left_refs: Vec<&HalfSpan> = self.spans[..idx].iter().collect();
+            validate_left_neighbors(&left_refs, &span, self.ncol, self.reversed)?;
+        }
+        if idx < self.spans.len() {
+            let right_refs: Vec<&HalfSpan> = self.spans[idx..].iter().collect();
+            validate_right_neighbors(&span, &right_refs, self.ncol, self.reversed)?;
+        }
+
+        Ok(PreparedHalfSpan {
+            insert_idx: idx,
+            span,
+        })
+    }
+
+    /// Commit a previously validated [`PreparedHalfSpan`] and coalesce with adjacent spans.
+    pub(crate) fn commit_chunk(&mut self, prepared: PreparedHalfSpan) {
+        let mut idx = prepared.insert_idx;
+        self.spans.insert(idx, prepared.span);
+        if idx > 0 && self.spans[idx - 1].k_stop == self.spans[idx].k_start {
+            let cur = self.spans.remove(idx);
+            coalesce_adjacent_span(&mut self.spans[idx - 1], cur, self.ncol);
+            idx -= 1;
+        }
+        if idx + 1 < self.spans.len() && self.spans[idx].k_stop == self.spans[idx + 1].k_start {
+            let next = self.spans.remove(idx + 1);
+            coalesce_adjacent_span(&mut self.spans[idx], next, self.ncol);
+        }
+    }
+
+    /// Validate seam compatibility between `self` and `other` without mutating `self`,
+    /// returning the coalesced merged span list to pass to [`Self::commit_merge`].
+    pub(crate) fn prepare_merge(&self, other: &Self) -> Result<Vec<HalfSpan>> {
+        if self.ncol != other.ncol || self.reversed != other.reversed {
+            return Err(invalid_arg(
+                "p_half: cannot merge seam trackers with mismatched ncol or reversed ordering",
+            ));
+        }
+        if other.spans.is_empty() {
+            return Ok(self.spans.clone());
+        }
+        if self.spans.is_empty() {
+            return Ok(other.spans.clone());
+        }
+
+        // Two-pointer merge of sorted span references.
+        let total = self.spans.len() + other.spans.len();
+        let mut combined: Vec<&HalfSpan> = Vec::with_capacity(total);
+        let (mut i, mut j) = (0, 0);
+        while i < self.spans.len() && j < other.spans.len() {
+            if self.spans[i].k_start <= other.spans[j].k_start {
+                combined.push(&self.spans[i]);
+                i += 1;
+            } else {
+                combined.push(&other.spans[j]);
+                j += 1;
+            }
+        }
+        while i < self.spans.len() {
+            combined.push(&self.spans[i]);
+            i += 1;
+        }
+        while j < other.spans.len() {
+            combined.push(&other.spans[j]);
+            j += 1;
+        }
+
+        // Validate disjointness and seam monotonicity across all merged boundaries.
+        for idx in 1..combined.len() {
+            let prev = combined[idx - 1];
+            let cur = combined[idx];
+            if prev.k_stop > cur.k_start {
+                return Err(half_overlap_err(
+                    prev.k_start,
+                    prev.k_stop,
+                    cur.k_start,
+                    cur.k_stop,
+                ));
+            }
+            validate_left_neighbors(&combined[..idx], cur, self.ncol, self.reversed)?;
+        }
+
+        // Build coalesced merged spans.
+        let mut merged: Vec<HalfSpan> = Vec::with_capacity(combined.len());
+        for sp in combined {
+            if let Some(last) = merged.last_mut() {
+                if last.k_stop == sp.k_start {
+                    coalesce_adjacent_span(last, sp.clone(), self.ncol);
+                    continue;
+                }
+            }
+            merged.push(sp.clone());
+        }
+        Ok(merged)
+    }
+
+    /// Commit a merged span list produced by [`Self::prepare_merge`].
+    pub(crate) fn commit_merge(&mut self, merged: Vec<HalfSpan>) {
+        self.spans = merged;
+    }
+
+    /// Total heap memory used by currently tracked spans in bytes.
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        let mut total = 0_u64;
+        for sp in &self.spans {
+            total = total.saturating_add(sp.memory_bytes());
+        }
+        total
+    }
+
+    /// Clear tracked spans for accumulator reuse.
+    pub(crate) fn reset(&mut self) {
+        self.spans.clear();
+    }
+
+    /// Release all heap buffers after consuming finalization.
+    pub(crate) fn release_working_buffers(&mut self) {
+        self.spans = Vec::new();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
