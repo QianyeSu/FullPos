@@ -4106,12 +4106,12 @@ mod tests {
         let buf = [0_u8; 64];
         let base = buf.as_ptr();
         // Disjoint adjacent ranges pass.
-        assert!(check_disjoint_ranges(base, 4, unsafe { base.add(32) }, 4, 8, "overlap").is_ok());
+        assert!(check_disjoint_ranges(base, 4, buf[32..].as_ptr(), 4, 8, "overlap").is_ok());
         // Empty ranges always pass.
         assert!(check_disjoint_ranges(base, 0, base, 4, 8, "overlap").is_ok());
         assert!(check_disjoint_ranges(base, 4, std::ptr::null(), 0, 8, "overlap").is_ok());
         // Partial sub-range overlap rejected.
-        assert!(check_disjoint_ranges(base, 4, unsafe { base.add(24) }, 4, 8, "overlap").is_err());
+        assert!(check_disjoint_ranges(base, 4, buf[24..].as_ptr(), 4, 8, "overlap").is_err());
         // Byte-length overflow rejected cleanly.
         assert!(check_disjoint_ranges(base, usize::MAX, base, 1, 8, "overlap").is_err());
     }
