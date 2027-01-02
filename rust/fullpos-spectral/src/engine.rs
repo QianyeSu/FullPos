@@ -307,7 +307,7 @@ pub(crate) fn uv_sym_asym_pair_to_vordiv_m(
     uv_asym: MatRef<'_, f64>,
     u_m: &mut [f64],
     v_m: &mut [f64],
-    vor_m: &mut [f64],
+    vor_m: Option<&mut [f64]>,
     div_m: &mut [f64],
 ) {
     let fu = lp;
@@ -1007,46 +1007,54 @@ impl SpectralPlan {
         )
     }
 
-    /// Direct zonal FFT (`FTDIR`) for a wind pair `(u, v)` in ONE fused Rayon parallel pass
-    /// over `2 * nlat` tasks with per-thread reusable scratch buffers (halving Rayon barriers).
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn ftdir_pair_chunk_with_inv_gm<T: FullposFloat>(
+    /// Direct zonal FFT (`FTDIR`) for a wind pair `(u, v)` writing all `2 * nlat` latitude rings
+    /// (`0..nlat` for `u`, `nlat..2 * nlat` for `v`) into a reusable flat `SegmentPool<Complex64>`
+    /// with lock-free dynamic work-stealing and per-worker reusable FFT scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ftdir_pair_chunk_flat_with_inv_gm(
         &self,
-        u: &[T],
-        v: &[T],
+        u: FloatSliceRef<'_>,
+        v: FloatSliceRef<'_>,
         chunk_nfld: usize,
         gm: MapFactor<'_>,
-    ) -> Result<(Vec<Vec<Complex64>>, Vec<Vec<Complex64>>)> {
+        fourier_by_lat: &mut SegmentPool<Complex64>,
+        pool: &mut Vec<FtdirWorkerScratch>,
+    ) -> Result<()> {
         let grid = &self.geometry.grid;
         let nlat = grid.nlat;
         let npoints = grid.npoints;
+        let total_lats = nlat.checked_mul(2).ok_or_else(|| {
+            FullposError::InvalidArgument("ftdir pair latitude count overflows usize".into())
+        })?;
         let use_par =
             should_parallelize(2_usize.saturating_mul(chunk_nfld).saturating_mul(npoints));
 
-        let mut all: Vec<Vec<Complex64>> = try_par_map_collect_with_scratch(
-            2 * nlat,
-            1,
+        let mut lens = Vec::with_capacity(total_lats);
+        for jgl in 0..nlat {
+            let stride = self.geometry.nmen[jgl].checked_add(1).ok_or_else(|| {
+                FullposError::InvalidArgument("ftdir ring stride overflows usize".into())
+            })?;
+            let ring_len = chunk_nfld.checked_mul(stride).ok_or_else(|| {
+                FullposError::InvalidArgument("ftdir ring buffer length overflows usize".into())
+            })?;
+            lens.push(ring_len);
+        }
+        lens.extend_from_within(0..nlat);
+
+        fill_segments_pooled(
+            fourier_by_lat,
+            &lens,
             use_par,
-            || (Vec::new(), Vec::new(), Vec::new()),
-            |idx, (ring_f64, spec_scratch, fft_scratch)| {
+            pool,
+            |scratch, idx, lat_modes| {
                 let (vals, jgl) = if idx < nlat {
                     (u, idx)
                 } else {
                     (v, idx - nlat)
                 };
-                self.ftdir_single_lat(
-                    vals,
-                    chunk_nfld,
-                    gm,
-                    jgl,
-                    ring_f64,
-                    spec_scratch,
-                    fft_scratch,
-                )
+                self.ftdir_single_lat_into(vals, chunk_nfld, gm, jgl, scratch, lat_modes)
             },
-        )?;
-        let fourier_v = all.split_off(nlat);
-        Ok((all, fourier_v))
+        )
     }
 
     /// Direct scalar Legendre transform (`PRFI2B` + `LEDIR`) over a flat per-latitude Fourier
@@ -3297,19 +3305,26 @@ impl SpectralPlan {
 
         // Part A: (u, v) -> (vorticity, divergence) via FTDIR -> PRFI2B -> LDFOU2 -> LEDIR(n<=T+1) -> UVTVD -> LEINV -> FTINV.
         if nvordiv > 0 {
+            let nlat = self.geometry.grid.nlat;
             let pair_chunk = self.choose_field_chunk(nvordiv, 2);
+            let mut ws = SpectralWorkspace::new();
             let mut p0 = 0_usize;
             while p0 < nvordiv {
                 let p1 = (p0 + pair_chunk).min(nvordiv);
                 let cnt = p1 - p0;
                 let nfld_uv = 2 * cnt;
 
-                let (fourier_u, fourier_v) = self.ftdir_pair_chunk_with_inv_gm(
-                    &u[p0 * npoints..p1 * npoints],
-                    &v[p0 * npoints..p1 * npoints],
+                self.ftdir_pair_chunk_flat_with_inv_gm(
+                    T::as_float_slice(&u[p0 * npoints..p1 * npoints]),
+                    T::as_float_slice(&v[p0 * npoints..p1 * npoints]),
                     cnt,
                     MapFactor::Uniform,
+                    &mut ws.fourier_by_lat,
+                    &mut ws.ftdir_pool,
                 )?;
+                let fourier_all = ws.fourier_by_lat.segments();
+                let fourier_u = &fourier_all[..nlat];
+                let fourier_v = &fourier_all[nlat..2 * nlat];
 
                 let use_par = should_parallelize(
                     nfld_uv
@@ -3331,8 +3346,8 @@ impl SpectralPlan {
 
                     // PRFI2B + LDFOU2 (* racthe) + IFS weights -> LEDIR up to n = trunc + 1.
                     self.fourier_uv_to_legendre_ext(
-                        &fourier_u,
-                        &fourier_v,
+                        fourier_u,
+                        fourier_v,
                         m,
                         cnt,
                         idglu,
@@ -3385,7 +3400,7 @@ impl SpectralPlan {
                                 u_v_asym,
                                 u_m,
                                 v_m,
-                                vor_m,
+                                Some(vor_m),
                                 div_m,
                             );
 
@@ -3445,8 +3460,6 @@ impl SpectralPlan {
 
                 let fourier_vd: Vec<Vec<Complex64>> =
                     map_wavenumbers_balanced::<VorDivDiagScratch, _, _>(trunc, use_par, compute_m);
-                drop(fourier_u);
-                drop(fourier_v);
 
                 let mut targets = [
                     FtinvTarget {
