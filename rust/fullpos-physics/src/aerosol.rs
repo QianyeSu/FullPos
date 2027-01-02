@@ -22,13 +22,15 @@ use fullpos_core::error::{FullposError, Result};
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::precision::FullposFloat;
 use fullpos_core::streaming::STREAM_TILE_COLS;
-use fullpos_core::streaming::{par_for_each_vec, par_for_each_vec_with_scratch};
+use fullpos_core::streaming::{par_for_each_vec, try_par_for_each_vec_with_scratch};
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{clamp_max_nan, clamp_nan, split_col_tiles, ColTileMut};
 
-use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
+use crate::execution::{
+    adaptive_tile_plan, validate_top_down_tile, TopDownOrderField, VerticalOrder,
+};
 
 use crate::moist_thermo::{satur_qsat_with_moist_opt, MoistThermoConstants};
 
@@ -3169,72 +3171,86 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
             }
         }
 
-        let run_tile = |sc: &mut Lidar532TileScratch, mut tile: Lidar532Tile<'_, T>| {
-            let start = tile.backscatter_mol.col_start();
-            let width = tile.backscatter_mol.width();
-            let mut path_top = [0.0_f64; STREAM_TILE_COLS];
-            for k in 0..nlev {
-                let row = k * ncol;
-                let tile_row = k * width;
-                let r_mol = tile.backscatter_mol.level_mut(k);
-                let r_aer = tile.backscatter_aer.level_mut(k);
-                let r_sat = tile.attenuated_satellite.level_mut(k);
-                for lj in 0..width {
-                    let idx = row + start + lj;
-                    let mmr = read_species_at(&species, idx);
-                    let (bsc_mol, bsc_aer, two_way_tau) = eval_lidar_532_cell(
-                        p[idx].to_f64(),
-                        dp[idx].to_f64(),
-                        dz[idx].to_f64(),
-                        t[idx].to_f64(),
-                        rh[idx].to_f64(),
-                        mmr,
-                        ss_fac,
-                        inv_g,
-                        ray_dp_fac,
-                        mol_bsc_fac,
-                        ac,
-                    );
-                    let bsc_total = bsc_aer + bsc_mol;
-                    let sat = eval_lidar_attenuated(
-                        &mut path_top[lj],
-                        two_way_tau,
-                        bsc_total,
-                        max_two_way_tau,
-                        rlicls,
-                    );
-                    r_mol[lj] = T::from_f64(bsc_mol);
-                    r_aer[lj] = T::from_f64(bsc_aer);
-                    r_sat[lj] = T::from_f64(sat);
-                    sc.two_way_tau[tile_row + lj] = two_way_tau;
-                    sc.bsc_total[tile_row + lj] = bsc_total;
+        let run_tile =
+            |sc: &mut Lidar532TileScratch, mut tile: Lidar532Tile<'_, T>| -> Result<()> {
+                let start = tile.backscatter_mol.col_start();
+                let width = tile.backscatter_mol.width();
+                validate_top_down_tile(
+                    "diagnose_aerosol_lidar_532nm_batch_with_constants",
+                    ncol,
+                    start,
+                    width,
+                    &[TopDownOrderField {
+                        name: "p",
+                        slice: p,
+                        nlev,
+                        order: VerticalOrder::Pressure,
+                    }],
+                )?;
+                let mut path_top = [0.0_f64; STREAM_TILE_COLS];
+                for k in 0..nlev {
+                    let row = k * ncol;
+                    let tile_row = k * width;
+                    let r_mol = tile.backscatter_mol.level_mut(k);
+                    let r_aer = tile.backscatter_aer.level_mut(k);
+                    let r_sat = tile.attenuated_satellite.level_mut(k);
+                    for lj in 0..width {
+                        let idx = row + start + lj;
+                        let mmr = read_species_at(&species, idx);
+                        let (bsc_mol, bsc_aer, two_way_tau) = eval_lidar_532_cell(
+                            p[idx].to_f64(),
+                            dp[idx].to_f64(),
+                            dz[idx].to_f64(),
+                            t[idx].to_f64(),
+                            rh[idx].to_f64(),
+                            mmr,
+                            ss_fac,
+                            inv_g,
+                            ray_dp_fac,
+                            mol_bsc_fac,
+                            ac,
+                        );
+                        let bsc_total = bsc_aer + bsc_mol;
+                        let sat = eval_lidar_attenuated(
+                            &mut path_top[lj],
+                            two_way_tau,
+                            bsc_total,
+                            max_two_way_tau,
+                            rlicls,
+                        );
+                        r_mol[lj] = T::from_f64(bsc_mol);
+                        r_aer[lj] = T::from_f64(bsc_aer);
+                        r_sat[lj] = T::from_f64(sat);
+                        sc.two_way_tau[tile_row + lj] = two_way_tau;
+                        sc.bsc_total[tile_row + lj] = bsc_total;
+                    }
                 }
-            }
 
-            let mut path_sfc = [0.0_f64; STREAM_TILE_COLS];
-            for k in (0..nlev).rev() {
-                let tile_row = k * width;
-                let r_sfc = tile.attenuated_surface.level_mut(k);
-                for lj in 0..width {
-                    let two_way_tau = sc.two_way_tau[tile_row + lj];
-                    let bsc_total = sc.bsc_total[tile_row + lj];
-                    let sfc = eval_lidar_attenuated(
-                        &mut path_sfc[lj],
-                        two_way_tau,
-                        bsc_total,
-                        max_two_way_tau,
-                        rlicls,
-                    );
-                    r_sfc[lj] = T::from_f64(sfc);
+                let mut path_sfc = [0.0_f64; STREAM_TILE_COLS];
+                for k in (0..nlev).rev() {
+                    let tile_row = k * width;
+                    let r_sfc = tile.attenuated_surface.level_mut(k);
+                    for lj in 0..width {
+                        let two_way_tau = sc.two_way_tau[tile_row + lj];
+                        let bsc_total = sc.bsc_total[tile_row + lj];
+                        let sfc = eval_lidar_attenuated(
+                            &mut path_sfc[lj],
+                            two_way_tau,
+                            bsc_total,
+                            max_two_way_tau,
+                            rlicls,
+                        );
+                        r_sfc[lj] = T::from_f64(sfc);
+                    }
                 }
-            }
-        };
-        par_for_each_vec_with_scratch(
+                Ok(())
+            };
+        try_par_for_each_vec_with_scratch(
             tiles,
             par,
             || Lidar532TileScratch::new(nlev),
             |tile, sc| run_tile(sc, tile),
-        );
+        )?;
         Ok(())
     }
 }
@@ -3266,14 +3282,6 @@ pub fn diagnose_aerosol_lidar_532nm_batch_with_constants<T: FullposFloat>(
         n_total,
     )?;
     species.validate_len(n_total)?;
-    validate_top_down_field(
-        "diagnose_aerosol_lidar_532nm_batch_with_constants",
-        "p",
-        p,
-        nlev,
-        ncol,
-        VerticalOrder::Pressure,
-    )?;
 
     let mut backscatter_mol = vec![T::ZERO; n_total];
     let mut backscatter_aer = vec![T::ZERO; n_total];

@@ -156,10 +156,133 @@ fn top_down_order_err(
     ))
 }
 
+/// Per-field slice descriptor for fused per-tile top-down vertical ordering checks.
+#[derive(Clone, Copy)]
+pub(crate) struct TopDownOrderField<'a, T> {
+    pub(crate) name: &'static str,
+    pub(crate) slice: &'a [T],
+    pub(crate) nlev: usize,
+    pub(crate) order: VerticalOrder,
+}
+
+#[inline]
+fn check_top_down_field_tile<T: FullposFloat>(
+    caller: &str,
+    ncol: usize,
+    start: usize,
+    width: usize,
+    field: &TopDownOrderField<'_, T>,
+) -> Result<()> {
+    let nlev = field.nlev;
+    if nlev <= 1 || width == 0 {
+        return Ok(());
+    }
+    let slice = field.slice;
+    let name = field.name;
+    match field.order {
+        VerticalOrder::HalfLevelPressure => {
+            let mut prev = [0.0_f64; STREAM_TILE_COLS];
+            for k in 0..nlev {
+                let row = &slice[k * ncol + start..k * ncol + start + width];
+                for (lj, (v, slot)) in row.iter().zip(prev[..width].iter_mut()).enumerate() {
+                    let cur = v.to_f64();
+                    if cur >= *slot && cur < f64::INFINITY {
+                        *slot = cur;
+                    } else if cur >= 0.0 && cur < f64::INFINITY {
+                        return Err(top_down_order_err(
+                            caller,
+                            k,
+                            start + lj,
+                            name,
+                            "upper level",
+                            cur,
+                            *slot,
+                        ));
+                    }
+                }
+            }
+        }
+        VerticalOrder::Pressure => {
+            let min_pos = f64::from_bits(1);
+            let mut prev = [min_pos; STREAM_TILE_COLS];
+            for k in 0..nlev {
+                let row = &slice[k * ncol + start..k * ncol + start + width];
+                for (lj, (v, slot)) in row.iter().zip(prev[..width].iter_mut()).enumerate() {
+                    let cur = v.to_f64();
+                    if cur >= *slot && cur < f64::INFINITY {
+                        *slot = cur;
+                    } else if cur > 0.0 && cur < f64::INFINITY {
+                        return Err(top_down_order_err(
+                            caller,
+                            k,
+                            start + lj,
+                            name,
+                            "upper level",
+                            cur,
+                            *slot,
+                        ));
+                    }
+                }
+            }
+        }
+        VerticalOrder::Geopotential => {
+            let mut prev = [f64::MAX; STREAM_TILE_COLS];
+            for k in 0..nlev {
+                let row = &slice[k * ncol + start..k * ncol + start + width];
+                for (lj, (v, slot)) in row.iter().zip(prev[..width].iter_mut()).enumerate() {
+                    let cur = v.to_f64();
+                    if cur <= *slot && cur > f64::NEG_INFINITY {
+                        *slot = cur;
+                    } else if cur.is_finite() {
+                        return Err(top_down_order_err(
+                            caller,
+                            k,
+                            start + lj,
+                            name,
+                            "upper level",
+                            cur,
+                            *slot,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate top-down vertical ordering of one or more coordinate fields over a single
+/// `[start..start + width]` column tile (`width <= STREAM_TILE_COLS`).
+///
+/// Designed to run inside each tiled physics worker so coordinate slices remain
+/// cache-resident for the physics kernel operating on that tile.
+#[inline]
+pub(crate) fn validate_top_down_tile<T: FullposFloat>(
+    caller: &str,
+    ncol: usize,
+    start: usize,
+    width: usize,
+    fields: &[TopDownOrderField<'_, T>],
+) -> Result<()> {
+    if ncol == 0 || width == 0 {
+        return Ok(());
+    }
+    let mut sub_off = 0usize;
+    while sub_off < width {
+        let sub_w = (width - sub_off).min(STREAM_TILE_COLS);
+        let sub_start = start + sub_off;
+        for field in fields {
+            check_top_down_field_tile(caller, ncol, sub_start, sub_w, field)?;
+        }
+        sub_off += sub_w;
+    }
+    Ok(())
+}
+
 #[inline]
 pub(crate) fn validate_top_down_field<T: FullposFloat>(
     caller: &str,
-    field: &str,
+    field: &'static str,
     slice: &[T],
     nlev: usize,
     ncol: usize,
@@ -168,100 +291,22 @@ pub(crate) fn validate_top_down_field<T: FullposFloat>(
     if nlev <= 1 || ncol == 0 {
         return Ok(());
     }
+    let desc = TopDownOrderField {
+        name: field,
+        slice,
+        nlev,
+        order,
+    };
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
     let n_tiles = ncol.div_ceil(tile_cols);
-    let check_tile = |tile_idx: usize| -> Result<()> {
-        let start = tile_idx * tile_cols;
-        let w = (ncol - start).min(tile_cols);
-        match order {
-            VerticalOrder::HalfLevelPressure => {
-                let mut prev = [0.0_f64; STREAM_TILE_COLS];
-                for k in 0..nlev {
-                    let row = &slice[k * ncol + start..k * ncol + start + w];
-                    for (lj, (v, slot)) in row.iter().zip(prev[..w].iter_mut()).enumerate() {
-                        let cur = v.to_f64();
-                        if cur >= *slot && cur < f64::INFINITY {
-                            *slot = cur;
-                        } else if cur >= 0.0 && cur < f64::INFINITY {
-                            return Err(top_down_order_err(
-                                caller,
-                                k,
-                                start + lj,
-                                field,
-                                "upper level",
-                                cur,
-                                *slot,
-                            ));
-                        }
-                    }
-                }
-            }
-            VerticalOrder::Pressure => {
-                let min_pos = f64::from_bits(1);
-                let mut prev = [min_pos; STREAM_TILE_COLS];
-                for k in 0..nlev {
-                    let row = &slice[k * ncol + start..k * ncol + start + w];
-                    for (lj, (v, slot)) in row.iter().zip(prev[..w].iter_mut()).enumerate() {
-                        let cur = v.to_f64();
-                        if cur >= *slot && cur < f64::INFINITY {
-                            *slot = cur;
-                        } else if cur > 0.0 && cur < f64::INFINITY {
-                            return Err(top_down_order_err(
-                                caller,
-                                k,
-                                start + lj,
-                                field,
-                                "upper level",
-                                cur,
-                                *slot,
-                            ));
-                        }
-                    }
-                }
-            }
-            VerticalOrder::Geopotential => {
-                let mut prev = [f64::MAX; STREAM_TILE_COLS];
-                for k in 0..nlev {
-                    let row = &slice[k * ncol + start..k * ncol + start + w];
-                    for (lj, (v, slot)) in row.iter().zip(prev[..w].iter_mut()).enumerate() {
-                        let cur = v.to_f64();
-                        if cur <= *slot && cur > f64::NEG_INFINITY {
-                            *slot = cur;
-                        } else if cur.is_finite() {
-                            return Err(top_down_order_err(
-                                caller,
-                                k,
-                                start + lj,
-                                field,
-                                "upper level",
-                                cur,
-                                *slot,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    };
     try_par_for_each_range(n_tiles, 1, par, |s, e| {
         for tile_idx in s..e {
-            check_tile(tile_idx)?;
+            let start = tile_idx * tile_cols;
+            let w = (ncol - start).min(tile_cols);
+            check_top_down_field_tile(caller, ncol, start, w, &desc)?;
         }
         Ok(())
     })
-}
-
-#[inline]
-pub(crate) fn validate_top_down_fields<T: FullposFloat>(
-    caller: &str,
-    ncol: usize,
-    fields: &[(&str, &[T], usize, VerticalOrder)],
-) -> Result<()> {
-    for &(field, slice, nlev, order) in fields {
-        validate_top_down_field(caller, field, slice, nlev, ncol, order)?;
-    }
-    Ok(())
 }
 
 /// Per-field slice and bottom-up exit-row state for fused chunk ordering checks.
@@ -799,5 +844,155 @@ mod tests {
         .unwrap();
         assert!(inv_neg);
         assert_eq!(last_neg[0], 50_000.0);
+    }
+
+    #[test]
+    fn validate_top_down_tile_multi_field_ordering_nan_and_error_format() {
+        let nlev = 4usize;
+        let nhalf = nlev + 1;
+        let ncol = 300usize; // > STREAM_TILE_COLS to exercise multi-tile offsets
+        let mut p = vec![0.0_f64; nlev * ncol];
+        let mut p_h = vec![0.0_f64; nhalf * ncol];
+        let mut geom = vec![0.0_f64; nlev * ncol];
+        let mut geom_h = vec![0.0_f64; nhalf * ncol];
+
+        for k in 0..nlev {
+            for j in 0..ncol {
+                p[k * ncol + j] = 10_000.0 * (k + 1) as f64 + (j % 11) as f64;
+                geom[k * ncol + j] = 50_000.0 - 10_000.0 * k as f64 + (j % 7) as f64;
+            }
+        }
+        for k in 0..nhalf {
+            for j in 0..ncol {
+                p_h[k * ncol + j] = if k == 0 {
+                    0.0
+                } else {
+                    10_000.0 * k as f64 + (j % 11) as f64
+                };
+                geom_h[k * ncol + j] = 55_000.0 - 10_000.0 * k as f64 + (j % 7) as f64;
+            }
+        }
+
+        // Inject non-finite / non-positive values that must be skipped without breaking order.
+        p[1 * ncol + 5] = f64::NAN;
+        p[2 * ncol + 5] = 0.0;
+        p[1 * ncol + 6] = f64::INFINITY;
+        p_h[2 * ncol + 7] = -10.0;
+        p_h[3 * ncol + 7] = f64::NAN;
+        geom[1 * ncol + 8] = f64::NAN;
+        geom[2 * ncol + 8] = f64::NEG_INFINITY;
+        geom_h[2 * ncol + 9] = f64::INFINITY;
+
+        let fields = [
+            TopDownOrderField {
+                name: "p",
+                slice: &p,
+                nlev,
+                order: VerticalOrder::Pressure,
+            },
+            TopDownOrderField {
+                name: "p_h",
+                slice: &p_h,
+                nlev: nhalf,
+                order: VerticalOrder::HalfLevelPressure,
+            },
+            TopDownOrderField {
+                name: "geom",
+                slice: &geom,
+                nlev,
+                order: VerticalOrder::Geopotential,
+            },
+            TopDownOrderField {
+                name: "geom_h",
+                slice: &geom_h,
+                nlev: nhalf,
+                order: VerticalOrder::Geopotential,
+            },
+        ];
+
+        // Validate two tiles covering [0..256) and [256..300), plus empty/single-level edge cases.
+        assert!(validate_top_down_tile("tile_test", ncol, 0, 256, &fields).is_ok());
+        assert!(validate_top_down_tile("tile_test", ncol, 256, ncol - 256, &fields).is_ok());
+        assert!(validate_top_down_tile("tile_test", ncol, 0, 0, &fields).is_ok());
+        assert!(validate_top_down_tile("tile_test", 0, 0, 0, &fields).is_ok());
+
+        // Pressure inversion in second tile reports exact global col, level, field, and neighbor values.
+        let mut p_bad = p.clone();
+        let bad_col = 270usize;
+        let upper_p = p_bad[1 * ncol + bad_col];
+        p_bad[2 * ncol + bad_col] = upper_p - 500.0;
+        let err = validate_top_down_tile(
+            "tile_test",
+            ncol,
+            256,
+            ncol - 256,
+            &[TopDownOrderField {
+                name: "p",
+                slice: &p_bad,
+                nlev,
+                order: VerticalOrder::Pressure,
+            }],
+        )
+        .unwrap_err();
+        let expected = format!(
+            "tile_test: expected top-down vertical ordering (col {bad_col} level 2 has p={}, incompatible with upper level p={upper_p})",
+            upper_p - 500.0
+        );
+        assert!(
+            matches!(err, FullposError::InvalidArgument(ref msg) if msg == &expected),
+            "unexpected error: {err:?}"
+        );
+
+        // Half-level pressure interior 0.0 Pa inversion.
+        let mut ph_bad = p_h.clone();
+        ph_bad[2 * ncol + 12] = 0.0;
+        let upper_ph = ph_bad[1 * ncol + 12];
+        let err_ph = validate_top_down_tile(
+            "tile_test",
+            ncol,
+            0,
+            256,
+            &[TopDownOrderField {
+                name: "p_h",
+                slice: &ph_bad,
+                nlev: nhalf,
+                order: VerticalOrder::HalfLevelPressure,
+            }],
+        )
+        .unwrap_err();
+        let expected_ph = format!(
+            "tile_test: expected top-down vertical ordering (col 12 level 2 has p_h=0, incompatible with upper level p_h={upper_ph})"
+        );
+        assert!(
+            matches!(err_ph, FullposError::InvalidArgument(ref msg) if msg == &expected_ph),
+            "unexpected error: {err_ph:?}"
+        );
+
+        // Geopotential inversion (increasing downward) in f32 mode.
+        let mut g_f32: Vec<f32> = geom.iter().map(|&v| v as f32).collect();
+        let upper_g = g_f32[1 * ncol + 42];
+        g_f32[2 * ncol + 42] = upper_g + 100.0;
+        let err_g = validate_top_down_tile(
+            "tile_test",
+            ncol,
+            0,
+            256,
+            &[TopDownOrderField {
+                name: "geom",
+                slice: &g_f32,
+                nlev,
+                order: VerticalOrder::Geopotential,
+            }],
+        )
+        .unwrap_err();
+        let expected_g = format!(
+            "tile_test: expected top-down vertical ordering (col 42 level 2 has geom={}, incompatible with upper level geom={})",
+            f64::from(upper_g + 100.0),
+            f64::from(upper_g)
+        );
+        assert!(
+            matches!(err_g, FullposError::InvalidArgument(ref msg) if msg == &expected_g),
+            "unexpected error: {err_g:?}"
+        );
     }
 }

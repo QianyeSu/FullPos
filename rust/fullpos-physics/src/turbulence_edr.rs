@@ -17,7 +17,9 @@ use fullpos_core::{
 };
 
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len, verify_nlev_min};
-use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
+use crate::execution::{
+    validate_top_down_field, validate_top_down_tile, TopDownOrderField, VerticalOrder,
+};
 use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
 
 const STRUCT_UPPER: &str = "UpperLevelEdrConstants";
@@ -422,14 +424,6 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
             ],
             n_total,
         )?;
-        validate_top_down_fields(
-            "diagnose_upper_level_edr_batch",
-            ncol,
-            &[
-                ("p", g_in.p, nlev, VerticalOrder::Pressure),
-                ("geom", g_in.geom, nlev, VerticalOrder::Geopotential),
-            ],
-        )?;
     }
     if let Some(ri_s) = ri {
         verify_len("ri", ri_s, n_total)?;
@@ -467,14 +461,6 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
         verify_len("k_type", g.k_type, ncol)?;
         verify_len("tend_t", g.tend_t, n_total)?;
         verify_len("paph", g.paph, (nlev + 1) * ncol)?;
-        validate_top_down_field(
-            "diagnose_upper_level_edr_batch",
-            "paph",
-            g.paph,
-            nlev + 1,
-            ncol,
-            VerticalOrder::HalfLevelPressure,
-        )?;
     }
 
     let mut edr_cat = vec![T::ZERO; n_total];
@@ -533,9 +519,47 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
         });
     }
 
-    let run_tile = |mut tile: UpperEdrTile<'_, T>| {
+    let run_tile = |mut tile: UpperEdrTile<'_, T>| -> Result<()> {
         let start = tile.edr_cat.col_start();
         let tile_w = tile.edr_cat.width();
+        if compute_ellrod || f3d.is_some() {
+            if let Some(g_in) = grad {
+                validate_top_down_tile(
+                    "diagnose_upper_level_edr_batch",
+                    ncol,
+                    start,
+                    tile_w,
+                    &[
+                        TopDownOrderField {
+                            name: "p",
+                            slice: g_in.p,
+                            nlev,
+                            order: VerticalOrder::Pressure,
+                        },
+                        TopDownOrderField {
+                            name: "geom",
+                            slice: g_in.geom,
+                            nlev,
+                            order: VerticalOrder::Geopotential,
+                        },
+                    ],
+                )?;
+            }
+        }
+        if let Some(g_in) = gwd {
+            validate_top_down_tile(
+                "diagnose_upper_level_edr_batch",
+                ncol,
+                start,
+                tile_w,
+                &[TopDownOrderField {
+                    name: "paph",
+                    slice: g_in.paph,
+                    nlev: nlev + 1,
+                    order: VerticalOrder::HalfLevelPressure,
+                }],
+            )?;
+        }
 
         // 1. Precompute column-wise convective heating ZHEAT when LEGWWMS is active.
         let mut zheat = [0.0_f64; STREAM_TILE_COLS];
@@ -835,8 +859,9 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
                 mwt_row[lj] = T::from_f64(mwt);
             }
         }
+        Ok(())
     };
-    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+    fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
 
     Ok(UpperLevelEdrBatch {
         edr_cat,
@@ -1266,23 +1291,15 @@ pub fn convert_cat_index_batch<T: FullposFloat>(
     let n_total = nlev * ncol;
     verify_len("index_values", index_values, n_total)?;
     pressure.verify(nlev, ncol)?;
-    match pressure {
-        PressureLevels::Uniform1D(p) => validate_top_down_field(
+    if let PressureLevels::Uniform1D(p) = pressure {
+        validate_top_down_field(
             "convert_cat_index_batch",
             "pressure",
             p,
             nlev,
             1,
             VerticalOrder::Pressure,
-        )?,
-        PressureLevels::Full2D(p) => validate_top_down_field(
-            "convert_cat_index_batch",
-            "pressure",
-            p,
-            nlev,
-            ncol,
-            VerticalOrder::Pressure,
-        )?,
+        )?;
     }
 
     let mut out = vec![T::ZERO; n_total];
@@ -1293,9 +1310,23 @@ pub fn convert_cat_index_batch<T: FullposFloat>(
     let apply_conv = cfg.convert_edr_all && curve.convert_edr;
     let (par, tile_cols) = adaptive_tile_plan(ncol, n_total);
     let tiles = split_col_tiles(&mut out, nlev, ncol, tile_cols)?;
-    let run_tile = |mut tile: ColTileMut<'_, T>| {
+    let run_tile = |mut tile: ColTileMut<'_, T>| -> Result<()> {
         let start = tile.col_start();
         let tile_w = tile.width();
+        if let PressureLevels::Full2D(p) = pressure {
+            validate_top_down_tile(
+                "convert_cat_index_batch",
+                ncol,
+                start,
+                tile_w,
+                &[TopDownOrderField {
+                    name: "pressure",
+                    slice: p,
+                    nlev,
+                    order: VerticalOrder::Pressure,
+                }],
+            )?;
+        }
         for k in 0..nlev {
             let row = k * ncol;
             let out_row = tile.level_mut(k);
@@ -1317,8 +1348,9 @@ pub fn convert_cat_index_batch<T: FullposFloat>(
                 *dst = T::from_f64(converted);
             }
         }
+        Ok(())
     };
-    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+    fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
 
     Ok(out)
 }
@@ -1350,23 +1382,15 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
 
     let n_total = nlev * ncol;
     pressure.verify(nlev, ncol)?;
-    match pressure {
-        PressureLevels::Uniform1D(p) => validate_top_down_field(
+    if let PressureLevels::Uniform1D(p) = pressure {
+        validate_top_down_field(
             "diagnose_multilayer_edr_batch",
             "pressure",
             p,
             nlev,
             1,
             VerticalOrder::Pressure,
-        )?,
-        PressureLevels::Full2D(p) => validate_top_down_field(
-            "diagnose_multilayer_edr_batch",
-            "pressure",
-            p,
-            nlev,
-            ncol,
-            VerticalOrder::Pressure,
-        )?,
+        )?;
     }
 
     let raw_pairs: [(&str, Option<&[T]>, &CatIndexCurve); 7] = [
@@ -1450,9 +1474,23 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
         });
     }
 
-    let run_tile = |mut tile: MultiLayerTile<'_, T>| {
+    let run_tile = |mut tile: MultiLayerTile<'_, T>| -> Result<()> {
         let start = tile.edrdc.col_start();
         let tile_w = tile.edrdc.width();
+        if let PressureLevels::Full2D(p) = pressure {
+            validate_top_down_tile(
+                "diagnose_multilayer_edr_batch",
+                ncol,
+                start,
+                tile_w,
+                &[TopDownOrderField {
+                    name: "pressure",
+                    slice: p,
+                    nlev,
+                    order: VerticalOrder::Pressure,
+                }],
+            )?;
+        }
         let mut max_vals = [[0.0_f64; STREAM_TILE_COLS]; 3];
 
         for k in 0..nlev {
@@ -1536,8 +1574,9 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
             tile.medium[lj] = T::from_f64(max_vals[1][lj]);
             tile.low[lj] = T::from_f64(max_vals[2][lj]);
         }
+        Ok(())
     };
-    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+    fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
 
     Ok(MultiLayerEdrBatch {
         edrdc,

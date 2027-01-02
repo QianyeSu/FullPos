@@ -10,7 +10,7 @@
 //!   with `O(K)` prefix/suffix summation for `ZDEL0_EFFA` and `ZDEL0_EFFD`
 
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
-use fullpos_core::streaming::par_for_each_vec_with_scratch;
+use fullpos_core::streaming::try_par_for_each_vec_with_scratch;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, ThermoConstSource, ThermodynamicConstants,
 };
@@ -20,7 +20,10 @@ use fullpos_core::{
 };
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
-use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
+use crate::execution::{
+    adaptive_tile_plan, validate_top_down_field, validate_top_down_tile, TopDownOrderField,
+    VerticalOrder,
+};
 use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
 
 /// Default saturation optical depth floor `ZEPS` (`1.0e-12`, `ac_cloud_model.F90`).
@@ -1252,36 +1255,49 @@ pub fn diagnose_ac_cloud_model_batch_with_constants<T: FullposFloat>(
         ],
         n_full,
     )?;
-    validate_top_down_field(
-        "diagnose_ac_cloud_model_batch",
-        "paprsf",
-        paprsf,
-        nlev,
-        ncol,
-        VerticalOrder::Pressure,
-    )?;
 
     let mut out = AcranebCloudOpticsBatch::alloc(n_full);
     if ncol == 0 {
         return Ok(out);
     }
 
+    let (par, tile_cols) = adaptive_tile_plan(ncol, n_full);
     if !cfg.lclsatur {
+        validate_top_down_field(
+            "diagnose_ac_cloud_model_batch",
+            "paprsf",
+            paprsf,
+            nlev,
+            ncol,
+            VerticalOrder::Pressure,
+        )?;
         fill_fallback_acraneb(&mut out, &cfg.fallback());
         return Ok(out);
     }
 
     let zepsneb1 = pepsneb.powf(cfg.rexp_neb);
     let bands = AcranebBandPrecomp::from_cfg(&cfg, zrrg);
-    let (par, tile_cols) = adaptive_tile_plan(ncol, n_full);
     let tiles = acraneb_common_tiles(&mut out, nlev, ncol, tile_cols)?;
 
     let max_micro_cap = ncol.min(tile_cols).min(CLOUD_OPTICS_MICRO_TILE_COLS);
     let run_tile =
         |(sc, inp, out_buf): &mut (AcranebScratch, AcranebInputMicroBuf, CommonOpticsMicroBuf),
-         mut tile: CommonOpticsTiles<'_, T>| {
+         mut tile: CommonOpticsTiles<'_, T>|
+         -> Result<()> {
             let start = tile.bsfsi.col_start();
             let width = tile.bsfsi.width();
+            validate_top_down_tile(
+                "diagnose_ac_cloud_model_batch",
+                ncol,
+                start,
+                width,
+                &[TopDownOrderField {
+                    name: "paprsf",
+                    slice: paprsf,
+                    nlev,
+                    order: VerticalOrder::Pressure,
+                }],
+            )?;
             let micro_cap = width.min(max_micro_cap);
             let mut sub_off = 0usize;
             while sub_off < width {
@@ -1314,8 +1330,9 @@ pub fn diagnose_ac_cloud_model_batch_with_constants<T: FullposFloat>(
                 tile.scatter_micro(sub_off, sub_w, out_buf);
                 sub_off += sub_w;
             }
+            Ok(())
         };
-    par_for_each_vec_with_scratch(
+    try_par_for_each_vec_with_scratch(
         tiles,
         par,
         || {
@@ -1326,7 +1343,7 @@ pub fn diagnose_ac_cloud_model_batch_with_constants<T: FullposFloat>(
             )
         },
         |tile, state| run_tile(state, tile),
-    );
+    )?;
 
     Ok(out)
 }
@@ -2186,28 +2203,28 @@ pub fn diagnose_ac_cloud_model2_batch_with_constants<T: FullposFloat>(
     if let Some(mask) = daylight_mask {
         verify_len("daylight_mask", mask, ncol)?;
     }
-    validate_top_down_field(
-        "diagnose_ac_cloud_model2_batch",
-        "paprsf",
-        paprsf,
-        nlev,
-        ncol,
-        VerticalOrder::Pressure,
-    )?;
 
     let mut out = Acraneb2CloudOpticsBatch::alloc(n_full);
     if ncol == 0 {
         return Ok(out);
     }
 
+    let (par, tile_cols) = adaptive_tile_plan(ncol, n_full);
     if !cfg.lclsatur {
+        validate_top_down_field(
+            "diagnose_ac_cloud_model2_batch",
+            "paprsf",
+            paprsf,
+            nlev,
+            ncol,
+            VerticalOrder::Pressure,
+        )?;
         fill_fallback_acraneb2(&mut out, &cfg.fallback());
         return Ok(out);
     }
 
     let zai2l = (cfg.fcm_del_ai / cfg.fcm_del_al).ln();
     let zdi2l = (cfg.fcm_del_di / cfg.fcm_del_dl).ln();
-    let (par, tile_cols) = adaptive_tile_plan(ncol, n_full);
     let tiles = Acraneb2Tiles::split(&mut out, nlev, ncol, tile_cols)?;
 
     let max_micro_cap = ncol.min(tile_cols).min(CLOUD_OPTICS_MICRO_TILE_COLS);
@@ -2218,9 +2235,22 @@ pub fn diagnose_ac_cloud_model2_batch_with_constants<T: FullposFloat>(
         Vec<f64>,
         Acraneb2MicroBuf,
     ),
-                    mut tile: Acraneb2Tiles<'_, T>| {
+                    mut tile: Acraneb2Tiles<'_, T>|
+     -> Result<()> {
         let start = tile.eos_i_dir.col_start();
         let width = tile.eos_i_dir.width();
+        validate_top_down_tile(
+            "diagnose_ac_cloud_model2_batch",
+            ncol,
+            start,
+            width,
+            &[TopDownOrderField {
+                name: "paprsf",
+                slice: paprsf,
+                nlev,
+                order: VerticalOrder::Pressure,
+            }],
+        )?;
         let micro_cap = width.min(max_micro_cap);
         let mut sub_off = 0usize;
         while sub_off < width {
@@ -2260,8 +2290,9 @@ pub fn diagnose_ac_cloud_model2_batch_with_constants<T: FullposFloat>(
             tile.scatter_micro(sub_off, sub_w, out_buf);
             sub_off += sub_w;
         }
+        Ok(())
     };
-    par_for_each_vec_with_scratch(
+    try_par_for_each_vec_with_scratch(
         tiles,
         par,
         || {
@@ -2273,7 +2304,7 @@ pub fn diagnose_ac_cloud_model2_batch_with_constants<T: FullposFloat>(
             )
         },
         |tile, state| run_tile(state, tile),
-    );
+    )?;
 
     Ok(out)
 }
