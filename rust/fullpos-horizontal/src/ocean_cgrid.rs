@@ -43,7 +43,10 @@ use crate::spatial::{
     chord2_to_arc_rad, cross3, dist2_xyz, dot3, latlon_to_unit_xyz, normalize3, sub3, KdScratch,
     SphereKdTree,
 };
-use crate::vector::{apply_weights_csr_vector, curvilinear_rotation_angles, ZeroAllocFloat};
+use crate::vector::{
+    apply_weights_csr_vector_with_bases_into, build_source_bases, curvilinear_rotation_angles,
+    ZeroAllocFloat,
+};
 use crate::voronoi::{VoronoiConfig, VoronoiPlan};
 use crate::weights::CsrWeights;
 
@@ -1692,15 +1695,57 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
     e3v: E3Slice<'_>,
     bases: Option<&CGridFaceBases>,
 ) -> Result<(Vec<T>, Vec<T>)> {
+    let total = n_outer * grid.ny * grid.nx;
+    let mut u_out = T::vec_zeroed(total);
+    let mut v_out = T::vec_zeroed(total);
+    cgrid_to_agrid_with_bases_into(
+        u,
+        v,
+        n_outer,
+        grid,
+        weighting,
+        coastline_mode,
+        rotate_to_geographic,
+        e3u,
+        e3v,
+        bases,
+        &mut u_out,
+        &mut v_out,
+    )?;
+    Ok((u_out, v_out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cgrid_to_agrid_with_bases_into<T: ZeroAllocFloat>(
+    u: &[T],
+    v: &[T],
+    n_outer: usize,
+    grid: &CGridView<'_>,
+    weighting: StaggerWeighting,
+    coastline_mode: CoastlineMode,
+    rotate_to_geographic: bool,
+    e3u: E3Slice<'_>,
+    e3v: E3Slice<'_>,
+    bases: Option<&CGridFaceBases>,
+    u_out: &mut [T],
+    v_out: &mut [T],
+) -> Result<()> {
     let ny = grid.ny;
     let nx = grid.nx;
     let npts = ny * nx;
     let total = n_outer * npts;
+    if u_out.len() != total || v_out.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("cgrid_to_agrid output length {total}"),
+            format!("u_out={}, v_out={}", u_out.len(), v_out.len()),
+        ));
+    }
+    if total == 0 {
+        return Ok(());
+    }
     let periodic_x = grid.periodic_x;
     let north_fold = grid.north_fold;
 
-    let mut u_out = T::vec_zeroed(total);
-    let mut v_out = T::vec_zeroed(total);
     let nan = T::from_f64(f64::NAN);
 
     let eval_row = |global_row: usize, du: &mut [T], dv: &mut [T]| {
@@ -1934,7 +1979,7 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
     };
 
     if should_parallelize(total) {
-        par_chunks_mut_2(&mut u_out, &mut v_out, nx, true, |start, du, dv| {
+        par_chunks_mut_2(u_out, v_out, nx, true, |start, du, dv| {
             eval_row(start / nx, du, dv);
         });
     } else {
@@ -1947,7 +1992,7 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
         }
     }
 
-    Ok((u_out, v_out))
+    Ok(())
 }
 
 struct CGridFaceBases {
@@ -2205,9 +2250,9 @@ pub fn agrid_to_cgrid<T: ZeroAllocFloat>(
             .as_deref()
             .ok_or_else(|| FullposError::InvalidArgument("missing C-grid T-basis".into()))?
     };
-    Ok(agrid_to_cgrid_with_bases(
+    agrid_to_cgrid_with_bases(
         u_t, v_t, n_outer, grid, weighting, dry_value, &bases, basis_rows,
-    ))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2220,13 +2265,42 @@ fn agrid_to_cgrid_with_bases<T: ZeroAllocFloat>(
     dry_value: f64,
     bases: &CGridFaceBases,
     basis_rows: &[[f64; 6]],
-) -> (Vec<T>, Vec<T>) {
+) -> Result<(Vec<T>, Vec<T>)> {
+    let total = n_outer * grid.ny * grid.nx;
+    let mut u_out = T::vec_zeroed(total);
+    let mut v_out = T::vec_zeroed(total);
+    agrid_to_cgrid_with_bases_into(
+        u_t, v_t, n_outer, grid, weighting, dry_value, bases, basis_rows, &mut u_out, &mut v_out,
+    )?;
+    Ok((u_out, v_out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn agrid_to_cgrid_with_bases_into<T: ZeroAllocFloat>(
+    u_t: &[T],
+    v_t: &[T],
+    n_outer: usize,
+    grid: &CGridView<'_>,
+    weighting: StaggerWeighting,
+    dry_value: f64,
+    bases: &CGridFaceBases,
+    basis_rows: &[[f64; 6]],
+    u_out: &mut [T],
+    v_out: &mut [T],
+) -> Result<()> {
     let ny = grid.ny;
     let nx = grid.nx;
     let npts = ny * nx;
     let total = n_outer * npts;
-    let mut u_out = T::vec_zeroed(total);
-    let mut v_out = T::vec_zeroed(total);
+    if u_out.len() != total || v_out.len() != total {
+        return Err(FullposError::dim_mismatch(
+            format!("agrid_to_cgrid output length {total}"),
+            format!("u_out={}, v_out={}", u_out.len(), v_out.len()),
+        ));
+    }
+    if total == 0 {
+        return Ok(());
+    }
     let periodic_x = grid.periodic_x;
     let north_fold = grid.north_fold;
     let nan = T::from_f64(f64::NAN);
@@ -2339,7 +2413,7 @@ fn agrid_to_cgrid_with_bases<T: ZeroAllocFloat>(
     };
 
     if should_parallelize(total) {
-        par_chunks_mut_2(&mut u_out, &mut v_out, nx, true, |start, du, dv| {
+        par_chunks_mut_2(u_out, v_out, nx, true, |start, du, dv| {
             eval_row(start / nx, du, dv);
         });
     } else {
@@ -2352,7 +2426,7 @@ fn agrid_to_cgrid_with_bases<T: ZeroAllocFloat>(
         }
     }
 
-    (u_out, v_out)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3482,7 +3556,7 @@ fn get_or_build_cgrid_csr(
 
 /// Remap staggered Arakawa-C `(u_c, v_c)` fields to either any FullPos A-grid or a target
 /// `ArakawaCGrid` (`C -> A` or `C -> C`), streaming outer frames in `4`-frame strips to bound
-/// intermediate scratch while leveraging [`apply_weights_csr_vector`] register-blocked SpMM.
+/// intermediate scratch while leveraging [`crate::vector::apply_weights_csr_vector`] register-blocked SpMM.
 #[allow(clippy::too_many_arguments)]
 pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
     u: &[T],
@@ -3534,6 +3608,14 @@ pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
         CGridTarget::CurvilinearA { rot_cos_sin, .. } => *rot_cos_sin,
         _ => None,
     };
+    if let Some((ca, sa)) = tgt_rot {
+        if ca.len() != n_tgt || sa.len() != n_tgt {
+            return Err(FullposError::dim_mismatch(
+                format!("tgt rotation cosines length {n_tgt}"),
+                format!("cos={}, sin={}", ca.len(), sa.len()),
+            ));
+        }
+    }
 
     let tgt_cgrid_masks: Option<(Vec<bool>, Vec<bool>, Vec<bool>)> =
         if let (CGridTarget::CGrid { grid: tgrid, .. }, Some(tm)) = (tgt, tgt_mask_a) {
@@ -3542,30 +3624,52 @@ pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
             let mut tmask_eff = vec![false; n_tgt];
             let mut umask_eff = vec![false; n_tgt];
             let mut vmask_eff = vec![false; n_tgt];
-            for j in 0..tny {
-                let row = j * tnx;
-                for i in 0..tnx {
-                    let g = row + i;
-                    tmask_eff[g] = tgrid.tmask[g] && tm[g];
-                    let right_ok = if i + 1 < tnx || tgrid.periodic_x {
-                        tm[row + (i + 1) % tnx]
-                    } else {
-                        true
-                    };
-                    umask_eff[g] = tgrid.umask[g] && tm[g] && right_ok;
-                    let north_ok = if j + 1 < tny {
-                        tm[(j + 1) * tnx + i]
-                    } else {
-                        match tgrid.north_fold {
-                            NorthFold::FPivot => tm[row + (tnx - 1 - i)],
-                            NorthFold::TPivot => {
-                                let im = (tnx - i) % tnx;
-                                tm[(tny - 2) * tnx + im] && tm[(tny - 1) * tnx + im]
+            let fill_mask_row =
+                |j: usize, tm_row: &mut [bool], um_row: &mut [bool], vm_row: &mut [bool]| {
+                    let row = j * tnx;
+                    for i in 0..tnx {
+                        let g = row + i;
+                        tm_row[i] = tgrid.tmask[g] && tm[g];
+                        let right_ok = if i + 1 < tnx || tgrid.periodic_x {
+                            tm[row + (i + 1) % tnx]
+                        } else {
+                            true
+                        };
+                        um_row[i] = tgrid.umask[g] && tm[g] && right_ok;
+                        let north_ok = if j + 1 < tny {
+                            tm[(j + 1) * tnx + i]
+                        } else {
+                            match tgrid.north_fold {
+                                NorthFold::FPivot => tm[row + (tnx - 1 - i)],
+                                NorthFold::TPivot => {
+                                    let im = (tnx - i) % tnx;
+                                    tm[(tny - 2) * tnx + im] && tm[(tny - 1) * tnx + im]
+                                }
+                                NorthFold::None => true,
                             }
-                            NorthFold::None => true,
-                        }
-                    };
-                    vmask_eff[g] = tgrid.vmask[g] && tm[g] && north_ok;
+                        };
+                        vm_row[i] = tgrid.vmask[g] && tm[g] && north_ok;
+                    }
+                };
+            if should_parallelize(n_tgt) {
+                par_chunks_mut_3(
+                    &mut tmask_eff,
+                    &mut umask_eff,
+                    &mut vmask_eff,
+                    tnx,
+                    true,
+                    |start, tm_row, um_row, vm_row| {
+                        fill_mask_row(start / tnx, tm_row, um_row, vm_row);
+                    },
+                );
+            } else {
+                for (j, ((tm_row, um_row), vm_row)) in tmask_eff
+                    .chunks_exact_mut(tnx)
+                    .zip(umask_eff.chunks_exact_mut(tnx))
+                    .zip(vmask_eff.chunks_exact_mut(tnx))
+                    .enumerate()
+                {
+                    fill_mask_row(j, tm_row, um_row, vm_row);
                 }
             }
             Some((tmask_eff, umask_eff, vmask_eff))
@@ -3581,17 +3685,51 @@ pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
     }
     let mut u_out = T::vec_zeroed(out_total);
     let mut v_out = T::vec_zeroed(out_total);
+    if n_tgt == 0 {
+        return Ok((u_out, v_out));
+    }
     let nan = T::from_f64(f64::NAN);
+
+    let tgt_a_bases: Option<Vec<[f64; 6]>> = if tgt_bases.is_none() {
+        Some(build_source_bases(t_lats, t_lons, tgt_rot))
+    } else {
+        None
+    };
+    let tgt_vec_bases: &[[f64; 6]] = match (tgt_bases.as_ref(), tgt_a_bases.as_deref()) {
+        (Some(tb), _) => &tb.t_geo_e,
+        (None, Some(ab)) => ab,
+        (None, None) => {
+            return Err(FullposError::InvalidArgument(
+                "missing target vector tangent bases".into(),
+            ));
+        }
+    };
+
+    let strip_cap = n_outer.min(CGRID_STRIP_FRAMES);
+    let mut ut_geo_buf = T::vec_zeroed(strip_cap * n_src);
+    let mut vt_geo_buf = T::vec_zeroed(strip_cap * n_src);
+    let (mut ut_tgt_buf, mut vt_tgt_buf) = if matches!(tgt, CGridTarget::CGrid { .. }) {
+        (
+            T::vec_zeroed(strip_cap * n_tgt),
+            T::vec_zeroed(strip_cap * n_tgt),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     for f0 in (0..n_outer).step_by(CGRID_STRIP_FRAMES) {
         let nf = (n_outer - f0).min(CGRID_STRIP_FRAMES);
+        let src_len = nf * n_src;
+        let tgt_len = nf * n_tgt;
         let s0 = f0 * n_src;
-        let s1 = s0 + nf * n_src;
+        let s1 = s0 + src_len;
+        let d0 = f0 * n_tgt;
+        let d1 = d0 + tgt_len;
         let sub_e3u = e3u.slice_strip(s0, s1);
         let sub_e3v = e3v.slice_strip(s0, s1);
 
         // Step 1: Coastline-masked wet-only face-to-center geographic reconstruction
-        let (ut_geo, vt_geo) = cgrid_to_agrid_with_bases(
+        cgrid_to_agrid_with_bases_into(
             &u[s0..s1],
             &v[s0..s1],
             nf,
@@ -3602,31 +3740,11 @@ pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
             sub_e3u,
             sub_e3v,
             Some(&src_bases),
+            &mut ut_geo_buf[..src_len],
+            &mut vt_geo_buf[..src_len],
         )?;
 
-        // Step 2: 3D spherical Cartesian vector integration + coupled wet normalization
-        let (ut_tgt, vt_tgt) = apply_weights_csr_vector(
-            &csr.row_ptr,
-            &csr.col_idx,
-            &csr.weights,
-            n_src,
-            src.t_lat_rad,
-            src.t_lon_rad,
-            t_lats,
-            t_lons,
-            &ut_geo,
-            &vt_geo,
-            nf,
-            Some(src.tmask),
-            missing_mode,
-            None,
-            tgt_rot,
-        )?;
-
-        let d0 = f0 * n_tgt;
-        let d1 = d0 + nf * n_tgt;
-
-        // Step 3: Target A-grid masking OR Target C-grid (U, V) face projection
+        // Step 2 & Step 3: 3D spherical Cartesian vector integration + target projection/masking
         match (tgt, tgt_bases.as_ref()) {
             (
                 CGridTarget::CGrid {
@@ -3636,6 +3754,21 @@ pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
                 },
                 Some(tb),
             ) => {
+                apply_weights_csr_vector_with_bases_into(
+                    &csr.row_ptr,
+                    &csr.col_idx,
+                    &csr.weights,
+                    n_src,
+                    &src_bases.t_geo_e,
+                    tgt_vec_bases,
+                    &ut_geo_buf[..src_len],
+                    &vt_geo_buf[..src_len],
+                    nf,
+                    Some(src.tmask),
+                    missing_mode,
+                    &mut ut_tgt_buf[..tgt_len],
+                    &mut vt_tgt_buf[..tgt_len],
+                )?;
                 let masked_grid = tgt_cgrid_masks.as_ref().map(|(tm, um, vm)| CGridView {
                     tmask: tm,
                     umask: um,
@@ -3643,28 +3776,55 @@ pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
                     ..*tgrid
                 });
                 let eff_tgrid = masked_grid.as_ref().unwrap_or(tgrid);
-                let (uc_tgt, vc_tgt) = agrid_to_cgrid_with_bases(
-                    &ut_tgt,
-                    &vt_tgt,
+                agrid_to_cgrid_with_bases_into(
+                    &ut_tgt_buf[..tgt_len],
+                    &vt_tgt_buf[..tgt_len],
                     nf,
                     eff_tgrid,
                     *t_wt,
                     *dry_value,
                     tb,
                     &tb.t_geo_e,
-                );
-                u_out[d0..d1].copy_from_slice(&uc_tgt);
-                v_out[d0..d1].copy_from_slice(&vc_tgt);
+                    &mut u_out[d0..d1],
+                    &mut v_out[d0..d1],
+                )?;
                 if let Some((_, um_eff, vm_eff)) = tgt_cgrid_masks.as_ref() {
                     if !dry_value.is_nan() {
-                        for lf in 0..nf {
-                            let base = d0 + lf * n_tgt;
-                            for idx in 0..n_tgt {
-                                if tgrid.umask[idx] && !um_eff[idx] {
-                                    u_out[base + idx] = nan;
-                                }
-                                if tgrid.vmask[idx] && !vm_eff[idx] {
-                                    v_out[base + idx] = nan;
+                        if should_parallelize(tgt_len) {
+                            let chunk = 4_096.min(n_tgt);
+                            par_chunks_mut_2(
+                                &mut u_out[d0..d1],
+                                &mut v_out[d0..d1],
+                                chunk,
+                                true,
+                                |start, u_c, v_c| {
+                                    let mut idx = start % n_tgt;
+                                    for k in 0..u_c.len() {
+                                        if tgrid.umask[idx] && !um_eff[idx] {
+                                            u_c[k] = nan;
+                                        }
+                                        if tgrid.vmask[idx] && !vm_eff[idx] {
+                                            v_c[k] = nan;
+                                        }
+                                        idx += 1;
+                                        if idx == n_tgt {
+                                            idx = 0;
+                                        }
+                                    }
+                                },
+                            );
+                        } else {
+                            for (u_f, v_f) in u_out[d0..d1]
+                                .chunks_exact_mut(n_tgt)
+                                .zip(v_out[d0..d1].chunks_exact_mut(n_tgt))
+                            {
+                                for idx in 0..n_tgt {
+                                    if tgrid.umask[idx] && !um_eff[idx] {
+                                        u_f[idx] = nan;
+                                    }
+                                    if tgrid.vmask[idx] && !vm_eff[idx] {
+                                        v_f[idx] = nan;
+                                    }
                                 }
                             }
                         }
@@ -3677,15 +3837,53 @@ pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
                 ));
             }
             _ => {
-                u_out[d0..d1].copy_from_slice(&ut_tgt);
-                v_out[d0..d1].copy_from_slice(&vt_tgt);
+                apply_weights_csr_vector_with_bases_into(
+                    &csr.row_ptr,
+                    &csr.col_idx,
+                    &csr.weights,
+                    n_src,
+                    &src_bases.t_geo_e,
+                    tgt_vec_bases,
+                    &ut_geo_buf[..src_len],
+                    &vt_geo_buf[..src_len],
+                    nf,
+                    Some(src.tmask),
+                    missing_mode,
+                    &mut u_out[d0..d1],
+                    &mut v_out[d0..d1],
+                )?;
                 if let Some(tm) = tgt_mask_a {
-                    for lf in 0..nf {
-                        let base = d0 + lf * n_tgt;
-                        for idx in 0..n_tgt {
-                            if !tm[idx] {
-                                u_out[base + idx] = nan;
-                                v_out[base + idx] = nan;
+                    if should_parallelize(tgt_len) {
+                        let chunk = 4_096.min(n_tgt);
+                        par_chunks_mut_2(
+                            &mut u_out[d0..d1],
+                            &mut v_out[d0..d1],
+                            chunk,
+                            true,
+                            |start, u_c, v_c| {
+                                let mut idx = start % n_tgt;
+                                for k in 0..u_c.len() {
+                                    if !tm[idx] {
+                                        u_c[k] = nan;
+                                        v_c[k] = nan;
+                                    }
+                                    idx += 1;
+                                    if idx == n_tgt {
+                                        idx = 0;
+                                    }
+                                }
+                            },
+                        );
+                    } else {
+                        for (u_f, v_f) in u_out[d0..d1]
+                            .chunks_exact_mut(n_tgt)
+                            .zip(v_out[d0..d1].chunks_exact_mut(n_tgt))
+                        {
+                            for idx in 0..n_tgt {
+                                if !tm[idx] {
+                                    u_f[idx] = nan;
+                                    v_f[idx] = nan;
+                                }
                             }
                         }
                     }
@@ -4773,5 +4971,353 @@ mod tests {
         assert!(E3Slice::VolumeF32(&e3u_3d_f32[..total - 1])
             .validate(n_outer, npts, "e3u")
             .is_err());
+    }
+
+    #[test]
+    fn regrid_cgrid_vector_strip_reuse_parity_across_targets_folds_and_depths() {
+        use crate::vector::apply_weights_csr_vector;
+
+        let assert_f64_parity = |label: &str, got: &[f64], expected: &[f64]| {
+            assert_eq!(got.len(), expected.len(), "{label}: length mismatch");
+            for (idx, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+                if a.is_nan() || b.is_nan() {
+                    assert!(
+                        a.is_nan() && b.is_nan(),
+                        "{label}[{idx}]: NaN mismatch got={a}, expected={b}"
+                    );
+                } else {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{label}[{idx}]: bit mismatch got={a}, expected={b}"
+                    );
+                }
+            }
+        };
+
+        // Cover all NorthFold modes and n_outer values including 0, 1, 4, 5, and 75
+        for fold in [NorthFold::None, NorthFold::TPivot, NorthFold::FPivot] {
+            let src = make_synthetic_orca(6, 10, fold);
+            let tgt_c = make_synthetic_orca(5, 8, fold);
+            let sv = src.as_view();
+            let tv = tgt_c.as_view();
+            let n_src = sv.ny * sv.nx;
+            let n_tgt_c = tv.ny * tv.nx;
+
+            // Regular A-grid target (StructuredA)
+            let reg_nlat = 5_usize;
+            let reg_nlon = 8_usize;
+            let reg_lats_1d: Vec<f64> = (0..reg_nlat)
+                .map(|j| (-50.0 + 25.0 * j as f64).to_radians())
+                .collect();
+            let reg_lons_1d: Vec<f64> = (0..reg_nlon)
+                .map(|i| (360.0 * (i as f64 + 0.5) / reg_nlon as f64).to_radians())
+                .collect();
+            let mut reg_lats = Vec::with_capacity(reg_nlat * reg_nlon);
+            let mut reg_lons = Vec::with_capacity(reg_nlat * reg_nlon);
+            for &la in &reg_lats_1d {
+                for &lo in &reg_lons_1d {
+                    reg_lats.push(la);
+                    reg_lons.push(lo);
+                }
+            }
+            let target_reg_a = CGridTarget::StructuredA {
+                spec: ConservativeGrid::RegularLatLon {
+                    lats_rad: reg_lats_1d.clone(),
+                    lons_rad: reg_lons_1d.clone(),
+                    lat_bounds_rad: None,
+                    lon_bounds_rad: None,
+                },
+                lats_rad: &reg_lats,
+                lons_rad: &reg_lons,
+            };
+
+            // Curvilinear A-grid target with explicit rotation cosines/sines
+            let rot_ca: Vec<f64> = (0..n_tgt_c).map(|k| (0.07 * k as f64).cos()).collect();
+            let rot_sa: Vec<f64> = (0..n_tgt_c).map(|k| (0.07 * k as f64).sin()).collect();
+            let target_curv_a = CGridTarget::CurvilinearA {
+                lats_rad: tv.t_lat_rad,
+                lons_rad: tv.t_lon_rad,
+                ny: tv.ny,
+                nx: tv.nx,
+                periodic_x: tv.periodic_x,
+                north_fold: tv.north_fold,
+                rot_cos_sin: Some((&rot_ca, &rot_sa)),
+            };
+
+            let tgt_mask_c: Vec<bool> = (0..n_tgt_c).map(|k| k % 7 != 0).collect();
+            let tgt_mask_reg: Vec<bool> = (0..reg_nlat * reg_nlon).map(|k| k % 6 != 0).collect();
+
+            let n_outer_cases: &[usize] = if fold == NorthFold::FPivot {
+                &[0, 1, 4, 5, 75]
+            } else {
+                &[1, 5]
+            };
+
+            for &n_outer in n_outer_cases {
+                let total_src = n_outer * n_src;
+                let u_f64: Vec<f64> = (0..total_src)
+                    .map(|k| (((k * 31) % 89) as f64 - 44.0) * 0.04)
+                    .collect();
+                let v_f64: Vec<f64> = (0..total_src)
+                    .map(|k| (((k * 43) % 83) as f64 - 41.0) * 0.03)
+                    .collect();
+                let u_f32: Vec<f32> = u_f64.iter().map(|&x| x as f32).collect();
+                let v_f32: Vec<f32> = v_f64.iter().map(|&x| x as f32).collect();
+
+                // 1. C -> C (both dry_value = NaN and dry_value = 0.0 with tgt_mask_a)
+                for (dry_value, mask_opt) in [(f64::NAN, None), (0.0, Some(tgt_mask_c.as_slice()))]
+                {
+                    let target_c = CGridTarget::CGrid {
+                        grid: tv,
+                        weighting: StaggerWeighting::Area,
+                        dry_value,
+                    };
+                    let (u_cc, v_cc) = regrid_cgrid_vector(
+                        &u_f64,
+                        &v_f64,
+                        n_outer,
+                        &sv,
+                        &target_c,
+                        CGridRegridMethod::Conservative,
+                        MissingValueMode::MissingIfAll,
+                        StaggerWeighting::Area,
+                        CoastlineMode::WetOnly,
+                        E3Slice::None,
+                        E3Slice::None,
+                        mask_opt,
+                    )
+                    .expect("C->C f64");
+
+                    let (u_cc_f32, v_cc_f32) = regrid_cgrid_vector(
+                        &u_f32,
+                        &v_f32,
+                        n_outer,
+                        &sv,
+                        &target_c,
+                        CGridRegridMethod::Conservative,
+                        MissingValueMode::MissingIfAll,
+                        StaggerWeighting::Area,
+                        CoastlineMode::WetOnly,
+                        E3Slice::None,
+                        E3Slice::None,
+                        mask_opt,
+                    )
+                    .expect("C->C f32");
+                    assert_eq!(u_cc_f32.len(), n_outer * n_tgt_c);
+                    assert_eq!(v_cc_f32.len(), n_outer * n_tgt_c);
+
+                    if n_outer == 0 {
+                        assert!(u_cc.is_empty() && v_cc.is_empty());
+                        continue;
+                    }
+
+                    // Reference pipeline for unmasked C->C parity
+                    if mask_opt.is_none() {
+                        let csr =
+                            get_or_build_cgrid_csr(&sv, &target_c, CGridRegridMethod::Conservative)
+                                .unwrap();
+                        let (ua_geo, va_geo) = cgrid_to_agrid(
+                            &u_f64,
+                            &v_f64,
+                            n_outer,
+                            &sv,
+                            StaggerWeighting::Area,
+                            CoastlineMode::WetOnly,
+                            true,
+                            E3Slice::None,
+                            E3Slice::None,
+                        )
+                        .unwrap();
+                        let (ut_ref, vt_ref) = apply_weights_csr_vector(
+                            &csr.row_ptr,
+                            &csr.col_idx,
+                            &csr.weights,
+                            n_src,
+                            sv.t_lat_rad,
+                            sv.t_lon_rad,
+                            tv.t_lat_rad,
+                            tv.t_lon_rad,
+                            &ua_geo,
+                            &va_geo,
+                            n_outer,
+                            Some(sv.tmask),
+                            MissingValueMode::MissingIfAll,
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                        let (uc_ref, vc_ref) = agrid_to_cgrid(
+                            &ut_ref,
+                            &vt_ref,
+                            n_outer,
+                            &tv,
+                            true,
+                            StaggerWeighting::Area,
+                            dry_value,
+                        )
+                        .unwrap();
+                        assert_f64_parity("C->C u", &u_cc, &uc_ref);
+                        assert_f64_parity("C->C v", &v_cc, &vc_ref);
+                    }
+                }
+
+                // 2. C -> A regular (with tgt_mask_a)
+                let (u_reg, v_reg) = regrid_cgrid_vector(
+                    &u_f64,
+                    &v_f64,
+                    n_outer,
+                    &sv,
+                    &target_reg_a,
+                    CGridRegridMethod::Conservative,
+                    MissingValueMode::MissingIfAll,
+                    StaggerWeighting::Area,
+                    CoastlineMode::WetOnly,
+                    E3Slice::None,
+                    E3Slice::None,
+                    Some(&tgt_mask_reg),
+                )
+                .expect("C->A regular f64");
+                let (u_reg_f32, v_reg_f32) = regrid_cgrid_vector(
+                    &u_f32,
+                    &v_f32,
+                    n_outer,
+                    &sv,
+                    &target_reg_a,
+                    CGridRegridMethod::Conservative,
+                    MissingValueMode::MissingIfAll,
+                    StaggerWeighting::Area,
+                    CoastlineMode::WetOnly,
+                    E3Slice::None,
+                    E3Slice::None,
+                    Some(&tgt_mask_reg),
+                )
+                .expect("C->A regular f32");
+                assert_eq!(u_reg_f32.len(), n_outer * reg_nlat * reg_nlon);
+                assert_eq!(v_reg_f32.len(), n_outer * reg_nlat * reg_nlon);
+
+                if n_outer > 0 {
+                    let csr =
+                        get_or_build_cgrid_csr(&sv, &target_reg_a, CGridRegridMethod::Conservative)
+                            .unwrap();
+                    let (ua_geo, va_geo) = cgrid_to_agrid(
+                        &u_f64,
+                        &v_f64,
+                        n_outer,
+                        &sv,
+                        StaggerWeighting::Area,
+                        CoastlineMode::WetOnly,
+                        true,
+                        E3Slice::None,
+                        E3Slice::None,
+                    )
+                    .unwrap();
+                    let (mut ut_ref, mut vt_ref) = apply_weights_csr_vector(
+                        &csr.row_ptr,
+                        &csr.col_idx,
+                        &csr.weights,
+                        n_src,
+                        sv.t_lat_rad,
+                        sv.t_lon_rad,
+                        &reg_lats,
+                        &reg_lons,
+                        &ua_geo,
+                        &va_geo,
+                        n_outer,
+                        Some(sv.tmask),
+                        MissingValueMode::MissingIfAll,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    let n_reg = reg_nlat * reg_nlon;
+                    for f in 0..n_outer {
+                        for idx in 0..n_reg {
+                            if !tgt_mask_reg[idx] {
+                                ut_ref[f * n_reg + idx] = f64::NAN;
+                                vt_ref[f * n_reg + idx] = f64::NAN;
+                            }
+                        }
+                    }
+                    assert_f64_parity("C->A regular u", &u_reg, &ut_ref);
+                    assert_f64_parity("C->A regular v", &v_reg, &vt_ref);
+                }
+
+                // 3. C -> A curvilinear with rotation
+                let (u_curv, v_curv) = regrid_cgrid_vector(
+                    &u_f64,
+                    &v_f64,
+                    n_outer,
+                    &sv,
+                    &target_curv_a,
+                    CGridRegridMethod::Conservative,
+                    MissingValueMode::MissingIfAll,
+                    StaggerWeighting::Area,
+                    CoastlineMode::WetOnly,
+                    E3Slice::None,
+                    E3Slice::None,
+                    None,
+                )
+                .expect("C->A curvilinear rot f64");
+                let (u_curv_f32, v_curv_f32) = regrid_cgrid_vector(
+                    &u_f32,
+                    &v_f32,
+                    n_outer,
+                    &sv,
+                    &target_curv_a,
+                    CGridRegridMethod::Conservative,
+                    MissingValueMode::MissingIfAll,
+                    StaggerWeighting::Area,
+                    CoastlineMode::WetOnly,
+                    E3Slice::None,
+                    E3Slice::None,
+                    None,
+                )
+                .expect("C->A curvilinear rot f32");
+                assert_eq!(u_curv_f32.len(), n_outer * n_tgt_c);
+                assert_eq!(v_curv_f32.len(), n_outer * n_tgt_c);
+
+                if n_outer > 0 {
+                    let csr = get_or_build_cgrid_csr(
+                        &sv,
+                        &target_curv_a,
+                        CGridRegridMethod::Conservative,
+                    )
+                    .unwrap();
+                    let (ua_geo, va_geo) = cgrid_to_agrid(
+                        &u_f64,
+                        &v_f64,
+                        n_outer,
+                        &sv,
+                        StaggerWeighting::Area,
+                        CoastlineMode::WetOnly,
+                        true,
+                        E3Slice::None,
+                        E3Slice::None,
+                    )
+                    .unwrap();
+                    let (ut_ref, vt_ref) = apply_weights_csr_vector(
+                        &csr.row_ptr,
+                        &csr.col_idx,
+                        &csr.weights,
+                        n_src,
+                        sv.t_lat_rad,
+                        sv.t_lon_rad,
+                        tv.t_lat_rad,
+                        tv.t_lon_rad,
+                        &ua_geo,
+                        &va_geo,
+                        n_outer,
+                        Some(sv.tmask),
+                        MissingValueMode::MissingIfAll,
+                        None,
+                        Some((&rot_ca, &rot_sa)),
+                    )
+                    .unwrap();
+                    assert_f64_parity("C->A curv rot u", &u_curv, &ut_ref);
+                    assert_f64_parity("C->A curv rot v", &v_curv, &vt_ref);
+                }
+            }
+        }
     }
 }
