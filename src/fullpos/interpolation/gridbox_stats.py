@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
+from .._dataset_dispatch import project_chunks_for_var
 from .._resource_budget import _validate_chunk_size_arg
 from .._xarray_compat import is_dataset
 from ..grids import parse_grid
@@ -281,7 +282,7 @@ def gridbox_statistics(
             hdims=hdims,
             leading_dims=leading_dims,
             raw_mask=raw_mask,
-            chunks=chunks,
+            chunks=project_chunks_for_var(da, chunks),
             chunk_size=chunk_size,
             num_threads=num_threads,
             operator_name=method_label,
@@ -301,6 +302,7 @@ def gridbox_statistics(
             skip_non_horizontal=skip_non_horizontal,
             keep_attrs=keep_attrs,
             run_da_arrays=_run_da_arrays,
+            chunks=chunks,
             parse_grid_fn=parse_grid,
             resolve_source_fn=_resolve_source_for_obj,
             to_spec_fn=grid_to_conservative_spec,
