@@ -28,8 +28,8 @@ use fullpos_core::streaming::{
     try_par_chunks_mut_with_scratch, try_par_for_each_vec_with_scratch,
 };
 use fullpos_core::{
-    clamp_min_nan, clamp_nan, nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec,
-    Result,
+    clamp_min_nan, clamp_nan, nspec2_for_truncation, FloatSliceMut, FloatSliceRef, FullposError,
+    FullposFloat, GaussianGridSpec, Result,
 };
 use num_complex::Complex64;
 
@@ -42,6 +42,7 @@ use crate::gauss::{sugaw, GaussianQuadrature};
 use crate::geometry::vdtuv_m_tables;
 use crate::helmholtz::{stretched_map_factor_per_lat, MapFactor};
 use crate::legendre::{eval_legendre_on_mus, eval_legendre_split_nh};
+use crate::workspace::SpectralWorkspace;
 
 /// Number of target points evaluated per SIMD-friendly tile in Tier-3 direct evaluation.
 const POINT_TILE: usize = 16;
@@ -1287,6 +1288,7 @@ pub fn schmidt_spectral_fit_into<T: FullposFloat>(
     let gm_lat = schmidt_map_factor_per_lat(&plan.quadrature, params)?;
     let chunk_cap = plan.choose_field_chunk(nfld, 1);
     let mut scaled = vec![T::ZERO; chunk_cap * npoints];
+    let mut ws = SpectralWorkspace::new();
     let mut f0 = 0_usize;
     while f0 < nfld {
         let f1 = (f0 + chunk_cap).min(nfld);
@@ -1294,7 +1296,12 @@ pub fn schmidt_spectral_fit_into<T: FullposFloat>(
         let work = &mut scaled[..cnt * npoints];
         work.copy_from_slice(&values[f0 * npoints..f1 * npoints]);
         apply_per_lat_power(work, cnt, grid, &gm_lat, -map_factor_power);
-        plan.fit_into(work, cnt, &mut out[f0 * nspec2..f1 * nspec2])?;
+        plan.fit_into_with_workspace(
+            T::as_float_slice(work),
+            cnt,
+            T::as_float_slice_mut(&mut out[f0 * nspec2..f1 * nspec2]),
+            &mut ws,
+        )?;
         f0 = f1;
     }
     Ok(())
@@ -1338,12 +1345,18 @@ pub fn schmidt_spectral_synthesis_into<T: FullposFloat>(
     }
     let gm_lat = schmidt_map_factor_per_lat(&plan.quadrature, params)?;
     let chunk_cap = plan.choose_field_chunk(nfld, 1);
+    let mut ws = SpectralWorkspace::new();
     let mut f0 = 0_usize;
     while f0 < nfld {
         let f1 = (f0 + chunk_cap).min(nfld);
         let cnt = f1 - f0;
         let out_chunk = &mut out[f0 * npoints..f1 * npoints];
-        plan.synthesis_into(&coeffs[f0 * nspec2..f1 * nspec2], cnt, out_chunk)?;
+        plan.synthesis_into_with_workspace(
+            T::as_float_slice(&coeffs[f0 * nspec2..f1 * nspec2]),
+            cnt,
+            T::as_float_slice_mut(out_chunk),
+            &mut ws,
+        )?;
         apply_per_lat_power(out_chunk, cnt, grid, &gm_lat, map_factor_power);
         f0 = f1;
     }
@@ -3503,7 +3516,7 @@ fn slice_as_f64<T: FullposFloat>(s: &[T]) -> Option<&[f64]> {
 }
 
 /// Fit `cnt` source grid fields into `spec_src` (`cnt * nspec2`) in `f64`, reusing `src_f64`
-/// for non-`f64` inputs.
+/// for non-`f64` inputs and `ws` across chunks.
 fn fit_source_chunk_f64<T: FullposFloat>(
     src_plan: &crate::SpectralPlan,
     values_chunk: &[T],
@@ -3511,9 +3524,15 @@ fn fit_source_chunk_f64<T: FullposFloat>(
     npts_src: usize,
     src_f64: &mut Vec<f64>,
     spec_src: &mut [f64],
+    ws: &mut SpectralWorkspace,
 ) -> Result<()> {
     if let Some(vals_f64) = slice_as_f64(values_chunk) {
-        src_plan.fit_into(vals_f64, cnt, spec_src)
+        src_plan.fit_into_with_workspace(
+            FloatSliceRef::F64(vals_f64),
+            cnt,
+            FloatSliceMut::F64(spec_src),
+            ws,
+        )
     } else {
         let len = cnt * npts_src;
         if src_f64.len() < len {
@@ -3522,7 +3541,12 @@ fn fit_source_chunk_f64<T: FullposFloat>(
         for (dst, &s) in src_f64[..len].iter_mut().zip(values_chunk) {
             *dst = s.to_f64();
         }
-        src_plan.fit_into(&src_f64[..len], cnt, spec_src)
+        src_plan.fit_into_with_workspace(
+            FloatSliceRef::F64(&src_f64[..len]),
+            cnt,
+            FloatSliceMut::F64(spec_src),
+            ws,
+        )
     }
 }
 
@@ -3640,19 +3664,22 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
         let chunk_cap = choose_schmidt_field_chunk(nfld, &src_plan, RING_FIELD_CHUNK, 1)
             .min(tgt_plan.choose_field_chunk(nfld, 1));
         let mut spec_buf = vec![T::ZERO; chunk_cap * nspec2];
+        let mut ws = SpectralWorkspace::new();
         let mut f0 = 0_usize;
         while f0 < nfld {
             let f1 = (f0 + chunk_cap).min(nfld);
             let cnt = f1 - f0;
-            src_plan.fit_into(
-                &values[f0 * npts_src..f1 * npts_src],
+            src_plan.fit_into_with_workspace(
+                T::as_float_slice(&values[f0 * npts_src..f1 * npts_src]),
                 cnt,
-                &mut spec_buf[..cnt * nspec2],
+                T::as_float_slice_mut(&mut spec_buf[..cnt * nspec2]),
+                &mut ws,
             )?;
-            tgt_plan.synthesis_into(
-                &spec_buf[..cnt * nspec2],
+            tgt_plan.synthesis_into_with_workspace(
+                T::as_float_slice(&spec_buf[..cnt * nspec2]),
                 cnt,
-                &mut out[f0 * npts_tgt..f1 * npts_tgt],
+                T::as_float_slice_mut(&mut out[f0 * npts_tgt..f1 * npts_tgt]),
+                &mut ws,
             )?;
             f0 = f1;
         }
@@ -3676,6 +3703,7 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
         let chunk_cap = choose_schmidt_field_chunk(nfld, &src_plan, RING_FIELD_CHUNK, 1);
         let mut spec_src = vec![0.0_f64; chunk_cap * nspec2];
         let mut src_f64 = Vec::new();
+        let mut ws = SpectralWorkspace::new();
         let mut f0 = 0_usize;
         while f0 < nfld {
             let f1 = (f0 + chunk_cap).min(nfld);
@@ -3687,6 +3715,7 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
                 npts_src,
                 &mut src_f64,
                 &mut spec_src[..cnt * nspec2],
+                &mut ws,
             )?;
             eval_spectral_at_rings_with_cache(
                 &spec_src[..cnt * nspec2],
@@ -3721,6 +3750,7 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
         let mut spec_src = vec![0.0_f64; wigner_batch * nspec2];
         let mut spec_rot = vec![0.0_f64; wigner_batch * nspec2];
         let mut src_f64 = Vec::new();
+        let mut ws = SpectralWorkspace::new();
         let mut b0 = 0_usize;
         while b0 < nfld {
             let b1 = (b0 + wigner_batch).min(nfld);
@@ -3736,6 +3766,7 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
                     npts_src,
                     &mut src_f64,
                     &mut spec_src[f0 * nspec2..f1 * nspec2],
+                    &mut ws,
                 )?;
                 f0 = f1;
             }
@@ -3784,6 +3815,7 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
         let mut spec_geo = vec![0.0_f64; wigner_batch * nspec2_geo];
         let mut spec_rot = vec![0.0_f64; wigner_batch * nspec2_geo];
         let mut src_f64 = Vec::new();
+        let mut ws = SpectralWorkspace::new();
         let mut b0 = 0_usize;
         while b0 < nfld {
             let b1 = (b0 + wigner_batch).min(nfld);
@@ -3799,6 +3831,7 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
                     npts_src,
                     &mut src_f64,
                     &mut spec_src[..cnt * nspec2],
+                    &mut ws,
                 )?;
                 plan_ds.apply_into(
                     &[&spec_src[..cnt * nspec2]],
@@ -3858,6 +3891,7 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
     let chunk_cap = choose_schmidt_field_chunk(nfld, &src_plan, RING_FIELD_CHUNK, 1);
     let mut spec_src = vec![0.0_f64; chunk_cap * nspec2];
     let mut src_f64 = Vec::new();
+    let mut ws = SpectralWorkspace::new();
     let mut f0 = 0_usize;
     while f0 < nfld {
         let f1 = (f0 + chunk_cap).min(nfld);
@@ -3869,6 +3903,7 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
             npts_src,
             &mut src_f64,
             &mut spec_src[..cnt * nspec2],
+            &mut ws,
         )?;
         eval_scalar_at_points_into(
             &spec_src[..cnt * nspec2],
@@ -3981,7 +4016,15 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
         let mut v1_buf = Vec::new();
         let mut vor1 = vec![0.0_f64; chunk_cap * nspec2];
         let mut div1 = vec![0.0_f64; chunk_cap * nspec2];
-        let mut uv_comp = vec![0.0_f64; 2 * chunk_cap * npts_tgt];
+        let mut uv_comp = if tgt_rot.is_some() {
+            vec![0.0_f64; 2 * chunk_cap * npts_tgt]
+        } else {
+            Vec::new()
+        };
+        let need_negate = tgt_rot.is_none()
+            && tgt_frame == WindFrame::Geographic
+            && tgt_params.lat_p_deg < 0.0_f64;
+        let mut ws = SpectralWorkspace::new();
         let mut f0 = 0_usize;
         while f0 < nfld {
             let f1 = (f0 + chunk_cap).min(nfld);
@@ -4003,27 +4046,61 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
                 &mut vor1[..sp_len],
                 &mut div1[..sp_len],
             )?;
-            tgt_plan.vordiv_synthesis_into(
-                &vor1[..sp_len],
-                &div1[..sp_len],
-                cnt,
-                &mut uv_comp[..2 * gp_len],
-            )?;
-            let (u_comp, v_comp) = uv_comp[..2 * gp_len].split_at_mut(gp_len);
-            if let Some(gm2) = &gm2_lat {
-                apply_per_lat_power(u_comp, cnt, tgt_grid, gm2, 1);
-                apply_per_lat_power(v_comp, cnt, tgt_grid, gm2, 1);
+            let out_u_chunk = &mut out_u[f0 * npts_tgt..f1 * npts_tgt];
+            let out_v_chunk = &mut out_v[f0 * npts_tgt..f1 * npts_tgt];
+            if tgt_rot.is_some() {
+                let (u_comp, v_comp) = uv_comp[..2 * gp_len].split_at_mut(gp_len);
+                tgt_plan.vordiv_synthesis_into_with_workspace(
+                    FloatSliceRef::F64(&vor1[..sp_len]),
+                    FloatSliceRef::F64(&div1[..sp_len]),
+                    cnt,
+                    FloatSliceMut::F64(u_comp),
+                    FloatSliceMut::F64(v_comp),
+                    &mut ws,
+                )?;
+                if let Some(gm2) = &gm2_lat {
+                    apply_per_lat_power(u_comp, cnt, tgt_grid, gm2, 1);
+                    apply_per_lat_power(v_comp, cnt, tgt_grid, gm2, 1);
+                }
+                rotate_comp_to_tgt_frame(
+                    u_comp,
+                    v_comp,
+                    cnt,
+                    tgt_params,
+                    tgt_frame,
+                    tgt_rot.as_ref(),
+                    out_u_chunk,
+                    out_v_chunk,
+                )?;
+            } else {
+                tgt_plan.vordiv_synthesis_into_with_workspace(
+                    FloatSliceRef::F64(&vor1[..sp_len]),
+                    FloatSliceRef::F64(&div1[..sp_len]),
+                    cnt,
+                    T::as_float_slice_mut(out_u_chunk),
+                    T::as_float_slice_mut(out_v_chunk),
+                    &mut ws,
+                )?;
+                if let Some(gm2) = &gm2_lat {
+                    apply_per_lat_power(out_u_chunk, cnt, tgt_grid, gm2, 1);
+                    apply_per_lat_power(out_v_chunk, cnt, tgt_grid, gm2, 1);
+                }
+                if need_negate {
+                    let chunk = balanced_chunk_size(gp_len, 512, 4_096);
+                    par_chunks_mut_2(
+                        out_u_chunk,
+                        out_v_chunk,
+                        chunk,
+                        should_parallelize(gp_len),
+                        |_start, du_c, dv_c| {
+                            for i in 0..du_c.len() {
+                                du_c[i] = T::from_f64(-du_c[i].to_f64());
+                                dv_c[i] = T::from_f64(-dv_c[i].to_f64());
+                            }
+                        },
+                    );
+                }
             }
-            rotate_comp_to_tgt_frame(
-                u_comp,
-                v_comp,
-                cnt,
-                tgt_params,
-                tgt_frame,
-                tgt_rot.as_ref(),
-                &mut out_u[f0 * npts_tgt..f1 * npts_tgt],
-                &mut out_v[f0 * npts_tgt..f1 * npts_tgt],
-            )?;
             f0 = f1;
         }
         return Ok(());
@@ -6315,5 +6392,145 @@ mod tests {
         assert_f64_parity("tight_cap tier2 vector v", &cap_t2_v, &ref_t2_v);
         assert_f64_parity("tight_cap tier3 vector u", &cap_t3_u, &ref_t3_u);
         assert_f64_parity("tight_cap tier3 vector v", &cap_t3_v, &ref_t3_v);
+    }
+
+    #[test]
+    fn tier0_vector_regrid_unrotated_direct_write_and_chunked_parity() {
+        let grid = GaussianGridSpec::regular(16, 32).unwrap();
+        let trunc = 10_usize;
+        let nfld = 5_usize;
+        let npts = grid.npoints;
+        let plan = SpectralPlan::build(grid.clone(), trunc).unwrap();
+        let nspec2 = plan.geometry.nspec2;
+
+        let mut u = vec![0.0_f64; nfld * npts];
+        let mut v = vec![0.0_f64; nfld * npts];
+        let mut scalar = vec![0.0_f64; nfld * npts];
+        for f in 0..nfld {
+            let phase = (f as f64 + 1.0) * 0.29;
+            for i in 0..npts {
+                let x = (i as f64) * 0.017 + phase;
+                u[f * npts + i] = 8.0 * x.cos() - 2.5 * (2.0 * x).sin();
+                v[f * npts + i] = -5.0 * (1.3 * x).sin() + 1.8 * (2.0 * x).cos();
+                scalar[f * npts + i] = 275.0 + 4.0 * x.sin();
+            }
+        }
+
+        // Test unrotated Tier 0 vector regrid (tgt_rot = None):
+        // 1. Stretched computational frame (gm2_lat = Some, need_negate = false)
+        // 2. Stretched geographic frame at north pole (gm2_lat = Some, need_negate = false)
+        // 3. Stretched geographic frame at south pole (gm2_lat = Some, need_negate = true)
+        let cases = [
+            (
+                SchmidtParams::new(1.8, 0.0, 90.0).unwrap(),
+                WindFrame::Computational,
+                WindFrame::Computational,
+            ),
+            (
+                SchmidtParams::new(1.5, 0.0, 90.0).unwrap(),
+                WindFrame::Geographic,
+                WindFrame::Geographic,
+            ),
+            (
+                SchmidtParams::new(1.5, 0.0, -90.0).unwrap(),
+                WindFrame::Geographic,
+                WindFrame::Geographic,
+            ),
+        ];
+
+        for (params, src_frame, tgt_frame) in cases {
+            let run_vec = |max_chunk: usize| {
+                crate::with_runtime_config(
+                    |cfg| cfg.max_fields_per_chunk = max_chunk,
+                    || {
+                        let mut out_u = vec![0.0_f64; nfld * npts];
+                        let mut out_v = vec![0.0_f64; nfld * npts];
+                        schmidt_spectral_regrid_vector_into(
+                            &u, &v, nfld, &grid, &params, &grid, &params, trunc, src_frame,
+                            tgt_frame, &mut out_u, &mut out_v,
+                        )
+                        .unwrap();
+                        (out_u, out_v)
+                    },
+                )
+            };
+            let (ref_u, ref_v) = run_vec(16);
+            let (chk_u, chk_v) = run_vec(2);
+            for i in 0..nfld * npts {
+                assert!((chk_u[i] - ref_u[i]).abs() <= 1e-12 + 1e-11 * ref_u[i].abs());
+                assert!((chk_v[i] - ref_v[i]).abs() <= 1e-12 + 1e-11 * ref_v[i].abs());
+            }
+
+            // f32 parity for the same unrotated Tier 0 case.
+            let u32: Vec<f32> = u.iter().map(|&x| x as f32).collect();
+            let v32: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+            let mut out_u32 = vec![0.0_f32; nfld * npts];
+            let mut out_v32 = vec![0.0_f32; nfld * npts];
+            crate::with_runtime_config(
+                |cfg| cfg.max_fields_per_chunk = 2,
+                || {
+                    schmidt_spectral_regrid_vector_into(
+                        &u32,
+                        &v32,
+                        nfld,
+                        &grid,
+                        &params,
+                        &grid,
+                        &params,
+                        trunc,
+                        src_frame,
+                        tgt_frame,
+                        &mut out_u32,
+                        &mut out_v32,
+                    )
+                    .unwrap();
+                },
+            );
+            for i in 0..nfld * npts {
+                assert!(
+                    (f64::from(out_u32[i]) - ref_u[i]).abs() <= 1e-4 * ref_u[i].abs().max(1.0),
+                    "f32 Tier 0 u mismatch at {i}"
+                );
+                assert!(
+                    (f64::from(out_v32[i]) - ref_v[i]).abs() <= 1e-4 * ref_v[i].abs().max(1.0),
+                    "f32 Tier 0 v mismatch at {i}"
+                );
+            }
+        }
+
+        // Stretched schmidt_spectral_fit_into & schmidt_spectral_synthesis_into chunked workspace parity.
+        let p_stretch = SchmidtParams::new(1.8, 12.0, 48.0).unwrap();
+        let run_fit_synth = |max_chunk: usize| {
+            crate::with_runtime_config(
+                |cfg| cfg.max_fields_per_chunk = max_chunk,
+                || {
+                    let mut coeffs = vec![0.0_f64; nfld * nspec2];
+                    let mut back = vec![0.0_f64; nfld * npts];
+                    schmidt_spectral_fit_into(
+                        &scalar,
+                        nfld,
+                        &grid,
+                        trunc,
+                        &p_stretch,
+                        1,
+                        &mut coeffs,
+                    )
+                    .unwrap();
+                    schmidt_spectral_synthesis_into(
+                        &coeffs, nfld, &grid, trunc, &p_stretch, 1, &mut back,
+                    )
+                    .unwrap();
+                    (coeffs, back)
+                },
+            )
+        };
+        let (ref_c, ref_b) = run_fit_synth(16);
+        let (chk_c, chk_b) = run_fit_synth(2);
+        for i in 0..nfld * nspec2 {
+            assert!((chk_c[i] - ref_c[i]).abs() <= 1e-12 + 1e-11 * ref_c[i].abs());
+        }
+        for i in 0..nfld * npts {
+            assert!((chk_b[i] - ref_b[i]).abs() <= 1e-12 + 1e-11 * ref_b[i].abs());
+        }
     }
 }

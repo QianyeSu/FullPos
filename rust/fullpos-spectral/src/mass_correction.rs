@@ -328,13 +328,12 @@ impl SpectralPlan {
         let mut global_mean_rhs = vec![0.0_f64; nfld];
 
         let mut rhs_spec = vec![T::ZERO; chunk * nspec2];
-        let vor_zero = vec![T::ZERO; chunk * nspec2];
         let mut chi_spec = if include_chi {
             vec![T::ZERO; chunk * nspec2]
         } else {
             Vec::new()
         };
-        let mut grad_uv_chunk = vec![T::ZERO; 2 * chunk * npoints];
+        let mut ws = SpectralWorkspace::new();
 
         let mut f0 = 0_usize;
         while f0 < nfld {
@@ -343,28 +342,47 @@ impl SpectralPlan {
             let g1 = (f0 + count) * npoints;
             let s_len = count * nspec2;
             let rhs_s = &mut rhs_spec[..s_len];
-            self.fit_into(&rhs[g0..g1], count, rhs_s)?;
+            self.fit_into_with_workspace(
+                T::as_float_slice(&rhs[g0..g1]),
+                count,
+                T::as_float_slice_mut(rhs_s),
+                &mut ws,
+            )?;
 
             for f in 0..count {
                 global_mean_rhs[f0 + f] = rhs_s[f * nspec2].to_f64();
             }
             zero_global_mean_in_place(rhs_s, count, nspec2);
 
+            // Scale spectral divergence by `s` before vector synthesis so wind synthesis
+            // outputs `s * grad_{RA}(nabla_{RA}^{-2} rhs') = grad_a(nabla_a^{-2} rhs')` directly.
             if let Some(ref mut chi_out) = chi {
                 let c_s = &mut chi_spec[..s_len];
                 apply_inverse_laplacian_into(rhs_s, count, trunc, c_s)?;
                 scale_in_place(c_s, s * s);
-                self.synthesis_into(c_s, count, &mut chi_out[g0..g1])?;
+                scale_in_place(rhs_s, s);
+                self.inv_trans_scalar_wind_opt_vor_into_with_workspace(
+                    T::as_float_slice(c_s),
+                    count,
+                    None,
+                    T::as_float_slice(rhs_s),
+                    count,
+                    T::as_float_slice_mut(&mut chi_out[g0..g1]),
+                    T::as_float_slice_mut(&mut grad_chi_u[g0..g1]),
+                    T::as_float_slice_mut(&mut grad_chi_v[g0..g1]),
+                    &mut ws,
+                )?;
+            } else {
+                scale_in_place(rhs_s, s);
+                self.vordiv_synthesis_opt_vor_into_with_workspace(
+                    None,
+                    T::as_float_slice(rhs_s),
+                    count,
+                    T::as_float_slice_mut(&mut grad_chi_u[g0..g1]),
+                    T::as_float_slice_mut(&mut grad_chi_v[g0..g1]),
+                    &mut ws,
+                )?;
             }
-
-            // Scale spectral divergence by `s` before vector synthesis so `vordiv_synthesis_into`
-            // outputs `s * grad_{RA}(nabla_{RA}^{-2} rhs') = grad_a(nabla_a^{-2} rhs')` directly.
-            scale_in_place(rhs_s, s);
-            let g_len = count * npoints;
-            let grad_s = &mut grad_uv_chunk[..2 * g_len];
-            self.vordiv_synthesis_into(&vor_zero[..s_len], rhs_s, count, grad_s)?;
-            grad_chi_u[g0..g1].copy_from_slice(&grad_s[..g_len]);
-            grad_chi_v[g0..g1].copy_from_slice(&grad_s[g_len..2 * g_len]);
 
             f0 += count;
         }
@@ -653,36 +671,62 @@ impl SpectralPlan {
                 let zcmslp = constants.rcmslp0 / (constants.r_dry * constants.rtsur_k);
                 let mut phi_work = if let Some(o) = orog {
                     let mut buf = vec![T::ZERO; grid_total];
-                    par_chunks_mut(
-                        &mut buf,
-                        npoints,
-                        nfld > 1 && should_parallelize(grid_total),
-                        |start, b_f| {
-                            let l_f = &lnsp[start..start + npoints];
-                            let o_slice = if orog_broadcast {
-                                o
-                            } else {
-                                &o[start..start + npoints]
-                            };
-                            for i in 0..npoints {
-                                b_f[i] =
-                                    T::from_f64(l_f[i].to_f64() + zcmslp * o_slice[i].to_f64());
+                    if nfld == 1 && should_parallelize(npoints) {
+                        par_chunks_mut(&mut buf, CHUNK, true, |base, b_c| {
+                            let l_c = &lnsp[base..base + b_c.len()];
+                            let o_c = &o[base..base + b_c.len()];
+                            for i in 0..b_c.len() {
+                                b_c[i] = T::from_f64(l_c[i].to_f64() + zcmslp * o_c[i].to_f64());
                             }
-                        },
-                    );
+                        });
+                    } else {
+                        par_chunks_mut(
+                            &mut buf,
+                            npoints,
+                            nfld > 1 && should_parallelize(grid_total),
+                            |start, b_f| {
+                                let l_f = &lnsp[start..start + npoints];
+                                let o_slice = if orog_broadcast {
+                                    o
+                                } else {
+                                    &o[start..start + npoints]
+                                };
+                                for i in 0..npoints {
+                                    b_f[i] =
+                                        T::from_f64(l_f[i].to_f64() + zcmslp * o_slice[i].to_f64());
+                                }
+                            },
+                        );
+                    }
                     buf
                 } else {
                     lnsp.to_vec()
                 };
 
                 let calc_phi_rms = |phi_f: &[T]| -> f64 {
-                    let sum_sq: f64 = phi_f
-                        .iter()
-                        .map(|&v| {
-                            let x = v.to_f64();
-                            x * x
-                        })
-                        .sum();
+                    let sum_sq: f64 = if nfld == 1 && should_parallelize(npoints) {
+                        let nchunks = npoints.div_ceil(CHUNK);
+                        let partials = par_map_collect(nchunks, 1, true, |c| {
+                            let start = c * CHUNK;
+                            let end = (start + CHUNK).min(npoints);
+                            phi_f[start..end]
+                                .iter()
+                                .map(|&v| {
+                                    let x = v.to_f64();
+                                    x * x
+                                })
+                                .sum::<f64>()
+                        });
+                        partials.into_iter().sum()
+                    } else {
+                        phi_f
+                            .iter()
+                            .map(|&v| {
+                                let x = v.to_f64();
+                                x * x
+                            })
+                            .sum()
+                    };
                     (sum_sq * inv_npoints).sqrt().max(1.0_f64)
                 };
                 let phi_rms: Vec<f64> =
@@ -693,6 +737,7 @@ impl SpectralPlan {
                 let chunk = self.choose_field_chunk(nfld, 2).max(1);
                 let mut phi_spec = vec![T::ZERO; chunk * nspec2];
                 let mut lap_spec = vec![T::ZERO; chunk * nspec2];
+                let mut ws = SpectralWorkspace::new();
                 let s = constants.radius_scale();
                 let inv_s2 = 1.0_f64 / (s * s);
                 let mut f0 = 0_usize;
@@ -703,23 +748,49 @@ impl SpectralPlan {
                     let s_len = count * nspec2;
                     let p_s = &mut phi_spec[..s_len];
                     let l_s = &mut lap_spec[..s_len];
-                    self.fit_into(&phi_work[g0..g1], count, p_s)?;
+                    self.fit_into_with_workspace(
+                        T::as_float_slice(&phi_work[g0..g1]),
+                        count,
+                        T::as_float_slice_mut(p_s),
+                        &mut ws,
+                    )?;
                     apply_laplacian_into(p_s, count, trunc, l_s)?;
                     scale_in_place(l_s, inv_s2);
                     // Reuse `phi_work` buffer for `zgp` synthesis and in-place weight calculation.
-                    self.synthesis_into(l_s, count, &mut phi_work[g0..g1])?;
+                    self.synthesis_into_with_workspace(
+                        T::as_float_slice(l_s),
+                        count,
+                        T::as_float_slice_mut(&mut phi_work[g0..g1]),
+                        &mut ws,
+                    )?;
                     f0 += count;
                 }
 
                 let a = constants.earth_radius_m;
                 let calc_zgp = |pw_f: &mut [T]| -> f64 {
-                    let mut max_abs = 0.0_f64;
-                    for slot in pw_f.iter_mut() {
-                        let val = slot.to_f64().abs();
-                        max_abs = max_abs.max(val);
-                        *slot = T::from_f64(val.sqrt());
+                    if nfld == 1 && should_parallelize(npoints) {
+                        let mut partials = vec![0.0_f64; npoints.div_ceil(CHUNK)];
+                        let jobs: Vec<(&mut [T], &mut f64)> =
+                            pw_f.chunks_mut(CHUNK).zip(partials.iter_mut()).collect();
+                        par_for_each_vec(jobs, true, |(pw_c, out_max)| {
+                            let mut max_abs = 0.0_f64;
+                            for slot in pw_c.iter_mut() {
+                                let val = slot.to_f64().abs();
+                                max_abs = max_abs.max(val);
+                                *slot = T::from_f64(val.sqrt());
+                            }
+                            *out_max = max_abs;
+                        });
+                        partials.into_iter().fold(0.0_f64, f64::max)
+                    } else {
+                        let mut max_abs = 0.0_f64;
+                        for slot in pw_f.iter_mut() {
+                            let val = slot.to_f64().abs();
+                            max_abs = max_abs.max(val);
+                            *slot = T::from_f64(val.sqrt());
+                        }
+                        max_abs
                     }
-                    max_abs
                 };
                 let mut zgp_max_abs = vec![0.0_f64; nfld];
                 let zgp_jobs: Vec<(&mut [T], &mut f64)> = phi_work
@@ -755,25 +826,77 @@ impl SpectralPlan {
                                            dp_f: &mut [T]|
                  -> Result<(f64, f64)> {
                     let lambda = dm[f] / zglbnrm[f];
-                    let mut sum_sq_diff = 0.0_f64;
-                    let mut sum_sq_fld = 0.0_f64;
-                    let mut max_d = 0.0_f64;
-                    for i in 0..npoints {
-                        let p0 = ps_f[i];
-                        let delta = -lambda * pw_f[i].to_f64();
-                        let ps_new = p0 + delta;
-                        if !ps_new.is_finite() || ps_new <= 0.0_f64 {
-                            return Err(FullposError::NumericalError(format!(
-                                "weighted GPMASSCOR produced non-positive surface pressure {ps_new} at field {f} point {i}"
-                            )));
+                    let (sum_sq_diff, sum_sq_fld, max_d) = if nfld == 1
+                        && should_parallelize(npoints)
+                    {
+                        let mut partials =
+                            vec![(0.0_f64, 0.0_f64, 0.0_f64); npoints.div_ceil(CHUNK)];
+                        let jobs: Vec<_> = ps_f
+                            .chunks_mut(CHUNK)
+                            .zip(pw_f.chunks(CHUNK))
+                            .zip(lc_f.chunks_mut(CHUNK))
+                            .zip(dp_f.chunks_mut(CHUNK))
+                            .zip(partials.iter_mut())
+                            .enumerate()
+                            .map(|(c, ((((pc, pw_c), lc_c), dp_c), out_p))| {
+                                (c * CHUNK, pc, pw_c, lc_c, dp_c, out_p)
+                            })
+                            .collect();
+                        try_par_for_each_vec(
+                            jobs,
+                            true,
+                            |(base, pc, pw_c, lc_c, dp_c, out_p)| -> Result<()> {
+                                let mut s_d = 0.0_f64;
+                                let mut s_f = 0.0_f64;
+                                let mut m_d = 0.0_f64;
+                                for i in 0..pc.len() {
+                                    let p0 = pc[i];
+                                    let delta = -lambda * pw_c[i].to_f64();
+                                    let ps_new = p0 + delta;
+                                    if !ps_new.is_finite() || ps_new <= 0.0_f64 {
+                                        return Err(FullposError::NumericalError(format!(
+                                                "weighted GPMASSCOR produced non-positive surface pressure {ps_new} at field {f} point {}",
+                                                base + i
+                                            )));
+                                    }
+                                    pc[i] = ps_new;
+                                    lc_c[i] = T::from_f64(ps_new.ln());
+                                    dp_c[i] = T::from_f64(delta);
+                                    s_d += delta * delta;
+                                    s_f += p0 * p0;
+                                    m_d = m_d.max(delta.abs());
+                                }
+                                *out_p = (s_d, s_f, m_d);
+                                Ok(())
+                            },
+                        )?;
+                        partials
+                            .into_iter()
+                            .fold((0.0_f64, 0.0_f64, 0.0_f64), |a, b| {
+                                (a.0 + b.0, a.1 + b.1, a.2.max(b.2))
+                            })
+                    } else {
+                        let mut s_d = 0.0_f64;
+                        let mut s_f = 0.0_f64;
+                        let mut m_d = 0.0_f64;
+                        for i in 0..npoints {
+                            let p0 = ps_f[i];
+                            let delta = -lambda * pw_f[i].to_f64();
+                            let ps_new = p0 + delta;
+                            if !ps_new.is_finite() || ps_new <= 0.0_f64 {
+                                return Err(FullposError::NumericalError(format!(
+                                        "weighted GPMASSCOR produced non-positive surface pressure {ps_new} at field {f} point {i}"
+                                    )));
+                            }
+                            ps_f[i] = ps_new;
+                            lc_f[i] = T::from_f64(ps_new.ln());
+                            dp_f[i] = T::from_f64(delta);
+                            s_d += delta * delta;
+                            s_f += p0 * p0;
+                            m_d = m_d.max(delta.abs());
                         }
-                        ps_f[i] = ps_new;
-                        lc_f[i] = T::from_f64(ps_new.ln());
-                        dp_f[i] = T::from_f64(delta);
-                        sum_sq_diff += delta * delta;
-                        sum_sq_fld += p0 * p0;
-                        max_d = max_d.max(delta.abs());
-                    }
+                        (s_d, s_f, m_d)
+                    };
                     let rms_diff = (sum_sq_diff * inv_npoints).sqrt();
                     let rms_fld = (sum_sq_fld * inv_npoints).sqrt();
                     Ok((100.0_f64 * max_d / rms_fld, 100.0_f64 * rms_diff / rms_fld))

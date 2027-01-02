@@ -391,7 +391,7 @@ pub(crate) fn leinv_scalar_m(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn vordiv_leinv_m(
     plan: &SpectralPlan,
-    vorticity: FloatSliceRef<'_>,
+    vorticity: Option<FloatSliceRef<'_>>,
     divergence: FloatSliceRef<'_>,
     cnt: usize,
     m: usize,
@@ -434,7 +434,7 @@ pub(crate) fn vordiv_leinv_m(
         let v_m = &mut s.v_m[..ext_len];
 
         match (vorticity, divergence) {
-            (FloatSliceRef::F32(vor_s), FloatSliceRef::F32(div_s)) => {
+            (Some(FloatSliceRef::F32(vor_s)), FloatSliceRef::F32(div_s)) => {
                 for local_p in 0..cnt {
                     let f_in = local_p * nspec2 + m_off;
                     for i in 0..in_len {
@@ -455,10 +455,50 @@ pub(crate) fn vordiv_leinv_m(
                     );
                 }
             }
-            (FloatSliceRef::F64(vor_s), FloatSliceRef::F64(div_s)) => {
+            (Some(FloatSliceRef::F64(vor_s)), FloatSliceRef::F64(div_s)) => {
                 for local_p in 0..cnt {
                     let f_in = local_p * nspec2 + m_off;
                     vor_m.copy_from_slice(&vor_s[f_in..f_in + in_len]);
+                    div_m.copy_from_slice(&div_s[f_in..f_in + in_len]);
+                    vdtuv_m(&plan.geometry, m, vor_m, div_m, u_m, v_m, trunc + 1);
+                    pack_pair_m_to_sym_asym(
+                        m,
+                        n_sym,
+                        n_asym,
+                        local_p,
+                        cnt + local_p,
+                        u_m,
+                        v_m,
+                        &mut bs,
+                        Some(&mut ba),
+                    );
+                }
+            }
+            (None, FloatSliceRef::F32(div_s)) => {
+                vor_m.fill(0.0_f64);
+                for local_p in 0..cnt {
+                    let f_in = local_p * nspec2 + m_off;
+                    for i in 0..in_len {
+                        div_m[i] = f64::from(div_s[f_in + i]);
+                    }
+                    vdtuv_m(&plan.geometry, m, vor_m, div_m, u_m, v_m, trunc + 1);
+                    pack_pair_m_to_sym_asym(
+                        m,
+                        n_sym,
+                        n_asym,
+                        local_p,
+                        cnt + local_p,
+                        u_m,
+                        v_m,
+                        &mut bs,
+                        Some(&mut ba),
+                    );
+                }
+            }
+            (None, FloatSliceRef::F64(div_s)) => {
+                vor_m.fill(0.0_f64);
+                for local_p in 0..cnt {
+                    let f_in = local_p * nspec2 + m_off;
                     div_m.copy_from_slice(&div_s[f_in..f_in + in_len]);
                     vdtuv_m(&plan.geometry, m, vor_m, div_m, u_m, v_m, trunc + 1);
                     pack_pair_m_to_sym_asym(
