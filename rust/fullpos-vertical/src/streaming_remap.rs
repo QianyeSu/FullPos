@@ -2242,13 +2242,18 @@ impl StreamingVerticalInterpAccumulator {
         Ok(())
     }
 
-    fn consume_raw_buffers(&mut self) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
+    fn ensure_finalizable(&self) -> Result<()> {
         ensure_not_consumed(self.consumed)?;
         if !self.seam.is_complete() {
             return Err(FullposError::InvalidArgument(
                 "finalize called before all vertical levels were ingested".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    fn consume_raw_buffers(&mut self) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
+        self.ensure_finalizable()?;
         let is_ppuv = matches!(self.mode, VerticalStreamInterpMode::Ppuv);
         let out0_raw = std::mem::take(&mut self.out0);
         let out1_raw = std::mem::take(&mut self.out1);
@@ -2275,15 +2280,22 @@ impl StreamingVerticalInterpAccumulator {
     ) -> Result<(InterpOutBuf, Option<InterpOutBuf>)> {
         let downcast_f32 = self.input_itemsize == 4;
         if !consume {
+            if downcast_f32 {
+                self.ensure_finalizable()?;
+                let opt1 = if matches!(self.mode, VerticalStreamInterpMode::Ppuv) {
+                    Some(InterpOutBuf::F32(
+                        self.out1.iter().map(|&x| x as f32).collect(),
+                    ))
+                } else {
+                    None
+                };
+                return Ok((
+                    InterpOutBuf::F32(self.out0.iter().map(|&x| x as f32).collect()),
+                    opt1,
+                ));
+            }
             let (out0, opt1) = self.finalize()?;
-            return if downcast_f32 {
-                Ok((
-                    InterpOutBuf::F32(out0.into_iter().map(|x| x as f32).collect()),
-                    opt1.map(|v| InterpOutBuf::F32(v.into_iter().map(|x| x as f32).collect())),
-                ))
-            } else {
-                Ok((InterpOutBuf::F64(out0), opt1.map(InterpOutBuf::F64)))
-            };
+            return Ok((InterpOutBuf::F64(out0), opt1.map(InterpOutBuf::F64)));
         }
         let (out0_raw, opt1_raw) = self.consume_raw_buffers()?;
         if downcast_f32 {
@@ -2359,12 +2371,7 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
     }
 
     fn finalize(&self) -> Result<Self::Output> {
-        ensure_not_consumed(self.consumed)?;
-        if !self.seam.is_complete() {
-            return Err(FullposError::InvalidArgument(
-                "finalize called before all vertical levels were ingested".to_string(),
-            ));
-        }
+        self.ensure_finalizable()?;
         let opt1 = if matches!(self.mode, VerticalStreamInterpMode::Ppuv) {
             Some(self.out1.clone())
         } else {
