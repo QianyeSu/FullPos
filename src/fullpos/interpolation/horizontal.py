@@ -2926,6 +2926,7 @@ def _rotate_field_tuple(
             chunk_size=chunk_size,
             operator_name="rotate_field",
             n_active_fields=len(arrs),
+            fixed_table_bytes=0,
             inputs_contiguous=inputs_contig,
             rust_self_chunked=True,
         )
