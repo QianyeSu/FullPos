@@ -3635,12 +3635,11 @@ fn update_boundary_inplace<T: FullposFloat>(
     } else {
         n_inner
     };
-    par_chunks_mut_2(vals, at_edge, chunk, parallelize, |t_idx, vc, ec| {
+    par_chunks_mut_2(vals, at_edge, chunk, parallelize, |chunk_start, vc, ec| {
         let mut local_nan = false;
         if n_inner == 1 {
-            let start = t_idx * chunk;
             for lj in 0..vc.len() {
-                let base = (start + lj) * n_half;
+                let base = (chunk_start + lj) * n_half;
                 let (v, e) = boundary_finite_1d(src, base, n_half, from_start);
                 if v.is_finite() {
                     vc[lj] = v;
@@ -3651,12 +3650,11 @@ fn update_boundary_inplace<T: FullposFloat>(
                 }
             }
         } else {
-            let (o, i_start) = if n_outer == 1 {
-                (0, t_idx * chunk)
+            let (p_base, i_start) = if n_outer == 1 {
+                (0, chunk_start)
             } else {
-                (t_idx, 0)
+                (chunk_start * n_half, 0)
             };
-            let p_base = o * n_half * n_inner;
             let edge_off = if from_start {
                 p_base
             } else {
@@ -3705,13 +3703,12 @@ fn fill_nan_fallback_inplace<T: FullposFloat>(
     } else {
         n_inner
     };
-    par_chunks_mut_2(vals, at_edge, chunk, parallelize, |t_idx, vc, ec| {
+    par_chunks_mut_2(vals, at_edge, chunk, parallelize, |chunk_start, vc, ec| {
         let mut local_nan = false;
         if n_inner == 1 {
-            let start = t_idx * chunk;
             for lj in 0..vc.len() {
                 if !vc[lj].is_finite() {
-                    let base = (start + lj) * n_half;
+                    let base = (chunk_start + lj) * n_half;
                     let (v, _) = boundary_finite_1d(src, base, n_half, from_start);
                     if v.is_finite() {
                         vc[lj] = v;
@@ -3722,12 +3719,11 @@ fn fill_nan_fallback_inplace<T: FullposFloat>(
                 }
             }
         } else {
-            let (o, i_start) = if n_outer == 1 {
-                (0, t_idx * chunk)
+            let (p_base, i_start) = if n_outer == 1 {
+                (0, chunk_start)
             } else {
-                (t_idx, 0)
+                (chunk_start * n_half, 0)
             };
-            let p_base = o * n_half * n_inner;
             for lj in 0..vc.len() {
                 if !vc[lj].is_finite() {
                     let (v, _) = boundary_finite_strided(
