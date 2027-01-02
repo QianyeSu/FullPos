@@ -341,13 +341,20 @@ def test_unapproved_detach_tightened_to_lib_rs_and_local_paths_covers_docs_root(
 
     docs_dir = tmp_path / "docs"
     docs_dir.mkdir()
+    docker_dir = tmp_path / "docker"
+    docker_dir.mkdir()
     leaked_docs = "/" + "Users/demo/project"
     leaked_root = "/" + "Volumes/DemoDrive/repo"
+    leaked_docker = "/" + "Users/builder/cache"
     (docs_dir / "note.md").write_text(f"see {leaked_docs}\n", encoding="utf-8")
     (tmp_path / "README.md").write_text(f"at {leaked_root}\n", encoding="utf-8")
+    (docker_dir / "Dockerfile.manylinux2014_x86_64").write_text(
+        f"# copied from {leaked_docker}\n", encoding="utf-8"
+    )
     path_errs = guardrails.scan_local_paths(tmp_path)
     assert any("docs/note.md:1" in e for e in path_errs)
     assert any("README.md:1" in e for e in path_errs)
+    assert any("docker/Dockerfile.manylinux2014_x86_64:1" in e for e in path_errs)
     assert all("\\" not in e for e in path_errs)
 
 

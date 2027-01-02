@@ -68,8 +68,6 @@ GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     "pyproject.toml",
     ".cargo/*",
     ".cargo/**",
-    ".github/requirements/*",
-    ".github/requirements/**",
     ".github/workflows/ci.yml",
 )
 
@@ -268,6 +266,20 @@ def build_verification_plan(
             rust_test = True
             type_check = True
             python_test = True
+            continue
+
+        if fnmatch.fnmatch(path, ".github/requirements/smoke-test*.txt"):
+            continue
+
+        if path == ".github/requirements/type-check.txt":
+            type_check = True
+            continue
+
+        if path == ".github/requirements/test-constraints.txt":
+            python_test = True
+            continue
+
+        if path.startswith("docker/"):
             continue
 
         if path.startswith("rust/"):
