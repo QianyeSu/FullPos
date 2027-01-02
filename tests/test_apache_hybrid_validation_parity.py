@@ -851,14 +851,43 @@ def test_hybrid_rh_w_and_target_pressure_reject_invalid_half_pressures(
             if use_dask:
                 res.compute()
 
-    # Direct tolerant helper across all-valid, mixed-NaN, and all-invalid surface pressures.
+    # Direct tolerant helper across all-valid, mixed-NaN, all-invalid, and ncol==0 surface pressures.
     for ps_case in (
         np.array([101_000.0, 98_000.0]),
         np.array([101_000.0, np.nan]),
         np.array([np.nan, -1.0]),
+        np.array([], dtype=np.float64),
     ):
         with pytest.raises(ValueError):
             compute_target_full_level_pressures_tolerant(ak_bad, bk, ps_case)
+
+    # Empty ncol == 0 inputs also reject invalid hybrid coefficients consistently.
+    t_empty = t.isel(x=slice(0, 0))
+    q_empty = q.isel(x=slice(0, 0))
+    ps_empty = ps.isel(x=slice(0, 0))
+    with pytest.raises(ValueError):
+        diagnose_relative_humidity(
+            t_empty,
+            q_empty,
+            hybrid_coefficients=(ak_bad, bk),
+            surface_pressure=ps_empty,
+        )
+    with pytest.raises(ValueError):
+        diagnose_vertical_velocity(
+            q_empty,
+            temperature=t_empty,
+            output="w",
+            hybrid_coefficients=(ak_bad, bk),
+            surface_pressure=ps_empty,
+        )
+    with pytest.raises(ValueError):
+        interpolate_to_model_levels(
+            q_empty,
+            hybrid_coefficients=(ak, bk),
+            target_hybrid_coefficients=(ak_bad, bk),
+            surface_pressure=ps_empty,
+            target_surface_pressure=ps_empty,
+        )
 
     # Valid reversed hybrid ordering continues to succeed and matches top-down.
     p_top = compute_target_full_level_pressures_tolerant(
