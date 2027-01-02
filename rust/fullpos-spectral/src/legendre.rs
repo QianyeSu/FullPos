@@ -122,13 +122,14 @@ fn legendre_band_ranges(nlat: usize, use_par: bool) -> Vec<(usize, usize)> {
     let target_bands = threads.saturating_mul(4).max(1);
     let config_tile = fullpos_core::runtime_config::legendre_setup_lat_tile().max(1);
     let min_band_for_cap = nlat.div_ceil(target_bands);
-    let raw_band = config_tile.max(min_band_for_cap);
+    let raw_band = config_tile.max(min_band_for_cap).min(nlat);
     let band_size = if raw_band >= STRIP_LATS {
-        raw_band.div_ceil(STRIP_LATS) * STRIP_LATS
+        raw_band.div_ceil(STRIP_LATS).saturating_mul(STRIP_LATS)
     } else {
         raw_band
     }
-    .min(nlat);
+    .min(nlat)
+    .max(1);
 
     let mut ranges = Vec::with_capacity(nlat.div_ceil(band_size));
     let mut start = 0_usize;
@@ -1802,5 +1803,17 @@ mod tests {
             + scratch.sin_k.len())
             * std::mem::size_of::<[f64; STRIP_LATS]>();
         assert_eq!(actual_bytes, RollingStripScratch::total_bytes(1280));
+    }
+
+    #[test]
+    fn legendre_band_ranges_handles_extreme_tile_without_overflow() {
+        crate::with_runtime_config(
+            |cfg| cfg.legendre_setup_lat_tile = usize::MAX,
+            || {
+                assert_eq!(legendre_band_ranges(0, true), Vec::<(usize, usize)>::new());
+                assert_eq!(legendre_band_ranges(17, false), vec![(0, 17)]);
+                assert_eq!(legendre_band_ranges(17, true), vec![(0, 17)]);
+            },
+        );
     }
 }
