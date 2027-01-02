@@ -95,38 +95,13 @@ impl Default for HorizontalSurfaceConstants {
 impl HorizontalSurfaceConstants {
     /// Validate that all fields are finite and satisfy physical positivity/bound invariants.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("von_karman", self.von_karman),
-            ("es_triple_point", self.es_triple_point),
-            ("r3les", self.r3les),
-            ("r3ies", self.r3ies),
-            ("rtice_offset", self.rtice_offset),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "HorizontalSurfaceConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [
-            ("louis_b", self.louis_b),
-            ("louis_c", self.louis_c),
-            ("louis_d", self.louis_d),
-        ] {
-            if !val.is_finite() || val < 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "HorizontalSurfaceConstants.{name} must be finite and non-negative, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [("r4les", self.r4les), ("r4ies", self.r4ies)] {
-            if !val.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "HorizontalSurfaceConstants.{name} must be finite, got {val}"
-                )));
-            }
-        }
-        Ok(())
+        fullpos_core::validate_const_fields!(
+            self,
+            "HorizontalSurfaceConstants",
+            Positive: [von_karman, es_triple_point, r3les, r3ies, rtice_offset],
+            NonNegative: [louis_b, louis_c, louis_d],
+            Finite: [r4les, r4ies],
+        )
     }
 
     /// Return `true` when every field equals the OpenIFS CY49R1 default bit-for-bit.

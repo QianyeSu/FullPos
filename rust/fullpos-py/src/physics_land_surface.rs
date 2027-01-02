@@ -1,8 +1,6 @@
 //! PyO3 bindings for OpenIFS CY50R1 land-surface & surface-energy-balance routines:
 //! `VSFLX`, `VLAMSK`, `SURFSEB_CTL`, `VSURF`, `VEVAP`, `CANALB`, `SPPGUST`.
 
-use std::collections::HashSet;
-
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::land_surface::{
     diagnose_skin_conductivity_batch_with_constants,
@@ -16,15 +14,15 @@ use fullpos_physics::land_surface::{
 };
 use fullpos_physics::moist_thermo::MoistThermoConstants as RustMoistThermoConstants;
 use numpy::Element;
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
-use crate::constants::extract_constants;
-use crate::ffi::{
-    borrow_1d, dispatch_f32_f64, extract_mapping_items, extract_opt_f64, into_pyarray_dyn,
-    unknown_key_err, BufND, FfiFloat,
+use crate::const_desc::{
+    py_const_overrides_f64, py_const_parse_kwargs_f64, py_const_parse_mapping_f64, py_const_reduce,
+    py_const_repr_f64, py_const_to_dict_f64,
 };
+use crate::constants::extract_constants;
+use crate::ffi::{borrow_1d, dispatch_f32_f64, into_pyarray_dyn, BufND, FfiFloat};
 use crate::{detach_scoped, error_to_py};
 
 use super::physics_convection::{borrow_opt_elem, borrow_req_elem};
@@ -71,8 +69,16 @@ macro_rules! define_land_surface_constants_bindings {
             [$(c.$field),+]
         }
 
-        fn ls_f64_muts<'a>(c: &'a mut RustLandSurfaceConstants) -> [&'a mut f64; N_LS_FIELDS] {
-            [$(&mut c.$field),+]
+        fn ls_from_arr(vals: &[f64; N_LS_FIELDS]) -> PyResult<RustLandSurfaceConstants> {
+            let mut inner = RustLandSurfaceConstants::default();
+            let mut i = 0usize;
+            $(
+                inner.$field = vals[i];
+                i += 1;
+            )+
+            let _ = i;
+            inner.validate().map_err(error_to_py)?;
+            Ok(inner)
         }
 
         #[pymethods]
@@ -85,10 +91,18 @@ macro_rules! define_land_surface_constants_bindings {
             )+
 
             #[new]
-            #[pyo3(signature = (*, $($field = None),+))]
-            #[allow(clippy::too_many_arguments)]
-            fn new($($field: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
-                apply_ls_kwargs(RustLandSurfaceConstants::default(), &[$($field),+])
+            #[pyo3(signature = (**kwargs))]
+            fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                let mut vals = ls_f64_values(&RustLandSurfaceConstants::default());
+                py_const_parse_kwargs_f64(
+                    "LandSurfaceConstants",
+                    kwargs,
+                    LAND_SURFACE_FIELDS,
+                    &mut vals,
+                )?;
+                Ok(Self {
+                    inner: ls_from_arr(&vals)?,
+                })
             }
 
             #[classmethod]
@@ -107,28 +121,45 @@ macro_rules! define_land_surface_constants_bindings {
             }
 
             fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                ls_to_dict(py, &ls_f64_values(&self.inner))
+                py_const_to_dict_f64(py, LAND_SURFACE_FIELDS, &ls_f64_values(&self.inner))
             }
 
             fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                ls_overrides_dict(py, &ls_f64_values(&self.inner))
+                py_const_overrides_f64(
+                    py,
+                    LAND_SURFACE_FIELDS,
+                    &ls_f64_values(&self.inner),
+                    &ls_f64_values(&RustLandSurfaceConstants::default()),
+                )
             }
 
-            #[pyo3(signature = (*, $($field = None),+))]
-            #[allow(clippy::too_many_arguments)]
-            fn replace(&self, $($field: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
-                apply_ls_kwargs(self.inner, &[$($field),+])
+            #[pyo3(signature = (**kwargs))]
+            fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                let mut vals = ls_f64_values(&self.inner);
+                py_const_parse_kwargs_f64(
+                    "LandSurfaceConstants",
+                    kwargs,
+                    LAND_SURFACE_FIELDS,
+                    &mut vals,
+                )?;
+                Ok(Self {
+                    inner: ls_from_arr(&vals)?,
+                })
             }
 
             fn __repr__(&self) -> String {
-                ls_repr(&self.inner)
+                py_const_repr_f64(
+                    "LandSurfaceConstants",
+                    self.inner.is_default(),
+                    LAND_SURFACE_FIELDS,
+                    &ls_f64_values(&self.inner),
+                    &ls_f64_values(&RustLandSurfaceConstants::default()),
+                )
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-                let py = slf.py();
-                let from_mapping = slf.get_type().getattr("from_mapping")?;
-                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
-                PyTuple::new(py, [from_mapping, args.into_any()])
+                let dict = slf.borrow().to_dict(slf.py())?;
+                py_const_reduce(&slf.get_type(), dict)
             }
         }
     };
@@ -139,30 +170,15 @@ pub(crate) fn parse_land_surface_constants_mapping(
     py: Python<'_>,
     mapping: &Bound<'_, PyAny>,
 ) -> PyResult<RustLandSurfaceConstants> {
-    let items = extract_mapping_items(py, mapping, "LandSurfaceConstants")?;
-    let mut seen: HashSet<&'static str> = HashSet::with_capacity(N_LS_FIELDS);
-    let mut inner = RustLandSurfaceConstants::default();
-    let slots = ls_f64_muts(&mut inner);
-    for (k, v) in items {
-        let Some(idx) = LAND_SURFACE_FIELDS.iter().position(|&f| f == k.as_str()) else {
-            return Err(unknown_key_err(
-                "LandSurfaceConstants",
-                &k,
-                LAND_SURFACE_FIELDS,
-            ));
-        };
-        let canon = LAND_SURFACE_FIELDS[idx];
-        if !seen.insert(canon) {
-            return Err(PyValueError::new_err(format!(
-                "duplicate LandSurfaceConstants field {k:?}"
-            )));
-        }
-        if let Some(parsed) = extract_opt_f64(Some(&v), canon)? {
-            *slots[idx] = parsed;
-        }
-    }
-    inner.validate().map_err(error_to_py)?;
-    Ok(inner)
+    let mut vals = ls_f64_values(&RustLandSurfaceConstants::default());
+    py_const_parse_mapping_f64(
+        py,
+        "LandSurfaceConstants",
+        mapping,
+        LAND_SURFACE_FIELDS,
+        &mut vals,
+    )?;
+    ls_from_arr(&vals)
 }
 
 pub(crate) fn extract_land_surface_constants(
@@ -177,64 +193,6 @@ pub(crate) fn extract_land_surface_constants(
     }
     let parsed = parse_land_surface_constants_mapping(py, val)?;
     Ok((!parsed.is_default()).then_some(parsed))
-}
-
-#[inline(never)]
-fn apply_ls_kwargs(
-    mut inner: RustLandSurfaceConstants,
-    vals: &[Option<&Bound<'_, PyAny>>],
-) -> PyResult<LandSurfaceConstants> {
-    for ((&name, opt), slot) in LAND_SURFACE_FIELDS
-        .iter()
-        .zip(vals.iter().copied())
-        .zip(ls_f64_muts(&mut inner))
-    {
-        if let Some(v) = extract_opt_f64(opt, name)? {
-            *slot = v;
-        }
-    }
-    inner.validate().map_err(error_to_py)?;
-    Ok(LandSurfaceConstants { inner })
-}
-
-#[inline(never)]
-fn ls_to_dict<'py>(py: Python<'py>, vals: &[f64; N_LS_FIELDS]) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    for (&name, &val) in LAND_SURFACE_FIELDS.iter().zip(vals.iter()) {
-        d.set_item(name, val)?;
-    }
-    Ok(d)
-}
-
-#[inline(never)]
-fn ls_overrides_dict<'py>(
-    py: Python<'py>,
-    vals: &[f64; N_LS_FIELDS],
-) -> PyResult<Bound<'py, PyDict>> {
-    let defs = ls_f64_values(&RustLandSurfaceConstants::default());
-    let d = PyDict::new(py);
-    for ((&name, &val), &dval) in LAND_SURFACE_FIELDS.iter().zip(vals.iter()).zip(defs.iter()) {
-        if val != dval {
-            d.set_item(name, val)?;
-        }
-    }
-    Ok(d)
-}
-
-#[inline(never)]
-fn ls_repr(c: &RustLandSurfaceConstants) -> String {
-    if c.is_default() {
-        return "LandSurfaceConstants()".to_string();
-    }
-    let vals = ls_f64_values(c);
-    let defs = ls_f64_values(&RustLandSurfaceConstants::default());
-    let mut parts = Vec::new();
-    for ((&name, &val), &dval) in LAND_SURFACE_FIELDS.iter().zip(vals.iter()).zip(defs.iter()) {
-        if val != dval {
-            parts.push(format!("{name}={val:?}"));
-        }
-    }
-    format!("LandSurfaceConstants({})", parts.join(", "))
 }
 
 define_land_surface_constants_bindings!(

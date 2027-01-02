@@ -20,6 +20,7 @@ pub mod streaming;
 pub mod thermo;
 pub mod thermo_constants;
 pub mod thread_pool;
+pub mod validate;
 
 pub use col_tile::{
     gather_level_major_tile, gather_level_major_tile_f64, split_col_tiles, split_opt_col_tiles,
@@ -68,6 +69,7 @@ pub use thread_pool::{
     active_rayon_threads, clear_pool_cache, current_scoped_threads, run_with_resolved,
     run_with_resolved_dyn, run_with_threads, set_scoped_threads, sync_pool_cache_limit,
 };
+pub use validate::{validate_array_fields, validate_fields, FieldBound};
 
 #[cfg(test)]
 mod tests {

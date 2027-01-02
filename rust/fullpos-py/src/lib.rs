@@ -11,6 +11,7 @@ mod area;
 mod circulation;
 mod column_integral;
 mod conservative_fct;
+mod const_desc;
 mod constants;
 mod cubed_sphere;
 mod ffi;

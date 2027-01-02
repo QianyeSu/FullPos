@@ -69,19 +69,11 @@ impl Default for SolarZenithConstants {
 impl SolarZenithConstants {
     /// Validate that all solar zenith angle constants are finite and positive.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("rday", self.rday),
-            ("min_cos_decl_eps", self.min_cos_decl_eps),
-            ("min_cos_lat_eps", self.min_cos_lat_eps),
-            ("min_hour_angle_span_rad", self.min_hour_angle_span_rad),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "SolarZenithConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
-        Ok(())
+        fullpos_core::validate_const_fields!(
+            self,
+            "SolarZenithConstants",
+            Positive: [rday, min_cos_decl_eps, min_cos_lat_eps, min_hour_angle_span_rad],
+        )
     }
 
     /// Return `true` when every field equals the OpenIFS CY50R1 default bit-for-bit.
@@ -202,64 +194,27 @@ impl Default for LiquidEffectiveRadiusConstants {
 impl LiquidEffectiveRadiusConstants {
     /// Validate that all liquid effective radius constants are finite and physically consistent.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("min_re_um", self.min_re_um),
-            ("max_re_um", self.max_re_um),
-            ("min_cloud_frac", self.min_cloud_frac),
-            ("rratsea", self.rratsea),
-            ("rratland", self.rratland),
-            ("rratdri", self.rratdri),
-            ("replog", self.replog),
-            ("repscw", self.repscw),
-            ("era15_ref_pressure_pa", self.era15_ref_pressure_pa),
-            ("sea_fixed_re_um", self.sea_fixed_re_um),
-            ("land_fixed_re_um", self.land_fixed_re_um),
-            ("wood_drizzle_exp", self.wood_drizzle_exp),
-            ("cube_root_exp", self.cube_root_exp),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "LiquidEffectiveRadiusConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
-        if !self.wood_drizzle_coeff.is_finite() || self.wood_drizzle_coeff < 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "LiquidEffectiveRadiusConstants.wood_drizzle_coeff must be finite and non-negative, got {}",
-                self.wood_drizzle_coeff
-            )));
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "LiquidEffectiveRadiusConstants",
+            Positive: [
+                min_re_um, max_re_um, min_cloud_frac, rratsea, rratland, rratdri,
+                replog, repscw, era15_ref_pressure_pa, sea_fixed_re_um,
+                land_fixed_re_um, wood_drizzle_exp, cube_root_exp,
+            ],
+            NonNegative: [wood_drizzle_coeff],
+            UnitInterval: [land_threshold],
+            Finite: [
+                rccnsea, rccnlnd, era15_base_re_um, era15_pressure_slope,
+                spp_mu, spp_xmag, martin_sea_c2, martin_sea_c1, martin_sea_c0,
+                martin_land_c2, martin_land_c1, martin_land_c0,
+            ],
+        )?;
         if self.max_re_um < self.min_re_um {
             return Err(FullposError::InvalidArgument(format!(
                 "LiquidEffectiveRadiusConstants.max_re_um ({}) must be >= min_re_um ({})",
                 self.max_re_um, self.min_re_um
             )));
-        }
-        if !self.land_threshold.is_finite() || !(0.0..=1.0).contains(&self.land_threshold) {
-            return Err(FullposError::InvalidArgument(format!(
-                "LiquidEffectiveRadiusConstants.land_threshold must be in [0, 1], got {}",
-                self.land_threshold
-            )));
-        }
-        for (name, val) in [
-            ("rccnsea", self.rccnsea),
-            ("rccnlnd", self.rccnlnd),
-            ("era15_base_re_um", self.era15_base_re_um),
-            ("era15_pressure_slope", self.era15_pressure_slope),
-            ("spp_mu", self.spp_mu),
-            ("spp_xmag", self.spp_xmag),
-            ("martin_sea_c2", self.martin_sea_c2),
-            ("martin_sea_c1", self.martin_sea_c1),
-            ("martin_sea_c0", self.martin_sea_c0),
-            ("martin_land_c2", self.martin_land_c2),
-            ("martin_land_c1", self.martin_land_c1),
-            ("martin_land_c0", self.martin_land_c0),
-        ] {
-            if !val.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "LiquidEffectiveRadiusConstants.{name} must be finite, got {val}"
-                )));
-            }
         }
         Ok(())
     }
@@ -381,39 +336,21 @@ impl Default for IceEffectiveRadiusConstants {
 impl IceEffectiveRadiusConstants {
     /// Validate that all ice effective radius constants are finite and physically consistent.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("fixed_re_um", self.fixed_re_um),
-            ("liou_ou_min_um", self.liou_ou_min_um),
-            ("liou_ou_max_um", self.liou_ou_max_um),
-            ("jakob_klein_min_um", self.jakob_klein_min_um),
-            ("jakob_klein_max_um", self.jakob_klein_max_um),
-            ("rfacdice", self.rfacdice),
-            ("default_diameter_um", self.default_diameter_um),
-            ("rre2de", self.rre2de),
-            ("rminice", self.rminice),
-            ("min_polar_diameter_um", self.min_polar_diameter_um),
-            ("max_diameter_um", self.max_diameter_um),
-            ("min_cloud_frac", self.min_cloud_frac),
-            ("sun_rikus_a_coeff", self.sun_rikus_a_coeff),
-            ("sun_rikus_b_coeff", self.sun_rikus_b_coeff),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "IceEffectiveRadiusConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [
-            ("sun_rikus_a_exp", self.sun_rikus_a_exp),
-            ("sun_rikus_b_exp", self.sun_rikus_b_exp),
-            ("sun_rikus_t_ref_k", self.sun_rikus_t_ref_k),
-        ] {
-            if !val.is_finite() || val < 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "IceEffectiveRadiusConstants.{name} must be finite and non-negative, got {val}"
-                )));
-            }
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "IceEffectiveRadiusConstants",
+            Positive: [
+                fixed_re_um, liou_ou_min_um, liou_ou_max_um, jakob_klein_min_um,
+                jakob_klein_max_um, rfacdice, default_diameter_um, rre2de, rminice,
+                min_polar_diameter_um, max_diameter_um, min_cloud_frac,
+                sun_rikus_a_coeff, sun_rikus_b_coeff,
+            ],
+            NonNegative: [sun_rikus_a_exp, sun_rikus_b_exp, sun_rikus_t_ref_k],
+            Finite: [
+                max_temp_c, spp_mu, spp_xmag, liou_ou_c0, liou_ou_c1, liou_ou_c2,
+                liou_ou_c3, sun_rikus_t_offset_c0, sun_rikus_t_slope,
+            ],
+        )?;
         if self.liou_ou_max_um < self.liou_ou_min_um {
             return Err(FullposError::InvalidArgument(format!(
                 "IceEffectiveRadiusConstants.liou_ou_max_um ({}) must be >= liou_ou_min_um ({})",
@@ -432,23 +369,6 @@ impl IceEffectiveRadiusConstants {
                 "IceEffectiveRadiusConstants.max_diameter_um ({}) must be >= rminice and min_polar_diameter_um",
                 self.max_diameter_um
             )));
-        }
-        for (name, val) in [
-            ("max_temp_c", self.max_temp_c),
-            ("spp_mu", self.spp_mu),
-            ("spp_xmag", self.spp_xmag),
-            ("liou_ou_c0", self.liou_ou_c0),
-            ("liou_ou_c1", self.liou_ou_c1),
-            ("liou_ou_c2", self.liou_ou_c2),
-            ("liou_ou_c3", self.liou_ou_c3),
-            ("sun_rikus_t_offset_c0", self.sun_rikus_t_offset_c0),
-            ("sun_rikus_t_slope", self.sun_rikus_t_slope),
-        ] {
-            if !val.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "IceEffectiveRadiusConstants.{name} must be finite, got {val}"
-                )));
-            }
         }
         Ok(())
     }
@@ -602,70 +522,23 @@ impl Default for CdncActivationConstants {
 impl CdncActivationConstants {
     /// Validate that all CDNC / IN activation constants are finite and in physical bounds.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("zepsec", self.zepsec),
-            ("zepstau", self.zepstau),
-            ("rho_ice", self.rho_ice),
-            ("rho_liq", self.rho_liq),
-            ("rice_crit", self.rice_crit),
-            ("rliq_crit", self.rliq_crit),
-            ("wtot", self.wtot),
-            ("rclcrit", self.rclcrit),
-            ("rcldmax", self.rcldmax),
-            ("rlcritsnow", self.rlcritsnow),
-            ("rnice", self.rnice),
-            ("ccn_default_prog_cm3", self.ccn_default_prog_cm3),
-            ("ccn_min_clim_cm3", self.ccn_min_clim_cm3),
-            ("min_cloud_frac_prog", self.min_cloud_frac_prog),
-            ("t_homo_k", self.t_homo_k),
-            ("maermn_su", self.maermn_su),
-            ("maermn_ss", self.maermn_ss),
-            ("maermn_dd", self.maermn_dd),
-            ("maermn_bc", self.maermn_bc),
-            ("maermn_om", self.maermn_om),
-            ("warm_re_coeff", self.warm_re_coeff),
-            ("ou_liou_d_offset", self.ou_liou_d_offset),
-            ("ou_liou_d_slope", self.ou_liou_d_slope),
-            ("ou_liou_d_shift", self.ou_liou_d_shift),
-            ("ren_scrit_temp_scale", self.ren_scrit_temp_scale),
-            ("ren_ncrit_coeff", self.ren_ncrit_coeff),
-            ("autoconv_sphere_prefactor", self.autoconv_sphere_prefactor),
-            ("cube_root_exp", self.cube_root_exp),
-            ("eps_mol_ratio", self.eps_mol_ratio),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "CdncActivationConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [
-            ("rccnom", self.rccnom),
-            ("rccnss", self.rccnss),
-            ("rccnsu", self.rccnsu),
-            ("ren_ncrit_temp_exp", self.ren_ncrit_temp_exp),
-            ("ice_nucl_scale", self.ice_nucl_scale),
-        ] {
-            if !val.is_finite() || val < 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "CdncActivationConstants.{name} must be finite and non-negative, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [
-            ("liou_ou_c0", self.liou_ou_c0),
-            ("liou_ou_c1", self.liou_ou_c1),
-            ("liou_ou_c2", self.liou_ou_c2),
-            ("liou_ou_c3", self.liou_ou_c3),
-            ("menon_ccn_intercept", self.menon_ccn_intercept),
-            ("ren_scrit_intercept", self.ren_scrit_intercept),
-        ] {
-            if !val.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "CdncActivationConstants.{name} must be finite, got {val}"
-                )));
-            }
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "CdncActivationConstants",
+            Positive: [
+                zepsec, zepstau, rho_ice, rho_liq, rice_crit, rliq_crit, wtot, rclcrit,
+                rcldmax, rlcritsnow, rnice, ccn_default_prog_cm3, ccn_min_clim_cm3,
+                min_cloud_frac_prog, t_homo_k, maermn_su, maermn_ss, maermn_dd, maermn_bc,
+                maermn_om, warm_re_coeff, ou_liou_d_offset, ou_liou_d_slope, ou_liou_d_shift,
+                ren_scrit_temp_scale, ren_ncrit_coeff, autoconv_sphere_prefactor,
+                cube_root_exp, eps_mol_ratio,
+            ],
+            NonNegative: [rccnom, rccnss, rccnsu, ren_ncrit_temp_exp, ice_nucl_scale],
+            Finite: [
+                liou_ou_c0, liou_ou_c1, liou_ou_c2, liou_ou_c3,
+                menon_ccn_intercept, ren_scrit_intercept,
+            ],
+        )?;
         if self.eps_mol_ratio >= 1.0 {
             return Err(FullposError::InvalidArgument(format!(
                 "CdncActivationConstants.eps_mol_ratio must be in (0, 1), got {}",

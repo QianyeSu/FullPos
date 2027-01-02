@@ -22,11 +22,13 @@ use fullpos_core::{
     FullposFloat, Result,
 };
 
+use fullpos_core::validate_const_fields;
+
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
 use crate::execution::{
     validate_top_down_field, validate_top_down_tile, TopDownOrderField, VerticalOrder,
 };
-use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
+use crate::meteofrance_diag::{check_finite, check_nonneg};
 
 // ---------------------------------------------------------------------------
 // OpenIFS CY50R1 `SETRAN`, `RANDOM_NUMBERS_MIX`, and `MCICA_CLD_*` constants
@@ -143,21 +145,13 @@ impl McicaConstants {
                 self.cut
             )));
         }
-        for (name, val) in [
-            ("m2km", self.m2km),
-            ("rplrg", self.rplrg),
-            ("sigma_scale", self.sigma_scale),
-        ] {
-            check_pos("McicaConstants", name, val)?;
-        }
-        for (name, val) in [
-            ("seed_lon_scale", self.seed_lon_scale),
-            ("seed_lat_scale", self.seed_lat_scale),
-            ("sigma_offset", self.sigma_offset),
-        ] {
-            check_finite("McicaConstants", name, val)?;
-        }
-        check_nonneg("McicaConstants", "tstep", self.tstep)?;
+        validate_const_fields!(
+            self,
+            "McicaConstants",
+            Positive: [m2km, rplrg, sigma_scale],
+            Finite: [seed_lon_scale, seed_lat_scale, sigma_offset],
+            NonNegative: [tstep],
+        )?;
         validate_nindat(self.nindat)?;
         if self.nsssss < 0 {
             return Err(FullposError::InvalidArgument(format!(

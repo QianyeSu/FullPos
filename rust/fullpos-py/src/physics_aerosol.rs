@@ -1,8 +1,6 @@
 //! PyO3 bindings for Pure-Rust ECMWF OpenIFS CY49R1 aerosol surface emissions,
 //! 550 nm optical properties (`AER_RAD`), and 532 nm lidar backscatter (`AER_LIDSIM`).
 
-use std::collections::HashSet;
-
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::aerosol::{
     diagnose_aerosol_lidar_532nm_batch_with_constants,
@@ -18,10 +16,14 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
+use crate::const_desc::{
+    py_const_overrides_mixed, py_const_parse_kwargs_mixed, py_const_parse_mapping_mixed,
+    py_const_reduce, py_const_repr_mixed, py_const_to_dict_mixed, ConstKind, ConstOwned, ConstRef,
+};
 use crate::constants::extract_constants;
 use crate::ffi::{
-    dispatch_f32_f64, extract_mapping_items, extract_opt_f64, extract_opt_f64_array,
-    extract_opt_u64, into_pyarray1, into_pyarray_dyn, unknown_key_err, FfiFloat,
+    dispatch_f32_f64, extract_mapping_items, extract_opt_f64_array, into_pyarray1,
+    into_pyarray_dyn, unknown_key_err, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -42,58 +44,15 @@ fn parse_aerosol_constants_mapping(
     py: Python<'_>,
     mapping: &Bound<'_, PyAny>,
 ) -> PyResult<RustAerosolConstants> {
-    let items = extract_mapping_items(py, mapping, "AerosolConstants")?;
-    let mut seen: HashSet<&'static str> = HashSet::with_capacity(AEROSOL_ALL_FIELDS.len());
     let mut inner = RustAerosolConstants::default();
-    for (k, v) in items {
-        match k.as_str() {
-            "om_hydrophobic_rh_idx" => {
-                if !seen.insert("om_hydrophobic_rh_idx") {
-                    return Err(PyValueError::new_err(format!(
-                        "duplicate AerosolConstants field {k:?}"
-                    )));
-                }
-                if let Some(idx) = extract_opt_u64(Some(&v), "om_hydrophobic_rh_idx")? {
-                    inner.om_hydrophobic_rh_idx = usize::try_from(idx).map_err(|_| {
-                        PyValueError::new_err("om_hydrophobic_rh_idx exceeds usize::MAX")
-                    })?;
-                }
-            }
-            "dust_bin_weights" => {
-                if !seen.insert("dust_bin_weights") {
-                    return Err(PyValueError::new_err(format!(
-                        "duplicate AerosolConstants field {k:?}"
-                    )));
-                }
-                if let Some(arr) = extract_opt_f64_array::<3>(Some(&v), "dust_bin_weights")? {
-                    inner.dust_bin_weights = arr;
-                }
-            }
-            "grythe_d_um" => {
-                if !seen.insert("grythe_d_um") {
-                    return Err(PyValueError::new_err(format!(
-                        "duplicate AerosolConstants field {k:?}"
-                    )));
-                }
-                if let Some(arr) = extract_opt_f64_array::<3>(Some(&v), "grythe_d_um")? {
-                    inner.grythe_d_um = arr;
-                }
-            }
-            _ => {
-                let Some((canon, slot)) = aerosol_f64_mut(&mut inner, &k) else {
-                    return Err(unknown_key_err("AerosolConstants", &k, AEROSOL_ALL_FIELDS));
-                };
-                if !seen.insert(canon) {
-                    return Err(PyValueError::new_err(format!(
-                        "duplicate AerosolConstants field {k:?}"
-                    )));
-                }
-                if let Some(parsed) = extract_opt_f64(Some(&v), canon)? {
-                    *slot = parsed;
-                }
-            }
-        }
-    }
+    py_const_parse_mapping_mixed(
+        py,
+        "AerosolConstants",
+        mapping,
+        AEROSOL_ALL_FIELDS,
+        AEROSOL_ALL_KINDS,
+        &mut |i, v| aerosol_set_field(&mut inner, i, v),
+    )?;
     inner.validate().map_err(error_to_py)?;
     Ok(inner)
 }
@@ -114,52 +73,62 @@ fn extract_aerosol_constants(
 
 macro_rules! define_aerosol_constants_bindings {
     ($($field:ident),+ $(,)?) => {
-        const AEROSOL_F64_FIELDS: &[&str] = &[$(stringify!($field)),+];
         const AEROSOL_ALL_FIELDS: &[&str] = &[
             $(stringify!($field)),+,
             "om_hydrophobic_rh_idx",
             "dust_bin_weights",
             "grythe_d_um",
         ];
+        const AEROSOL_ALL_KINDS: &[ConstKind] = &[
+            $({ let _ = stringify!($field); ConstKind::F64 }),+,
+            ConstKind::Usize,
+            ConstKind::F64Arr3,
+            ConstKind::F64Arr3,
+        ];
 
-        fn aerosol_f64_mut<'a>(
-            c: &'a mut RustAerosolConstants,
-            key: &str,
-        ) -> Option<(&'static str, &'a mut f64)> {
-            match key {
-                $(stringify!($field) => Some((stringify!($field), &mut c.$field)),)+
-                _ => None,
-            }
+        fn aerosol_to_refs(c: &RustAerosolConstants) -> [ConstRef<'_>; AEROSOL_ALL_FIELDS.len()] {
+            [
+                $(ConstRef::F64(c.$field)),+,
+                ConstRef::Usize(c.om_hydrophobic_rh_idx),
+                ConstRef::F64Slice(&c.dust_bin_weights),
+                ConstRef::F64Slice(&c.grythe_d_um),
+            ]
         }
 
-        fn aerosol_f64_values(c: &RustAerosolConstants) -> [f64; AEROSOL_F64_FIELDS.len()] {
-            [$(c.$field),+]
+        fn aerosol_set_field(c: &mut RustAerosolConstants, idx: usize, val: ConstOwned) {
+            let mut i = 0usize;
+            $(
+                if idx == i {
+                    if let ConstOwned::F64(v) = val { c.$field = v; }
+                    return;
+                }
+                i += 1;
+            )+
+            if idx == i {
+                if let ConstOwned::Usize(v) = val { c.om_hydrophobic_rh_idx = v; }
+                return;
+            }
+            if idx == i + 1 {
+                if let ConstOwned::F64Arr3(v) = val { c.dust_bin_weights = v; }
+                return;
+            }
+            if idx == i + 2 {
+                if let ConstOwned::F64Arr3(v) = val { c.grythe_d_um = v; }
+            }
         }
 
         #[inline(never)]
         fn apply_aerosol_kwargs(
             mut inner: RustAerosolConstants,
-            vals: &[Option<&Bound<'_, PyAny>>],
-            om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
-            dust_bin_weights: Option<&Bound<'_, PyAny>>,
-            grythe_d_um: Option<&Bound<'_, PyAny>>,
+            kwargs: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<AerosolConstants> {
-            for (&name, opt) in AEROSOL_F64_FIELDS.iter().zip(vals.iter().copied()) {
-                if let Some(v) = extract_opt_f64(opt, name)? {
-                    let (_, slot) = aerosol_f64_mut(&mut inner, name).expect("valid field");
-                    *slot = v;
-                }
-            }
-            if let Some(idx) = extract_opt_u64(om_hydrophobic_rh_idx, "om_hydrophobic_rh_idx")? {
-                inner.om_hydrophobic_rh_idx = usize::try_from(idx)
-                    .map_err(|_| PyValueError::new_err("om_hydrophobic_rh_idx exceeds usize::MAX"))?;
-            }
-            if let Some(arr) = extract_opt_f64_array::<3>(dust_bin_weights, "dust_bin_weights")? {
-                inner.dust_bin_weights = arr;
-            }
-            if let Some(arr) = extract_opt_f64_array::<3>(grythe_d_um, "grythe_d_um")? {
-                inner.grythe_d_um = arr;
-            }
+            py_const_parse_kwargs_mixed(
+                "AerosolConstants",
+                kwargs,
+                AEROSOL_ALL_FIELDS,
+                AEROSOL_ALL_KINDS,
+                &mut |i, v| aerosol_set_field(&mut inner, i, v),
+            )?;
             inner.validate().map_err(error_to_py)?;
             Ok(AerosolConstants { inner })
         }
@@ -174,21 +143,9 @@ macro_rules! define_aerosol_constants_bindings {
             )+
 
             #[new]
-            #[pyo3(signature = (*, $($field = None),+, om_hydrophobic_rh_idx = None, dust_bin_weights = None, grythe_d_um = None))]
-            #[allow(clippy::too_many_arguments)]
-            fn new(
-                $($field: Option<&Bound<'_, PyAny>>),+,
-                om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
-                dust_bin_weights: Option<&Bound<'_, PyAny>>,
-                grythe_d_um: Option<&Bound<'_, PyAny>>,
-            ) -> PyResult<Self> {
-                apply_aerosol_kwargs(
-                    RustAerosolConstants::default(),
-                    &[$($field),+],
-                    om_hydrophobic_rh_idx,
-                    dust_bin_weights,
-                    grythe_d_um,
-                )
+            #[pyo3(signature = (**kwargs))]
+            fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                apply_aerosol_kwargs(RustAerosolConstants::default(), kwargs)
             }
 
             #[classmethod]
@@ -222,96 +179,38 @@ macro_rules! define_aerosol_constants_bindings {
             }
 
             fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                let d = PyDict::new(py);
-                for (&name, val) in AEROSOL_F64_FIELDS
-                    .iter()
-                    .zip(aerosol_f64_values(&self.inner))
-                {
-                    d.set_item(name, val)?;
-                }
-                d.set_item("om_hydrophobic_rh_idx", self.inner.om_hydrophobic_rh_idx)?;
-                d.set_item("dust_bin_weights", PyTuple::new(py, self.inner.dust_bin_weights)?)?;
-                d.set_item("grythe_d_um", PyTuple::new(py, self.inner.grythe_d_um)?)?;
-                Ok(d)
+                py_const_to_dict_mixed(py, AEROSOL_ALL_FIELDS, &aerosol_to_refs(&self.inner))
             }
 
             fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
                 let def = RustAerosolConstants::default();
-                let d = PyDict::new(py);
-                for ((&name, val), dval) in AEROSOL_F64_FIELDS
-                    .iter()
-                    .zip(aerosol_f64_values(&self.inner))
-                    .zip(aerosol_f64_values(&def))
-                {
-                    if val != dval {
-                        d.set_item(name, val)?;
-                    }
-                }
-                if self.inner.om_hydrophobic_rh_idx != def.om_hydrophobic_rh_idx {
-                    d.set_item("om_hydrophobic_rh_idx", self.inner.om_hydrophobic_rh_idx)?;
-                }
-                if self.inner.dust_bin_weights != def.dust_bin_weights {
-                    d.set_item("dust_bin_weights", PyTuple::new(py, self.inner.dust_bin_weights)?)?;
-                }
-                if self.inner.grythe_d_um != def.grythe_d_um {
-                    d.set_item("grythe_d_um", PyTuple::new(py, self.inner.grythe_d_um)?)?;
-                }
-                Ok(d)
-            }
-
-            #[pyo3(signature = (*, $($field = None),+, om_hydrophobic_rh_idx = None, dust_bin_weights = None, grythe_d_um = None))]
-            #[allow(clippy::too_many_arguments)]
-            fn replace(
-                &self,
-                $($field: Option<&Bound<'_, PyAny>>),+,
-                om_hydrophobic_rh_idx: Option<&Bound<'_, PyAny>>,
-                dust_bin_weights: Option<&Bound<'_, PyAny>>,
-                grythe_d_um: Option<&Bound<'_, PyAny>>,
-            ) -> PyResult<Self> {
-                apply_aerosol_kwargs(
-                    self.inner,
-                    &[$($field),+],
-                    om_hydrophobic_rh_idx,
-                    dust_bin_weights,
-                    grythe_d_um,
+                py_const_overrides_mixed(
+                    py,
+                    AEROSOL_ALL_FIELDS,
+                    &aerosol_to_refs(&self.inner),
+                    &aerosol_to_refs(&def),
                 )
             }
 
+            #[pyo3(signature = (**kwargs))]
+            fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                apply_aerosol_kwargs(self.inner, kwargs)
+            }
+
             fn __repr__(&self) -> String {
-                if self.inner.is_default() {
-                    return "AerosolConstants()".to_string();
-                }
                 let def = RustAerosolConstants::default();
-                let mut parts = Vec::new();
-                for ((&name, val), dval) in AEROSOL_F64_FIELDS
-                    .iter()
-                    .zip(aerosol_f64_values(&self.inner))
-                    .zip(aerosol_f64_values(&def))
-                {
-                    if val != dval {
-                        parts.push(format!("{name}={val:?}"));
-                    }
-                }
-                if self.inner.om_hydrophobic_rh_idx != def.om_hydrophobic_rh_idx {
-                    parts.push(format!(
-                        "om_hydrophobic_rh_idx={}",
-                        self.inner.om_hydrophobic_rh_idx
-                    ));
-                }
-                if self.inner.dust_bin_weights != def.dust_bin_weights {
-                    parts.push(format!("dust_bin_weights={:?}", self.inner.dust_bin_weights));
-                }
-                if self.inner.grythe_d_um != def.grythe_d_um {
-                    parts.push(format!("grythe_d_um={:?}", self.inner.grythe_d_um));
-                }
-                format!("AerosolConstants({})", parts.join(", "))
+                py_const_repr_mixed(
+                    "AerosolConstants",
+                    self.inner.is_default(),
+                    AEROSOL_ALL_FIELDS,
+                    &aerosol_to_refs(&self.inner),
+                    &aerosol_to_refs(&def),
+                )
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-                let py = slf.py();
-                let from_mapping = slf.get_type().getattr("from_mapping")?;
-                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
-                PyTuple::new(py, [from_mapping, args.into_any()])
+                let dict = slf.borrow().to_dict(slf.py())?;
+                py_const_reduce(&slf.get_type(), dict)
             }
         }
     };

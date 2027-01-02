@@ -280,83 +280,21 @@ impl Default for Eqsam4ClimConstants {
 impl Eqsam4ClimConstants {
     /// Validate finiteness, positivity, and ordering of all EQSAM4clim constants.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("r_gas_eqsam", self.r_gas_eqsam),
-            ("p_atm", self.p_atm),
-            ("t_ref", self.t_ref),
-            ("tinyx", self.tinyx),
-            ("water_min_ph", self.water_min_ph),
-            ("pm_min_gf", self.pm_min_gf),
-            ("mw_h2o", self.mw_h2o),
-            ("rho_h2o", self.rho_h2o),
-            ("r_gas_ifs", self.r_gas_ifs),
-            ("m_air_ifs", self.m_air_ifs),
-            ("avogadro_ifs", self.avogadro_ifs),
-            ("d_molec_hno3", self.d_molec_hno3),
-            ("gamma_hno3", self.gamma_hno3),
-            ("tau_max", self.tau_max),
-            ("npart_min", self.npart_min),
-            ("rho_om", self.rho_om),
-            ("rho_soa", self.rho_soa),
-            ("rho_water", self.rho_water),
-            ("rmmd_ni1", self.rmmd_ni1),
-            ("rho_ni1", self.rho_ni1),
-            ("rmmd_ss1", self.rmmd_ss1),
-            ("rmmd_ss2", self.rmmd_ss2),
-            ("rmmd_ss3", self.rmmd_ss3),
-            ("rho_ss", self.rho_ss),
-            ("rmmd_dd1", self.rmmd_dd1),
-            ("rmmd_dd2", self.rmmd_dd2),
-            ("rmmd_dd3", self.rmmd_dd3),
-            ("rho_dd", self.rho_dd),
-            ("hso4_rhd_x2", self.hso4_rhd_x2),
-            ("keq_acl_ref", self.keq_acl_ref),
-            ("keq_ano_ref", self.keq_ano_ref),
-            ("keq_acl_wet_factor", self.keq_acl_wet_factor),
-            ("kw_ref", self.kw_ref),
-            ("ph_hplus_scale", self.ph_hplus_scale),
-            ("ph_oh_scale", self.ph_oh_scale),
-            ("mw_nh3", self.mw_nh3),
-            ("mw_hno3", self.mw_hno3),
-            ("mw_nh4", self.mw_nh4),
-            ("mw_no3", self.mw_no3),
-            ("mw_dust", self.mw_dust),
-            ("mw_caco3", self.mw_caco3),
-            ("mw_ca", self.mw_ca),
-            ("mw_nacl", self.mw_nacl),
-            ("mw_na", self.mw_na),
-            ("mw_om", self.mw_om),
-            ("mw_bc", self.mw_bc),
-            ("mw_cl", self.mw_cl),
-            ("mw_so4", self.mw_so4),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "Eqsam4ClimConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [
-            ("keq_acl_t1", self.keq_acl_t1),
-            ("keq_acl_t2", self.keq_acl_t2),
-            ("keq_ano_t1", self.keq_ano_t1),
-            ("keq_ano_t2", self.keq_ano_t2),
-            ("kw_t1", self.kw_t1),
-            ("kw_t2", self.kw_t2),
-            ("ph_neutral", self.ph_neutral),
-        ] {
-            if !val.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "Eqsam4ClimConstants.{name} must be finite, got {val}"
-                )));
-            }
-        }
-        if !self.fuchs_sutugin_alpha.is_finite() || self.fuchs_sutugin_alpha < 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "Eqsam4ClimConstants.fuchs_sutugin_alpha must be finite and >= 0, got {}",
-                self.fuchs_sutugin_alpha
-            )));
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "Eqsam4ClimConstants",
+            Positive: [
+                r_gas_eqsam, p_atm, t_ref, tinyx, water_min_ph, pm_min_gf, mw_h2o, rho_h2o,
+                r_gas_ifs, m_air_ifs, avogadro_ifs, d_molec_hno3, gamma_hno3, tau_max,
+                npart_min, rho_om, rho_soa, rho_water, rmmd_ni1, rho_ni1, rmmd_ss1,
+                rmmd_ss2, rmmd_ss3, rho_ss, rmmd_dd1, rmmd_dd2, rmmd_dd3, rho_dd,
+                hso4_rhd_x2, keq_acl_ref, keq_ano_ref, keq_acl_wet_factor, kw_ref,
+                ph_hplus_scale, ph_oh_scale, mw_nh3, mw_hno3, mw_nh4, mw_no3, mw_dust,
+                mw_caco3, mw_ca, mw_nacl, mw_na, mw_om, mw_bc, mw_cl, mw_so4,
+            ],
+            NonNegative: [fuchs_sutugin_alpha],
+            Finite: [keq_acl_t1, keq_acl_t2, keq_ano_t1, keq_ano_t2, kw_t1, kw_t2, ph_neutral],
+        )?;
         for (name, val) in [
             ("ss_cl_frac", self.ss_cl_frac),
             ("ss_na_frac", self.ss_na_frac),

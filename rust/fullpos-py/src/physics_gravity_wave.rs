@@ -19,8 +19,12 @@ use fullpos_physics::gravity_wave::{
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyMapping, PyTuple};
+use pyo3::types::{PyDict, PyMapping, PyTuple};
 
+use crate::const_desc::{
+    py_const_overrides_mixed, py_const_parse_kwargs_mixed, py_const_parse_mapping_mixed,
+    py_const_reduce, py_const_repr_mixed, py_const_to_dict_mixed, ConstKind, ConstOwned, ConstRef,
+};
 use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d, dispatch_f32_f64, extract_mapping_items, extract_opt_1d_f64, extract_opt_f64,
@@ -33,26 +37,6 @@ use super::{
     all_f32, borrow_2d_cols, borrow_opt_typed, box_dict, extract_opt_bool, opt_slices_of, slices_of,
 };
 
-fn extract_opt_i32_gw(obj: Option<&Bound<'_, PyAny>>, field: &str) -> PyResult<Option<i32>> {
-    let Some(val) = obj.filter(|v| !v.is_none()) else {
-        return Ok(None);
-    };
-    if val.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(format!(
-            "{field} must be an int, got bool"
-        )));
-    }
-    let v: i64 = val.extract().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "{field} must be an int, got {}",
-            type_name_str(val)
-        ))
-    })?;
-    i32::try_from(v)
-        .map(Some)
-        .map_err(|_| PyValueError::new_err(format!("{field} value {v} out of i32 range")))
-}
-
 fn extract_opt_usize_gw(obj: Option<&Bound<'_, PyAny>>, field: &str) -> PyResult<Option<usize>> {
     let Some(val) = obj.filter(|v| !v.is_none()) else {
         return Ok(None);
@@ -62,255 +46,6 @@ fn extract_opt_usize_gw(obj: Option<&Bound<'_, PyAny>>, field: &str) -> PyResult
     usize::try_from(u)
         .map(Some)
         .map_err(|_| PyValueError::new_err(format!("{field} exceeds usize::MAX")))
-}
-
-const GWD_ALL_FIELDS: &[&str] = &[
-    "gkdrag",
-    "gkwake",
-    "grcrit",
-    "gfrcrit",
-    "gvsec",
-    "gssec",
-    "gtsec",
-    "grfplm",
-    "gtenlim",
-    "sso_active_hstd_min_m",
-    "breaking_nu_crit",
-    "sugwd_zpr_pa",
-    "sugwd_zsigt",
-    "sugwd_zplim_high_res_pa",
-    "sugwd_zplim_low_res_pa",
-    "zcimax",
-    "zcimin_operational",
-    "zcimin_simplified",
-    "zgam",
-    "zdxa",
-    "zdxb",
-    "rlpdrag",
-    "gfluxlaun",
-    "gfluxlaun2",
-    "gfluxlaun3",
-    "gcstar",
-    "gmstar_l1",
-    "gmstar_l2",
-    "gmstar_l3",
-    "gptwo",
-    "gtphygwwms",
-    "ggaussa",
-    "ggaussb1",
-    "ggaussb2",
-    "ggaussb3",
-    "gcoeff",
-    "zlaunchp1",
-    "zlaunchp2",
-    "zlaunchp3",
-    "rplrg",
-    "ndiff_strato",
-    "nlaunchlev",
-    "nslope",
-    "ngauss",
-    "lrdiff_strato",
-    "ldiag_strato",
-    "lphylin",
-    "lozpr",
-    "lgacalc",
-    "lgsatl",
-    "lgindl",
-];
-
-fn gwd_f64_mut<'a>(
-    c: &'a mut RustGravityWaveConstants,
-    key: &str,
-) -> Option<(&'static str, &'a mut f64)> {
-    match key {
-        "gkdrag" => Some(("gkdrag", &mut c.gkdrag)),
-        "gkwake" => Some(("gkwake", &mut c.gkwake)),
-        "grcrit" => Some(("grcrit", &mut c.grcrit)),
-        "gfrcrit" => Some(("gfrcrit", &mut c.gfrcrit)),
-        "gvsec" => Some(("gvsec", &mut c.gvsec)),
-        "gssec" => Some(("gssec", &mut c.gssec)),
-        "gtsec" => Some(("gtsec", &mut c.gtsec)),
-        "grfplm" => Some(("grfplm", &mut c.grfplm)),
-        "gtenlim" => Some(("gtenlim", &mut c.gtenlim)),
-        "sso_active_hstd_min_m" => Some(("sso_active_hstd_min_m", &mut c.sso_active_hstd_min_m)),
-        "breaking_nu_crit" => Some(("breaking_nu_crit", &mut c.breaking_nu_crit)),
-        "sugwd_zpr_pa" => Some(("sugwd_zpr_pa", &mut c.sugwd_zpr_pa)),
-        "sugwd_zsigt" => Some(("sugwd_zsigt", &mut c.sugwd_zsigt)),
-        "sugwd_zplim_high_res_pa" => {
-            Some(("sugwd_zplim_high_res_pa", &mut c.sugwd_zplim_high_res_pa))
-        }
-        "sugwd_zplim_low_res_pa" => Some(("sugwd_zplim_low_res_pa", &mut c.sugwd_zplim_low_res_pa)),
-        "zcimax" => Some(("zcimax", &mut c.zcimax)),
-        "zcimin_operational" => Some(("zcimin_operational", &mut c.zcimin_operational)),
-        "zcimin_simplified" => Some(("zcimin_simplified", &mut c.zcimin_simplified)),
-        "zgam" => Some(("zgam", &mut c.zgam)),
-        "zdxa" => Some(("zdxa", &mut c.zdxa)),
-        "zdxb" => Some(("zdxb", &mut c.zdxb)),
-        "rlpdrag" => Some(("rlpdrag", &mut c.rlpdrag)),
-        "gfluxlaun" => Some(("gfluxlaun", &mut c.gfluxlaun)),
-        "gfluxlaun2" => Some(("gfluxlaun2", &mut c.gfluxlaun2)),
-        "gfluxlaun3" => Some(("gfluxlaun3", &mut c.gfluxlaun3)),
-        "gcstar" => Some(("gcstar", &mut c.gcstar)),
-        "gmstar_l1" => Some(("gmstar_l1", &mut c.gmstar_l1)),
-        "gmstar_l2" => Some(("gmstar_l2", &mut c.gmstar_l2)),
-        "gmstar_l3" => Some(("gmstar_l3", &mut c.gmstar_l3)),
-        "gptwo" => Some(("gptwo", &mut c.gptwo)),
-        "gtphygwwms" => Some(("gtphygwwms", &mut c.gtphygwwms)),
-        "ggaussa" => Some(("ggaussa", &mut c.ggaussa)),
-        "ggaussb1" => Some(("ggaussb1", &mut c.ggaussb1)),
-        "ggaussb2" => Some(("ggaussb2", &mut c.ggaussb2)),
-        "ggaussb3" => Some(("ggaussb3", &mut c.ggaussb3)),
-        "gcoeff" => Some(("gcoeff", &mut c.gcoeff)),
-        "zlaunchp1" => Some(("zlaunchp1", &mut c.zlaunchp1)),
-        "zlaunchp2" => Some(("zlaunchp2", &mut c.zlaunchp2)),
-        "zlaunchp3" => Some(("zlaunchp3", &mut c.zlaunchp3)),
-        "rplrg" => Some(("rplrg", &mut c.rplrg)),
-        _ => None,
-    }
-}
-
-fn gwd_usize_mut<'a>(
-    c: &'a mut RustGravityWaveConstants,
-    key: &str,
-) -> Option<(&'static str, &'a mut usize)> {
-    match key {
-        "ndiff_strato" => Some(("ndiff_strato", &mut c.ndiff_strato)),
-        "nlaunchlev" => Some(("nlaunchlev", &mut c.nlaunchlev)),
-        _ => None,
-    }
-}
-
-fn gwd_i32_mut<'a>(
-    c: &'a mut RustGravityWaveConstants,
-    key: &str,
-) -> Option<(&'static str, &'a mut i32)> {
-    match key {
-        "nslope" => Some(("nslope", &mut c.nslope)),
-        "ngauss" => Some(("ngauss", &mut c.ngauss)),
-        _ => None,
-    }
-}
-
-fn gwd_bool_mut<'a>(
-    c: &'a mut RustGravityWaveConstants,
-    key: &str,
-) -> Option<(&'static str, &'a mut bool)> {
-    match key {
-        "lrdiff_strato" => Some(("lrdiff_strato", &mut c.lrdiff_strato)),
-        "ldiag_strato" => Some(("ldiag_strato", &mut c.ldiag_strato)),
-        "lphylin" => Some(("lphylin", &mut c.lphylin)),
-        "lozpr" => Some(("lozpr", &mut c.lozpr)),
-        "lgacalc" => Some(("lgacalc", &mut c.lgacalc)),
-        "lgsatl" => Some(("lgsatl", &mut c.lgsatl)),
-        "lgindl" => Some(("lgindl", &mut c.lgindl)),
-        _ => None,
-    }
-}
-
-#[inline(never)]
-fn gwd_fields_to_dict<'py>(
-    py: Python<'py>,
-    c: &RustGravityWaveConstants,
-    only_overrides: bool,
-) -> PyResult<Bound<'py, PyDict>> {
-    let mut copy_c = *c;
-    let mut def = RustGravityWaveConstants::default();
-    let d = PyDict::new(py);
-    for &key in GWD_ALL_FIELDS {
-        if let (Some((_, slot)), Some((_, dslot))) =
-            (gwd_f64_mut(&mut copy_c, key), gwd_f64_mut(&mut def, key))
-        {
-            if !only_overrides || *slot != *dslot {
-                d.set_item(key, *slot)?;
-            }
-        } else if let (Some((_, slot)), Some((_, dslot))) = (
-            gwd_usize_mut(&mut copy_c, key),
-            gwd_usize_mut(&mut def, key),
-        ) {
-            if !only_overrides || *slot != *dslot {
-                d.set_item(key, *slot)?;
-            }
-        } else if let (Some((_, slot)), Some((_, dslot))) =
-            (gwd_i32_mut(&mut copy_c, key), gwd_i32_mut(&mut def, key))
-        {
-            if !only_overrides || *slot != *dslot {
-                d.set_item(key, *slot)?;
-            }
-        } else if let (Some((_, slot)), Some((_, dslot))) =
-            (gwd_bool_mut(&mut copy_c, key), gwd_bool_mut(&mut def, key))
-        {
-            if !only_overrides || *slot != *dslot {
-                d.set_item(key, *slot)?;
-            }
-        }
-    }
-    Ok(d)
-}
-
-fn set_gwd_field(
-    inner: &mut RustGravityWaveConstants,
-    key: &str,
-    val: Option<&Bound<'_, PyAny>>,
-) -> PyResult<&'static str> {
-    if let Some((canon, slot)) = gwd_f64_mut(inner, key) {
-        if let Some(parsed) = extract_opt_f64(val, canon)? {
-            *slot = parsed;
-        }
-        return Ok(canon);
-    }
-    if let Some((canon, slot)) = gwd_usize_mut(inner, key) {
-        if let Some(parsed) = extract_opt_usize_gw(val, canon)? {
-            *slot = parsed;
-        }
-        return Ok(canon);
-    }
-    if let Some((canon, slot)) = gwd_i32_mut(inner, key) {
-        if let Some(parsed) = extract_opt_i32_gw(val, canon)? {
-            *slot = parsed;
-        }
-        return Ok(canon);
-    }
-    if let Some((canon, slot)) = gwd_bool_mut(inner, key) {
-        if let Some(parsed) = extract_opt_bool(val, canon)? {
-            *slot = parsed;
-        }
-        return Ok(canon);
-    }
-    Err(unknown_key_err("GravityWaveConstants", key, GWD_ALL_FIELDS))
-}
-
-#[inline(never)]
-fn parse_gwd_constants_mapping(
-    py: Python<'_>,
-    mapping: &Bound<'_, PyAny>,
-) -> PyResult<RustGravityWaveConstants> {
-    let items = extract_mapping_items(py, mapping, "GravityWaveConstants")?;
-    let mut seen: HashSet<&'static str> = HashSet::with_capacity(GWD_ALL_FIELDS.len());
-    let mut inner = RustGravityWaveConstants::default();
-    for (k, v) in items {
-        let canon = set_gwd_field(&mut inner, &k, Some(&v))?;
-        if !seen.insert(canon) {
-            return Err(PyValueError::new_err(format!(
-                "duplicate GravityWaveConstants field {k:?}"
-            )));
-        }
-    }
-    inner.validate().map_err(error_to_py)?;
-    Ok(inner)
-}
-
-#[inline(never)]
-fn apply_gwd_kwargs(
-    mut inner: RustGravityWaveConstants,
-    vals: &[Option<&Bound<'_, PyAny>>],
-) -> PyResult<PyGravityWaveConstants> {
-    for (&name, opt) in GWD_ALL_FIELDS.iter().zip(vals.iter().copied()) {
-        if opt.is_some() {
-            set_gwd_field(&mut inner, name, opt)?;
-        }
-    }
-    inner.validate().map_err(error_to_py)?;
-    Ok(PyGravityWaveConstants { inner })
 }
 
 /// Immutable, validated OpenIFS CY49R1 SSO (`YOEGWD`) and spectral (`YOEGWWMS`) GWD constants.
@@ -327,12 +62,97 @@ pub(crate) struct PyGravityWaveConstants {
 
 macro_rules! impl_gwd_constants {
     (
-        all: [$($all:ident),+ $(,)?],
         f64s: [$($f:ident),+ $(,)?],
         usizes: [$($u:ident),+ $(,)?],
         i32s: [$($i:ident),+ $(,)?],
         bools: [$($b:ident),+ $(,)?]
     ) => {
+        const GWD_ALL_FIELDS: &[&str] = &[
+            $(stringify!($f),)+ $(stringify!($u),)+ $(stringify!($i),)+ $(stringify!($b)),+
+        ];
+        const GWD_ALL_KINDS: &[ConstKind] = &[
+            $({ let _ = stringify!($f); ConstKind::F64 },)+
+            $({ let _ = stringify!($u); ConstKind::Usize },)+
+            $({ let _ = stringify!($i); ConstKind::I32 },)+
+            $({ let _ = stringify!($b); ConstKind::Bool }),+
+        ];
+
+        fn gwd_to_refs(c: &RustGravityWaveConstants) -> [ConstRef<'_>; GWD_ALL_FIELDS.len()] {
+            [
+                $(ConstRef::F64(c.$f),)+
+                $(ConstRef::Usize(c.$u),)+
+                $(ConstRef::I32(c.$i),)+
+                $(ConstRef::Bool(c.$b)),+
+            ]
+        }
+
+        fn gwd_set_field(c: &mut RustGravityWaveConstants, idx: usize, val: ConstOwned) {
+            let mut i = 0usize;
+            $(
+                if idx == i {
+                    if let ConstOwned::F64(v) = val { c.$f = v; }
+                    return;
+                }
+                i += 1;
+            )+
+            $(
+                if idx == i {
+                    if let ConstOwned::Usize(v) = val { c.$u = v; }
+                    return;
+                }
+                i += 1;
+            )+
+            $(
+                if idx == i {
+                    if let ConstOwned::I32(v) = val { c.$i = v; }
+                    return;
+                }
+                i += 1;
+            )+
+            $(
+                if idx == i {
+                    if let ConstOwned::Bool(v) = val { c.$b = v; }
+                    return;
+                }
+                i += 1;
+            )+
+            let _ = i;
+        }
+
+        #[inline(never)]
+        fn parse_gwd_constants_mapping(
+            py: Python<'_>,
+            mapping: &Bound<'_, PyAny>,
+        ) -> PyResult<RustGravityWaveConstants> {
+            let mut inner = RustGravityWaveConstants::default();
+            py_const_parse_mapping_mixed(
+                py,
+                "GravityWaveConstants",
+                mapping,
+                GWD_ALL_FIELDS,
+                GWD_ALL_KINDS,
+                &mut |i, v| gwd_set_field(&mut inner, i, v),
+            )?;
+            inner.validate().map_err(error_to_py)?;
+            Ok(inner)
+        }
+
+        #[inline(never)]
+        fn apply_gwd_kwargs(
+            mut inner: RustGravityWaveConstants,
+            kwargs: Option<&Bound<'_, PyDict>>,
+        ) -> PyResult<PyGravityWaveConstants> {
+            py_const_parse_kwargs_mixed(
+                "GravityWaveConstants",
+                kwargs,
+                GWD_ALL_FIELDS,
+                GWD_ALL_KINDS,
+                &mut |i, v| gwd_set_field(&mut inner, i, v),
+            )?;
+            inner.validate().map_err(error_to_py)?;
+            Ok(PyGravityWaveConstants { inner })
+        }
+
         #[pymethods]
         impl PyGravityWaveConstants {
             $(#[getter] fn $f(&self) -> f64 { self.inner.$f })+
@@ -341,10 +161,9 @@ macro_rules! impl_gwd_constants {
             $(#[getter] fn $b(&self) -> bool { self.inner.$b })+
 
             #[new]
-            #[pyo3(signature = (*, $($all = None),+))]
-            #[allow(clippy::too_many_arguments)]
-            fn new($($all: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
-                apply_gwd_kwargs(RustGravityWaveConstants::default(), &[$($all),+])
+            #[pyo3(signature = (**kwargs))]
+            fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                apply_gwd_kwargs(RustGravityWaveConstants::default(), kwargs)
             }
 
             #[classmethod]
@@ -363,54 +182,44 @@ macro_rules! impl_gwd_constants {
             }
 
             fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                gwd_fields_to_dict(py, &self.inner, false)
+                py_const_to_dict_mixed(py, GWD_ALL_FIELDS, &gwd_to_refs(&self.inner))
             }
 
             fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                gwd_fields_to_dict(py, &self.inner, true)
+                let def = RustGravityWaveConstants::default();
+                py_const_overrides_mixed(
+                    py,
+                    GWD_ALL_FIELDS,
+                    &gwd_to_refs(&self.inner),
+                    &gwd_to_refs(&def),
+                )
             }
 
-            #[pyo3(signature = (*, $($all = None),+))]
-            #[allow(clippy::too_many_arguments)]
-            fn replace(&self, $($all: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
-                apply_gwd_kwargs(self.inner, &[$($all),+])
+            #[pyo3(signature = (**kwargs))]
+            fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+                apply_gwd_kwargs(self.inner, kwargs)
             }
 
-            fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-                if self.inner.is_default() {
-                    return Ok("GravityWaveConstants()".to_string());
-                }
-                let ov = gwd_fields_to_dict(py, &self.inner, true)?;
-                let mut parts = Vec::with_capacity(ov.len());
-                for (k, v) in ov.iter() {
-                    let ks: String = k.extract()?;
-                    let vs: String = v.repr()?.extract()?;
-                    parts.push(format!("{ks}={vs}"));
-                }
-                Ok(format!("GravityWaveConstants({})", parts.join(", ")))
+            fn __repr__(&self) -> String {
+                let def = RustGravityWaveConstants::default();
+                py_const_repr_mixed(
+                    "GravityWaveConstants",
+                    self.inner.is_default(),
+                    GWD_ALL_FIELDS,
+                    &gwd_to_refs(&self.inner),
+                    &gwd_to_refs(&def),
+                )
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-                let py = slf.py();
-                let from_mapping = slf.get_type().getattr("from_mapping")?;
-                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
-                PyTuple::new(py, [from_mapping, args.into_any()])
+                let dict = slf.borrow().to_dict(slf.py())?;
+                py_const_reduce(&slf.get_type(), dict)
             }
         }
     };
 }
 
 impl_gwd_constants!(
-    all: [
-        gkdrag, gkwake, grcrit, gfrcrit, gvsec, gssec, gtsec, grfplm, gtenlim,
-        sso_active_hstd_min_m, breaking_nu_crit, sugwd_zpr_pa, sugwd_zsigt,
-        sugwd_zplim_high_res_pa, sugwd_zplim_low_res_pa, zcimax, zcimin_operational,
-        zcimin_simplified, zgam, zdxa, zdxb, rlpdrag, gfluxlaun, gfluxlaun2,
-        gfluxlaun3, gcstar, gmstar_l1, gmstar_l2, gmstar_l3, gptwo, gtphygwwms,
-        ggaussa, ggaussb1, ggaussb2, ggaussb3, gcoeff, zlaunchp1, zlaunchp2,
-        zlaunchp3, rplrg, ndiff_strato, nlaunchlev, nslope, ngauss, lrdiff_strato,
-        ldiag_strato, lphylin, lozpr, lgacalc, lgsatl, lgindl,
-    ],
     f64s: [
         gkdrag, gkwake, grcrit, gfrcrit, gvsec, gssec, gtsec, grfplm, gtenlim,
         sso_active_hstd_min_m, breaking_nu_crit, sugwd_zpr_pa, sugwd_zsigt,

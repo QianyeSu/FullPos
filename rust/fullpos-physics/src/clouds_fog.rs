@@ -356,45 +356,28 @@ impl Default for CloudFogConstants {
 impl CloudFogConstants {
     /// Validate that all fields are finite and satisfy physical bound invariants.
     pub fn validate(&self) -> Result<()> {
-        macro_rules! check_cf {
-            (pos: $($f:ident),+ $(,)?) => {
-                $(if !self.$f.is_finite() || self.$f <= 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "CloudFogConstants.{} must be finite and positive, got {}", stringify!($f), self.$f
-                    )));
-                })+
-            };
-            (nonneg: $($f:ident),+ $(,)?) => {
-                $(if !self.$f.is_finite() || self.$f < 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "CloudFogConstants.{} must be finite and non-negative, got {}", stringify!($f), self.$f
-                    )));
-                })+
-            };
-            (fin: $($f:ident),+ $(,)?) => {
-                $(if !self.$f.is_finite() {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "CloudFogConstants.{} must be finite, got {}", stringify!($f), self.$f
-                    )));
-                })+
-            };
-        }
-        check_cf!(
-            pos: retahb, retamb, repsec, repclc, rdecorr_cf_km, decolat1_intercept_km,
-            rcadecor_km, rbase0_m, twetb_p_min_pa, ztw1, ztw3, ztw5,
-            contrast_threshold, zlogneta, rayleigh_vis_max_m, obsfit_nd_liq_cm3,
-            obsfit_gultepe_scale, obsfit_gultepe_exp, obsfit_snow_exp, obsfit_rain_exp,
-            ifsrad_re_liq_um, ifsrad_de_ice_um, ifsrad_re_rain_um, ifsrad_de_snow_um,
-            ifsrad_k_liq, ifsrad_k_ice, ifsrad_k_rain, ifsrad_k_snow,
-            dense_fog_vis_m, fog_vis_m, mist_vis_m, fog_top_max_z_m, fog_t_td_max_k,
-            lifted_stratus_max_base_m
-        );
-        check_cf!(
-            nonneg: decolat1_slope_km_deg, rcbdecor_km, cbase_cc_min, cbase_cwc_min,
-            ceiling_cc_min, precip_min_flux, ztw2, ztw4, obsfit_ice_coeff,
-            obsfit_snow_coeff, obsfit_rain_coeff, fog_ql_min_kg_kg, fog_cc_min, fog_rh_min
-        );
-        check_cf!(fin: ifsrad_rsaswa, ifsrad_rsaswb, ifsrad_rsfua0, ifsrad_rsfua1, fog_sst_inversion_k);
+        fullpos_core::validate_const_fields!(
+            self,
+            "CloudFogConstants",
+            Positive: [
+                retahb, retamb, repsec, repclc, rdecorr_cf_km, decolat1_intercept_km,
+                rcadecor_km, rbase0_m, twetb_p_min_pa, ztw1, ztw3, ztw5,
+                contrast_threshold, zlogneta, rayleigh_vis_max_m, obsfit_nd_liq_cm3,
+                obsfit_gultepe_scale, obsfit_gultepe_exp, obsfit_snow_exp, obsfit_rain_exp,
+                ifsrad_re_liq_um, ifsrad_de_ice_um, ifsrad_re_rain_um, ifsrad_de_snow_um,
+                ifsrad_k_liq, ifsrad_k_ice, ifsrad_k_rain, ifsrad_k_snow,
+                dense_fog_vis_m, fog_vis_m, mist_vis_m, fog_top_max_z_m, fog_t_td_max_k,
+                lifted_stratus_max_base_m,
+            ],
+            NonNegative: [
+                decolat1_slope_km_deg, rcbdecor_km, cbase_cc_min, cbase_cwc_min,
+                ceiling_cc_min, precip_min_flux, ztw2, ztw4, obsfit_ice_coeff,
+                obsfit_snow_coeff, obsfit_rain_coeff, fog_ql_min_kg_kg, fog_cc_min, fog_rh_min,
+            ],
+            Finite: [
+                ifsrad_rsaswa, ifsrad_rsaswb, ifsrad_rsfua0, ifsrad_rsfua1, fog_sst_inversion_k,
+            ],
+        )?;
         if self.retahb >= self.retamb || self.retamb > 1.0 {
             return Err(FullposError::InvalidArgument(format!(
                 "CloudFogConstants requires 0 < retahb < retamb <= 1, got ({}, {})",
@@ -3611,60 +3594,20 @@ impl Default for IcingConstants {
 impl IcingConstants {
     /// Validate that all 18 fields are finite and satisfy physical ordering/positivity bounds.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("t_zero_c_k", self.t_zero_c_k),
-            ("t1_c", self.t1_c),
-            ("t2_c", self.t2_c),
-            ("t3_c", self.t3_c),
-            ("t4_c", self.t4_c),
-            ("rh_min_pct", self.rh_min_pct),
-            ("eps_c", self.eps_c),
-            ("alpha1", self.alpha1),
-            ("alpha2", self.alpha2),
-            ("alpha3", self.alpha3),
-            ("beta1", self.beta1),
-            ("beta2", self.beta2),
-            ("beta3", self.beta3),
-            ("gamma1", self.gamma1),
-            ("gamma2", self.gamma2),
-            ("gamma3", self.gamma3),
-            ("max_raw_index", self.max_raw_index),
-            ("output_scale", self.output_scale),
-        ] {
-            if !val.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "IcingConstants.{name} must be finite, got {val}"
-                )));
-            }
-        }
-        if self.t_zero_c_k <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "IcingConstants.t_zero_c_k must be positive, got {}",
-                self.t_zero_c_k
-            )));
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "IcingConstants",
+            Positive: [t_zero_c_k, max_raw_index, output_scale],
+            NonNegative: [eps_c],
+            Finite: [
+                t1_c, t2_c, t3_c, t4_c, rh_min_pct,
+                alpha1, alpha2, alpha3, beta1, beta2, beta3, gamma1, gamma2, gamma3,
+            ],
+        )?;
         if !(self.t1_c > self.t2_c && self.t2_c > self.t3_c && self.t3_c > self.t4_c) {
             return Err(FullposError::InvalidArgument(format!(
                 "IcingConstants requires t1_c > t2_c > t3_c > t4_c, got ({}, {}, {}, {})",
                 self.t1_c, self.t2_c, self.t3_c, self.t4_c
-            )));
-        }
-        if self.eps_c < 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "IcingConstants.eps_c must be non-negative, got {}",
-                self.eps_c
-            )));
-        }
-        if self.max_raw_index <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "IcingConstants.max_raw_index must be positive, got {}",
-                self.max_raw_index
-            )));
-        }
-        if self.output_scale <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "IcingConstants.output_scale must be positive, got {}",
-                self.output_scale
             )));
         }
         Ok(())

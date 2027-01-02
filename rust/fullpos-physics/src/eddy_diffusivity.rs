@@ -393,71 +393,32 @@ impl Default for EddyDiffusivityConstants {
 impl EddyDiffusivityConstants {
     /// Validate that all diffusivity and stratospheric parameters are finite and within bounds.
     pub fn validate(&self) -> Result<()> {
+        fullpos_core::validate_const_fields!(
+            self,
+            "EddyDiffusivityConstants",
+            Positive: [
+                trop_press_diff_pa, plam, lmin_m, lmax_stable_m, stable_l_pbl_factor,
+                zricri, k_max_m2_s, rplrg, rpldare, troplev_n2_threshold,
+                troplev_p_min_pa, troplev_p_max_pa, zeps, zdtv_min_k,
+                businger_heat_coeff, businger_mom_coeff, sc_k_factor,
+            ],
+            NonNegative: [
+                rdiff_strato_upper_pa, strato_upper_lo_factor, strato_ri_crit,
+                zcb, zcd, zentrsfc, zentrrad, cloud_shf_lhf_ratio,
+            ],
+            UnitInterval: [strato_min_factor],
+            Finite: [cloud_shf_threshold, strato_upper_hi_factor],
+        )?;
         if self.ndiff_strato > 2 {
             return Err(FullposError::InvalidArgument(format!(
                 "EddyDiffusivityConstants.ndiff_strato must be 0, 1, or 2, got {}",
                 self.ndiff_strato
             )));
         }
-        for (name, val) in [
-            ("trop_press_diff_pa", self.trop_press_diff_pa),
-            ("plam", self.plam),
-            ("lmin_m", self.lmin_m),
-            ("lmax_stable_m", self.lmax_stable_m),
-            ("stable_l_pbl_factor", self.stable_l_pbl_factor),
-            ("zricri", self.zricri),
-            ("k_max_m2_s", self.k_max_m2_s),
-            ("rplrg", self.rplrg),
-            ("rpldare", self.rpldare),
-            ("troplev_n2_threshold", self.troplev_n2_threshold),
-            ("troplev_p_min_pa", self.troplev_p_min_pa),
-            ("troplev_p_max_pa", self.troplev_p_max_pa),
-            ("zeps", self.zeps),
-            ("zdtv_min_k", self.zdtv_min_k),
-            ("businger_heat_coeff", self.businger_heat_coeff),
-            ("businger_mom_coeff", self.businger_mom_coeff),
-            ("sc_k_factor", self.sc_k_factor),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "EddyDiffusivityConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [
-            ("rdiff_strato_upper_pa", self.rdiff_strato_upper_pa),
-            ("strato_upper_lo_factor", self.strato_upper_lo_factor),
-            ("strato_ri_crit", self.strato_ri_crit),
-            ("zcb", self.zcb),
-            ("zcd", self.zcd),
-            ("zentrsfc", self.zentrsfc),
-            ("zentrrad", self.zentrrad),
-            ("cloud_shf_lhf_ratio", self.cloud_shf_lhf_ratio),
-        ] {
-            if !val.is_finite() || val < 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "EddyDiffusivityConstants.{name} must be finite and non-negative, got {val}"
-                )));
-            }
-        }
-        if !self.cloud_shf_threshold.is_finite() {
-            return Err(FullposError::InvalidArgument(format!(
-                "EddyDiffusivityConstants.cloud_shf_threshold must be finite, got {}",
-                self.cloud_shf_threshold
-            )));
-        }
-        if !self.strato_upper_hi_factor.is_finite()
-            || self.strato_upper_hi_factor <= self.strato_upper_lo_factor
-        {
+        if self.strato_upper_hi_factor <= self.strato_upper_lo_factor {
             return Err(FullposError::InvalidArgument(format!(
                 "EddyDiffusivityConstants.strato_upper_hi_factor ({}) must be finite and > strato_upper_lo_factor ({})",
                 self.strato_upper_hi_factor, self.strato_upper_lo_factor
-            )));
-        }
-        if !self.strato_min_factor.is_finite() || !(0.0..=1.0).contains(&self.strato_min_factor) {
-            return Err(FullposError::InvalidArgument(format!(
-                "EddyDiffusivityConstants.strato_min_factor must be in [0.0, 1.0], got {}",
-                self.strato_min_factor
             )));
         }
         if self.troplev_p_max_pa <= self.troplev_p_min_pa {

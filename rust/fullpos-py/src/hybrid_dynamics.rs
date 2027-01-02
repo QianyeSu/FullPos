@@ -19,6 +19,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict};
 
+use crate::const_desc::{py_const_eq_opt, unexpected_kwarg_err};
 use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_opt_float_2d_c_checked,
@@ -204,25 +205,38 @@ pub(crate) struct HybridDynamicsConstants {
     pub(crate) inner: RustHybridDynamicsConstants,
 }
 
+fn apply_hd_kwargs(
+    mut inner: RustHybridDynamicsConstants,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<HybridDynamicsConstants> {
+    if let Some(dict) = kwargs {
+        for (k_obj, v_obj) in dict.iter() {
+            let k: String = k_obj.extract()?;
+            match k.as_str() {
+                "top_pressure_pa" => {
+                    if !v_obj.is_none() {
+                        inner.top_pressure_pa = extract_opt_f64(Some(&v_obj), "top_pressure_pa")?;
+                    }
+                }
+                "ndlnpr" => {
+                    if !v_obj.is_none() {
+                        inner.ndlnpr = extract_ndlnpr(&v_obj)?;
+                    }
+                }
+                _ => return Err(unexpected_kwarg_err("HybridDynamicsConstants", &k)),
+            }
+        }
+    }
+    inner.validate().map_err(error_to_py)?;
+    Ok(HybridDynamicsConstants { inner })
+}
+
 #[pymethods]
 impl HybridDynamicsConstants {
     #[new]
-    #[pyo3(signature = (*, top_pressure_pa=None, ndlnpr=None))]
-    fn new(
-        top_pressure_pa: Option<&Bound<'_, PyAny>>,
-        ndlnpr: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let p_top = extract_opt_f64(top_pressure_pa, "top_pressure_pa")?;
-        let ndl = match ndlnpr.filter(|v| !v.is_none()) {
-            Some(v) => extract_ndlnpr(v)?,
-            None => 0,
-        };
-        let inner = RustHybridDynamicsConstants {
-            top_pressure_pa: p_top,
-            ndlnpr: ndl,
-        };
-        inner.validate().map_err(error_to_py)?;
-        Ok(Self { inner })
+    #[pyo3(signature = (**kwargs))]
+    fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        apply_hd_kwargs(RustHybridDynamicsConstants::default(), kwargs)
     }
 
     #[classmethod]
@@ -272,32 +286,19 @@ impl HybridDynamicsConstants {
         Ok(d)
     }
 
-    #[pyo3(signature = (*, top_pressure_pa=None, ndlnpr=None))]
-    fn replace(
-        &self,
-        top_pressure_pa: Option<&Bound<'_, PyAny>>,
-        ndlnpr: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let next_top = match top_pressure_pa.filter(|v| !v.is_none()) {
-            Some(v) => extract_opt_f64(Some(v), "top_pressure_pa")?,
-            None => self.inner.top_pressure_pa,
-        };
-        let next_ndlnpr = match ndlnpr.filter(|v| !v.is_none()) {
-            Some(v) => extract_ndlnpr(v)?,
-            None => self.inner.ndlnpr,
-        };
-        let inner = RustHybridDynamicsConstants {
-            top_pressure_pa: next_top,
-            ndlnpr: next_ndlnpr,
-        };
-        inner.validate().map_err(error_to_py)?;
-        Ok(Self { inner })
+    #[pyo3(signature = (**kwargs))]
+    fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        apply_hd_kwargs(self.inner, kwargs)
     }
 
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .extract::<PyRef<'_, Self>>()
-            .is_ok_and(|o| self.inner == o.inner)
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        py_const_eq_opt(
+            other.py(),
+            other
+                .extract::<PyRef<'_, Self>>()
+                .ok()
+                .map(|o| self.inner == o.inner),
+        )
     }
 
     fn __repr__(&self) -> String {

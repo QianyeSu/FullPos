@@ -164,34 +164,15 @@ impl MeteoFranceVisibilityConstants {
 
     /// Validate all visibility constants and physical range invariants.
     pub fn validate(&self) -> Result<()> {
-        check_pos("MeteoFranceVisibilityConstants", "hvisi", self.hvisi)?;
-        for (name, val) in [
-            ("coef_cm1", self.coef_cm1),
-            ("coef_cm2", self.coef_cm2),
-            ("coef_cm3", self.coef_cm3),
-            ("coef_cm4", self.coef_cm4),
-        ] {
-            check_finite("MeteoFranceVisibilityConstants", name, val)?;
-        }
-        for (name, val) in [
-            ("coef_rm1", self.coef_rm1),
-            ("coef_im1", self.coef_im1),
-            ("coef_sm1", self.coef_sm1),
-            ("coef_gm1", self.coef_gm1),
-            ("clear_air_beta_km", self.clear_air_beta_km),
-        ] {
-            check_nonneg("MeteoFranceVisibilityConstants", name, val)?;
-        }
-        for (name, val) in [
-            ("coef_rm2", self.coef_rm2),
-            ("coef_im2", self.coef_im2),
-            ("coef_sm2", self.coef_sm2),
-            ("coef_gm2", self.coef_gm2),
-            ("visibility_min_m", self.visibility_min_m),
-            ("visibility_max_m", self.visibility_max_m),
-        ] {
-            check_pos("MeteoFranceVisibilityConstants", name, val)?;
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "MeteoFranceVisibilityConstants",
+            Positive: [
+                hvisi, coef_rm2, coef_im2, coef_sm2, coef_gm2, visibility_min_m, visibility_max_m,
+            ],
+            NonNegative: [coef_rm1, coef_im1, coef_sm1, coef_gm1, clear_air_beta_km],
+            Finite: [coef_cm1, coef_cm2, coef_cm3, coef_cm4],
+        )?;
         if !self.koschmieder_contrast.is_finite()
             || self.koschmieder_contrast <= 0.0
             || self.koschmieder_contrast >= 1.0
@@ -417,31 +398,16 @@ impl Default for MeteoFrancePrecipConstants {
 impl MeteoFrancePrecipConstants {
     /// Validate all `TDPRECIPS` and `DPRECIPS_XFU` threshold constants.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("hdprecips", self.hdprecips),
-            ("hdclwc", self.hdclwc),
-            ("rhtop", self.rhtop),
-            ("rtpw", self.rtpw),
-        ] {
-            check_pos("MeteoFrancePrecipConstants", name, val)?;
-        }
-        for (name, val) in [
-            ("rdhail1", self.rdhail1),
-            ("rdhail2", self.rdhail2),
-            ("rdseuil1", self.rdseuil1),
-            ("rdseuil2", self.rdseuil2),
-            ("rdseuil3", self.rdseuil3),
-            ("rdseuil4", self.rdseuil4),
-            ("rdseuil5", self.rdseuil5),
-            ("rdclwc", self.rdclwc),
-            ("rprecseuil", self.rprecseuil),
-            ("rawarm", self.rawarm),
-            ("rawarm2", self.rawarm2),
-            ("racold", self.racold),
-            ("racold2", self.racold2),
-        ] {
-            check_nonneg("MeteoFrancePrecipConstants", name, val)?;
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "MeteoFrancePrecipConstants",
+            Positive: [hdprecips, hdclwc, rhtop, rtpw],
+            NonNegative: [
+                rdhail1, rdhail2, rdseuil1, rdseuil2, rdseuil3, rdseuil4, rdseuil5,
+                rdclwc, rprecseuil, rawarm, rawarm2, racold, racold2,
+            ],
+            UnitInterval: [min_precip_frac, intermittent_frac],
+        )?;
         if self.rdhail1 > self.rdhail2 {
             return Err(FullposError::InvalidArgument(format!(
                 "MeteoFrancePrecipConstants requires rdhail1 <= rdhail2, got ({}, {})",
@@ -457,12 +423,7 @@ impl MeteoFrancePrecipConstants {
                 "MeteoFrancePrecipConstants requires 0 <= rdseuil1 <= rdseuil2 <= rdseuil3 <= rdseuil4 <= 1".into(),
             ));
         }
-        if !self.min_precip_frac.is_finite()
-            || !self.intermittent_frac.is_finite()
-            || self.min_precip_frac < 0.0
-            || self.min_precip_frac > self.intermittent_frac
-            || self.intermittent_frac > 1.0
-        {
+        if self.min_precip_frac > self.intermittent_frac {
             return Err(FullposError::InvalidArgument(format!(
                 "MeteoFrancePrecipConstants requires 0 <= min_precip_frac <= intermittent_frac <= 1, got ({}, {})",
                 self.min_precip_frac, self.intermittent_frac

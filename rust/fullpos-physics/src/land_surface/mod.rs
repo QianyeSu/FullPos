@@ -593,104 +593,28 @@ impl Default for LandSurfaceConstants {
 impl LandSurfaceConstants {
     /// Validate finiteness, positivity, and physical bounds for every constant.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("rsigma", self.rsigma),
-            ("rlstt", self.rlstt),
-            ("kappa", self.kappa),
-            ("rugnb", self.rugnb),
-            ("rsalin", self.rsalin),
-            ("rh_ice_min_flk", self.rh_ice_min_flk),
-            ("rlhaero", self.rlhaero),
-            ("rlhaeros", self.rlhaeros),
-            ("rho_cp_snow_canopy", self.rho_cp_snow_canopy),
-            ("rcepsw", self.rcepsw),
-            ("rvlamsk_desert", self.rvlamsk_desert),
-            ("rvlamsks_desert", self.rvlamsks_desert),
-            ("rvlamsk_snow", self.rvlamsk_snow),
-            ("rvlamsks_snow", self.rvlamsks_snow),
-            ("zepsf3", self.zepsf3),
-            ("vsurf_rva", self.vsurf_rva),
-            ("rsnlarge", self.rsnlarge),
-            ("rsnlargesn", self.rsnlargesn),
-            ("rsnlargewt", self.rsnlargewt),
-            ("rsnsnow", self.rsnsnow),
-            ("rsnsnowhveg", self.rsnsnowhveg),
-            ("rsnrttemp", self.rsnrttemp),
-            ("zsnow_glacier", self.zsnow_glacier),
-            ("zsnow_sice", self.zsnow_sice),
-            ("rqsncr", self.rqsncr),
-            ("rhoci", self.rhoci),
-            ("rhoice", self.rhoice),
-            ("rsminz", self.rsminz),
-            ("rlambdamin", self.rlambdamin),
-            ("rlambdamax", self.rlambdamax),
-            ("rlambdaice", self.rlambdaice),
-            ("rlambdawat", self.rlambdawat),
-            ("rkerst1", self.rkerst1),
-            ("rdaw1", self.rdaw1),
-            ("rtf1", self.rtf1),
-            ("rtf2", self.rtf2),
-            ("rclu", self.rclu),
-            ("rrsf1b", self.rrsf1b),
-            ("rrsf1c", self.rrsf1c),
-            ("rwcap", self.rwcap),
-            ("rwsat", self.rwsat),
-            ("rlambdadry", self.rlambdadry),
-            ("rlamsat1", self.rlamsat1),
-            ("rvrsminb_default", self.rvrsminb_default),
-            ("rurbtc", self.rurbtc),
-            ("rurbres", self.rurbres),
-            ("urban_canyon_hwr", self.urban_canyon_hwr),
-            ("urban_tan_theta_floor", self.urban_tan_theta_floor),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "LandSurfaceConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [
-            ("rvtmp2", self.rvtmp2),
-            ("pbl_height_m", self.pbl_height_m),
-            ("rugn", self.rugn),
-            ("rugna", self.rugna),
-            ("rsn_glacier_thresh", self.rsn_glacier_thresh),
-            ("rrsf1a", self.rrsf1a),
-            ("rwpwp", self.rwpwp),
-            ("bare_soil_wilt_floor", self.bare_soil_wilt_floor),
-        ] {
-            if !val.is_finite() || val < 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "LandSurfaceConstants.{name} must be finite and non-negative, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [
-            ("fsntconda", self.fsntconda),
-            ("fsntcondb", self.fsntcondb),
-            ("fsntcondc", self.fsntcondc),
-            ("rkerst2", self.rkerst2),
-            ("rkerst3", self.rkerst3),
-        ] {
-            if !val.is_finite() {
-                return Err(FullposError::InvalidArgument(format!(
-                    "LandSurfaceConstants.{name} must be finite, got {val}"
-                )));
-            }
-        }
-        for (name, val) in [
-            ("rvtrsr_low", self.rvtrsr_low),
-            ("rvtrsr_high", self.rvtrsr_high),
-            ("urban_wall_albedo", self.urban_wall_albedo),
-            ("urban_road_albedo", self.urban_road_albedo),
-            ("urban_sky_scatter_frac", self.urban_sky_scatter_frac),
-        ] {
-            if !val.is_finite() || !(0.0..=1.0).contains(&val) {
-                return Err(FullposError::InvalidArgument(format!(
-                    "LandSurfaceConstants.{name} must be finite and in [0.0, 1.0], got {val}"
-                )));
-            }
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "LandSurfaceConstants",
+            Positive: [
+                rsigma, rlstt, kappa, rugnb, rsalin, rh_ice_min_flk, rlhaero, rlhaeros,
+                rho_cp_snow_canopy, rcepsw, rvlamsk_desert, rvlamsks_desert, rvlamsk_snow,
+                rvlamsks_snow, zepsf3, vsurf_rva, rsnlarge, rsnlargesn, rsnlargewt, rsnsnow,
+                rsnsnowhveg, rsnrttemp, zsnow_glacier, zsnow_sice, rqsncr, rhoci, rhoice,
+                rsminz, rlambdamin, rlambdamax, rlambdaice, rlambdawat, rkerst1, rdaw1,
+                rtf1, rtf2, rclu, rrsf1b, rrsf1c, rwcap, rwsat, rlambdadry, rlamsat1,
+                rvrsminb_default, rurbtc, rurbres, urban_canyon_hwr, urban_tan_theta_floor,
+            ],
+            NonNegative: [
+                rvtmp2, pbl_height_m, rugn, rugna, rsn_glacier_thresh, rrsf1a, rwpwp,
+                bare_soil_wilt_floor,
+            ],
+            UnitInterval: [
+                rvtrsr_low, rvtrsr_high, urban_wall_albedo, urban_road_albedo,
+                urban_sky_scatter_frac,
+            ],
+            Finite: [fsntconda, fsntcondb, fsntcondc, rkerst2, rkerst3],
+        )?;
         if self.rtf1 <= self.rtf2 {
             return Err(FullposError::InvalidArgument(format!(
                 "LandSurfaceConstants.rtf1 ({}) must be > rtf2 ({})",

@@ -15,111 +15,21 @@ use fullpos_physics::aerosol_deposition::{
     SurfResScheme,
 };
 use numpy::Element;
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
-use crate::constants::extract_constants;
-use crate::ffi::{
-    borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64, into_pyarray_dyn,
-    unknown_key_err, value_err, BufND, FfiFloat,
+use crate::const_desc::{
+    py_const_eq_opt, py_const_overrides_f64, py_const_parse_kwargs_f64, py_const_parse_mapping_f64,
+    py_const_reduce, py_const_repr_f64, py_const_to_dict_f64,
 };
+use crate::constants::extract_constants;
+use crate::ffi::{borrow_nd_c, dispatch_f32_f64, into_pyarray_dyn, value_err, BufND, FfiFloat};
 use crate::{detach_scoped, error_to_py};
 
 use super::{
     all_f32, borrow_2d_cols, borrow_opt_typed, borrow_req_typed, box_dict, opt_slices_of,
     parse_enum_arg, slices_of,
 };
-
-#[inline(never)]
-fn aerdep_to_dict<'py>(
-    py: Python<'py>,
-    fields: &[&'static str],
-    vals: &[f64],
-) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    for (&name, &val) in fields.iter().zip(vals.iter()) {
-        d.set_item(name, val)?;
-    }
-    Ok(d)
-}
-
-#[inline(never)]
-fn aerdep_overrides<'py>(
-    py: Python<'py>,
-    fields: &[&'static str],
-    vals: &[f64],
-    defs: &[f64],
-) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    for ((&name, &val), &dval) in fields.iter().zip(vals.iter()).zip(defs.iter()) {
-        if val != dval {
-            d.set_item(name, val)?;
-        }
-    }
-    Ok(d)
-}
-
-#[inline(never)]
-fn aerdep_repr(
-    cls_name: &str,
-    is_default: bool,
-    fields: &[&'static str],
-    vals: &[f64],
-    defs: &[f64],
-) -> String {
-    if is_default {
-        return format!("{cls_name}()");
-    }
-    let mut parts = Vec::new();
-    for ((&name, &val), &dval) in fields.iter().zip(vals.iter()).zip(defs.iter()) {
-        if val != dval {
-            parts.push(format!("{name}={val:?}"));
-        }
-    }
-    format!("{cls_name}({})", parts.join(", "))
-}
-
-#[inline(never)]
-fn aerdep_parse_mapping(
-    py: Python<'_>,
-    cls_name: &str,
-    mapping: &Bound<'_, PyAny>,
-    fields: &[&'static str],
-    vals: &mut [f64],
-) -> PyResult<()> {
-    let items = extract_mapping_items(py, mapping, cls_name)?;
-    let mut seen = vec![false; fields.len()];
-    for (k, v) in items {
-        let Some(idx) = fields.iter().position(|&f| f == k.as_str()) else {
-            return Err(unknown_key_err(cls_name, &k, fields));
-        };
-        if seen[idx] {
-            return Err(PyValueError::new_err(format!(
-                "duplicate {cls_name} field {k:?}"
-            )));
-        }
-        seen[idx] = true;
-        if let Some(parsed) = extract_opt_f64(Some(&v), fields[idx])? {
-            vals[idx] = parsed;
-        }
-    }
-    Ok(())
-}
-
-#[inline(never)]
-fn aerdep_apply_kwargs(
-    fields: &[&'static str],
-    opts: &[Option<&Bound<'_, PyAny>>],
-    vals: &mut [f64],
-) -> PyResult<()> {
-    for ((&name, opt), slot) in fields.iter().zip(opts.iter().copied()).zip(vals.iter_mut()) {
-        if let Some(v) = extract_opt_f64(opt, name)? {
-            *slot = v;
-        }
-    }
-    Ok(())
-}
 
 macro_rules! define_aerdep_constants {
     ($PyName:ident, $RustName:ident, $extract_fn:ident, $doc:literal, [$($field:ident),+ $(,)?]) => {
@@ -161,7 +71,7 @@ macro_rules! define_aerdep_constants {
                 return Ok((!bound.inner.is_default()).then_some(bound.inner));
             }
             let mut vals = $PyName::to_arr(&$RustName::default());
-            aerdep_parse_mapping(py, stringify!($PyName), val, $PyName::FIELDS, &mut vals)?;
+            py_const_parse_mapping_f64(py, stringify!($PyName), val, $PyName::FIELDS, &mut vals)?;
             let parsed = $PyName::from_arr(&vals)?;
             Ok((!parsed.is_default()).then_some(parsed))
         }
@@ -169,11 +79,10 @@ macro_rules! define_aerdep_constants {
         #[pymethods]
         impl $PyName {
             #[new]
-            #[pyo3(signature = (*, $($field = None),+))]
-            #[allow(clippy::too_many_arguments)]
-            fn new($($field: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
+            #[pyo3(signature = (**kwargs))]
+            fn new(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
                 let mut vals = Self::to_arr(&$RustName::default());
-                aerdep_apply_kwargs(Self::FIELDS, &[$($field),+], &mut vals)?;
+                py_const_parse_kwargs_f64(stringify!($PyName), kwargs, Self::FIELDS, &mut vals)?;
                 Ok(Self {
                     inner: Self::from_arr(&vals)?,
                 })
@@ -185,7 +94,7 @@ macro_rules! define_aerdep_constants {
                 mapping: &Bound<'_, PyAny>,
             ) -> PyResult<Self> {
                 let mut vals = Self::to_arr(&$RustName::default());
-                aerdep_parse_mapping(
+                py_const_parse_mapping_f64(
                     cls.py(),
                     stringify!($PyName),
                     mapping,
@@ -210,12 +119,12 @@ macro_rules! define_aerdep_constants {
             }
 
             fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                aerdep_to_dict(py, Self::FIELDS, &Self::to_arr(&self.inner))
+                py_const_to_dict_f64(py, Self::FIELDS, &Self::to_arr(&self.inner))
             }
 
             fn overrides<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
                 let def = $RustName::default();
-                aerdep_overrides(
+                py_const_overrides_f64(
                     py,
                     Self::FIELDS,
                     &Self::to_arr(&self.inner),
@@ -223,11 +132,10 @@ macro_rules! define_aerdep_constants {
                 )
             }
 
-            #[pyo3(signature = (*, $($field = None),+))]
-            #[allow(clippy::too_many_arguments)]
-            fn replace(&self, $($field: Option<&Bound<'_, PyAny>>),+) -> PyResult<Self> {
+            #[pyo3(signature = (**kwargs))]
+            fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
                 let mut vals = Self::to_arr(&self.inner);
-                aerdep_apply_kwargs(Self::FIELDS, &[$($field),+], &mut vals)?;
+                py_const_parse_kwargs_f64(stringify!($PyName), kwargs, Self::FIELDS, &mut vals)?;
                 Ok(Self {
                     inner: Self::from_arr(&vals)?,
                 })
@@ -235,7 +143,7 @@ macro_rules! define_aerdep_constants {
 
             fn __repr__(&self) -> String {
                 let def = $RustName::default();
-                aerdep_repr(
+                py_const_repr_f64(
                     stringify!($PyName),
                     self.inner.is_default(),
                     Self::FIELDS,
@@ -245,23 +153,16 @@ macro_rules! define_aerdep_constants {
             }
 
             fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-                let py = other.py();
-                if let Ok(rhs) = other.extract::<PyRef<'_, Self>>() {
-                    Ok((self.inner == rhs.inner)
-                        .into_pyobject(py)?
-                        .to_owned()
-                        .into_any()
-                        .unbind())
-                } else {
-                    Ok(py.NotImplemented())
-                }
+                let eq = other
+                    .extract::<PyRef<'_, Self>>()
+                    .ok()
+                    .map(|rhs| self.inner == rhs.inner);
+                py_const_eq_opt(other.py(), eq)
             }
 
             fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
-                let py = slf.py();
-                let from_mapping = slf.get_type().getattr("from_mapping")?;
-                let args = PyTuple::new(py, [slf.borrow().to_dict(py)?.into_any()])?;
-                PyTuple::new(py, [from_mapping, args.into_any()])
+                let dict = slf.borrow().to_dict(slf.py())?;
+                py_const_reduce(&slf.get_type(), dict)
             }
         }
     };

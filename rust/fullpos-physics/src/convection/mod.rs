@@ -441,103 +441,74 @@ impl Default for ConvectionConstants {
 impl ConvectionConstants {
     /// Validate that all scalar fields are finite and obey physical bound invariants.
     pub fn validate(&self) -> Result<()> {
-        macro_rules! check_conv {
-            (pos: $($f:ident),+ $(,)?) => {
-                $(if !self.$f.is_finite() || self.$f <= 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "ConvectionConstants.{} must be finite and positive, got {}",
-                        stringify!($f),
-                        self.$f
-                    )));
-                })+
-            };
-            (nonneg: $($f:ident),+ $(,)?) => {
-                $(if !self.$f.is_finite() || self.$f < 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "ConvectionConstants.{} must be finite and non-negative, got {}",
-                        stringify!($f),
-                        self.$f
-                    )));
-                })+
-            };
-            (unit: $($f:ident),+ $(,)?) => {
-                $(if !self.$f.is_finite() || self.$f < 0.0 || self.$f > 1.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "ConvectionConstants.{} must be finite and in [0, 1], got {}",
-                        stringify!($f),
-                        self.$f
-                    )));
-                })+
-            };
-            (finite: $($f:ident),+ $(,)?) => {
-                $(if !self.$f.is_finite() {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "ConvectionConstants.{} must be finite, got {}",
-                        stringify!($f),
-                        self.$f
-                    )));
-                })+
-            };
-        }
-        check_conv!(
-            pos: entrorg, entshalp, detrpen, entstpc1, entstpc2, entstpc3, entrdd,
-            rmfdeps, rmfdepss, dd_precip_flux_factor, dd_t_min_k, dd_t_max_k,
-            cupdra_cldmax, cuascn_dnoprc, cuascn_cldmax, rlptrc,
-            rprcon, rmfcmin, rmfcfl, rmflia, rdepths, rcucov, rcpecons,
-            rcvrfactor, rtaumel, rtaua, rtaulim, rtaufac, rxmin, rbase0, rlmin,
-            rplrg, rpldare, cuancape_p_low_pa, cuancape_ml50_pa, cuancape_ml100_pa,
-            cuancape_max_dp_pa, lcl_t_min_k, cape_q_mix_min, cape_q_sat_min,
-            cape_ml_scan_dp_pa, cape_ml_depth_pa, cape_cin_cutoff_j_kg,
-            cubasen_ustar_min_m_s, cubasen_buoy_scale, cubasen_wstar_scale,
-            cubasen_sfc_dt_max_k, cubasen_sfc_dq_max, cubasen_plume_dt_max_k,
-            cubasen_plume_dq_max, cubasen_land_rh_trigger, cubasen_ml_scan_dp_pa,
-            cubasen_ml_depth_pa, vdf_ri_cap, vdf_repdu2, vdf_cm, edmf_dry_mflx_exp,
-            ligh_cdepth_min,
-            ligh_cold_depth_min, ligh_cbase_min_km, ligh_cbase_max_km, ligh_zhbmax_km,
-            ligh_charge_scale, ligh_graup_fall_ms, ligh_snow_fall_ms,
-            ligh_area_ref_scale, ligh_flash_energy_j, ligh_no_per_j,
-            ligh_no_molar_mass_kg, glaciated_rticecu_offset, unglaciated_rticecu_offset,
-            rtbercu_offset, ligh_grewe_exp, ligh_ap_area_ref_km2, ligh_ap_precip_cap_mm_day,
-            ligh_ap_cold_depth_cg_thresh_km, ligh_ap_cg_min_frac,
-            ligh_lopez2_cdepth_min_km, ligh_lopez3_cdepth_min_km, ligh_meijer_cdepth_min_km,
-            ligh_pr93_land_exp, ligh_pr93_sea_exp, ligh_pr94_cold_depth_max_km
-        );
-        check_conv!(
-            nonneg: entr_rh, dd_max_mf_up_frac, cupdra_entr_org_factor,
-            cupdra_buo_weight, cupdra_drag_weight, cuascn_cprc2, cuascn_cwdrag,
-            rmincape, rcapdcycl, rcapqadv,
-            cubasen_wu2h_offset, cubasen_land_qa_boost, cubasen_land_dq_floor,
-            vdf_parcel_excess_k, vdf_parcel_q_excess, ligh_cape_min, ligh_precmx_min,
-            ligh_linox_scaling, ligh_area_exp, ligh_grewe_coeff,
-            ligh_ap_precip_min_mm_day, ligh_ap_cold_depth_min_km,
-            ligh_lopez1_warm_depth_min_km, ligh_lopez1_land_coeff, ligh_lopez1_sea_coeff,
-            ligh_lopez2_warm_depth_min_km, ligh_lopez2_w_min_ms,
-            ligh_lopez2_land_coeff, ligh_lopez2_sea_coeff,
-            ligh_lopez3_warm_depth_min_km, ligh_lopez3_w_min_ms,
-            ligh_lopez3_land_coeff, ligh_lopez3_sea_coeff,
-            ligh_meijer_flash_scale, ligh_meijer_sea_factor,
-            ligh_pr93_land_coeff, ligh_pr93_sea_coeff, ligh_pr94_cold_depth_min_km
-        );
-        check_conv!(
-            unit: rhebc, dd_lfs_mix_frac, dd_max_entr_frac, cupdra_precip_frac,
-            cuascn_cwifrac, ligh_land_beta, ligh_sea_beta, ligh_ap_cg_min_frac
-        );
-        check_conv!(
-            finite: bolton_lcl_c0, bolton_lcl_c1, bolton_lcl_c2
-        );
-        for (name, poly) in [
-            ("ligh_ap_land_poly", self.ligh_ap_land_poly),
-            ("ligh_ap_ocean_poly", self.ligh_ap_ocean_poly),
-            ("ligh_pr94_cg_poly", self.ligh_pr94_cg_poly),
-        ] {
-            for (i, coeff) in poly.iter().enumerate() {
-                if !coeff.is_finite() {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "ConvectionConstants.{name}[{i}] must be finite, got {coeff}"
-                    )));
-                }
-            }
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "ConvectionConstants",
+            Positive: [
+                entrorg, entshalp, detrpen, entstpc1, entstpc2, entstpc3, entrdd,
+                rmfdeps, rmfdepss, dd_precip_flux_factor, dd_t_min_k, dd_t_max_k,
+                cupdra_cldmax, cuascn_dnoprc, cuascn_cldmax, rlptrc,
+                rprcon, rmfcmin, rmfcfl, rmflia, rdepths, rcucov, rcpecons,
+                rcvrfactor, rtaumel, rtaua, rtaulim, rtaufac, rxmin, rbase0, rlmin,
+                rplrg, rpldare, cuancape_p_low_pa, cuancape_ml50_pa, cuancape_ml100_pa,
+                cuancape_max_dp_pa, lcl_t_min_k, cape_q_mix_min, cape_q_sat_min,
+                cape_ml_scan_dp_pa, cape_ml_depth_pa, cape_cin_cutoff_j_kg,
+                cubasen_ustar_min_m_s, cubasen_buoy_scale, cubasen_wstar_scale,
+                cubasen_sfc_dt_max_k, cubasen_sfc_dq_max, cubasen_plume_dt_max_k,
+                cubasen_plume_dq_max, cubasen_land_rh_trigger, cubasen_ml_scan_dp_pa,
+                cubasen_ml_depth_pa, vdf_ri_cap, vdf_repdu2, vdf_cm, edmf_dry_mflx_exp,
+                ligh_cdepth_min,
+                ligh_cold_depth_min, ligh_cbase_min_km, ligh_cbase_max_km, ligh_zhbmax_km,
+                ligh_charge_scale, ligh_graup_fall_ms, ligh_snow_fall_ms,
+                ligh_area_ref_scale, ligh_flash_energy_j, ligh_no_per_j,
+                ligh_no_molar_mass_kg, glaciated_rticecu_offset, unglaciated_rticecu_offset,
+                rtbercu_offset, ligh_grewe_exp, ligh_ap_area_ref_km2, ligh_ap_precip_cap_mm_day,
+                ligh_ap_cold_depth_cg_thresh_km, ligh_ap_cg_min_frac,
+                ligh_lopez2_cdepth_min_km, ligh_lopez3_cdepth_min_km, ligh_meijer_cdepth_min_km,
+                ligh_pr93_land_exp, ligh_pr93_sea_exp, ligh_pr94_cold_depth_max_km,
+            ],
+            NonNegative: [
+                entr_rh, dd_max_mf_up_frac, cupdra_entr_org_factor,
+                cupdra_buo_weight, cupdra_drag_weight, cuascn_cprc2, cuascn_cwdrag,
+                rmincape, rcapdcycl, rcapqadv,
+                cubasen_wu2h_offset, cubasen_land_qa_boost, cubasen_land_dq_floor,
+                vdf_parcel_excess_k, vdf_parcel_q_excess, ligh_cape_min, ligh_precmx_min,
+                ligh_linox_scaling, ligh_area_exp, ligh_grewe_coeff,
+                ligh_ap_precip_min_mm_day, ligh_ap_cold_depth_min_km,
+                ligh_lopez1_warm_depth_min_km, ligh_lopez1_land_coeff, ligh_lopez1_sea_coeff,
+                ligh_lopez2_warm_depth_min_km, ligh_lopez2_w_min_ms,
+                ligh_lopez2_land_coeff, ligh_lopez2_sea_coeff,
+                ligh_lopez3_warm_depth_min_km, ligh_lopez3_w_min_ms,
+                ligh_lopez3_land_coeff, ligh_lopez3_sea_coeff,
+                ligh_meijer_flash_scale, ligh_meijer_sea_factor,
+                ligh_pr93_land_coeff, ligh_pr93_sea_coeff, ligh_pr94_cold_depth_min_km,
+            ],
+            UnitInterval: [
+                rhebc, dd_lfs_mix_frac, dd_max_entr_frac, cupdra_precip_frac,
+                cuascn_cwifrac, ligh_land_beta, ligh_sea_beta, ligh_ap_cg_min_frac,
+            ],
+            Finite: [bolton_lcl_c0, bolton_lcl_c1, bolton_lcl_c2],
+        )?;
+        fullpos_core::validate_array_fields(
+            "ConvectionConstants",
+            &[
+                (
+                    "ligh_ap_land_poly",
+                    &self.ligh_ap_land_poly,
+                    fullpos_core::FieldBound::Finite,
+                ),
+                (
+                    "ligh_ap_ocean_poly",
+                    &self.ligh_ap_ocean_poly,
+                    fullpos_core::FieldBound::Finite,
+                ),
+                (
+                    "ligh_pr94_cg_poly",
+                    &self.ligh_pr94_cg_poly,
+                    fullpos_core::FieldBound::Finite,
+                ),
+            ],
+        )?;
         if !self.rmincin.is_finite() || self.rmincin > 0.0 {
             return Err(FullposError::InvalidArgument(format!(
                 "ConvectionConstants.rmincin must be finite and <= 0, got {}",

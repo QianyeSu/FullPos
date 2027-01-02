@@ -131,33 +131,16 @@ impl Default for CloudSatAdjConstants {
 impl CloudSatAdjConstants {
     /// Validate that every cloud saturation adjustment constant is finite and in physical bounds.
     pub fn validate(&self) -> Result<()> {
-        for (name, val) in [
-            ("rthomo", self.rthomo),
-            ("rkooptau", self.rkooptau),
-            ("rkoop1", self.rkoop1),
-            ("zepsec", self.zepsec),
-            ("min_t_k", self.min_t_k),
-            ("tanh_scale_k", self.tanh_scale_k),
-            ("env_cond_denom_factor", self.env_cond_denom_factor),
-        ] {
-            if !val.is_finite() || val <= 0.0 {
-                return Err(FullposError::InvalidArgument(format!(
-                    "CloudSatAdjConstants.{name} must be finite and positive, got {val}"
-                )));
-            }
-        }
-        if !self.rkoop2.is_finite() || self.rkoop2 < 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "CloudSatAdjConstants.rkoop2 must be finite and non-negative, got {}",
-                self.rkoop2
-            )));
-        }
-        if !self.tanh_offset_k.is_finite() {
-            return Err(FullposError::InvalidArgument(format!(
-                "CloudSatAdjConstants.tanh_offset_k must be finite, got {}",
-                self.tanh_offset_k
-            )));
-        }
+        fullpos_core::validate_const_fields!(
+            self,
+            "CloudSatAdjConstants",
+            Positive: [
+                rthomo, rkooptau, rkoop1, zepsec, min_t_k, tanh_scale_k, env_cond_denom_factor,
+            ],
+            NonNegative: [rkoop2],
+            UnitInterval: [koop_blend_weight],
+            Finite: [tanh_offset_k],
+        )?;
         if !self.ramid.is_finite() || self.ramid <= 0.0 || self.ramid > 1.0 {
             return Err(FullposError::InvalidArgument(format!(
                 "CloudSatAdjConstants.ramid must be finite and in (0, 1], got {}",
@@ -174,15 +157,6 @@ impl CloudSatAdjConstants {
                     "CloudSatAdjConstants.{name} must be finite and in [0, 1), got {val}"
                 )));
             }
-        }
-        if !self.koop_blend_weight.is_finite()
-            || self.koop_blend_weight < 0.0
-            || self.koop_blend_weight > 1.0
-        {
-            return Err(FullposError::InvalidArgument(format!(
-                "CloudSatAdjConstants.koop_blend_weight must be finite and in [0, 1], got {}",
-                self.koop_blend_weight
-            )));
         }
         Ok(())
     }
