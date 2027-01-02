@@ -105,7 +105,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-pip-
 
-      - name: Build wheels in manylinux2014 container (CentOS 7 / glibc 2.17)
+      - name: Build manylinux2014_x86_64 image and hash rustc
+        id: image
         shell: bash
         run: |
           set -euo pipefail
@@ -122,11 +123,30 @@ jobs:
             fi
             sleep $((attempt * 5))
           done
+          RUSTC_HASH="$(docker run --rm "$IMAGE" rustc -vV | sha256sum | cut -c1-16)"
+          test -n "$RUSTC_HASH"
+          echo "rustc_hash=${RUSTC_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo target directory for manylinux2014_x86_64
+        if: github.event_name != 'schedule'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/manylinux-cargo-target
+          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-cargo-target-${{ steps.image.outputs.rustc_hash }}-${{ hashFiles('.github/docker/Dockerfile.manylinux2014_x86_64', '.github/docker/requirements-build.txt', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-cargo-target-${{ steps.image.outputs.rustc_hash }}-
+
+      - name: Build wheels in manylinux2014 container (CentOS 7 / glibc 2.17)
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="fullpos-manylinux2014-x86_64:local"
           mkdir -p \
             "$RUNNER_TEMP/manylinux-cargo-cache/registry-index" \
             "$RUNNER_TEMP/manylinux-cargo-cache/registry-cache" \
             "$RUNNER_TEMP/manylinux-cargo-cache/git-db" \
-            "$RUNNER_TEMP/manylinux-pip-cache"
+            "$RUNNER_TEMP/manylinux-pip-cache" \
+            "$RUNNER_TEMP/manylinux-cargo-target"
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
             -e CARGO_TARGET_DIR="/tmp/cargo-target" \
@@ -139,10 +159,11 @@ jobs:
             -v "$RUNNER_TEMP/manylinux-cargo-cache/registry-cache:/root/.cargo/registry/cache" \
             -v "$RUNNER_TEMP/manylinux-cargo-cache/git-db:/root/.cargo/git/db" \
             -v "$RUNNER_TEMP/manylinux-pip-cache:/pip-cache" \
+            -v "$RUNNER_TEMP/manylinux-cargo-target:/tmp/cargo-target" \
             -w /io \
             "$IMAGE" \
             bash -euxo pipefail -c '
-              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /root/.cargo/registry/index /root/.cargo/registry/cache /root/.cargo/git/db /pip-cache 2>/dev/null || true'\'' EXIT
+              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /root/.cargo/registry/index /root/.cargo/registry/cache /root/.cargo/git/db /pip-cache /tmp/cargo-target 2>/dev/null || true'\'' EXIT
               rustc --version
               cargo --version
               /opt/python/cp312-cp312/bin/maturin --version
@@ -164,7 +185,20 @@ jobs:
               test "${#INTERPS[@]}" -gt 0
               /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
               chmod -R a+rX dist
+              for dir in /tmp/cargo-target/dist /tmp/cargo-target/dist/deps /tmp/cargo-target/dist/.fingerprint; do
+                if [ -d "$dir" ]; then
+                  rm -rf "$dir"/fullpos-* "$dir"/libfullpos_* "$dir"/*_fullpos_rs*
+                fi
+              done
+              find /tmp/cargo-target -mindepth 1 -maxdepth 3 -type d \( -name incremental -o -name tmp \) -prune -exec rm -rf {} +
             '
+          TARGET_SIZE_MB="$(du -sm "$RUNNER_TEMP/manylinux-cargo-target" | cut -f1)"
+          echo "manylinux-cargo-target size after pruning: ${TARGET_SIZE_MB} MB"
+          if [ "$TARGET_SIZE_MB" -gt 1500 ]; then
+            echo "Target cache (${TARGET_SIZE_MB} MB) exceeds 1500 MB limit; clearing to prevent cache bloat."
+            rm -rf "${RUNNER_TEMP:?}/manylinux-cargo-target"
+            mkdir -p "$RUNNER_TEMP/manylinux-cargo-target"
+          fi
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -248,7 +282,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-pip-
 
-      - name: Build wheels in manylinux2014_aarch64 container (CentOS 7 / glibc 2.17)
+      - name: Build manylinux2014_aarch64 image and hash rustc
+        id: image
         shell: bash
         run: |
           set -euo pipefail
@@ -265,11 +300,30 @@ jobs:
             fi
             sleep $((attempt * 5))
           done
+          RUSTC_HASH="$(docker run --rm "$IMAGE" rustc -vV | sha256sum | cut -c1-16)"
+          test -n "$RUSTC_HASH"
+          echo "rustc_hash=${RUSTC_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo target directory for manylinux2014_aarch64
+        if: github.event_name != 'schedule'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/manylinux-cargo-target
+          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-cargo-target-${{ steps.image.outputs.rustc_hash }}-${{ hashFiles('.github/docker/Dockerfile.manylinux2014_aarch64', '.github/docker/requirements-build.txt', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-cargo-target-${{ steps.image.outputs.rustc_hash }}-
+
+      - name: Build wheels in manylinux2014_aarch64 container (CentOS 7 / glibc 2.17)
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="fullpos-manylinux2014-aarch64:local"
           mkdir -p \
             "$RUNNER_TEMP/manylinux-cargo-cache/registry-index" \
             "$RUNNER_TEMP/manylinux-cargo-cache/registry-cache" \
             "$RUNNER_TEMP/manylinux-cargo-cache/git-db" \
-            "$RUNNER_TEMP/manylinux-pip-cache"
+            "$RUNNER_TEMP/manylinux-pip-cache" \
+            "$RUNNER_TEMP/manylinux-cargo-target"
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
             -e CARGO_TARGET_DIR="/tmp/cargo-target" \
@@ -282,10 +336,11 @@ jobs:
             -v "$RUNNER_TEMP/manylinux-cargo-cache/registry-cache:/root/.cargo/registry/cache" \
             -v "$RUNNER_TEMP/manylinux-cargo-cache/git-db:/root/.cargo/git/db" \
             -v "$RUNNER_TEMP/manylinux-pip-cache:/pip-cache" \
+            -v "$RUNNER_TEMP/manylinux-cargo-target:/tmp/cargo-target" \
             -w /io \
             "$IMAGE" \
             bash -euxo pipefail -c '
-              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /root/.cargo/registry/index /root/.cargo/registry/cache /root/.cargo/git/db /pip-cache 2>/dev/null || true'\'' EXIT
+              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /root/.cargo/registry/index /root/.cargo/registry/cache /root/.cargo/git/db /pip-cache /tmp/cargo-target 2>/dev/null || true'\'' EXIT
               rustc --version
               cargo --version
               /opt/python/cp312-cp312/bin/maturin --version
@@ -307,7 +362,20 @@ jobs:
               test "${#INTERPS[@]}" -gt 0
               /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
               chmod -R a+rX dist
+              for dir in /tmp/cargo-target/dist /tmp/cargo-target/dist/deps /tmp/cargo-target/dist/.fingerprint; do
+                if [ -d "$dir" ]; then
+                  rm -rf "$dir"/fullpos-* "$dir"/libfullpos_* "$dir"/*_fullpos_rs*
+                fi
+              done
+              find /tmp/cargo-target -mindepth 1 -maxdepth 3 -type d \( -name incremental -o -name tmp \) -prune -exec rm -rf {} +
             '
+          TARGET_SIZE_MB="$(du -sm "$RUNNER_TEMP/manylinux-cargo-target" | cut -f1)"
+          echo "manylinux-cargo-target size after pruning: ${TARGET_SIZE_MB} MB"
+          if [ "$TARGET_SIZE_MB" -gt 1500 ]; then
+            echo "Target cache (${TARGET_SIZE_MB} MB) exceeds 1500 MB limit; clearing to prevent cache bloat."
+            rm -rf "${RUNNER_TEMP:?}/manylinux-cargo-target"
+            mkdir -p "$RUNNER_TEMP/manylinux-cargo-target"
+          fi
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -647,7 +715,7 @@ jobs:
 
   verify-wheels:
     name: Verify binary-only wheels & source-leak guard
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     needs: [preflight, build_linux, build_linux_aarch64, build_macos, build_windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -669,7 +737,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -B tools/verify_wheels.py --release dist-wheels
+          if [ "${FULL_MATRIX}" = "true" ]; then
+            python3 -B tools/verify_wheels.py --release dist-wheels
+          else
+            python3 -B tools/verify_wheels.py --release --abis cp312 dist-wheels
+          fi
 
       - name: Generate SHA256SUMS.txt
         shell: bash
@@ -679,6 +751,7 @@ jobs:
           cat dist-wheels/SHA256SUMS.txt
 
       - name: Upload verified wheels artifact
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verified-wheels
