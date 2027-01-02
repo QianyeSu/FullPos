@@ -1399,6 +1399,27 @@ fn is_guaranteed_unit_nearest(pick: KnnPick, weighting: DistanceWeighting) -> bo
     ) || matches!(pick, KnnPick::NearestLowestIndex | KnnPick::NClosest(1))
 }
 
+/// Contiguous branchless-per-element finiteness check over 64-element chunks.
+#[inline]
+fn slice_all_finite<T: FullposFloat>(src: &[T]) -> bool {
+    const CHUNK: usize = 64;
+    let mut chunks = src.chunks_exact(CHUNK);
+    for chunk in &mut chunks {
+        let mut ok = true;
+        for &v in chunk {
+            ok &= v.is_finite();
+        }
+        if !ok {
+            return false;
+        }
+    }
+    let mut ok = true;
+    for &v in chunks.remainder() {
+        ok &= v.is_finite();
+    }
+    ok
+}
+
 impl KnnPlan {
     /// Build a reusable [`KnnPlan`] from source and target geographic coordinates \[radians\].
     #[allow(clippy::too_many_arguments)]
@@ -1973,29 +1994,54 @@ impl KnnPlan {
 
         match &self.kernel {
             KnnKernel::NearestMap(map) => {
+                // Keep the branchless gather loop when a contiguous pre-scan confirms all
+                // source values are finite (amortized whenever `n_tgt >= n_src`).
+                let src_all_finite = self.n_tgt >= self.n_src && slice_all_finite(src);
                 let eval_range = |base: usize, out_slice: &mut [T]| {
                     let m_slice = &map[base..base + out_slice.len()];
-                    if let Some(mask) = src_mask {
-                        for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
-                            if s_u32 == u32::MAX {
-                                *dst = nan;
-                            } else {
-                                let s = s_u32 as usize;
-                                if mask[s] {
-                                    let v = src[s];
-                                    *dst = if v.to_f64().is_finite() { v } else { nan };
-                                } else {
+                    match (src_all_finite, src_mask) {
+                        (true, Some(mask)) => {
+                            for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
+                                if s_u32 == u32::MAX {
                                     *dst = nan;
+                                } else {
+                                    let s = s_u32 as usize;
+                                    *dst = if mask[s] { src[s] } else { nan };
                                 }
                             }
                         }
-                    } else {
-                        for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
-                            if s_u32 == u32::MAX {
-                                *dst = nan;
-                            } else {
-                                let v = src[s_u32 as usize];
-                                *dst = if v.to_f64().is_finite() { v } else { nan };
+                        (true, None) => {
+                            for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
+                                *dst = if s_u32 == u32::MAX {
+                                    nan
+                                } else {
+                                    src[s_u32 as usize]
+                                };
+                            }
+                        }
+                        (false, Some(mask)) => {
+                            for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
+                                if s_u32 == u32::MAX {
+                                    *dst = nan;
+                                } else {
+                                    let s = s_u32 as usize;
+                                    if mask[s] {
+                                        let v = src[s];
+                                        *dst = if v.is_finite() { v } else { nan };
+                                    } else {
+                                        *dst = nan;
+                                    }
+                                }
+                            }
+                        }
+                        (false, None) => {
+                            for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
+                                if s_u32 == u32::MAX {
+                                    *dst = nan;
+                                } else {
+                                    let v = src[s_u32 as usize];
+                                    *dst = if v.is_finite() { v } else { nan };
+                                }
                             }
                         }
                     }
@@ -5063,5 +5109,64 @@ mod tests {
         assert!(out_f32_masked[1].is_nan());
         assert!(out_f32_masked[2].is_nan());
         assert_eq!(out_f32_masked[3], -13.25_f32);
+    }
+
+    #[test]
+    fn test_nearest_map_chunked_all_finite_remainder_non_finite() {
+        let n = 67_usize;
+        let lats: Vec<f64> = vec![0.0; n];
+        let lons: Vec<f64> = (0..n).map(|i| i as f64 * 0.01).collect();
+        let plan = KnnPlan::build(
+            &lats,
+            &lons,
+            &lats,
+            &lons,
+            KnnPick::NClosest(1),
+            DistanceWeighting::NoWeighting,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.engine_name(), "nearest_map");
+
+        let mut src_f64: Vec<f64> = (0..n).map(|i| i as f64 + 1.5).collect();
+        let mut out_f64 = vec![0.0_f64; n];
+        plan.apply_field_into(
+            &src_f64,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f64,
+            false,
+        );
+        assert_eq!(out_f64, src_f64);
+
+        src_f64[n - 1] = f64::INFINITY;
+        plan.apply_field_into(
+            &src_f64,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f64,
+            false,
+        );
+        assert!(out_f64[..n - 1]
+            .iter()
+            .zip(&src_f64[..n - 1])
+            .all(|(a, b)| a == b));
+        assert!(out_f64[n - 1].is_nan());
+
+        let mut src_f32: Vec<f32> = (0..n).map(|i| i as f32 - 2.25).collect();
+        src_f32[n - 1] = f32::NEG_INFINITY;
+        let mut out_f32 = vec![0.0_f32; n];
+        plan.apply_field_into(
+            &src_f32,
+            None,
+            MissingValueMode::MissingIfHeaviest,
+            &mut out_f32,
+            false,
+        );
+        assert!(out_f32[..n - 1]
+            .iter()
+            .zip(&src_f32[..n - 1])
+            .all(|(a, b)| a == b));
+        assert!(out_f32[n - 1].is_nan());
     }
 }
