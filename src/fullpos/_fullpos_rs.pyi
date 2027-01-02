@@ -8588,6 +8588,16 @@ def vordiv_synthesis_into(
     u_out: Any,
     v_out: Any,
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def inv_trans_scalar_wind_into(
+    scalars: Any,
+    vorticity: Any,
+    divergence: Any,
+    pl: Any,
+    trunc: int,
+    scalars_out: Any,
+    u_out: Any,
+    v_out: Any,
+) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def spectral_plan_footprint_bytes(pl: Any, trunc: int) -> int: ...
 def vector_scalar_diagnostics(
     u: Any,

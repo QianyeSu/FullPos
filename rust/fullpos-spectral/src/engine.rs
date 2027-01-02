@@ -28,8 +28,15 @@ use fullpos_core::streaming::{
     par_chunks_mut, par_for_each_vec_with_scratch, try_par_chunks_mut_with_scratch,
     try_par_for_each_vec_with_scratch, try_par_map_collect_with_scratch,
 };
-use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec, Result};
+use fullpos_core::{
+    FloatSliceMut, FloatSliceRef, FullposError, FullposFloat, GaussianGridSpec, Result,
+};
 use num_complex::Complex64;
+
+use crate::workspace::{
+    dispatch_pooled_ftinv, fill_segments_pooled, leinv_scalar_m, vordiv_leinv_m, FourierByM,
+    FtdirWorkerScratch, FtinvTargetBuf, FtinvTileScratch, SegmentPool, SpectralWorkspace,
+};
 
 use crate::fft::RingFftTable;
 use crate::filter::{
@@ -37,7 +44,7 @@ use crate::filter::{
     validate_packed_blocks, StretchedBlockSource, StretchedFilterMatrix,
 };
 use crate::gauss::{sugaw, GaussianQuadrature};
-use crate::geometry::{spnsde_m, uvtvd_m, vdtuv_m, SpectralGeometry};
+use crate::geometry::{spnsde_m, uvtvd_m, SpectralGeometry};
 use crate::healpix::global_healpix_spectral_cache;
 use crate::helmholtz::MapFactor;
 use crate::lam::global_lam_spectral_cache;
@@ -82,9 +89,11 @@ impl ScratchMat {
 
 /// Assemble per-wavenumber NH/SH Fourier buffer `fourier_m[f * slot_stride + ...]`
 /// from symmetric (`sym`) and antisymmetric (`asym`) Legendre output matrices.
+/// Assemble NH and SH Fourier rows `[f * slot_stride + ...]` from symmetric (`sym`)
+/// and optional antisymmetric (`asym`) Legendre output matrices into caller-owned `fourier_m`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn assemble_nh_sh_fourier_m(
+pub(crate) fn assemble_nh_sh_fourier_into(
     m: usize,
     nfld: usize,
     n_pairs: usize,
@@ -93,8 +102,9 @@ pub(crate) fn assemble_nh_sh_fourier_m(
     has_eq: bool,
     sym: Option<MatRef<'_, f64>>,
     asym: Option<MatRef<'_, f64>>,
-) -> Vec<Complex64> {
-    let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); nfld * slot_stride];
+    fourier_m: &mut [Complex64],
+) {
+    debug_assert!(fourier_m.len() >= nfld * slot_stride);
     for f in 0..nfld {
         let nh_base = f * slot_stride;
         let sh_base = nh_base + sh_offset;
@@ -167,6 +177,32 @@ pub(crate) fn assemble_nh_sh_fourier_m(
             }
         }
     }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_nh_sh_fourier_m(
+    m: usize,
+    nfld: usize,
+    n_pairs: usize,
+    sh_offset: usize,
+    slot_stride: usize,
+    has_eq: bool,
+    sym: Option<MatRef<'_, f64>>,
+    asym: Option<MatRef<'_, f64>>,
+) -> Vec<Complex64> {
+    let mut fourier_m = vec![Complex64::new(0.0_f64, 0.0_f64); nfld * slot_stride];
+    assemble_nh_sh_fourier_into(
+        m,
+        nfld,
+        n_pairs,
+        sh_offset,
+        slot_stride,
+        has_eq,
+        sym,
+        asym,
+        &mut fourier_m,
+    );
     fourier_m
 }
 
@@ -189,10 +225,12 @@ pub(crate) fn unpack_sym_asym_to_spec_m(
         if m == 0 {
             for k in 0..n_sym {
                 spec_m[f_off + 4 * k] = c_sym[(k, f)];
+                spec_m[f_off + 4 * k + 1] = 0.0_f64;
             }
             if let Some(ca) = c_asym {
                 for k in 0..n_asym {
                     spec_m[f_off + 2 * (2 * k + 1)] = ca[(k, f)];
+                    spec_m[f_off + 2 * (2 * k + 1) + 1] = 0.0_f64;
                 }
             }
         } else {
@@ -342,78 +380,6 @@ where
     out
 }
 
-enum FtinvSpecBufs {
-    Inline([Vec<Complex64>; 4]),
-    Heap(Vec<Vec<Complex64>>),
-}
-
-struct FtinvTileScratch {
-    spec_bufs: FtinvSpecBufs,
-    spec_lens_inline: [usize; 4],
-    fill_lens_inline: [usize; 4],
-    spec_lens_heap: Vec<usize>,
-    fill_lens_heap: Vec<usize>,
-    fft_scratch: Vec<Complex64>,
-    ring_f64: Vec<f64>,
-}
-
-impl FtinvTileScratch {
-    fn with_tile(tile: usize) -> Self {
-        let tile = tile.max(1);
-        let (spec_bufs, spec_lens_heap, fill_lens_heap) = if tile <= 4 {
-            (
-                FtinvSpecBufs::Inline(std::array::from_fn(|_| Vec::new())),
-                Vec::new(),
-                Vec::new(),
-            )
-        } else {
-            (
-                FtinvSpecBufs::Heap(vec![Vec::new(); tile]),
-                vec![0; tile],
-                vec![0; tile],
-            )
-        };
-        Self {
-            spec_bufs,
-            spec_lens_inline: [0; 4],
-            fill_lens_inline: [0; 4],
-            spec_lens_heap,
-            fill_lens_heap,
-            fft_scratch: Vec::new(),
-            ring_f64: Vec::new(),
-        }
-    }
-
-    #[inline]
-    #[allow(clippy::type_complexity)]
-    fn slices_mut(
-        &mut self,
-    ) -> (
-        &mut [Vec<Complex64>],
-        &mut [usize],
-        &mut [usize],
-        &mut Vec<Complex64>,
-        &mut Vec<f64>,
-    ) {
-        match &mut self.spec_bufs {
-            FtinvSpecBufs::Inline(arr) => (
-                arr.as_mut_slice(),
-                &mut self.spec_lens_inline,
-                &mut self.fill_lens_inline,
-                &mut self.fft_scratch,
-                &mut self.ring_f64,
-            ),
-            FtinvSpecBufs::Heap(v) => (
-                v.as_mut_slice(),
-                self.spec_lens_heap.as_mut_slice(),
-                self.fill_lens_heap.as_mut_slice(),
-                &mut self.fft_scratch,
-                &mut self.ring_f64,
-            ),
-        }
-    }
-}
-
 /// Output target descriptor for a fused multi-variable [`SpectralPlan::ftinv_multi_from_m_chunk`] pass.
 pub(crate) struct FtinvTarget<'a, T: FullposFloat> {
     /// Per-wavenumber Fourier buffers `[m][src_f * 2 * idglu + row]`.
@@ -429,19 +395,19 @@ pub(crate) struct FtinvTarget<'a, T: FullposFloat> {
 }
 
 #[derive(Default)]
-struct LedirScalarScratch {
-    b_sym: ScratchMat,
-    b_asym: ScratchMat,
-    c_sym: ScratchMat,
-    c_asym: ScratchMat,
+pub(crate) struct LedirScalarScratch {
+    pub(crate) b_sym: ScratchMat,
+    pub(crate) b_asym: ScratchMat,
+    pub(crate) c_sym: ScratchMat,
+    pub(crate) c_asym: ScratchMat,
 }
 
 #[derive(Default)]
-struct LeinvScalarScratch {
-    b_sym: ScratchMat,
-    b_asym: ScratchMat,
-    c_sym: ScratchMat,
-    c_asym: ScratchMat,
+pub(crate) struct LeinvScalarScratch {
+    pub(crate) b_sym: ScratchMat,
+    pub(crate) b_asym: ScratchMat,
+    pub(crate) c_sym: ScratchMat,
+    pub(crate) c_asym: ScratchMat,
 }
 
 #[derive(Default)]
@@ -463,15 +429,15 @@ struct LeFilterStretchedScratch {
 }
 
 #[derive(Default)]
-struct VordivSynthScratch {
-    b_sym: ScratchMat,
-    b_asym: ScratchMat,
-    c_sym: ScratchMat,
-    c_asym: ScratchMat,
-    vor_m: Vec<f64>,
-    div_m: Vec<f64>,
-    u_m: Vec<f64>,
-    v_m: Vec<f64>,
+pub(crate) struct VordivSynthScratch {
+    pub(crate) b_sym: ScratchMat,
+    pub(crate) b_asym: ScratchMat,
+    pub(crate) c_sym: ScratchMat,
+    pub(crate) c_asym: ScratchMat,
+    pub(crate) vor_m: Vec<f64>,
+    pub(crate) div_m: Vec<f64>,
+    pub(crate) u_m: Vec<f64>,
+    pub(crate) v_m: Vec<f64>,
 }
 
 #[derive(Default)]
@@ -842,9 +808,126 @@ impl SpectralPlan {
         );
     }
 
+    /// Direct zonal FFT (`FTDIR`) writing ring `jgl` modes directly into `lat_modes`
+    /// with precision matching hoisted outside the inner loop.
+    #[allow(clippy::too_many_arguments)]
+    fn ftdir_single_lat_into(
+        &self,
+        values: FloatSliceRef<'_>,
+        chunk_nfld: usize,
+        gm: MapFactor<'_>,
+        jgl: usize,
+        scratch: &mut FtdirWorkerScratch,
+        lat_modes: &mut [Complex64],
+    ) -> Result<()> {
+        let grid = &self.geometry.grid;
+        let npoints = grid.npoints;
+        let nloen = grid.nloen[jgl];
+        let row_start = grid.row_offsets[jgl];
+        let max_m = self.geometry.nmen[jgl];
+        let stride = max_m + 1;
+        let expected_modes = chunk_nfld.checked_mul(stride).ok_or_else(|| {
+            FullposError::InvalidArgument("ftdir ring mode buffer overflows usize".into())
+        })?;
+        debug_assert!(lat_modes.len() == expected_modes);
+        if scratch.ring_f64.len() < nloen {
+            scratch.ring_f64.resize(nloen, 0.0_f64);
+        }
+        let ring_slice = &mut scratch.ring_f64[..nloen];
+
+        for f in 0..chunk_nfld {
+            let start = f * npoints + row_start;
+            let end = start + nloen;
+            match (values, gm) {
+                (FloatSliceRef::F32(src_all), MapFactor::Uniform) => {
+                    for (dst_v, &src_v) in ring_slice.iter_mut().zip(&src_all[start..end]) {
+                        *dst_v = f64::from(src_v);
+                    }
+                }
+                (FloatSliceRef::F64(src_all), MapFactor::Uniform) => {
+                    ring_slice.copy_from_slice(&src_all[start..end]);
+                }
+                (FloatSliceRef::F32(src_all), MapFactor::PerLat(gm_lat)) => {
+                    let g = gm_lat[jgl];
+                    for (dst_v, &src_v) in ring_slice.iter_mut().zip(&src_all[start..end]) {
+                        *dst_v = f64::from(src_v) / g;
+                    }
+                }
+                (FloatSliceRef::F64(src_all), MapFactor::PerLat(gm_lat)) => {
+                    let g = gm_lat[jgl];
+                    for (dst_v, &src_v) in ring_slice.iter_mut().zip(&src_all[start..end]) {
+                        *dst_v = src_v / g;
+                    }
+                }
+                (FloatSliceRef::F32(src_all), MapFactor::PerPoint(gm_pt)) => {
+                    let gm_row = &gm_pt[row_start..row_start + nloen];
+                    for ((dst_v, &src_v), &g) in
+                        ring_slice.iter_mut().zip(&src_all[start..end]).zip(gm_row)
+                    {
+                        *dst_v = f64::from(src_v) / g;
+                    }
+                }
+                (FloatSliceRef::F64(src_all), MapFactor::PerPoint(gm_pt)) => {
+                    let gm_row = &gm_pt[row_start..row_start + nloen];
+                    for ((dst_v, &src_v), &g) in
+                        ring_slice.iter_mut().zip(&src_all[start..end]).zip(gm_row)
+                    {
+                        *dst_v = src_v / g;
+                    }
+                }
+            }
+            self.fft.forward_ring_in_place_lat_strided(
+                jgl,
+                ring_slice,
+                max_m,
+                &mut scratch.spec_scratch,
+                &mut scratch.fft_scratch,
+                lat_modes,
+                f,
+                chunk_nfld,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Direct zonal FFT (`FTDIR`) for a chunk of `chunk_nfld` fields writing into a flat
+    /// reusable slab with lock-free dynamic work-stealing across latitude rings.
+    fn ftdir_chunk_flat(
+        &self,
+        values: FloatSliceRef<'_>,
+        chunk_nfld: usize,
+        gm: MapFactor<'_>,
+        fourier_by_lat: &mut SegmentPool<Complex64>,
+        pool: &mut Vec<FtdirWorkerScratch>,
+    ) -> Result<()> {
+        let grid = &self.geometry.grid;
+        let nlat = grid.nlat;
+        let npoints = grid.npoints;
+        let use_par = should_parallelize(chunk_nfld.saturating_mul(npoints));
+
+        let mut lens = Vec::with_capacity(nlat);
+        for jgl in 0..nlat {
+            let stride = self.geometry.nmen[jgl].checked_add(1).ok_or_else(|| {
+                FullposError::InvalidArgument("ftdir ring stride overflows usize".into())
+            })?;
+            let ring_len = chunk_nfld.checked_mul(stride).ok_or_else(|| {
+                FullposError::InvalidArgument("ftdir ring buffer length overflows usize".into())
+            })?;
+            lens.push(ring_len);
+        }
+        fill_segments_pooled(
+            fourier_by_lat,
+            &lens,
+            use_par,
+            pool,
+            |scratch, jgl, lat_modes| {
+                self.ftdir_single_lat_into(values, chunk_nfld, gm, jgl, scratch, lat_modes)
+            },
+        )
+    }
+
     /// Direct zonal FFT (`FTDIR`) for a single latitude ring `jgl` across `chunk_nfld` fields,
-    /// reusing caller-provided scratch buffers with zero `ring_f64 -> real_scratch` copy and
-    /// O(1) FFT plan lookup.
+    /// delegating to [`Self::ftdir_single_lat_into`].
     #[allow(clippy::too_many_arguments)]
     fn ftdir_single_lat<T: FullposFloat>(
         &self,
@@ -856,50 +939,28 @@ impl SpectralPlan {
         spec_scratch: &mut Vec<Complex64>,
         fft_scratch: &mut Vec<Complex64>,
     ) -> Result<Vec<Complex64>> {
-        let grid = &self.geometry.grid;
-        let npoints = grid.npoints;
-        let nloen = grid.nloen[jgl];
-        let row_start = grid.row_offsets[jgl];
-        let max_m = self.geometry.nmen[jgl];
-        let stride = max_m + 1;
-        let mut lat_modes = vec![Complex64::new(0.0_f64, 0.0_f64); chunk_nfld * stride];
-        if ring_f64.len() < nloen {
-            ring_f64.resize(nloen, 0.0_f64);
-        }
-        let ring_slice = &mut ring_f64[..nloen];
-
-        for f in 0..chunk_nfld {
-            let src = &values[f * npoints + row_start..f * npoints + row_start + nloen];
-            match gm {
-                MapFactor::Uniform => {
-                    for (dst_v, &src_v) in ring_slice.iter_mut().zip(src) {
-                        *dst_v = src_v.to_f64();
-                    }
-                }
-                MapFactor::PerLat(gm_lat) => {
-                    let g = gm_lat[jgl];
-                    for (dst_v, &src_v) in ring_slice.iter_mut().zip(src) {
-                        *dst_v = src_v.to_f64() / g;
-                    }
-                }
-                MapFactor::PerPoint(gm_pt) => {
-                    let gm_row = &gm_pt[row_start..row_start + nloen];
-                    for ((dst_v, &src_v), &g) in ring_slice.iter_mut().zip(src).zip(gm_row) {
-                        *dst_v = src_v.to_f64() / g;
-                    }
-                }
-            }
-            self.fft.forward_ring_in_place_lat_strided(
-                jgl,
-                ring_slice,
-                max_m,
-                spec_scratch,
-                fft_scratch,
-                &mut lat_modes,
-                f,
-                chunk_nfld,
-            )?;
-        }
+        let stride = self.geometry.nmen[jgl] + 1;
+        let mode_len = chunk_nfld.checked_mul(stride).ok_or_else(|| {
+            FullposError::InvalidArgument("ftdir ring mode buffer overflows usize".into())
+        })?;
+        let mut lat_modes = vec![Complex64::new(0.0_f64, 0.0_f64); mode_len];
+        let mut scratch = FtdirWorkerScratch {
+            ring_f64: std::mem::take(ring_f64),
+            spec_scratch: std::mem::take(spec_scratch),
+            fft_scratch: std::mem::take(fft_scratch),
+        };
+        let res = self.ftdir_single_lat_into(
+            T::as_float_slice(values),
+            chunk_nfld,
+            gm,
+            jgl,
+            &mut scratch,
+            &mut lat_modes,
+        );
+        *ring_f64 = scratch.ring_f64;
+        *spec_scratch = scratch.spec_scratch;
+        *fft_scratch = scratch.fft_scratch;
+        res?;
         Ok(lat_modes)
     }
 
@@ -988,14 +1049,17 @@ impl SpectralPlan {
         Ok((all, fourier_v))
     }
 
-    /// Direct scalar Legendre transform (`PRFI2B` + `LEDIR`) for a chunk of `chunk_nfld` fields
-    /// from per-latitude Fourier buffers into `(chunk_nfld, nspec2)` `out_spec`.
-    fn ledir_scalar_chunk<T: FullposFloat>(
+    /// Direct scalar Legendre transform (`PRFI2B` + `LEDIR`) over a flat per-latitude Fourier
+    /// slab, writing into `out_spec` `(chunk_nfld, nspec2)` using a reusable pooled workspace.
+    #[allow(clippy::too_many_arguments)]
+    fn ledir_scalar_chunk_flat(
         &self,
         fourier_by_lat: &[Vec<Complex64>],
         chunk_nfld: usize,
-        out_spec: &mut [T],
-    ) {
+        spec_by_m: &mut SegmentPool<f64>,
+        pool: &mut Vec<LedirScalarScratch>,
+        mut out_spec: FloatSliceMut<'_>,
+    ) -> Result<()> {
         let trunc = self.geometry.trunc;
         let nspec2 = self.geometry.nspec2;
         let use_par = should_parallelize(
@@ -1004,12 +1068,25 @@ impl SpectralPlan {
                 .saturating_mul(self.legendre.ndgnh),
         );
 
-        let compute_m = |s: &mut LedirScalarScratch, m: usize| -> Vec<f64> {
+        let mut lens = Vec::with_capacity(trunc + 1);
+        for m in 0..=trunc {
             let n_deg = trunc + 1 - m;
-            let mut spec_m = vec![0.0_f64; chunk_nfld * 2 * n_deg];
+            let len = chunk_nfld
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(n_deg))
+                .ok_or_else(|| {
+                    FullposError::InvalidArgument(
+                        "ledir spectral slab length overflows usize".into(),
+                    )
+                })?;
+            lens.push(len);
+        }
+        fill_segments_pooled(spec_by_m, &lens, use_par, pool, |s, m, spec_m| {
+            let n_deg = trunc + 1 - m;
             let idglu = self.geometry.ndglu[m];
             if idglu == 0 {
-                return spec_m;
+                spec_m.fill(0.0_f64);
+                return Ok(());
             }
             let isl = self.geometry.lat_starts[m];
             let n_sym = self.legendre.n_sym_scalar(m);
@@ -1026,7 +1103,6 @@ impl SpectralPlan {
                 &mut s.b_sym,
                 &mut s.b_asym,
             );
-
             self.legendre_direct_scalar_blocks(
                 m,
                 idglu,
@@ -1045,51 +1121,53 @@ impl SpectralPlan {
             } else {
                 None
             };
-            unpack_sym_asym_to_spec_m(
-                m,
-                chunk_nfld,
-                n_deg,
-                n_sym,
-                n_asym,
-                c_sym,
-                c_asym,
-                &mut spec_m,
-            );
-            spec_m
-        };
+            unpack_sym_asym_to_spec_m(m, chunk_nfld, n_deg, n_sym, n_asym, c_sym, c_asym, spec_m);
+            Ok(())
+        })?;
 
-        let per_m: Vec<Vec<f64>> =
-            map_wavenumbers_balanced::<LedirScalarScratch, _, _>(trunc, use_par, compute_m);
-
-        // Scatter per-m results into `(chunk_nfld, nspec2)` output (parallel over fields if large).
-        let scatter_field = |(f, out_field): (usize, &mut [T])| {
-            for m in 0..=trunc {
-                let n_deg = trunc + 1 - m;
-                let dst_off = self.geometry.m_offsets[m];
-                let src_off = f * 2 * n_deg;
-                let src_slice = &per_m[m][src_off..src_off + 2 * n_deg];
-                let dst_slice = &mut out_field[dst_off..dst_off + 2 * n_deg];
-                for (d, &s) in dst_slice.iter_mut().zip(src_slice) {
-                    *d = T::from_f64(s);
-                }
+        let spec_segs = spec_by_m.segments();
+        let scatter_par = use_par && chunk_nfld > 1;
+        match &mut out_spec {
+            FloatSliceMut::F32(dst) => {
+                par_chunks_mut(dst, nspec2, scatter_par, |start, out_field| {
+                    let f = start / nspec2;
+                    for m in 0..=trunc {
+                        let n_deg = trunc + 1 - m;
+                        let dst_off = self.geometry.m_offsets[m];
+                        let src_off = f * 2 * n_deg;
+                        let src_slice = &spec_segs[m][src_off..src_off + 2 * n_deg];
+                        let dst_slice = &mut out_field[dst_off..dst_off + 2 * n_deg];
+                        for (d, &v) in dst_slice.iter_mut().zip(src_slice) {
+                            *d = v as f32;
+                        }
+                    }
+                });
             }
-        };
-
-        par_chunks_mut(
-            out_spec,
-            nspec2,
-            use_par && chunk_nfld > 1,
-            |start, chunk| scatter_field((start / nspec2, chunk)),
-        );
+            FloatSliceMut::F64(dst) => {
+                par_chunks_mut(dst, nspec2, scatter_par, |start, out_field| {
+                    let f = start / nspec2;
+                    for m in 0..=trunc {
+                        let n_deg = trunc + 1 - m;
+                        let dst_off = self.geometry.m_offsets[m];
+                        let src_off = f * 2 * n_deg;
+                        let src_slice = &spec_segs[m][src_off..src_off + 2 * n_deg];
+                        out_field[dst_off..dst_off + 2 * n_deg].copy_from_slice(src_slice);
+                    }
+                });
+            }
+        }
+        Ok(())
     }
 
-    /// Inverse scalar Legendre transform (`LEINV` + `ASRE1B`) producing `fourier_by_m[m]`
-    /// with layout `[f * 2 * idglu + row]` (NH `0..idglu`, SH `idglu..2*idglu`).
-    fn leinv_scalar_chunk<T: FullposFloat>(
+    /// Inverse scalar Legendre transform (`LEINV` + `ASRE1B`) writing into a flat slab
+    /// with lock-free dynamic work-stealing across wavenumbers.
+    fn leinv_scalar_chunk_flat(
         &self,
-        coeffs: &[T],
+        coeffs: FloatSliceRef<'_>,
         chunk_nfld: usize,
-    ) -> Vec<Vec<Complex64>> {
+        fourier_by_m: &mut SegmentPool<Complex64>,
+        pool: &mut Vec<LeinvScalarScratch>,
+    ) -> Result<()> {
         let trunc = self.geometry.trunc;
         let nspec2 = self.geometry.nspec2;
         let use_par = should_parallelize(
@@ -1098,99 +1176,134 @@ impl SpectralPlan {
                 .saturating_mul(self.legendre.ndgnh),
         );
 
-        let compute_m = |s: &mut LeinvScalarScratch, m: usize| -> Vec<Complex64> {
+        let mut lens = Vec::with_capacity(trunc + 1);
+        for m in 0..=trunc {
+            let len = chunk_nfld
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(self.geometry.ndglu[m]))
+                .ok_or_else(|| {
+                    FullposError::InvalidArgument(
+                        "leinv Fourier slab length overflows usize".into(),
+                    )
+                })?;
+            lens.push(len);
+        }
+        fill_segments_pooled(fourier_by_m, &lens, use_par, pool, |s, m, dst| {
+            leinv_scalar_m(
+                self,
+                coeffs,
+                chunk_nfld,
+                m,
+                &mut s.b_sym,
+                &mut s.b_asym,
+                &mut s.c_sym,
+                &mut s.c_asym,
+                dst,
+            );
+            Ok(())
+        })
+    }
+
+    /// Pooled wind `VDTUV` + `LEINV` + `ASRE1B` writing `[U, V]` into a flat `fourier_by_m` slab.
+    fn vordiv_leinv_chunk_flat(
+        &self,
+        vorticity: FloatSliceRef<'_>,
+        divergence: FloatSliceRef<'_>,
+        cnt: usize,
+        fourier_by_m: &mut SegmentPool<Complex64>,
+        pool: &mut Vec<VordivSynthScratch>,
+    ) -> Result<()> {
+        let trunc = self.geometry.trunc;
+        let nspec2 = self.geometry.nspec2;
+        let nfld_uv = cnt.checked_mul(2).ok_or_else(|| {
+            FullposError::InvalidArgument("wind field count overflows usize".into())
+        })?;
+        let use_par = should_parallelize(
+            nfld_uv
+                .saturating_mul(nspec2)
+                .saturating_mul(self.legendre.ndgnh),
+        );
+
+        let mut lens = Vec::with_capacity(trunc + 1);
+        for m in 0..=trunc {
+            let len = nfld_uv
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(self.geometry.ndglu[m]))
+                .ok_or_else(|| {
+                    FullposError::InvalidArgument("wind Fourier slab length overflows usize".into())
+                })?;
+            lens.push(len);
+        }
+        fill_segments_pooled(fourier_by_m, &lens, use_par, pool, |s, m, dst| {
+            vordiv_leinv_m(self, vorticity, divergence, cnt, m, s, dst);
+            Ok(())
+        })
+    }
+
+    /// Fused pooled scalar `LEINV` + wind `VDTUV`/`LEINV` writing `[scalar, U, V]` into one
+    /// flat `fourier_by_m` slab (`0..cnt` = scalars, `cnt..2*cnt` = U, `2*cnt..3*cnt` = V),
+    /// reusing [`leinv_scalar_m`] and [`vordiv_leinv_m`].
+    fn scalar_wind_leinv_chunk_flat(
+        &self,
+        scalars: FloatSliceRef<'_>,
+        vorticity: FloatSliceRef<'_>,
+        divergence: FloatSliceRef<'_>,
+        cnt: usize,
+        fourier_by_m: &mut SegmentPool<Complex64>,
+        pool: &mut Vec<VordivSynthScratch>,
+    ) -> Result<()> {
+        let trunc = self.geometry.trunc;
+        let nspec2 = self.geometry.nspec2;
+        let nfld_total = cnt.checked_mul(3).ok_or_else(|| {
+            FullposError::InvalidArgument("fused scalar+wind field count overflows usize".into())
+        })?;
+        let use_par = should_parallelize(
+            nfld_total
+                .saturating_mul(nspec2)
+                .saturating_mul(self.legendre.ndgnh),
+        );
+
+        let mut lens = Vec::with_capacity(trunc + 1);
+        for m in 0..=trunc {
+            let len = nfld_total
+                .checked_mul(2)
+                .and_then(|v| v.checked_mul(self.geometry.ndglu[m]))
+                .ok_or_else(|| {
+                    FullposError::InvalidArgument(
+                        "fused Fourier slab length overflows usize".into(),
+                    )
+                })?;
+            lens.push(len);
+        }
+        fill_segments_pooled(fourier_by_m, &lens, use_par, pool, |s, m, dst| {
             let idglu = self.geometry.ndglu[m];
             if idglu == 0 {
-                return Vec::new();
+                return Ok(());
             }
-            let n_sym = self.legendre.n_sym_scalar(m);
-            let n_asym = self.legendre.n_asym_scalar(m);
-            let kifc = if m == 0 { chunk_nfld } else { 2 * chunk_nfld };
-            let m_off = self.geometry.m_offsets[m];
-
-            {
-                let mut b_sym = s.b_sym.as_mut_sub(n_sym, kifc);
-                for f in 0..chunk_nfld {
-                    let f_off = f * nspec2 + m_off;
-                    if m == 0 {
-                        for k in 0..n_sym {
-                            b_sym[(k, f)] = coeffs[f_off + 4 * k].to_f64();
-                        }
-                    } else {
-                        for k in 0..n_sym {
-                            b_sym[(k, 2 * f)] = coeffs[f_off + 4 * k].to_f64();
-                            b_sym[(k, 2 * f + 1)] = coeffs[f_off + 4 * k + 1].to_f64();
-                        }
-                    }
-                }
-            }
-            let p_sym = self.legendre.sym_blocks[m].as_ref().subcols(0, n_sym);
-            matmul(
-                s.c_sym.as_mut_sub(idglu, kifc),
-                Accum::Replace,
-                p_sym,
-                s.b_sym.as_ref_sub(n_sym, kifc),
-                1.0_f64,
-                Par::Seq,
-            );
-
-            if n_asym > 0 {
-                {
-                    let mut b_asym = s.b_asym.as_mut_sub(n_asym, kifc);
-                    for f in 0..chunk_nfld {
-                        let f_off = f * nspec2 + m_off;
-                        if m == 0 {
-                            for k in 0..n_asym {
-                                b_asym[(k, f)] = coeffs[f_off + 2 * (2 * k + 1)].to_f64();
-                            }
-                        } else {
-                            for k in 0..n_asym {
-                                b_asym[(k, 2 * f)] = coeffs[f_off + 2 * (2 * k + 1)].to_f64();
-                                b_asym[(k, 2 * f + 1)] =
-                                    coeffs[f_off + 2 * (2 * k + 1) + 1].to_f64();
-                            }
-                        }
-                    }
-                }
-                let p_asym = self.legendre.asym_blocks[m].as_ref().subcols(0, n_asym);
-                matmul(
-                    s.c_asym.as_mut_sub(idglu, kifc),
-                    Accum::Replace,
-                    p_asym,
-                    s.b_asym.as_ref_sub(n_asym, kifc),
-                    1.0_f64,
-                    Par::Seq,
-                );
-            }
-
-            let c_sym = s.c_sym.as_ref_sub(idglu, kifc);
-            let c_asym = if n_asym > 0 {
-                Some(s.c_asym.as_ref_sub(idglu, kifc))
-            } else {
-                None
-            };
-            assemble_nh_sh_fourier_m(
+            let (dst_scalar, dst_uv) = dst.split_at_mut(cnt * 2 * idglu);
+            leinv_scalar_m(
+                self,
+                scalars,
+                cnt,
                 m,
-                chunk_nfld,
-                idglu,
-                idglu,
-                2 * idglu,
-                false,
-                Some(c_sym),
-                c_asym,
-            )
-        };
-
-        map_wavenumbers_balanced::<LeinvScalarScratch, _, _>(trunc, use_par, compute_m)
+                &mut s.b_sym,
+                &mut s.b_asym,
+                &mut s.c_sym,
+                &mut s.c_asym,
+                dst_scalar,
+            );
+            vordiv_leinv_m(self, vorticity, divergence, cnt, m, s, dst_uv);
+            Ok(())
+        })
     }
 
     /// Execute `FTINV` for a tile of `k` consecutive same-hemisphere latitude
     /// rings (`j0..j0 + k`) directly from `fourier_by_m`, gathering all `k` rings per wavenumber
     /// `m` from contiguous cache lines before running O(1)-lookup inverse FFTs and fused `GM` writeback.
     #[allow(clippy::too_many_arguments)]
-    fn ftinv_lat_tile<T: FullposFloat>(
+    pub(crate) fn ftinv_lat_tile_buf(
         &self,
-        fourier_by_m: &[Vec<Complex64>],
+        source: FourierByM<'_>,
         field_offset: usize,
         fsc_mode: FscMode,
         gm: MapFactor<'_>,
@@ -1198,7 +1311,7 @@ impl SpectralPlan {
         f: usize,
         j0: usize,
         k: usize,
-        tile_out: &mut [T],
+        tile_out: &mut FloatSliceMut<'_>,
         scratch: &mut FtinvTileScratch,
     ) -> Result<()> {
         let (spec_bufs, spec_lens, fill_lens, fft_scratch, ring_f64) = scratch.slices_mut();
@@ -1225,157 +1338,156 @@ impl SpectralPlan {
             }
         }
 
-        // Fast cache-line-aligned 4-ring gather (hits 100% of tiles on regular F* grids
-        // and ~98% of modes on reduced O*/N* grids).
-        if k == 4 {
-            let [s0_buf, s1_buf, s2_buf, s3_buf, ..] = spec_bufs else {
-                unreachable!();
-            };
-            let s0 = &mut s0_buf[..spec_lens[0]];
-            let s1 = &mut s1_buf[..spec_lens[1]];
-            let s2 = &mut s2_buf[..spec_lens[2]];
-            let s3 = &mut s3_buf[..spec_lens[3]];
-            let r0 = self.quadrature.racthe[j0];
-            let r1 = self.quadrature.racthe[j0 + 1];
-            let r2 = self.quadrature.racthe[j0 + 2];
-            let r3 = self.quadrature.racthe[j0 + 3];
+        {
+            if k == 4 {
+                let [s0_buf, s1_buf, s2_buf, s3_buf, ..] = spec_bufs else {
+                    unreachable!();
+                };
+                let s0 = &mut s0_buf[..spec_lens[0]];
+                let s1 = &mut s1_buf[..spec_lens[1]];
+                let s2 = &mut s2_buf[..spec_lens[2]];
+                let s3 = &mut s3_buf[..spec_lens[3]];
+                let r0 = self.quadrature.racthe[j0];
+                let r1 = self.quadrature.racthe[j0 + 1];
+                let r2 = self.quadrature.racthe[j0 + 2];
+                let r3 = self.quadrature.racthe[j0 + 3];
 
-            if !is_south {
-                match fsc_mode {
-                    FscMode::None => {
-                        for m in 0..common_fill {
-                            let idglu = self.geometry.ndglu[m];
-                            let isl = self.geometry.lat_starts[m];
-                            let base = src_f * 2 * idglu + (j0 - isl);
-                            let src = &fourier_by_m[m][base..base + 4];
-                            s0[m] = src[0];
-                            s1[m] = src[1];
-                            s2[m] = src[2];
-                            s3[m] = src[3];
+                if !is_south {
+                    match fsc_mode {
+                        FscMode::None => {
+                            for m in 0..common_fill {
+                                let idglu = self.geometry.ndglu[m];
+                                let isl = self.geometry.lat_starts[m];
+                                let base = src_f * 2 * idglu + (j0 - isl);
+                                let src = &source[m][base..base + 4];
+                                s0[m] = src[0];
+                                s1[m] = src[1];
+                                s2[m] = src[2];
+                                s3[m] = src[3];
+                            }
+                        }
+                        FscMode::ScaleRacthe => {
+                            for m in 0..common_fill {
+                                let idglu = self.geometry.ndglu[m];
+                                let isl = self.geometry.lat_starts[m];
+                                let base = src_f * 2 * idglu + (j0 - isl);
+                                let src = &source[m][base..base + 4];
+                                s0[m] = Complex64::new(src[0].re * r0, src[0].im * r0);
+                                s1[m] = Complex64::new(src[1].re * r1, src[1].im * r1);
+                                s2[m] = Complex64::new(src[2].re * r2, src[2].im * r2);
+                                s3[m] = Complex64::new(src[3].re * r3, src[3].im * r3);
+                            }
+                        }
+                        FscMode::EwDerivative => {
+                            for m in 0..common_fill {
+                                let idglu = self.geometry.ndglu[m];
+                                let isl = self.geometry.lat_starts[m];
+                                let base = src_f * 2 * idglu + (j0 - isl);
+                                let src = &source[m][base..base + 4];
+                                let mf = m as f64;
+                                let z0 = r0 * mf;
+                                let z1 = r1 * mf;
+                                let z2 = r2 * mf;
+                                let z3 = r3 * mf;
+                                s0[m] = Complex64::new(-src[0].im * z0, src[0].re * z0);
+                                s1[m] = Complex64::new(-src[1].im * z1, src[1].re * z1);
+                                s2[m] = Complex64::new(-src[2].im * z2, src[2].re * z2);
+                                s3[m] = Complex64::new(-src[3].im * z3, src[3].re * z3);
+                            }
                         }
                     }
-                    FscMode::ScaleRacthe => {
-                        for m in 0..common_fill {
-                            let idglu = self.geometry.ndglu[m];
-                            let isl = self.geometry.lat_starts[m];
-                            let base = src_f * 2 * idglu + (j0 - isl);
-                            let src = &fourier_by_m[m][base..base + 4];
-                            s0[m] = Complex64::new(src[0].re * r0, src[0].im * r0);
-                            s1[m] = Complex64::new(src[1].re * r1, src[1].im * r1);
-                            s2[m] = Complex64::new(src[2].re * r2, src[2].im * r2);
-                            s3[m] = Complex64::new(src[3].re * r3, src[3].im * r3);
+                } else {
+                    let nh_last = nlat - 1 - (j0 + 3);
+                    match fsc_mode {
+                        FscMode::None => {
+                            for m in 0..common_fill {
+                                let idglu = self.geometry.ndglu[m];
+                                let isl = self.geometry.lat_starts[m];
+                                let base = src_f * 2 * idglu + idglu + (nh_last - isl);
+                                let src = &source[m][base..base + 4];
+                                s0[m] = src[3];
+                                s1[m] = src[2];
+                                s2[m] = src[1];
+                                s3[m] = src[0];
+                            }
                         }
-                    }
-                    FscMode::EwDerivative => {
-                        for m in 0..common_fill {
-                            let idglu = self.geometry.ndglu[m];
-                            let isl = self.geometry.lat_starts[m];
-                            let base = src_f * 2 * idglu + (j0 - isl);
-                            let src = &fourier_by_m[m][base..base + 4];
-                            let mf = m as f64;
-                            let z0 = r0 * mf;
-                            let z1 = r1 * mf;
-                            let z2 = r2 * mf;
-                            let z3 = r3 * mf;
-                            s0[m] = Complex64::new(-src[0].im * z0, src[0].re * z0);
-                            s1[m] = Complex64::new(-src[1].im * z1, src[1].re * z1);
-                            s2[m] = Complex64::new(-src[2].im * z2, src[2].re * z2);
-                            s3[m] = Complex64::new(-src[3].im * z3, src[3].re * z3);
+                        FscMode::ScaleRacthe => {
+                            for m in 0..common_fill {
+                                let idglu = self.geometry.ndglu[m];
+                                let isl = self.geometry.lat_starts[m];
+                                let base = src_f * 2 * idglu + idglu + (nh_last - isl);
+                                let src = &source[m][base..base + 4];
+                                s0[m] = Complex64::new(src[3].re * r0, src[3].im * r0);
+                                s1[m] = Complex64::new(src[2].re * r1, src[2].im * r1);
+                                s2[m] = Complex64::new(src[1].re * r2, src[1].im * r2);
+                                s3[m] = Complex64::new(src[0].re * r3, src[0].im * r3);
+                            }
+                        }
+                        FscMode::EwDerivative => {
+                            for m in 0..common_fill {
+                                let idglu = self.geometry.ndglu[m];
+                                let isl = self.geometry.lat_starts[m];
+                                let base = src_f * 2 * idglu + idglu + (nh_last - isl);
+                                let src = &source[m][base..base + 4];
+                                let mf = m as f64;
+                                let z0 = r0 * mf;
+                                let z1 = r1 * mf;
+                                let z2 = r2 * mf;
+                                let z3 = r3 * mf;
+                                s0[m] = Complex64::new(-src[3].im * z0, src[3].re * z0);
+                                s1[m] = Complex64::new(-src[2].im * z1, src[2].re * z1);
+                                s2[m] = Complex64::new(-src[1].im * z2, src[1].re * z2);
+                                s3[m] = Complex64::new(-src[0].im * z3, src[0].re * z3);
+                            }
                         }
                     }
                 }
             } else {
-                let nh_last = nlat - 1 - (j0 + 3);
-                match fsc_mode {
-                    FscMode::None => {
-                        for m in 0..common_fill {
-                            let idglu = self.geometry.ndglu[m];
-                            let isl = self.geometry.lat_starts[m];
-                            let base = src_f * 2 * idglu + idglu + (nh_last - isl);
-                            let src = &fourier_by_m[m][base..base + 4];
-                            s0[m] = src[3];
-                            s1[m] = src[2];
-                            s2[m] = src[1];
-                            s3[m] = src[0];
+                for m in 0..common_fill {
+                    let idglu = self.geometry.ndglu[m];
+                    let isl = self.geometry.lat_starts[m];
+                    let fm = &source[m];
+                    if !is_south {
+                        let base = src_f * 2 * idglu + (j0 - isl);
+                        let src = &fm[base..base + k];
+                        for (i, &val) in src.iter().enumerate() {
+                            let racthe = self.quadrature.racthe[j0 + i];
+                            spec_bufs[i][m] = match fsc_mode {
+                                FscMode::None => val,
+                                FscMode::ScaleRacthe => {
+                                    Complex64::new(val.re * racthe, val.im * racthe)
+                                }
+                                FscMode::EwDerivative => {
+                                    let zmul = racthe * (m as f64);
+                                    Complex64::new(-val.im * zmul, val.re * zmul)
+                                }
+                            };
                         }
-                    }
-                    FscMode::ScaleRacthe => {
-                        for m in 0..common_fill {
-                            let idglu = self.geometry.ndglu[m];
-                            let isl = self.geometry.lat_starts[m];
-                            let base = src_f * 2 * idglu + idglu + (nh_last - isl);
-                            let src = &fourier_by_m[m][base..base + 4];
-                            s0[m] = Complex64::new(src[3].re * r0, src[3].im * r0);
-                            s1[m] = Complex64::new(src[2].re * r1, src[2].im * r1);
-                            s2[m] = Complex64::new(src[1].re * r2, src[1].im * r2);
-                            s3[m] = Complex64::new(src[0].re * r3, src[0].im * r3);
+                    } else {
+                        let nh_last = nlat - 1 - (j0 + k - 1);
+                        let base = src_f * 2 * idglu + idglu + (nh_last - isl);
+                        let src = &fm[base..base + k];
+                        for i in 0..k {
+                            let val = src[k - 1 - i];
+                            let racthe = self.quadrature.racthe[j0 + i];
+                            spec_bufs[i][m] = match fsc_mode {
+                                FscMode::None => val,
+                                FscMode::ScaleRacthe => {
+                                    Complex64::new(val.re * racthe, val.im * racthe)
+                                }
+                                FscMode::EwDerivative => {
+                                    let zmul = racthe * (m as f64);
+                                    Complex64::new(-val.im * zmul, val.re * zmul)
+                                }
+                            };
                         }
-                    }
-                    FscMode::EwDerivative => {
-                        for m in 0..common_fill {
-                            let idglu = self.geometry.ndglu[m];
-                            let isl = self.geometry.lat_starts[m];
-                            let base = src_f * 2 * idglu + idglu + (nh_last - isl);
-                            let src = &fourier_by_m[m][base..base + 4];
-                            let mf = m as f64;
-                            let z0 = r0 * mf;
-                            let z1 = r1 * mf;
-                            let z2 = r2 * mf;
-                            let z3 = r3 * mf;
-                            s0[m] = Complex64::new(-src[3].im * z0, src[3].re * z0);
-                            s1[m] = Complex64::new(-src[2].im * z1, src[2].re * z1);
-                            s2[m] = Complex64::new(-src[1].im * z2, src[1].re * z2);
-                            s3[m] = Complex64::new(-src[0].im * z3, src[0].re * z3);
-                        }
-                    }
-                }
-            }
-        } else {
-            // Tail tile (`1 <= k < 4`): fill `0..common_fill` for each ring in the tile.
-            for m in 0..common_fill {
-                let idglu = self.geometry.ndglu[m];
-                let isl = self.geometry.lat_starts[m];
-                let fm = &fourier_by_m[m];
-                if !is_south {
-                    let base = src_f * 2 * idglu + (j0 - isl);
-                    let src = &fm[base..base + k];
-                    for (i, &val) in src.iter().enumerate() {
-                        let racthe = self.quadrature.racthe[j0 + i];
-                        spec_bufs[i][m] = match fsc_mode {
-                            FscMode::None => val,
-                            FscMode::ScaleRacthe => {
-                                Complex64::new(val.re * racthe, val.im * racthe)
-                            }
-                            FscMode::EwDerivative => {
-                                let zmul = racthe * (m as f64);
-                                Complex64::new(-val.im * zmul, val.re * zmul)
-                            }
-                        };
-                    }
-                } else {
-                    let nh_last = nlat - 1 - (j0 + k - 1);
-                    let base = src_f * 2 * idglu + idglu + (nh_last - isl);
-                    let src = &fm[base..base + k];
-                    for i in 0..k {
-                        let val = src[k - 1 - i];
-                        let racthe = self.quadrature.racthe[j0 + i];
-                        spec_bufs[i][m] = match fsc_mode {
-                            FscMode::None => val,
-                            FscMode::ScaleRacthe => {
-                                Complex64::new(val.re * racthe, val.im * racthe)
-                            }
-                            FscMode::EwDerivative => {
-                                let zmul = racthe * (m as f64);
-                                Complex64::new(-val.im * zmul, val.re * zmul)
-                            }
-                        };
                     }
                 }
             }
         }
 
         // Fill any reduced-grid tail modes (`common_fill..fill_lens[i]`), zero padding bins,
-        // execute O(1)-lookup inverse FFT, and apply fused `GM` writeback per ring.
+        // execute O(1)-lookup inverse FFT, and apply fused `GM` writeback via FloatSliceMut.
         let mut out_off = 0_usize;
         for i in 0..k {
             let jgl = j0 + i;
@@ -1393,7 +1505,7 @@ impl SpectralPlan {
                     let isl = self.geometry.lat_starts[m];
                     let j_local = nh_idx - isl;
                     let row = if is_south { idglu + j_local } else { j_local };
-                    let val = fourier_by_m[m][src_f * 2 * idglu + row];
+                    let val = source[m][src_f * 2 * idglu + row];
                     *slot = match fsc_mode {
                         FscMode::None => val,
                         FscMode::ScaleRacthe => Complex64::new(val.re * racthe, val.im * racthe),
@@ -1415,43 +1527,26 @@ impl SpectralPlan {
             self.fft
                 .inverse_ring_from_spec_lat(jgl, spec_slice, fft_scratch, ring_slice)?;
 
-            let ring_out = &mut tile_out[out_off..out_off + nloen];
+            let mut ring_out = tile_out.subslice_mut(out_off, out_off + nloen);
             out_off += nloen;
 
             if gm_power == 0 {
-                for (dst, &src) in ring_out.iter_mut().zip(ring_slice.iter()) {
-                    *dst = T::from_f64(src);
-                }
+                ring_out.write_from_f64(ring_slice);
             } else {
                 match gm {
-                    MapFactor::Uniform => {
-                        for (dst, &src) in ring_out.iter_mut().zip(ring_slice.iter()) {
-                            *dst = T::from_f64(src);
-                        }
-                    }
+                    MapFactor::Uniform => ring_out.write_from_f64(ring_slice),
                     MapFactor::PerLat(gm_lat) => {
                         let g = gm_lat[jgl];
                         let factor = if gm_power == 2 { g * g } else { g };
-                        for (dst, &src) in ring_out.iter_mut().zip(ring_slice.iter()) {
-                            *dst = T::from_f64(src * factor);
-                        }
+                        ring_out.write_scaled_from_f64(ring_slice, factor);
                     }
                     MapFactor::PerPoint(gm_pt) => {
                         let row_start = grid.row_offsets[jgl];
-                        let gm_row = &gm_pt[row_start..row_start + nloen];
-                        if gm_power == 2 {
-                            for ((dst, &src), &g) in
-                                ring_out.iter_mut().zip(ring_slice.iter()).zip(gm_row)
-                            {
-                                *dst = T::from_f64(src * g * g);
-                            }
-                        } else {
-                            for ((dst, &src), &g) in
-                                ring_out.iter_mut().zip(ring_slice.iter()).zip(gm_row)
-                            {
-                                *dst = T::from_f64(src * g);
-                            }
-                        }
+                        ring_out.write_point_scaled_from_f64(
+                            ring_slice,
+                            &gm_pt[row_start..row_start + nloen],
+                            gm_power == 2,
+                        );
                     }
                 }
             }
@@ -1461,15 +1556,15 @@ impl SpectralPlan {
 
     /// Execute tiled `FTINV` across every NH and SH latitude tile of a single field `field_out`.
     #[allow(clippy::too_many_arguments)]
-    fn ftinv_field_tiled<T: FullposFloat>(
+    pub(crate) fn ftinv_field_tiled_buf(
         &self,
-        fourier_by_m: &[Vec<Complex64>],
+        source: FourierByM<'_>,
         field_offset: usize,
         fsc_mode: FscMode,
         gm: MapFactor<'_>,
         gm_power: u8,
         f: usize,
-        field_out: &mut [T],
+        field_out: &mut FloatSliceMut<'_>,
         lat_tile: usize,
         scratch: &mut FtinvTileScratch,
     ) -> Result<()> {
@@ -1487,8 +1582,9 @@ impl SpectralPlan {
             } else {
                 npoints
             };
-            self.ftinv_lat_tile(
-                fourier_by_m,
+            let mut tile_out = field_out.subslice_mut(start, end);
+            self.ftinv_lat_tile_buf(
+                source,
                 field_offset,
                 fsc_mode,
                 gm,
@@ -1496,7 +1592,7 @@ impl SpectralPlan {
                 f,
                 j0,
                 k,
-                &mut field_out[start..end],
+                &mut tile_out,
                 scratch,
             )?;
             j0 += k;
@@ -1510,8 +1606,9 @@ impl SpectralPlan {
             } else {
                 npoints
             };
-            self.ftinv_lat_tile(
-                fourier_by_m,
+            let mut tile_out = field_out.subslice_mut(start, end);
+            self.ftinv_lat_tile_buf(
+                source,
                 field_offset,
                 fsc_mode,
                 gm,
@@ -1519,7 +1616,7 @@ impl SpectralPlan {
                 f,
                 j0,
                 k,
-                &mut field_out[start..end],
+                &mut tile_out,
                 scratch,
             )?;
             j0 += k;
@@ -1528,7 +1625,7 @@ impl SpectralPlan {
     }
 
     /// Execute `FTINV` (with optional `FSC` scaling/E-W derivative and fused `GM` rescaling) across
-    /// one or more output targets in a SINGLE Rayon parallel pass with cache-line latitude tiling.
+    /// one or more output targets via [`dispatch_pooled_ftinv`].
     pub(crate) fn ftinv_multi_from_m_chunk<T: FullposFloat>(
         &self,
         targets: &mut [FtinvTarget<'_, T>],
@@ -1538,136 +1635,17 @@ impl SpectralPlan {
         if targets.is_empty() || chunk_nfld == 0 {
             return Ok(());
         }
-        let grid = &self.geometry.grid;
-        let nlat = grid.nlat;
-        let ndgnh = self.legendre.ndgnh;
-        let npoints = grid.npoints;
-        let lat_tile = fullpos_core::runtime_config::ftinv_lat_tile();
-        let total_fields = targets.len().saturating_mul(chunk_nfld);
-        let use_par = should_parallelize(total_fields.saturating_mul(npoints));
-
-        if !use_par {
-            let mut scratch = FtinvTileScratch::with_tile(lat_tile);
-            for target in targets.iter_mut() {
-                for (f, field_out) in target.out_gp.chunks_exact_mut(npoints).enumerate() {
-                    self.ftinv_field_tiled(
-                        target.fourier_by_m,
-                        target.field_offset,
-                        target.fsc_mode,
-                        gm,
-                        target.gm_power,
-                        f,
-                        field_out,
-                        lat_tile,
-                        &mut scratch,
-                    )?;
-                }
-            }
-            return Ok(());
+        let mut buf_targets = Vec::with_capacity(targets.len());
+        for t in targets.iter_mut() {
+            buf_targets.push(FtinvTargetBuf {
+                source: t.fourier_by_m,
+                field_offset: t.field_offset,
+                fsc_mode: t.fsc_mode,
+                gm_power: t.gm_power,
+                out_gp: T::as_float_slice_mut(t.out_gp),
+            });
         }
-
-        // Large batch: parallelize directly over `(target, field)` with zero tile-descriptor
-        // Vec allocation and cache-line-aligned tiling inside each field.
-        if total_fields >= 2 * fullpos_core::active_rayon_threads() {
-            let mut field_jobs = Vec::with_capacity(total_fields);
-            for target in targets.iter_mut() {
-                let fourier_by_m = target.fourier_by_m;
-                let field_offset = target.field_offset;
-                let fsc_mode = target.fsc_mode;
-                let gm_power = target.gm_power;
-                for (f, field_out) in target.out_gp.chunks_exact_mut(npoints).enumerate() {
-                    field_jobs.push((fourier_by_m, field_offset, fsc_mode, gm_power, f, field_out));
-                }
-            }
-            return try_par_for_each_vec_with_scratch(
-                field_jobs,
-                true,
-                || FtinvTileScratch::with_tile(lat_tile),
-                |(fourier_by_m, field_offset, fsc_mode, gm_power, f, field_out), scratch| {
-                    self.ftinv_field_tiled(
-                        fourier_by_m,
-                        field_offset,
-                        fsc_mode,
-                        gm,
-                        gm_power,
-                        f,
-                        field_out,
-                        lat_tile,
-                        scratch,
-                    )
-                },
-            );
-        }
-
-        // Small/medium batch: flatten same-hemisphere tiles across all `(target, field)`
-        // into ONE Rayon parallel pass.
-        let tiles_per_field = ndgnh.div_ceil(lat_tile) + (nlat - ndgnh).div_ceil(lat_tile);
-        let mut tiles = Vec::with_capacity(total_fields.saturating_mul(tiles_per_field));
-        for target in targets.iter_mut() {
-            let fourier_by_m = target.fourier_by_m;
-            let field_offset = target.field_offset;
-            let fsc_mode = target.fsc_mode;
-            let gm_power = target.gm_power;
-            for (f, field_buf) in target.out_gp.chunks_exact_mut(npoints).enumerate() {
-                let mut rest = field_buf;
-                let mut j0 = 0_usize;
-                while j0 < ndgnh {
-                    let k = lat_tile.min(ndgnh - j0);
-                    let tile_pts: usize = grid.nloen[j0..j0 + k].iter().sum();
-                    let (head, tail) = rest.split_at_mut(tile_pts);
-                    tiles.push((
-                        fourier_by_m,
-                        field_offset,
-                        fsc_mode,
-                        gm_power,
-                        f,
-                        j0,
-                        k,
-                        head,
-                    ));
-                    rest = tail;
-                    j0 += k;
-                }
-                let mut j0 = ndgnh;
-                while j0 < nlat {
-                    let k = lat_tile.min(nlat - j0);
-                    let tile_pts: usize = grid.nloen[j0..j0 + k].iter().sum();
-                    let (head, tail) = rest.split_at_mut(tile_pts);
-                    tiles.push((
-                        fourier_by_m,
-                        field_offset,
-                        fsc_mode,
-                        gm_power,
-                        f,
-                        j0,
-                        k,
-                        head,
-                    ));
-                    rest = tail;
-                    j0 += k;
-                }
-            }
-        }
-
-        try_par_for_each_vec_with_scratch(
-            tiles,
-            true,
-            || FtinvTileScratch::with_tile(lat_tile),
-            |(fourier_by_m, field_offset, fsc_mode, gm_power, f, j0, k, tile_out), scratch| {
-                self.ftinv_lat_tile(
-                    fourier_by_m,
-                    field_offset,
-                    fsc_mode,
-                    gm,
-                    gm_power,
-                    f,
-                    j0,
-                    k,
-                    tile_out,
-                    scratch,
-                )
-            },
-        )
+        dispatch_pooled_ftinv(self, &mut buf_targets, chunk_nfld, gm, None)
     }
 
     /// Execute `FTINV` (with optional `FSC` scaling or E-W differentiation) from `fourier_by_m`
@@ -1690,17 +1668,14 @@ impl SpectralPlan {
         self.ftinv_multi_from_m_chunk(&mut target, chunk_nfld, MapFactor::Uniform)
     }
 
-    /// Direct scalar transform (`grid -> spectral`) writing `(nfld, nspec2)` into `out`.
-    ///
-    /// Expects `values` of length `nfld * grid.npoints` and `out` of length
-    /// `nfld * nspec2`, executing `FTDIR -> PRFI2B -> LEDIR` in bounded field chunks
-    /// (`<= 384 MiB` intermediate Fourier scratch) with internal `f64` accumulation
-    /// regardless of whether `T` is `f32` or `f64`.
-    pub fn fit_into<T: FullposFloat>(
+    /// Pooled concrete-`f64` direct scalar transform (`grid -> spectral`) writing `(nfld, nspec2)`
+    /// into `out` while reusing `ws` across chunks and repeated calls.
+    pub fn fit_into_with_workspace(
         &self,
-        values: &[T],
+        values: FloatSliceRef<'_>,
         nfld: usize,
-        out: &mut [T],
+        mut out: FloatSliceMut<'_>,
+        ws: &mut SpectralWorkspace,
     ) -> Result<()> {
         let npoints = self.geometry.grid.npoints;
         let nspec2 = self.geometry.nspec2;
@@ -1735,31 +1710,67 @@ impl SpectralPlan {
         while f0 < nfld {
             let f1 = (f0 + chunk).min(nfld);
             let cnt = f1 - f0;
-            let fourier_by_lat = self.ftdir_chunk(&values[f0 * npoints..f1 * npoints], cnt)?;
-            self.ledir_scalar_chunk(&fourier_by_lat, cnt, &mut out[f0 * nspec2..f1 * nspec2]);
+            self.ftdir_chunk_flat(
+                values.subslice(f0 * npoints, f1 * npoints),
+                cnt,
+                MapFactor::Uniform,
+                &mut ws.fourier_by_lat,
+                &mut ws.ftdir_pool,
+            )?;
+            self.ledir_scalar_chunk_flat(
+                ws.fourier_by_lat.segments(),
+                cnt,
+                &mut ws.spec_by_m,
+                &mut ws.ledir_pool,
+                out.subslice_mut(f0 * nspec2, f1 * nspec2),
+            )?;
             f0 = f1;
         }
         Ok(())
     }
 
+    /// Direct scalar transform (`grid -> spectral`) writing `(nfld, nspec2)` into `out`.
+    ///
+    /// Expects `values` of length `nfld * grid.npoints` and `out` of length
+    /// `nfld * nspec2`, executing `FTDIR -> PRFI2B -> LEDIR` in bounded field chunks
+    /// (`<= 384 MiB` intermediate Fourier scratch) with internal `f64` accumulation
+    /// regardless of whether `T` is `f32` or `f64`.
+    pub fn fit_into<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfld: usize,
+        out: &mut [T],
+    ) -> Result<()> {
+        let mut ws = SpectralWorkspace::new();
+        self.fit_into_with_workspace(
+            T::as_float_slice(values),
+            nfld,
+            T::as_float_slice_mut(out),
+            &mut ws,
+        )
+    }
+
     /// Allocating wrapper around [`Self::fit_into`] returning `(nfld, nspec2)` coefficients.
     pub fn fit<T: FullposFloat>(&self, values: &[T], nfld: usize) -> Result<Vec<T>> {
-        let mut out = vec![T::ZERO; nfld * self.geometry.nspec2];
+        let expected_spec = nfld.checked_mul(self.geometry.nspec2).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "spectral buffer length ({nfld} x {}) overflows usize",
+                self.geometry.nspec2
+            ))
+        })?;
+        let mut out = vec![T::ZERO; expected_spec];
         self.fit_into(values, nfld, &mut out)?;
         Ok(out)
     }
 
-    /// Inverse scalar transform (`spectral -> grid`) writing `(nfld, npoints)` into `out`.
-    ///
-    /// Expects `coefficients` of length `nfld * nspec2` in ECTRANS triangular
-    /// layout and `out` of length `nfld * grid.npoints`, executing
-    /// `LEINV -> ASRE1B -> FTINV` in bounded field chunks with internal `f64`
-    /// precision before converting to `T`.
-    pub fn synthesis_into<T: FullposFloat>(
+    /// Pooled concrete-`f64` inverse scalar transform (`spectral -> grid`) writing
+    /// `(nfld, npoints)` into `out` while reusing `ws` across chunks and repeated calls.
+    pub fn synthesis_into_with_workspace(
         &self,
-        coefficients: &[T],
+        coefficients: FloatSliceRef<'_>,
         nfld: usize,
-        out: &mut [T],
+        mut out: FloatSliceMut<'_>,
+        ws: &mut SpectralWorkspace,
     ) -> Result<()> {
         let npoints = self.geometry.grid.npoints;
         let nspec2 = self.geometry.nspec2;
@@ -1794,23 +1805,63 @@ impl SpectralPlan {
         while f0 < nfld {
             let f1 = (f0 + chunk).min(nfld);
             let cnt = f1 - f0;
-            let fourier_by_m =
-                self.leinv_scalar_chunk(&coefficients[f0 * nspec2..f1 * nspec2], cnt);
-            self.ftinv_from_m_chunk(
-                &fourier_by_m,
-                0,
+            self.leinv_scalar_chunk_flat(
+                coefficients.subslice(f0 * nspec2, f1 * nspec2),
                 cnt,
-                FscMode::None,
-                &mut out[f0 * npoints..f1 * npoints],
+                &mut ws.fourier_by_m,
+                &mut ws.leinv_pool,
+            )?;
+            let mut targets = [FtinvTargetBuf {
+                source: ws.fourier_by_m.segments(),
+                field_offset: 0,
+                fsc_mode: FscMode::None,
+                gm_power: 0,
+                out_gp: out.subslice_mut(f0 * npoints, f1 * npoints),
+            }];
+            dispatch_pooled_ftinv(
+                self,
+                &mut targets,
+                cnt,
+                MapFactor::Uniform,
+                Some(&mut ws.ftinv_pool),
             )?;
             f0 = f1;
         }
         Ok(())
     }
 
+    /// Inverse scalar transform (`spectral -> grid`) writing `(nfld, npoints)` into `out`.
+    ///
+    /// Expects `coefficients` of length `nfld * nspec2` in ECTRANS triangular
+    /// layout and `out` of length `nfld * grid.npoints`, executing
+    /// `LEINV -> ASRE1B -> FTINV` in bounded field chunks with internal `f64`
+    /// precision before converting to `T`.
+    pub fn synthesis_into<T: FullposFloat>(
+        &self,
+        coefficients: &[T],
+        nfld: usize,
+        out: &mut [T],
+    ) -> Result<()> {
+        let mut ws = SpectralWorkspace::new();
+        self.synthesis_into_with_workspace(
+            T::as_float_slice(coefficients),
+            nfld,
+            T::as_float_slice_mut(out),
+            &mut ws,
+        )
+    }
+
     /// Allocating wrapper around [`Self::synthesis_into`] returning `(nfld, npoints)` values.
     pub fn synthesis<T: FullposFloat>(&self, coefficients: &[T], nfld: usize) -> Result<Vec<T>> {
-        let mut out = vec![T::ZERO; nfld * self.geometry.grid.npoints];
+        let expected_values = nfld
+            .checked_mul(self.geometry.grid.npoints)
+            .ok_or_else(|| {
+                FullposError::InvalidArgument(format!(
+                    "grid buffer length ({nfld} x {}) overflows usize",
+                    self.geometry.grid.npoints
+                ))
+            })?;
+        let mut out = vec![T::ZERO; expected_values];
         self.synthesis_into(coefficients, nfld, &mut out)?;
         Ok(out)
     }
@@ -1820,7 +1871,7 @@ impl SpectralPlan {
     ///
     /// Both plans must share the same triangular truncation `trunc`; each chunk fits
     /// source grid values to `(chunk, nspec2)` and immediately synthesizes onto
-    /// `target` to avoid full-batch spectral allocations.
+    /// `target` reusing a single [`SpectralWorkspace`] to avoid per-chunk allocations.
     pub fn regrid_into<T: FullposFloat>(
         &self,
         target: &SpectralPlan,
@@ -1837,15 +1888,25 @@ impl SpectralPlan {
         let src_npoints = self.geometry.grid.npoints;
         let dst_npoints = target.geometry.grid.npoints;
         let nspec2 = self.geometry.nspec2;
-        if values.len() != nfld * src_npoints {
+        let expected_src = nfld.checked_mul(src_npoints).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "source grid buffer length ({nfld} x {src_npoints}) overflows usize"
+            ))
+        })?;
+        let expected_dst = nfld.checked_mul(dst_npoints).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "target grid buffer length ({nfld} x {dst_npoints}) overflows usize"
+            ))
+        })?;
+        if values.len() != expected_src {
             return Err(FullposError::dim_mismatch(
-                format!("{} source grid points", nfld * src_npoints),
+                format!("{expected_src} source grid points"),
                 format!("{} source grid points", values.len()),
             ));
         }
-        if out.len() != nfld * dst_npoints {
+        if out.len() != expected_dst {
             return Err(FullposError::dim_mismatch(
-                format!("{} target grid points", nfld * dst_npoints),
+                format!("{expected_dst} target grid points"),
                 format!("{} target grid points", out.len()),
             ));
         }
@@ -1856,24 +1917,31 @@ impl SpectralPlan {
         let chunk = self
             .choose_field_chunk(nfld, 1)
             .min(target.choose_field_chunk(nfld, 1));
-        let mut coeffs_chunk = vec![0.0_f64; chunk * nspec2];
+        let coeff_len = chunk.checked_mul(nspec2).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "spectral chunk length ({chunk} x {nspec2}) overflows usize"
+            ))
+        })?;
+        let mut coeffs_chunk = vec![0.0_f64; coeff_len];
+        let mut ws = SpectralWorkspace::new();
+        let src_view = T::as_float_slice(values);
+        let mut dst_view = T::as_float_slice_mut(out);
 
         let mut f0 = 0_usize;
         while f0 < nfld {
             let f1 = (f0 + chunk).min(nfld);
             let cnt = f1 - f0;
-            let fourier_by_lat =
-                self.ftdir_chunk(&values[f0 * src_npoints..f1 * src_npoints], cnt)?;
-            self.ledir_scalar_chunk(&fourier_by_lat, cnt, &mut coeffs_chunk[..cnt * nspec2]);
-            drop(fourier_by_lat);
-
-            let fourier_by_m = target.leinv_scalar_chunk(&coeffs_chunk[..cnt * nspec2], cnt);
-            target.ftinv_from_m_chunk(
-                &fourier_by_m,
-                0,
+            self.fit_into_with_workspace(
+                src_view.subslice(f0 * src_npoints, f1 * src_npoints),
                 cnt,
-                FscMode::None,
-                &mut out[f0 * dst_npoints..f1 * dst_npoints],
+                FloatSliceMut::F64(&mut coeffs_chunk[..cnt * nspec2]),
+                &mut ws,
+            )?;
+            target.synthesis_into_with_workspace(
+                FloatSliceRef::F64(&coeffs_chunk[..cnt * nspec2]),
+                cnt,
+                dst_view.subslice_mut(f0 * dst_npoints, f1 * dst_npoints),
+                &mut ws,
             )?;
             f0 = f1;
         }
@@ -2837,6 +2905,274 @@ impl SpectralPlan {
         Ok(out)
     }
 
+    /// Pooled concrete-`f64` inverse wind synthesis from spectral `(vorticity, divergence)`
+    /// `(nvordiv, nspec2)` writing separate grid-point `(out_u, out_v)` buffers `(nvordiv, npoints)`.
+    ///
+    /// Executes `VDTUV` up to degree `trunc + 1` (coupling `n` and `n +/- 1`),
+    /// hemispheric `LEINV`, and fused `FSC` (`1 / (RA * cos(lat))`) + `FTINV` in
+    /// bounded field chunks reusing `ws`.
+    pub fn vordiv_synthesis_into_with_workspace(
+        &self,
+        vorticity: FloatSliceRef<'_>,
+        divergence: FloatSliceRef<'_>,
+        nvordiv: usize,
+        mut out_u: FloatSliceMut<'_>,
+        mut out_v: FloatSliceMut<'_>,
+        ws: &mut SpectralWorkspace,
+    ) -> Result<()> {
+        let nspec2 = self.geometry.nspec2;
+        let npoints = self.geometry.grid.npoints;
+
+        let expected_spec = nvordiv.checked_mul(nspec2).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "spectral buffer length ({nvordiv} x {nspec2}) overflows usize"
+            ))
+        })?;
+        let expected_uv_half = nvordiv.checked_mul(npoints).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "wind field length ({nvordiv} x {npoints}) overflows usize"
+            ))
+        })?;
+
+        if !matches!(
+            (vorticity, divergence),
+            (FloatSliceRef::F32(_), FloatSliceRef::F32(_))
+                | (FloatSliceRef::F64(_), FloatSliceRef::F64(_))
+        ) {
+            return Err(FullposError::InvalidArgument(
+                "vorticity and divergence must share matching float precision".to_string(),
+            ));
+        }
+        if vorticity.len() != expected_spec || divergence.len() != expected_spec {
+            return Err(FullposError::dim_mismatch(
+                format!("{expected_spec} spectral values per vorticity/divergence"),
+                format!("vor={}, div={}", vorticity.len(), divergence.len()),
+            ));
+        }
+        if out_u.len() != expected_uv_half || out_v.len() != expected_uv_half {
+            return Err(FullposError::dim_mismatch(
+                format!("{expected_uv_half} output wind points per component"),
+                format!("u={}, v={}", out_u.len(), out_v.len()),
+            ));
+        }
+        if nvordiv == 0 {
+            return Ok(());
+        }
+
+        let pair_chunk = self.choose_field_chunk(nvordiv, 2);
+        let mut p0 = 0_usize;
+        while p0 < nvordiv {
+            let p1 = (p0 + pair_chunk).min(nvordiv);
+            let cnt = p1 - p0;
+            self.vordiv_leinv_chunk_flat(
+                vorticity.subslice(p0 * nspec2, p1 * nspec2),
+                divergence.subslice(p0 * nspec2, p1 * nspec2),
+                cnt,
+                &mut ws.fourier_by_m,
+                &mut ws.vordiv_pool,
+            )?;
+            let source: FourierByM<'_> = ws.fourier_by_m.segments();
+            let mut targets = [
+                FtinvTargetBuf {
+                    source,
+                    field_offset: 0,
+                    fsc_mode: FscMode::ScaleRacthe,
+                    gm_power: 0,
+                    out_gp: out_u.subslice_mut(p0 * npoints, p1 * npoints),
+                },
+                FtinvTargetBuf {
+                    source,
+                    field_offset: cnt,
+                    fsc_mode: FscMode::ScaleRacthe,
+                    gm_power: 0,
+                    out_gp: out_v.subslice_mut(p0 * npoints, p1 * npoints),
+                },
+            ];
+            dispatch_pooled_ftinv(
+                self,
+                &mut targets,
+                cnt,
+                MapFactor::Uniform,
+                Some(&mut ws.ftinv_pool),
+            )?;
+            p0 = p1;
+        }
+        Ok(())
+    }
+
+    /// Fused pooled concrete-`f64` inverse transform synthesizing scalar fields and
+    /// `(vorticity, divergence) -> (u, v)` winds in a single wavenumber sweep and a single
+    /// multi-target inverse FFT pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inv_trans_scalar_wind_into_with_workspace(
+        &self,
+        scalars: FloatSliceRef<'_>,
+        n_scalars: usize,
+        vorticity: FloatSliceRef<'_>,
+        divergence: FloatSliceRef<'_>,
+        n_winds: usize,
+        mut out_scalars: FloatSliceMut<'_>,
+        mut out_u: FloatSliceMut<'_>,
+        mut out_v: FloatSliceMut<'_>,
+        ws: &mut SpectralWorkspace,
+    ) -> Result<()> {
+        let nspec2 = self.geometry.nspec2;
+        let npoints = self.geometry.grid.npoints;
+
+        let expected_scalar_spec = n_scalars.checked_mul(nspec2).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "scalar spectral buffer length ({n_scalars} x {nspec2}) overflows usize"
+            ))
+        })?;
+        let expected_scalar_gp = n_scalars.checked_mul(npoints).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "scalar grid buffer length ({n_scalars} x {npoints}) overflows usize"
+            ))
+        })?;
+        let expected_wind_spec = n_winds.checked_mul(nspec2).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "wind spectral buffer length ({n_winds} x {nspec2}) overflows usize"
+            ))
+        })?;
+        let expected_wind_gp = n_winds.checked_mul(npoints).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "wind grid buffer length ({n_winds} x {npoints}) overflows usize"
+            ))
+        })?;
+
+        if scalars.len() != expected_scalar_spec {
+            return Err(FullposError::dim_mismatch(
+                format!("{expected_scalar_spec} scalar spectral values ({n_scalars} x {nspec2})"),
+                format!("{} scalar spectral values", scalars.len()),
+            ));
+        }
+        if out_scalars.len() != expected_scalar_gp {
+            return Err(FullposError::dim_mismatch(
+                format!("{expected_scalar_gp} scalar grid points ({n_scalars} x {npoints})"),
+                format!("{} scalar grid points", out_scalars.len()),
+            ));
+        }
+        if !matches!(
+            (vorticity, divergence),
+            (FloatSliceRef::F32(_), FloatSliceRef::F32(_))
+                | (FloatSliceRef::F64(_), FloatSliceRef::F64(_))
+        ) {
+            return Err(FullposError::InvalidArgument(
+                "vorticity and divergence must share matching float precision".to_string(),
+            ));
+        }
+        if vorticity.len() != expected_wind_spec || divergence.len() != expected_wind_spec {
+            return Err(FullposError::dim_mismatch(
+                format!("{expected_wind_spec} wind spectral values per component"),
+                format!("vor={}, div={}", vorticity.len(), divergence.len()),
+            ));
+        }
+        if out_u.len() != expected_wind_gp || out_v.len() != expected_wind_gp {
+            return Err(FullposError::dim_mismatch(
+                format!("{expected_wind_gp} wind grid points per component"),
+                format!("u={}, v={}", out_u.len(), out_v.len()),
+            ));
+        }
+
+        let paired = n_scalars.min(n_winds);
+        if paired > 0 {
+            let chunk = self.choose_field_chunk(paired, 3);
+            let mut p0 = 0_usize;
+            while p0 < paired {
+                let p1 = (p0 + chunk).min(paired);
+                let cnt = p1 - p0;
+                self.scalar_wind_leinv_chunk_flat(
+                    scalars.subslice(p0 * nspec2, p1 * nspec2),
+                    vorticity.subslice(p0 * nspec2, p1 * nspec2),
+                    divergence.subslice(p0 * nspec2, p1 * nspec2),
+                    cnt,
+                    &mut ws.fourier_by_m,
+                    &mut ws.vordiv_pool,
+                )?;
+                let source: FourierByM<'_> = ws.fourier_by_m.segments();
+                let mut targets = [
+                    FtinvTargetBuf {
+                        source,
+                        field_offset: 0,
+                        fsc_mode: FscMode::None,
+                        gm_power: 0,
+                        out_gp: out_scalars.subslice_mut(p0 * npoints, p1 * npoints),
+                    },
+                    FtinvTargetBuf {
+                        source,
+                        field_offset: cnt,
+                        fsc_mode: FscMode::ScaleRacthe,
+                        gm_power: 0,
+                        out_gp: out_u.subslice_mut(p0 * npoints, p1 * npoints),
+                    },
+                    FtinvTargetBuf {
+                        source,
+                        field_offset: 2 * cnt,
+                        fsc_mode: FscMode::ScaleRacthe,
+                        gm_power: 0,
+                        out_gp: out_v.subslice_mut(p0 * npoints, p1 * npoints),
+                    },
+                ];
+                dispatch_pooled_ftinv(
+                    self,
+                    &mut targets,
+                    cnt,
+                    MapFactor::Uniform,
+                    Some(&mut ws.ftinv_pool),
+                )?;
+                p0 = p1;
+            }
+        }
+
+        if n_scalars > paired {
+            self.synthesis_into_with_workspace(
+                scalars.subslice(paired * nspec2, n_scalars * nspec2),
+                n_scalars - paired,
+                out_scalars.subslice_mut(paired * npoints, n_scalars * npoints),
+                ws,
+            )?;
+        }
+        if n_winds > paired {
+            self.vordiv_synthesis_into_with_workspace(
+                vorticity.subslice(paired * nspec2, n_winds * nspec2),
+                divergence.subslice(paired * nspec2, n_winds * nspec2),
+                n_winds - paired,
+                out_u.subslice_mut(paired * npoints, n_winds * npoints),
+                out_v.subslice_mut(paired * npoints, n_winds * npoints),
+                ws,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Concrete non-generic fused scalar+wind inverse transform allocating a transient
+    /// [`SpectralWorkspace`] per call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inv_trans_scalar_wind_into(
+        &self,
+        scalars: FloatSliceRef<'_>,
+        n_scalars: usize,
+        vorticity: FloatSliceRef<'_>,
+        divergence: FloatSliceRef<'_>,
+        n_winds: usize,
+        out_scalars: FloatSliceMut<'_>,
+        out_u: FloatSliceMut<'_>,
+        out_v: FloatSliceMut<'_>,
+    ) -> Result<()> {
+        let mut ws = SpectralWorkspace::new();
+        self.inv_trans_scalar_wind_into_with_workspace(
+            scalars,
+            n_scalars,
+            vorticity,
+            divergence,
+            n_winds,
+            out_scalars,
+            out_u,
+            out_v,
+            &mut ws,
+        )
+    }
+
     /// Inverse wind synthesis from spectral `(vorticity, divergence)` `(nvordiv, nspec2)`
     /// to stacked grid winds `(u, v)` of layout `(2 * nvordiv, npoints)` in `out_uv`.
     ///
@@ -2852,15 +3188,7 @@ impl SpectralPlan {
         nvordiv: usize,
         out_uv: &mut [T],
     ) -> Result<()> {
-        let nspec2 = self.geometry.nspec2;
         let npoints = self.geometry.grid.npoints;
-        let trunc = self.geometry.trunc;
-
-        let expected_spec = nvordiv.checked_mul(nspec2).ok_or_else(|| {
-            FullposError::InvalidArgument(format!(
-                "spectral buffer length ({nvordiv} x {nspec2}) overflows usize"
-            ))
-        })?;
         let expected_uv_half = nvordiv.checked_mul(npoints).ok_or_else(|| {
             FullposError::InvalidArgument(format!(
                 "wind field length ({nvordiv} x {npoints}) overflows usize"
@@ -2871,151 +3199,22 @@ impl SpectralPlan {
                 "output wind buffer length (2 x {nvordiv} x {npoints}) overflows usize"
             ))
         })?;
-
-        if vorticity.len() != expected_spec || divergence.len() != expected_spec {
-            return Err(FullposError::dim_mismatch(
-                format!("{expected_spec} spectral values per vorticity/divergence"),
-                format!("vor={}, div={}", vorticity.len(), divergence.len()),
-            ));
-        }
         if out_uv.len() != expected_uv {
             return Err(FullposError::dim_mismatch(
                 format!("{expected_uv} output wind points"),
                 format!("{} output wind points", out_uv.len()),
             ));
         }
-        if nvordiv == 0 {
-            return Ok(());
-        }
-
         let (out_u_all, out_v_all) = out_uv.split_at_mut(expected_uv_half);
-        let pair_chunk = self.choose_field_chunk(nvordiv, 2);
-
-        let mut p0 = 0_usize;
-        while p0 < nvordiv {
-            let p1 = (p0 + pair_chunk).min(nvordiv);
-            let cnt = p1 - p0;
-            let nfld_uv = 2 * cnt;
-            let use_par = should_parallelize(
-                nfld_uv
-                    .saturating_mul(nspec2)
-                    .saturating_mul(self.legendre.ndgnh),
-            );
-
-            // Step 1: VDTUV (up to n = trunc + 1) + LEINV + ASRE1B per zonal wavenumber m.
-            let compute_m = |s: &mut VordivSynthScratch, m: usize| -> Vec<Complex64> {
-                let idglu = self.geometry.ndglu[m];
-                if idglu == 0 {
-                    return Vec::new();
-                }
-                let n_sym = self.legendre.n_sym_ext(m);
-                let n_asym = self.legendre.n_asym_ext(m);
-                let kifc = if m == 0 { nfld_uv } else { 2 * nfld_uv };
-                let m_off = self.geometry.m_offsets[m];
-                let in_len = 2 * (trunc + 1 - m);
-                let ext_len = 2 * (trunc + 2 - m);
-
-                if s.vor_m.len() < in_len {
-                    s.vor_m.resize(in_len, 0.0_f64);
-                }
-                if s.div_m.len() < in_len {
-                    s.div_m.resize(in_len, 0.0_f64);
-                }
-                if s.u_m.len() < ext_len {
-                    s.u_m.resize(ext_len, 0.0_f64);
-                }
-                if s.v_m.len() < ext_len {
-                    s.v_m.resize(ext_len, 0.0_f64);
-                }
-
-                {
-                    let mut b_sym = s.b_sym.as_mut_sub(n_sym, kifc);
-                    let mut b_asym = s.b_asym.as_mut_sub(n_asym, kifc);
-                    let vor_m = &mut s.vor_m[..in_len];
-                    let div_m = &mut s.div_m[..in_len];
-                    let u_m = &mut s.u_m[..ext_len];
-                    let v_m = &mut s.v_m[..ext_len];
-
-                    for local_p in 0..cnt {
-                        let f_in = (p0 + local_p) * nspec2 + m_off;
-                        for i in 0..in_len {
-                            vor_m[i] = vorticity[f_in + i].to_f64();
-                            div_m[i] = divergence[f_in + i].to_f64();
-                        }
-                        vdtuv_m(&self.geometry, m, vor_m, div_m, u_m, v_m, trunc + 1);
-
-                        // Field slot `local_p` = U, slot `cnt + local_p` = V.
-                        pack_pair_m_to_sym_asym(
-                            m,
-                            n_sym,
-                            n_asym,
-                            local_p,
-                            cnt + local_p,
-                            u_m,
-                            v_m,
-                            &mut b_sym,
-                            Some(&mut b_asym),
-                        );
-                    }
-                }
-
-                matmul(
-                    s.c_sym.as_mut_sub(idglu, kifc),
-                    Accum::Replace,
-                    self.legendre.sym_blocks[m].as_ref(),
-                    s.b_sym.as_ref_sub(n_sym, kifc),
-                    1.0_f64,
-                    Par::Seq,
-                );
-                matmul(
-                    s.c_asym.as_mut_sub(idglu, kifc),
-                    Accum::Replace,
-                    self.legendre.asym_blocks[m].as_ref(),
-                    s.b_asym.as_ref_sub(n_asym, kifc),
-                    1.0_f64,
-                    Par::Seq,
-                );
-
-                let c_sym = s.c_sym.as_ref_sub(idglu, kifc);
-                let c_asym = s.c_asym.as_ref_sub(idglu, kifc);
-                assemble_nh_sh_fourier_m(
-                    m,
-                    nfld_uv,
-                    idglu,
-                    idglu,
-                    2 * idglu,
-                    false,
-                    Some(c_sym),
-                    Some(c_asym),
-                )
-            };
-
-            let fourier_by_m: Vec<Vec<Complex64>> =
-                map_wavenumbers_balanced::<VordivSynthScratch, _, _>(trunc, use_par, compute_m);
-
-            // Step 2: Fused FSC (multiply by 1 / (RA * cos(lat))) + FTINV for U and V in one pass.
-            let mut targets = [
-                FtinvTarget {
-                    fourier_by_m: &fourier_by_m,
-                    field_offset: 0,
-                    fsc_mode: FscMode::ScaleRacthe,
-                    gm_power: 0,
-                    out_gp: &mut out_u_all[p0 * npoints..p1 * npoints],
-                },
-                FtinvTarget {
-                    fourier_by_m: &fourier_by_m,
-                    field_offset: cnt,
-                    fsc_mode: FscMode::ScaleRacthe,
-                    gm_power: 0,
-                    out_gp: &mut out_v_all[p0 * npoints..p1 * npoints],
-                },
-            ];
-            self.ftinv_multi_from_m_chunk(&mut targets, cnt, MapFactor::Uniform)?;
-
-            p0 = p1;
-        }
-
-        Ok(())
+        let mut ws = SpectralWorkspace::new();
+        self.vordiv_synthesis_into_with_workspace(
+            T::as_float_slice(vorticity),
+            T::as_float_slice(divergence),
+            nvordiv,
+            T::as_float_slice_mut(out_u_all),
+            T::as_float_slice_mut(out_v_all),
+            &mut ws,
+        )
     }
 
     /// Allocating wrapper around [`Self::vordiv_synthesis_into`].
@@ -3025,7 +3224,16 @@ impl SpectralPlan {
         divergence: &[T],
         nvordiv: usize,
     ) -> Result<Vec<T>> {
-        let mut out = vec![T::ZERO; 2 * nvordiv * self.geometry.grid.npoints];
+        let expected_uv = nvordiv
+            .checked_mul(self.geometry.grid.npoints)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| {
+                FullposError::InvalidArgument(format!(
+                    "output wind buffer length (2 x {nvordiv} x {}) overflows usize",
+                    self.geometry.grid.npoints
+                ))
+            })?;
+        let mut out = vec![T::ZERO; expected_uv];
         self.vordiv_synthesis_into(vorticity, divergence, nvordiv, &mut out)?;
         Ok(out)
     }
