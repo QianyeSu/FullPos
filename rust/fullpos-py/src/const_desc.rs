@@ -161,6 +161,7 @@ mod mixed {
     use pyo3::prelude::*;
     use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyString, PyTuple};
 
+    pub(crate) use crate::ffi::extract_opt_bool;
     use crate::ffi::{
         extract_mapping_items, extract_opt_f64, extract_opt_f64_array, extract_req_f64,
         is_auto_str, try_extract_scalar_i128, type_name_str, unknown_key_err,
@@ -216,31 +217,6 @@ mod mixed {
         Mat2x3([[f64; 3]; 2]),
         Mat2x4([[f64; 4]; 2]),
         Mat2x6([[f64; 6]; 2]),
-    }
-
-    /// Extract an optional Python `bool` or `numpy.bool_`.
-    #[inline(never)]
-    pub(crate) fn extract_opt_bool(
-        obj: Option<&Bound<'_, PyAny>>,
-        field: &str,
-    ) -> PyResult<Option<bool>> {
-        let Some(val) = obj.filter(|v| !v.is_none()) else {
-            return Ok(None);
-        };
-        if val.is_instance_of::<PyBool>() {
-            return val.extract::<bool>().map(Some);
-        }
-        if val
-            .get_type()
-            .name()
-            .is_ok_and(|name| name.to_string_lossy() == "bool_")
-        {
-            return val.is_truthy().map(Some);
-        }
-        Err(type_err(format!(
-            "{field} must be a bool, got {}",
-            type_name_str(val)
-        )))
     }
 
     #[inline(never)]
