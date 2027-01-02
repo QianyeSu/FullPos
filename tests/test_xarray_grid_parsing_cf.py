@@ -12,6 +12,7 @@ import xarray as xr
 from fullpos import (
     Regridder,
     conservative_interpolate,
+    crop_area,
     horizontal_interpolate,
     regrid,
 )
@@ -20,12 +21,23 @@ from fullpos.grids import (
     GaussianGrid,
     RegularLatLonGrid,
     UnstructuredGrid,
+    curvilinear_grid,
     gaussian_latitudes,
+    infer_grid_from_attrs,
+    irregular_latlon_grid,
     parse_grid,
     regular_longitudes,
+    unstructured_grid,
 )
 from fullpos.interpolation._grid_utils import _target_horiz_vars
-from fullpos.metadata import infer_source_grid, resolve_source_grid, resolve_target_grid
+from fullpos.metadata import (
+    has_grid_metadata,
+    infer_source_grid,
+    resolve_source_grid,
+    resolve_target_grid,
+    update_cropped_grid_attrs,
+    update_target_grid_attrs,
+)
 
 # ---------------------------------------------------------------------------
 # 1. Classification of 180x360, 360x720, 720x1440, odd-lat, regional, Gaussian
@@ -586,3 +598,287 @@ def test_numpy_only_parse_grid_does_not_import_xarray() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# 4. Coordinate fallback for coordinate-defined grids stamped by FullPos
+# ---------------------------------------------------------------------------
+
+
+def _sample_coord_defined_grids() -> tuple[
+    UnstructuredGrid, CurvilinearGrid, RegularLatLonGrid
+]:
+    u_lats = np.array([-30.0, -5.0, 10.0, 35.0, 60.0], dtype=np.float64)
+    u_lons = np.array([15.0, 80.0, 150.0, 230.0, 310.0], dtype=np.float64)
+    u_grid = unstructured_grid(u_lats, u_lons)
+
+    c_lon, c_lat = np.meshgrid(
+        np.linspace(10.0, 80.0, 8, dtype=np.float64),
+        np.linspace(10.0, 50.0, 6, dtype=np.float64),
+    )
+    c_lat = c_lat + 0.4 * np.sin(np.deg2rad(c_lon))
+    c_grid = curvilinear_grid(c_lat, c_lon)
+
+    irr_lats = np.array([-60.0, -25.0, -5.0, 10.0, 40.0, 75.0], dtype=np.float64)
+    irr_lons = np.array([0.0, 45.0, 120.0, 210.0, 300.0], dtype=np.float64)
+    irr_grid = irregular_latlon_grid(irr_lats, irr_lons)
+    return u_grid, c_grid, irr_grid
+
+
+def _build_grid_xarray_pair(
+    grid: UnstructuredGrid | CurvilinearGrid | RegularLatLonGrid,
+    attrs: dict[str, object],
+) -> tuple[xr.DataArray, xr.Dataset]:
+    if isinstance(grid, UnstructuredGrid):
+        da = xr.DataArray(
+            np.arange(grid.npoints, dtype=np.float64),
+            dims=("values",),
+            coords={
+                "latitude": ("values", grid.lat_values()),
+                "longitude": ("values", grid.lon_values()),
+            },
+            attrs=dict(attrs),
+            name="t2m",
+        )
+    elif isinstance(grid, CurvilinearGrid):
+        da = xr.DataArray(
+            np.ones((grid.ny, grid.nx), dtype=np.float64),
+            dims=("y", "x"),
+            coords={
+                "latitude": (("y", "x"), grid.lat_values()),
+                "longitude": (("y", "x"), grid.lon_values()),
+            },
+            attrs=dict(attrs),
+            name="t2m",
+        )
+    else:
+        da = xr.DataArray(
+            np.ones((grid.nlat, grid.nlon), dtype=np.float64),
+            dims=("latitude", "longitude"),
+            coords={
+                "latitude": ("latitude", grid.lat_values()),
+                "longitude": ("longitude", grid.lon_values()),
+            },
+            attrs=dict(attrs),
+            name="t2m",
+        )
+    ds = xr.Dataset({"t2m": da}, attrs=dict(attrs))
+    return da, ds
+
+
+def test_infer_source_grid_coord_fallback_target_and_cropped_attrs() -> None:
+    u_grid, c_grid, irr_grid = _sample_coord_defined_grids()
+
+    target_cases: list[
+        tuple[UnstructuredGrid | CurvilinearGrid | RegularLatLonGrid, dict[str, object]]
+    ] = [
+        (u_grid, update_target_grid_attrs({}, u_grid)),
+        (c_grid, update_target_grid_attrs({}, c_grid)),
+        (irr_grid, update_target_grid_attrs({}, irr_grid)),
+    ]
+    cropped_cases: list[
+        tuple[UnstructuredGrid | CurvilinearGrid | RegularLatLonGrid, dict[str, object]]
+    ] = [
+        (
+            u_grid,
+            update_cropped_grid_attrs(
+                {"GRIB_gridType": "unstructured_grid"},
+                grid_kind="unstructured",
+                lats=u_grid.lat_values(),
+                lons=u_grid.lon_values(),
+            ),
+        ),
+        (
+            c_grid,
+            update_cropped_grid_attrs(
+                {},
+                grid_kind="curvilinear",
+                lats=c_grid.lat_values(),
+                lons=c_grid.lon_values(),
+            ),
+        ),
+        (
+            irr_grid,
+            update_cropped_grid_attrs(
+                {},
+                grid_kind="irregular_ll",
+                lats=irr_grid.lat_values(),
+                lons=irr_grid.lon_values(),
+            ),
+        ),
+    ]
+
+    for expected_grid, stamped_attrs in target_cases + cropped_cases:
+        assert has_grid_metadata(stamped_attrs) is True
+        da, ds = _build_grid_xarray_pair(expected_grid, stamped_attrs)
+        assert infer_source_grid(da) == expected_grid
+        assert infer_source_grid(ds) == expected_grid
+
+        # Dataset with metadata only at Dataset.attrs (not on data_vars)
+        ds_attrs_only = xr.Dataset(
+            {"t2m": da.assign_attrs({})},
+            attrs=dict(stamped_attrs),
+        )
+        assert infer_source_grid(ds_attrs_only) == expected_grid
+
+
+@pytest.mark.parametrize(
+    ("grid_key", "attrs"),
+    [
+        ("irregular_ll", {"GRIB_gridType": "irregular_ll"}),
+        ("irregular_ll", {"GRIB_gridType": "irregular_latlon"}),
+        ("unstructured", {"GRIB_gridType": "unstructured_grid"}),
+        ("unstructured", {"GRIB_gridType": "triangular_grid"}),
+        ("unstructured", {"GRIB_gridType": "irregular_latlon"}),
+        ("unstructured", {"GRIB_numberOfPoints": 5}),
+        ("unstructured", {"numberOfPoints": 5}),
+        ("curvilinear", {"GRIB_numberOfPoints": 48}),
+        ("curvilinear", {"numberOfPoints": 48}),
+    ],
+)
+def test_infer_source_grid_coord_fallback_markers(
+    grid_key: str, attrs: dict[str, object]
+) -> None:
+    u_grid, c_grid, irr_grid = _sample_coord_defined_grids()
+    grid_map = {
+        "unstructured": u_grid,
+        "curvilinear": c_grid,
+        "irregular_ll": irr_grid,
+    }
+    expected_grid = grid_map[grid_key]
+    da, ds = _build_grid_xarray_pair(expected_grid, attrs)
+    assert infer_source_grid(da) == expected_grid
+    assert infer_source_grid(ds) == expected_grid
+
+
+def test_chained_regrid_and_crop_area_without_source_grid() -> None:
+    f8_lats = gaussian_latitudes(16)
+    f8_lons = regular_longitudes(32)
+    lon2d, lat2d = np.meshgrid(f8_lons, f8_lats)
+    field = np.cos(np.deg2rad(lat2d)) * np.cos(np.deg2rad(lon2d))
+    da_f8 = xr.DataArray(
+        field,
+        dims=("latitude", "longitude"),
+        coords={"latitude": f8_lats, "longitude": f8_lons},
+        name="t2m",
+    )
+    ds_f8 = xr.Dataset({"t2m": da_f8})
+
+    u_grid, c_grid, irr_grid = _sample_coord_defined_grids()
+
+    def _assert_f8_shape(res: xr.DataArray | xr.Dataset) -> None:
+        shape = res["t2m"].shape if isinstance(res, xr.Dataset) else res.shape
+        assert shape == (16, 32)
+
+    # 1. UnstructuredGrid: regrid -> regrid & crop_area -> regrid (DataArray & Dataset)
+    for src_obj in (da_f8, ds_f8):
+        out_u = regrid(src_obj, target_grid=u_grid, method="bilinear")
+        assert infer_source_grid(out_u) == u_grid
+        _assert_f8_shape(regrid(out_u, target_grid="F8", method="knn"))
+        cropped_u = crop_area(out_u, area=(70.0, 0.0, -40.0, 350.0))
+        assert isinstance(infer_source_grid(cropped_u), UnstructuredGrid)
+        _assert_f8_shape(regrid(cropped_u, target_grid="F8", method="knn"))
+
+    # 2. CurvilinearGrid: regrid -> regrid & crop_area -> regrid (DataArray & Dataset)
+    for src_obj in (da_f8, ds_f8):
+        out_c = regrid(src_obj, target_grid=c_grid, method="bilinear")
+        assert infer_source_grid(out_c) == c_grid
+        _assert_f8_shape(regrid(out_c, target_grid="F8", method="knn"))
+        cropped_c = crop_area(out_c, area=(45.0, 15.0, 15.0, 75.0))
+        assert isinstance(infer_source_grid(cropped_c), CurvilinearGrid)
+        _assert_f8_shape(regrid(cropped_c, target_grid="F8", method="knn"))
+
+    # 3. irregular_ll: regrid -> regrid & crop_area -> regrid (DataArray & Dataset)
+    for src_obj in (da_f8, ds_f8):
+        out_irr = regrid(src_obj, target_grid=irr_grid, method="bilinear")
+        assert infer_source_grid(out_irr) == irr_grid
+        _assert_f8_shape(regrid(out_irr, target_grid="F8", method="bilinear"))
+        cropped_irr = crop_area(out_irr, area=(80.0, 0.0, -30.0, 250.0))
+        inferred_cropped_irr = infer_source_grid(cropped_irr)
+        assert isinstance(inferred_cropped_irr, RegularLatLonGrid)
+        assert inferred_cropped_irr.kind == "irregular_ll"
+        _assert_f8_shape(regrid(cropped_irr, target_grid="F8", method="bilinear"))
+
+
+def test_infer_source_grid_coord_fallback_validation_and_strict_guardrails() -> None:
+    u_grid, c_grid, irr_grid = _sample_coord_defined_grids()
+
+    # 1. Missing coordinates must raise ValueError and NEVER fall back to shape-only F8
+    for attrs in (
+        {"GRIB_numberOfPoints": 512, "fullpos_grid_kind": "curvilinear"},
+        {"GRIB_numberOfPoints": 512, "fullpos_grid_kind": "unstructured"},
+        {"GRIB_gridType": "irregular_ll", "GRIB_numberOfPoints": 512},
+        {"GRIB_numberOfPoints": 512},
+    ):
+        da_no_coords = xr.DataArray(
+            np.zeros((16, 32), dtype=np.float64),
+            dims=("latitude", "longitude"),
+            attrs=dict(attrs),
+            name="t2m",
+        )
+        ds_no_coords = xr.Dataset({"t2m": da_no_coords}, attrs=dict(attrs))
+        ds_attrs_only_no_coords = xr.Dataset(
+            {"t2m": da_no_coords.assign_attrs({})},
+            attrs=dict(attrs),
+        )
+        with pytest.raises(ValueError):
+            infer_source_grid(da_no_coords)
+        with pytest.raises(ValueError):
+            infer_source_grid(ds_no_coords)
+        with pytest.raises(ValueError):
+            infer_source_grid(ds_attrs_only_no_coords)
+
+    # 2. Conflicting GRIB_numberOfPoints must raise ValueError
+    bad_npts_attrs = update_target_grid_attrs({}, u_grid)
+    bad_npts_attrs["GRIB_numberOfPoints"] = u_grid.npoints + 1
+    da_bad_npts, ds_bad_npts = _build_grid_xarray_pair(u_grid, bad_npts_attrs)
+    with pytest.raises(ValueError, match="GRIB_numberOfPoints"):
+        infer_source_grid(da_bad_npts)
+    with pytest.raises(ValueError, match="GRIB_numberOfPoints"):
+        infer_source_grid(ds_bad_npts)
+
+    # 3. Conflicting fullpos_grid_kind must raise ValueError
+    da_bad_kind, ds_bad_kind = _build_grid_xarray_pair(
+        u_grid,
+        {"GRIB_numberOfPoints": u_grid.npoints, "fullpos_grid_kind": "curvilinear"},
+    )
+    with pytest.raises(ValueError, match="fullpos_grid_kind"):
+        infer_source_grid(da_bad_kind)
+    with pytest.raises(ValueError, match="fullpos_grid_kind"):
+        infer_source_grid(ds_bad_kind)
+
+    # 4. Conflicting GRIB_gridType vs coordinate-inferred grid type must raise ValueError
+    da_irr_on_curv, _ = _build_grid_xarray_pair(
+        c_grid, {"GRIB_gridType": "irregular_ll", "GRIB_numberOfPoints": c_grid.npoints}
+    )
+    with pytest.raises(ValueError, match="irregular_ll"):
+        infer_source_grid(da_irr_on_curv)
+
+    da_unstruct_on_irr, _ = _build_grid_xarray_pair(
+        irr_grid,
+        {"GRIB_gridType": "unstructured_grid", "GRIB_numberOfPoints": irr_grid.size},
+    )
+    with pytest.raises(ValueError, match="unstructured_grid"):
+        infer_source_grid(da_unstruct_on_irr)
+
+    # 5. Malformed or unsupported self-describing GRIB2 attrs must still fail loudly
+    for bad_grib_attrs in (
+        {"GRIB_gridType": "unsupported_fake_grid"},
+        {"GRIB_gridType": "unsupported_fake_grid", "fullpos_grid_kind": "unstructured"},
+        {"GRIB_gridType": "regular_ll"},
+        {"GRIB_gridType": "regular_ll", "fullpos_grid_kind": "curvilinear"},
+        {"GRIB_gridType": "regular_gg"},
+        {"GRIB_gridType": "reduced_gg"},
+        {"GRIB_gridType": "healpix"},
+    ):
+        da_bad, ds_bad = _build_grid_xarray_pair(irr_grid, bad_grib_attrs)
+        with pytest.raises(ValueError):
+            infer_source_grid(da_bad)
+        with pytest.raises(ValueError):
+            infer_source_grid(ds_bad)
+
+    # 6. Direct infer_grid_from_attrs remains strict for irregular_ll without 1D arrays
+    with pytest.raises(ValueError, match="irregular_ll"):
+        infer_grid_from_attrs(update_target_grid_attrs({}, irr_grid))
+    with pytest.raises(ValueError):
+        infer_grid_from_attrs({"GRIB_numberOfPoints": 5})

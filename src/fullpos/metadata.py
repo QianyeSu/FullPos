@@ -418,6 +418,120 @@ def _classify_coord_pair(
     return g.irregular_latlon_grid(lats, lons)
 
 
+_COORD_DEFINED_GRID_TYPES: frozenset[str] = frozenset(
+    {
+        "irregular_ll",
+        "irregular_latlon",
+        "unstructured_grid",
+        "triangular_grid",
+    }
+)
+
+_COORD_DEFINED_GRID_KINDS: frozenset[str] = frozenset(
+    {
+        "unstructured",
+        "curvilinear",
+    }
+)
+
+_POINT_COUNT_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "GRIB_numberOfPoints",
+        "numberOfPoints",
+    }
+)
+
+_SELF_DESCRIBING_GRIB_KEYS: frozenset[str] = frozenset(
+    {
+        "GRIB_N",
+        "N",
+        "GRIB_Nside",
+        "Nside",
+        "GRIB_orderingConvention",
+        "orderingConvention",
+        "GRIB_pl",
+        "pl",
+    }
+)
+
+_GRID_METADATA_KEYS: frozenset[str] = (
+    frozenset({"GRIB_gridType", "gridType"})
+    | _SELF_DESCRIBING_GRIB_KEYS
+    | _POINT_COUNT_METADATA_KEYS
+)
+
+
+def _allows_coord_fallback(attrs: Mapping[str, Any] | None) -> bool:
+    """Return ``True`` when ``attrs`` describes a coordinate-defined grid eligible for coordinate fallback."""
+    if not attrs:
+        return False
+    if any(key in attrs for key in _SELF_DESCRIBING_GRIB_KEYS):
+        return False
+    g = _grids()
+    grid_type = g._string_attr(attrs, "GRIB_gridType", "gridType")
+    grid_kind = g._string_attr(attrs, "fullpos_grid_kind")
+    if grid_kind and grid_kind not in _COORD_DEFINED_GRID_KINDS:
+        return False
+    if grid_type:
+        return grid_type in _COORD_DEFINED_GRID_TYPES
+    if grid_kind in _COORD_DEFINED_GRID_KINDS:
+        return True
+    present_grid_keys = {key for key in _GRID_METADATA_KEYS if key in attrs}
+    return bool(present_grid_keys) and present_grid_keys <= _POINT_COUNT_METADATA_KEYS
+
+
+def _validate_coord_fallback_grid(
+    grid: GaussianGrid | RegularLatLonGrid | CurvilinearGrid | UnstructuredGrid,
+    attrs: Mapping[str, Any],
+) -> None:
+    """Validate that a coordinate-inferred grid matches declared coordinate-defined metadata."""
+    g = _grids()
+    declared_npts = g._int_attr(attrs, "GRIB_numberOfPoints", "numberOfPoints")
+    if declared_npts is not None and int(grid.size) != int(declared_npts):
+        raise ValueError(
+            f"coordinate-inferred grid point count {int(grid.size)} contradicts "
+            f"GRIB_numberOfPoints={declared_npts}"
+        )
+
+    declared_kind = g._string_attr(attrs, "fullpos_grid_kind")
+    if declared_kind == "unstructured":
+        if not isinstance(grid, g.UnstructuredGrid):
+            raise ValueError(
+                f"fullpos_grid_kind='unstructured' contradicts coordinate-inferred "
+                f"grid type {type(grid).__name__}"
+            )
+    elif declared_kind == "curvilinear":
+        if not isinstance(grid, g.CurvilinearGrid):
+            raise ValueError(
+                f"fullpos_grid_kind='curvilinear' contradicts coordinate-inferred "
+                f"grid type {type(grid).__name__}"
+            )
+    elif declared_kind:
+        raise ValueError(
+            f"unsupported fullpos_grid_kind={declared_kind!r} for coordinate fallback"
+        )
+
+    declared_grid_type = g._string_attr(attrs, "GRIB_gridType", "gridType")
+    if declared_grid_type == "irregular_ll":
+        if not isinstance(grid, g.RegularLatLonGrid):
+            raise ValueError(
+                f"GRIB_gridType='irregular_ll' contradicts coordinate-inferred "
+                f"grid type {type(grid).__name__}"
+            )
+    elif declared_grid_type == "irregular_latlon":
+        if not isinstance(grid, (g.RegularLatLonGrid, g.UnstructuredGrid)):
+            raise ValueError(
+                f"GRIB_gridType='irregular_latlon' contradicts coordinate-inferred "
+                f"grid type {type(grid).__name__}"
+            )
+    elif declared_grid_type in {"unstructured_grid", "triangular_grid"}:
+        if not isinstance(grid, g.UnstructuredGrid):
+            raise ValueError(
+                f"GRIB_gridType={declared_grid_type!r} contradicts coordinate-inferred "
+                f"grid type {type(grid).__name__}"
+            )
+
+
 def _infer_grid_from_coords(
     obj,
 ) -> GaussianGrid | RegularLatLonGrid | CurvilinearGrid | UnstructuredGrid | None:
@@ -441,8 +555,12 @@ def infer_source_grid(
 
     Precedence (enforced strictly across both ``DataArray`` and ``Dataset``):
     1. WMO GRIB2-style attributes on variables/attrs via :func:`infer_grid_from_attrs`
-       (failing loudly when :func:`has_grid_metadata` is ``True`` so malformed GRIB
-       metadata never falls back).
+       (failing loudly when :func:`has_grid_metadata` is ``True`` for self-describing
+       or unsupported GRIB metadata; coordinate-defined metadata such as
+       ``irregular_ll``, ``unstructured_grid``, ``triangular_grid``,
+       ``fullpos_grid_kind`` in ``{"unstructured", "curvilinear"}``, or bare
+       ``GRIB_numberOfPoints`` falls back to horizontal coordinates with consistency
+       validation and never falls through to shape-only ``F<n>`` inference).
     2. Geographic horizontal coordinate arrays on variables and Dataset (``coords`` and
        ``data_vars``, via CF ``standard_name``/``units``/``axis``, common names
        ``latitude``/``lat``/``longitude``/``lon``, or optional ``cf_xarray`` fallback),
@@ -459,7 +577,13 @@ def infer_source_grid(
             inferred = g.infer_grid_from_attrs(obj.attrs)
         except ValueError as exc:
             if has_grid_metadata(obj.attrs):
-                raise
+                if not _allows_coord_fallback(obj.attrs):
+                    raise
+                coord_grid = _infer_grid_from_coords(obj)
+                if coord_grid is None:
+                    raise
+                _validate_coord_fallback_grid(coord_grid, obj.attrs)
+                return coord_grid
             coord_grid = _infer_grid_from_coords(obj)
             if coord_grid is not None:
                 return coord_grid
@@ -475,17 +599,41 @@ def infer_source_grid(
         return inferred
     if is_dataset(obj):
         # Pass 1: GRIB2 metadata on data_vars and Dataset attrs.
-        first_grib: str | GaussianGrid | HealpixGrid | RegularLatLonGrid | None = None
+        first_grib: (
+            str
+            | GaussianGrid
+            | HealpixGrid
+            | RegularLatLonGrid
+            | CurvilinearGrid
+            | UnstructuredGrid
+            | None
+        ) = None
         first_grib_canon = None
         for data_array in obj.data_vars.values():
             try:
-                var_grib = g.infer_grid_from_attrs(data_array.attrs)
+                var_grib: (
+                    str
+                    | GaussianGrid
+                    | HealpixGrid
+                    | RegularLatLonGrid
+                    | CurvilinearGrid
+                    | UnstructuredGrid
+                ) = g.infer_grid_from_attrs(data_array.attrs)
             except ValueError:
-                if has_grid_metadata(data_array.attrs):
+                if not has_grid_metadata(data_array.attrs):
+                    continue
+                if not _allows_coord_fallback(data_array.attrs):
                     raise
-                continue
-            if isinstance(var_grib, g.RegularLatLonGrid):
-                _verify_regular_ll_coords(data_array, var_grib)
+                var_coord = _infer_grid_from_coords(data_array)
+                if var_coord is None:
+                    var_coord = _infer_grid_from_coords(obj)
+                if var_coord is None:
+                    raise
+                _validate_coord_fallback_grid(var_coord, data_array.attrs)
+                var_grib = var_coord
+            else:
+                if isinstance(var_grib, g.RegularLatLonGrid):
+                    _verify_regular_ll_coords(data_array, var_grib)
             canon = g.parse_grid(var_grib) if isinstance(var_grib, str) else var_grib
             if first_grib is None:
                 first_grib = var_grib
@@ -498,7 +646,16 @@ def infer_source_grid(
         if first_grib is not None:
             return first_grib
         if has_grid_metadata(obj.attrs):
-            return g.infer_grid_from_attrs(obj.attrs)
+            try:
+                return g.infer_grid_from_attrs(obj.attrs)
+            except ValueError:
+                if not _allows_coord_fallback(obj.attrs):
+                    raise
+                ds_coord = _infer_grid_from_coords(obj)
+                if ds_coord is None:
+                    raise
+                _validate_coord_fallback_grid(ds_coord, obj.attrs)
+                return ds_coord
 
         # Pass 2: Geographic coordinate inference on data_vars and Dataset (coords + data_vars).
         first_coord: (
@@ -1039,21 +1196,7 @@ def has_grid_metadata(attrs) -> bool:
     Used by :func:`infer_source_grid` to distinguish absent metadata (allowing shape
     fallback) from incomplete/unsupported GRIB metadata (which must raise).
     """
-    keys = {
-        "GRIB_gridType",
-        "gridType",
-        "GRIB_N",
-        "N",
-        "GRIB_Nside",
-        "Nside",
-        "GRIB_orderingConvention",
-        "orderingConvention",
-        "GRIB_pl",
-        "pl",
-        "GRIB_numberOfPoints",
-        "numberOfPoints",
-    }
-    return any(key in attrs for key in keys)
+    return any(key in attrs for key in _GRID_METADATA_KEYS)
 
 
 def append_history(attrs, entry: str) -> dict:
