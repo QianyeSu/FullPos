@@ -1147,6 +1147,86 @@ pub fn suhow1_for_grid(
     })
 }
 
+#[cold]
+#[inline(never)]
+fn suhow2_oob_err(src_idx: usize, mask_len: usize) -> FullposError {
+    FullposError::InvalidArgument(format!(
+        "stencil source index {src_idx} out of bounds for source_mask len {mask_len}"
+    ))
+}
+
+fn suhow2_fixed<const K: usize>(
+    kl0: &[usize],
+    weights: &[f64],
+    source_mask: &[f64],
+    masked_weights: &mut [f64],
+) -> Result<()> {
+    let mask_len = source_mask.len();
+    for ((idx_row, w_row), out_row) in kl0
+        .chunks_exact(K)
+        .zip(weights.chunks_exact(K))
+        .zip(masked_weights.chunks_exact_mut(K))
+    {
+        let mut tmp = [0.0_f64; K];
+        let mut sum = 0.0_f64;
+        let mut abs_sum = 0.0_f64;
+        for ((&src_idx, &w), slot) in idx_row.iter().zip(w_row.iter()).zip(tmp.iter_mut()) {
+            let m = *source_mask
+                .get(src_idx)
+                .ok_or_else(|| suhow2_oob_err(src_idx, mask_len))?;
+            if m > 0.0 {
+                *slot = w;
+                sum += w;
+                abs_sum += w.abs();
+            }
+        }
+        if is_stable_renorm_wsum(sum, abs_sum) {
+            let inv = 1.0 / sum;
+            for (dst, &val) in out_row.iter_mut().zip(tmp.iter()) {
+                *dst = val * inv;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn suhow2_generic(
+    kbinl: usize,
+    kl0: &[usize],
+    weights: &[f64],
+    source_mask: &[f64],
+    masked_weights: &mut [f64],
+) -> Result<()> {
+    let mask_len = source_mask.len();
+    for ((idx_row, w_row), out_row) in kl0
+        .chunks_exact(kbinl)
+        .zip(weights.chunks_exact(kbinl))
+        .zip(masked_weights.chunks_exact_mut(kbinl))
+    {
+        let mut sum = 0.0_f64;
+        let mut abs_sum = 0.0_f64;
+        for ((&src_idx, &w), dst) in idx_row.iter().zip(w_row.iter()).zip(out_row.iter_mut()) {
+            let m = *source_mask
+                .get(src_idx)
+                .ok_or_else(|| suhow2_oob_err(src_idx, mask_len))?;
+            if m > 0.0 {
+                *dst = w;
+                sum += w;
+                abs_sum += w.abs();
+            }
+        }
+        if is_stable_renorm_wsum(sum, abs_sum) {
+            let inv = 1.0 / sum;
+            for dst in out_row.iter_mut() {
+                *dst *= inv;
+            }
+        } else {
+            out_row.fill(0.0);
+        }
+    }
+    Ok(())
+}
+
 /// Compute mask-adjusted interpolation weights from [`Suhow1Weights`] and a source validity mask
 /// (`source_mask[idx] > 0.0` indicates a valid source point).
 ///
@@ -1157,44 +1237,33 @@ pub fn suhow1_for_grid(
 pub fn suhow2(base: &Suhow1Weights, source_mask: &[f64]) -> Result<Suhow2Weights> {
     let n_targets = base.n_targets;
     let kbinl = base.kbinl;
-    if base.kl0.len() != n_targets * kbinl || base.weights.len() != n_targets * kbinl {
+    let expected = n_targets * kbinl;
+    if base.kl0.len() != expected || base.weights.len() != expected {
         return Err(FullposError::dim_mismatch(
-            format!("{} stencil entries", n_targets * kbinl),
+            format!("{expected} stencil entries"),
             format!("kl0={}, weights={}", base.kl0.len(), base.weights.len()),
         ));
     }
 
-    let mut masked_weights = vec![0.0_f64; n_targets * kbinl];
-    for j in 0..n_targets {
-        let off = j * kbinl;
-        let mut sum = 0.0_f64;
-        let mut abs_sum = 0.0_f64;
-        for k in 0..kbinl {
-            let src_idx = base.kl0[off + k];
-            let m = *source_mask.get(src_idx).ok_or_else(|| {
-                FullposError::InvalidArgument(format!(
-                    "stencil source index {src_idx} out of bounds for source_mask len {}",
-                    source_mask.len()
-                ))
-            })?;
-            if m > 0.0 {
-                let w = base.weights[off + k];
-                masked_weights[off + k] = w;
-                sum += w;
-                abs_sum += w.abs();
-            }
-        }
-        if is_stable_renorm_wsum(sum, abs_sum) {
-            let inv = 1.0 / sum;
-            for k in 0..kbinl {
-                masked_weights[off + k] *= inv;
-            }
-        } else {
-            // Fall back to zero weights (triggers PUNDEF in FPINT4/FPINT12) when no stable positive mask weight remains.
-            for k in 0..kbinl {
-                masked_weights[off + k] = 0.0;
-            }
-        }
+    let mut masked_weights = vec![0.0_f64; expected];
+    if expected == 0 {
+        return Ok(Suhow2Weights {
+            n_targets,
+            kbinl,
+            masked_weights,
+        });
+    }
+
+    match kbinl {
+        4 => suhow2_fixed::<4>(&base.kl0, &base.weights, source_mask, &mut masked_weights)?,
+        12 => suhow2_fixed::<12>(&base.kl0, &base.weights, source_mask, &mut masked_weights)?,
+        _ => suhow2_generic(
+            kbinl,
+            &base.kl0,
+            &base.weights,
+            source_mask,
+            &mut masked_weights,
+        )?,
     }
 
     Ok(Suhow2Weights {
