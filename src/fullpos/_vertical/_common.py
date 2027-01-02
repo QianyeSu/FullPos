@@ -394,12 +394,122 @@ def align_surface_da_canonical(
     )
 
 
+def _coords_equal_1d(tv: np.ndarray, av: np.ndarray) -> bool:
+    if tv.shape != av.shape:
+        return False
+    if tv.dtype.kind in ("f", "c") and av.dtype.kind in ("f", "c"):
+        return bool(np.array_equal(tv, av, equal_nan=True))
+    return bool(np.array_equal(tv, av))
+
+
+def align_shared_1d_coords(
+    val: Any,
+    template: Any,
+    shared_dims: tuple[str, ...],
+    *,
+    label: str = "auxiliary DataArray",
+    ref_label: str = "template",
+) -> Any:
+    """Validate and lazily align shared 1D coordinates of ``val`` to ``template``."""
+    t_sizes = template.sizes
+    v_sizes = val.sizes
+    t_coords = template.coords
+    v_coords = val.coords
+    t_vars = t_coords.variables
+    v_vars = v_coords.variables
+
+    slice_indexers: dict[str, slice] = {}
+    perm_indexers: list[tuple[str, list[int]]] = []
+
+    for d in shared_dims:
+        t_size = t_sizes.get(d)
+        v_size = v_sizes[d]
+        if (
+            isinstance(t_size, (int, np.integer))
+            and isinstance(v_size, (int, np.integer))
+            and int(v_size) != int(t_size)
+        ):
+            raise ValueError(
+                f"{label} dim {d!r} has length {int(v_size)}, "
+                f"expected {int(t_size)} to match {ref_label}"
+            )
+        if d not in t_coords or d not in v_coords:
+            continue
+        tc = t_coords[d]
+        vc = v_coords[d]
+        if tuple(str(x) for x in tc.dims) != (d,) or tuple(str(x) for x in vc.dims) != (
+            d,
+        ):
+            continue
+        t_var = t_vars.get(d)
+        v_var = v_vars.get(d)
+        if t_var is not None and v_var is not None and t_var._data is v_var._data:
+            continue
+        tv = np.asarray(tc.values)
+        av = np.asarray(vc.values)
+        if tv.shape != av.shape:
+            raise ValueError(
+                f"{label} coordinate {d!r} has shape {av.shape!r}, "
+                f"expected {tv.shape!r} to match {ref_label}"
+            )
+        if _coords_equal_1d(tv, av):
+            continue
+        if _coords_equal_1d(tv, av[::-1]):
+            slice_indexers[d] = slice(None, None, -1)
+            continue
+
+        pos: dict[Any, int] = {}
+        nan_idx: int | None = None
+        for idx, key in enumerate(av.tolist()):
+            try:
+                if isinstance(key, float) and key != key:
+                    if nan_idx is not None:
+                        raise ValueError(
+                            f"{label} coordinate {d!r} contains duplicate "
+                            f"labels and cannot be aligned to {ref_label}"
+                        )
+                    nan_idx = idx
+                    continue
+                if key in pos:
+                    raise ValueError(
+                        f"{label} coordinate {d!r} contains duplicate "
+                        f"labels and cannot be aligned to {ref_label}"
+                    )
+                pos[key] = idx
+            except TypeError as exc:
+                raise ValueError(
+                    f"{label} coordinate {d!r} labels do not match {ref_label}"
+                ) from exc
+        try:
+            perm = [
+                nan_idx
+                if (isinstance(key, float) and key != key and nan_idx is not None)
+                else pos[key]
+                for key in tv.tolist()
+            ]
+        except (KeyError, TypeError) as exc:
+            raise ValueError(
+                f"{label} coordinate {d!r} labels do not match {ref_label}"
+            ) from exc
+        if len(set(perm)) != len(tv):
+            raise ValueError(
+                f"{label} coordinate {d!r} labels do not match {ref_label}"
+            )
+        perm_indexers.append((d, perm))
+
+    if slice_indexers:
+        val = val.isel(slice_indexers)
+    for d, perm in perm_indexers:
+        val = val.isel({d: perm})
+    return val
+
+
 def align_nd_da_canonical(
     val: Any,
     *,
     other_shape: tuple[Any, ...],
     norm_axis: int,
-    expected_v_size: Any,
+    expected_v_size: Any = None,
     grid: Any = None,
 ) -> Any:
     """Lazily transpose an N-D ``DataArray`` so vertical axis is at ``norm_axis`` and horizontal dims are canonical."""
@@ -410,7 +520,28 @@ def align_nd_da_canonical(
 
     vdim: str | None = None
     dim_at_axis = str(val.dims[norm_axis])
-    if (
+    if expected_v_size is None:
+        candidates: list[str] = []
+        if dim_at_axis not in _STANDARD_HORIZ_DIM_NAMES:
+            candidates.append(dim_at_axis)
+        for d in val.dims:
+            ds = str(d)
+            if ds in _STANDARD_VERT_DIM_NAMES and ds not in candidates:
+                candidates.append(ds)
+        for d in val.dims:
+            ds = str(d)
+            if ds not in _STANDARD_HORIZ_DIM_NAMES and ds not in candidates:
+                candidates.append(ds)
+        for ds in candidates:
+            if is_unknown_size(val.sizes[ds]) or int(val.sizes[ds]) == 0:
+                continue
+            cand_non_v = align_surface_da_canonical(
+                val.isel({ds: 0}), other_shape, grid=grid
+            )
+            if shapes_equal(tuple(cand_non_v.shape), other_shape):
+                vdim = ds
+                break
+    elif (
         dim_sizes_equal(val.shape[norm_axis], expected_v_size)
         and dim_at_axis not in _STANDARD_HORIZ_DIM_NAMES
     ):
@@ -447,6 +578,7 @@ def align_nd_da_canonical(
 
 __all__ = [
     "align_nd_da_canonical",
+    "align_shared_1d_coords",
     "align_surface_da_canonical",
     "extract_non_vertical_horiz_dims",
     "normalize_pressure_input",
