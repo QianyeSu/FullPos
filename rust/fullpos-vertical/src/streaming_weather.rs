@@ -3932,6 +3932,8 @@ struct TropColHist {
     p2: f64,
     t1: f64,
     t2: f64,
+    phi1: f64,
+    phi2: f64,
     valid: u8,
 }
 
@@ -3943,6 +3945,8 @@ impl Default for TropColHist {
             p2: f64::NAN,
             t1: f64::NAN,
             t2: f64::NAN,
+            phi1: f64::NAN,
+            phi2: f64::NAN,
             valid: 0,
         }
     }
@@ -5310,6 +5314,7 @@ impl TropopauseTileRefs<'_> {
         lj: usize,
         pf: f64,
         tk: f64,
+        phi_f: f64,
         qk_opt: Option<f64>,
         z_k: f64,
         ln_pf: f64,
@@ -5317,8 +5322,10 @@ impl TropopauseTileRefs<'_> {
         let h = &mut self.hist[lj];
         h.p2 = h.p1;
         h.t2 = h.t1;
+        h.phi2 = h.phi1;
         h.p1 = pf;
         h.t1 = tk;
+        h.phi1 = phi_f;
         if MODE == 1 {
             let qk = qk_opt.unwrap_or(0.0);
             let qh = &mut self.q_hist[lj];
@@ -5385,6 +5392,7 @@ impl TropopauseTileRefs<'_> {
         if k_canon == nlev - 1 {
             self.hist[lj].p1 = pf;
             self.hist[lj].t1 = tk;
+            self.hist[lj].phi1 = phi_f;
             if MODE == 1 {
                 self.q_hist[lj][0] = qk_opt.unwrap_or(0.0);
             }
@@ -5432,7 +5440,7 @@ impl TropopauseTileRefs<'_> {
                 wmo4.p1_pow = pk_up;
                 wmo4.phi1 = phi_f;
             }
-            self.shift_history::<MODE>(lj, pf, tk, qk_opt, z_k, ln_pf);
+            self.shift_history::<MODE>(lj, pf, tk, phi_f, qk_opt, z_k, ln_pf);
             return false;
         }
 
@@ -5522,9 +5530,9 @@ impl TropopauseTileRefs<'_> {
                     let (nan_lvl, nan_p, nan_t, nan_phi) = if !pf.is_finite() || !tk.is_finite() {
                         ((k_canon + 1) as i32, pf, tk, phi_f)
                     } else if !p1.is_finite() || !t1.is_finite() {
-                        ((k_canon + 2) as i32, p1, t1, f64::NAN)
+                        ((k_canon + 2) as i32, p1, t1, h_cur.phi1)
                     } else {
-                        ((k_canon + 3) as i32, p2, t2, f64::NAN)
+                        ((k_canon + 3) as i32, p2, t2, h_cur.phi2)
                     };
                     self.record_output(lj, nan_lvl, nan_p, nan_t, nan_phi);
                 } else if eval_troplev_stability_hit(
@@ -5566,7 +5574,7 @@ impl TropopauseTileRefs<'_> {
             return true;
         }
 
-        self.shift_history::<MODE>(lj, pf, tk, qk_opt, z_k, ln_pf);
+        self.shift_history::<MODE>(lj, pf, tk, phi_f, qk_opt, z_k, ln_pf);
         false
     }
 }

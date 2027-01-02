@@ -1902,16 +1902,11 @@ impl StreamingVerticalInterpAccumulator {
         }
         let nlev = ak.len() - 1;
         let ncol = ps.len();
-        if ncol == 0 {
-            validate_hybrid_coeffs(ak, bk, nlev)?;
-        } else {
-            let (core, _has_invalid_ps) =
-                prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
-            if core.reversed {
-                return Err(FullposError::InvalidArgument(
-                    "StreamingVerticalInterpAccumulator requires top-to-bottom (increasing pressure) hybrid coefficients (ak, bk)".to_string(),
-                ));
-            }
+        let (core, _has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
+        if core.reversed {
+            return Err(FullposError::InvalidArgument(
+                "StreamingVerticalInterpAccumulator requires top-to-bottom (increasing pressure) hybrid coefficients (ak, bk)".to_string(),
+            ));
         }
         let expected_tgt = if target_is_1d { nout } else { ncol * nout };
         if target_pressures.len() != expected_tgt {
