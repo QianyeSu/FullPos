@@ -206,6 +206,20 @@ impl<'a> FloatSliceMut<'a> {
     }
 }
 
+impl<'a> From<&'a [f32]> for FloatSliceRef<'a> {
+    #[inline]
+    fn from(slice: &'a [f32]) -> Self {
+        Self::F32(slice)
+    }
+}
+
+impl<'a> From<&'a [f64]> for FloatSliceRef<'a> {
+    #[inline]
+    fn from(slice: &'a [f64]) -> Self {
+        Self::F64(slice)
+    }
+}
+
 /// Floating-point scalar trait supported natively across FULLPOS kernels.
 ///
 /// OpenIFS CY49R1 supports both single (`f32`, `JPRS`) and double (`f64`, `JPRD`)

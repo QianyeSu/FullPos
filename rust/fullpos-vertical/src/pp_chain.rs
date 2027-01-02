@@ -128,7 +128,12 @@ pub(crate) enum FloatSlice<'a> {
 impl<'a> FloatSlice<'a> {
     #[inline]
     pub(crate) fn from_slice<T: FullposFloat>(slice: &'a [T]) -> Self {
-        match T::as_float_slice(slice) {
+        Self::from_ref(T::as_float_slice(slice))
+    }
+
+    #[inline]
+    pub(crate) fn from_ref(slice: fullpos_core::FloatSliceRef<'a>) -> Self {
+        match slice {
             fullpos_core::FloatSliceRef::F32(s) => Self::F32(s),
             fullpos_core::FloatSliceRef::F64(s) => Self::F64(s),
         }
@@ -2448,17 +2453,23 @@ fn run_pp2dint_chunk(
     has_invalid_ps: bool,
     reversed: bool,
     prefix: &HybridTopPrefix,
-    targets: &[f64],
+    targets: FloatSlice<'_>,
     coord_1d: Option<&[f64]>,
     log_pressure: bool,
     slct: usize,
+    err_ctx: &str,
     mut out_chunk: FloatOutSlice<'_>,
-) {
+) -> Result<()> {
     let tile_cols = out_chunk.len() / nout;
     let mut presh = vec![0.0_f64; nlev + 1];
     let mut presf = vec![0.0_f64; nlev];
     let mut tables = PpColTables::new(nlev);
     let mut brackets = Vec::with_capacity(nout);
+    let mut p_col = if targets.is_f32() {
+        vec![0.0_f64; nout]
+    } else {
+        Vec::new()
+    };
     let mut lnp_col = if coord_1d.is_none() && log_pressure {
         vec![0.0_f64; nout]
     } else {
@@ -2480,6 +2491,9 @@ fn run_pp2dint_chunk(
         let j = ncol_offset + local_j;
         let ps_j = ps[j];
         if has_invalid_ps && (!ps_j.is_finite() || ps_j <= 0.0) {
+            if coord_1d.is_none() {
+                validate_column_target_slice(targets, j * nout..(j + 1) * nout, err_ctx)?;
+            }
             col_out.fill(f64::NAN);
             out_chunk.write_f64(local_j * nout..(local_j + 1) * nout, &col_out);
             continue;
@@ -2492,12 +2506,34 @@ fn run_pp2dint_chunk(
         }
         brackets.clear();
         let coord_slice: &[f64] = if let Some(c1d) = coord_1d {
-            for &p in targets {
+            let t_1d = targets.read_f64(0..nout, &mut p_col);
+            for &p in t_1d {
                 brackets.push(ppflev_point(&presh, &presf, p));
             }
             c1d
         } else {
-            let t_slice = &targets[j * nout..(j + 1) * nout];
+            let range = j * nout..(j + 1) * nout;
+            let t_slice: &[f64] = match targets {
+                FloatSlice::F64(s) => {
+                    let col = &s[range];
+                    for &p in col {
+                        if p.is_infinite() || p <= 0.0 {
+                            return Err(FullposError::InvalidArgument(format!("{err_ctx}: {p}")));
+                        }
+                    }
+                    col
+                }
+                FloatSlice::F32(s) => {
+                    for (d, &v) in p_col.iter_mut().zip(s[range].iter()) {
+                        let p = f64::from(v);
+                        if p.is_infinite() || p <= 0.0 {
+                            return Err(FullposError::InvalidArgument(format!("{err_ctx}: {p}")));
+                        }
+                        *d = p;
+                    }
+                    &p_col
+                }
+            };
             if log_pressure {
                 for (k, &p) in t_slice.iter().enumerate() {
                     lnp_col[k] = fast_ln_f64(p);
@@ -2516,6 +2552,7 @@ fn run_pp2dint_chunk(
         pp2dint_col(&tables, &brackets, coord_slice, v_col, slct, &mut col_out);
         out_chunk.write_f64(local_j * nout..(local_j + 1) * nout, &col_out);
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2528,7 +2565,7 @@ fn run_pp2dint_tiled(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
-    targets: &[f64],
+    targets: FloatSlice<'_>,
     targets_are_1d: bool,
     log_pressure: bool,
     ctx: &str,
@@ -2552,13 +2589,26 @@ fn run_pp2dint_tiled(
             targets.len().to_string(),
         ));
     }
-    if targets_are_1d {
+    let lnp_1d: Vec<f64> = if targets_are_1d {
         let p_label = format!("{ctx}: level pressure must be positive and finite, got");
-        validate_positive_levels(targets, &p_label)?;
+        let mut out_lnp = if log_pressure {
+            Vec::with_capacity(nout)
+        } else {
+            Vec::new()
+        };
+        for k in 0..nout {
+            let p = targets.get_f64(k);
+            if !p.is_finite() || p <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!("{p_label}: {p}")));
+            }
+            if log_pressure {
+                out_lnp.push(p.ln());
+            }
+        }
+        out_lnp
     } else {
-        let p_label = format!("{ctx}: target pressure must be positive and finite, got");
-        validate_per_column_levels(targets, &p_label)?;
-    }
+        Vec::new()
+    };
 
     let (core, has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
     let reversed = core.reversed;
@@ -2567,16 +2617,19 @@ fn run_pp2dint_tiled(
     let bk_eff = bk_c.as_ref();
 
     let slct = if log_pressure { 4 } else { 2 };
-    let lnp_1d: Vec<f64> = if targets_are_1d && log_pressure {
-        targets.iter().map(|&p| p.ln()).collect()
-    } else {
-        Vec::new()
-    };
     let coord_1d: Option<&[f64]> = if targets_are_1d {
-        Some(if log_pressure { &lnp_1d } else { targets })
+        Some(if log_pressure {
+            &lnp_1d
+        } else {
+            match targets {
+                FloatSlice::F64(s) => s,
+                FloatSlice::F32(_) => &lnp_1d,
+            }
+        })
     } else {
         None
     };
+    let p_label = format!("{ctx}: target pressure must be positive and finite, got");
     let prefix = HybridTopPrefix::build_pp(ak_eff, bk_eff);
     let mut out = FloatOutBuf::zeros(ncol * nout, values.is_f32());
     let par = should_parallelize(ncol * nlev.max(nout));
@@ -2597,9 +2650,9 @@ fn run_pp2dint_tiled(
             coord_1d,
             log_pressure,
             slct,
+            &p_label,
             chunk,
-        );
-        Ok(())
+        )
     })?;
     Ok(out)
 }
@@ -2628,7 +2681,7 @@ pub fn pressure_pp2dint<T: FullposFloat>(
         ak,
         bk,
         ps,
-        levels,
+        FloatSlice::F64(levels),
         true,
         log_pressure,
         "pressure_pp2dint",
@@ -2659,7 +2712,38 @@ pub fn column_pressure_pp2dint<T: FullposFloat>(
         ak,
         bk,
         ps,
-        targets,
+        FloatSlice::F64(targets),
+        false,
+        log_pressure,
+        "column_pressure_pp2dint",
+    )
+    .and_then(FloatOutBuf::into_vec)
+}
+
+/// 256-column tiled Rayon OpenIFS CY49R1 `PP2DINT` interpolation to `f32`/`f64` per-column
+/// target pressures via [`fullpos_core::FloatSliceRef`].
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_pp2dint_slices<T: FullposFloat>(
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: fullpos_core::FloatSliceRef<'_>,
+    log_pressure: bool,
+) -> Result<Vec<T>> {
+    run_pp2dint_tiled(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        FloatSlice::from_ref(targets),
         false,
         log_pressure,
         "column_pressure_pp2dint",
@@ -2952,9 +3036,44 @@ pub(crate) fn validate_batch_common(
 
 #[derive(Clone, Copy)]
 enum PpTargetKind<'a> {
-    Uniform { levels: &'a [f64], lnp: &'a [f64] },
-    Column(&'a [f64]),
-    Hybrid { ak: &'a [f64], bk: &'a [f64] },
+    Uniform {
+        levels: &'a [f64],
+        lnp: &'a [f64],
+    },
+    Column {
+        targets: FloatSlice<'a>,
+        err_ctx: &'static str,
+    },
+    Hybrid {
+        ak: &'a [f64],
+        bk: &'a [f64],
+    },
+}
+
+#[inline]
+fn validate_column_target_slice(
+    targets: FloatSlice<'_>,
+    range: std::ops::Range<usize>,
+    err_ctx: &str,
+) -> Result<()> {
+    match targets {
+        FloatSlice::F64(s) => {
+            for &p in &s[range] {
+                if p.is_infinite() || p <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!("{err_ctx}: {p}")));
+                }
+            }
+        }
+        FloatSlice::F32(s) => {
+            for &v in &s[range] {
+                let p = f64::from(v);
+                if p.is_infinite() || p <= 0.0 {
+                    return Err(FullposError::InvalidArgument(format!("{err_ctx}: {p}")));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl<'a> PpTargetKind<'a> {
@@ -2967,15 +3086,48 @@ impl<'a> PpTargetKind<'a> {
     }
 
     #[inline]
+    fn validate_col_targets(&self, j: usize, nout: usize) -> Result<()> {
+        if let Self::Column { targets, err_ctx } = *self {
+            validate_column_target_slice(targets, j * nout..(j + 1) * nout, err_ctx)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn fill_p_col<'b>(&self, j: usize, ps_j: f64, p_buf: &'b mut [f64]) -> Result<&'b [f64]>
     where
         'a: 'b,
     {
         match *self {
             Self::Uniform { levels, .. } => Ok(levels),
-            Self::Column(targets) => {
+            Self::Column { targets, err_ctx } => {
                 let nout = p_buf.len();
-                Ok(&targets[j * nout..(j + 1) * nout])
+                let range = j * nout..(j + 1) * nout;
+                match targets {
+                    FloatSlice::F64(s) => {
+                        let col = &s[range];
+                        for &p in col {
+                            if p.is_infinite() || p <= 0.0 {
+                                return Err(FullposError::InvalidArgument(format!(
+                                    "{err_ctx}: {p}"
+                                )));
+                            }
+                        }
+                        Ok(col)
+                    }
+                    FloatSlice::F32(s) => {
+                        for (d, &v) in p_buf.iter_mut().zip(s[range].iter()) {
+                            let p = f64::from(v);
+                            if p.is_infinite() || p <= 0.0 {
+                                return Err(FullposError::InvalidArgument(format!(
+                                    "{err_ctx}: {p}"
+                                )));
+                            }
+                            *d = p;
+                        }
+                        Ok(p_buf)
+                    }
+                }
             }
             Self::Hybrid { ak, bk } => {
                 fill_hybrid_target_pressures_col(ps_j, ak, bk, p_buf, j)?;
@@ -3022,15 +3174,6 @@ impl PpScalarOpKind {
 fn validate_positive_levels(levels: &[f64], ctx: &str) -> Result<()> {
     for &p in levels {
         if !p.is_finite() || p <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!("{ctx}: {p}")));
-        }
-    }
-    Ok(())
-}
-
-fn validate_per_column_levels(levels: &[f64], ctx: &str) -> Result<()> {
-    for &p in levels {
-        if p.is_infinite() || p <= 0.0 {
             return Err(FullposError::InvalidArgument(format!("{ctx}: {p}")));
         }
     }
@@ -3110,6 +3253,7 @@ fn run_pp_scalar_chunk(
         let j = col_start + local_j;
         let ps_j = ps[j];
         if !ps_j.is_finite() || ps_j <= 0.0 {
+            target.validate_col_targets(j, nout)?;
             col_out.fill(f64::NAN);
             out_chunk.write_f64(local_j * nout..(local_j + 1) * nout, &col_out);
             continue;
@@ -3279,6 +3423,7 @@ fn run_pp_uv_chunk(
         let j = col_start + local_j;
         let ps_j = ps[j];
         if !ps_j.is_finite() || ps_j <= 0.0 {
+            target.validate_col_targets(j, nout)?;
             uo_col.fill(f64::NAN);
             vo_col.fill(f64::NAN);
             let dst_range = local_j * nout..(local_j + 1) * nout;
@@ -3627,7 +3772,7 @@ fn column_pressure_ppq_erased(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
-    targets: &[f64],
+    targets: FloatSlice<'_>,
 ) -> Result<FloatOutBuf> {
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     if values.len() != ncol * nlev {
@@ -3642,10 +3787,6 @@ fn column_pressure_ppq_erased(
             targets.len().to_string(),
         ));
     }
-    validate_per_column_levels(
-        targets,
-        "column_pressure_ppq: target pressure must be positive and finite, got",
-    )?;
     run_pp_tiled_scalar(
         values,
         ncol,
@@ -3654,7 +3795,10 @@ fn column_pressure_ppq_erased(
         ak,
         bk,
         ps,
-        PpTargetKind::Column(targets),
+        PpTargetKind::Column {
+            targets,
+            err_ctx: "column_pressure_ppq: target pressure must be positive and finite, got",
+        },
         PpScalarOpKind::Ppq,
     )
 }
@@ -3679,7 +3823,34 @@ pub fn column_pressure_ppq<T: FullposFloat>(
         ak,
         bk,
         ps,
-        targets,
+        FloatSlice::F64(targets),
+    )
+    .and_then(FloatOutBuf::into_vec)
+}
+
+/// Interpolate scalar fields `(ncol, nlev)` to `f32`/`f64` per-column target pressures via
+/// [`fullpos_core::FloatSliceRef`] using `PPQ`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_ppq_slices<T: FullposFloat>(
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: fullpos_core::FloatSliceRef<'_>,
+) -> Result<Vec<T>> {
+    column_pressure_ppq_erased(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        FloatSlice::from_ref(targets),
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -3704,7 +3875,7 @@ pub fn column_pressure_ppt<T: FullposFloat>(
         ak,
         bk,
         ps,
-        targets,
+        FloatSlice::F64(targets),
         resolve_custom_thermo(None)?,
         PpExtrapConfig::default(),
     )
@@ -3733,7 +3904,7 @@ pub fn column_pressure_ppt_with_constants<T: FullposFloat>(
         ak,
         bk,
         ps,
-        targets,
+        FloatSlice::F64(targets),
         constants.into_effective_custom()?,
         PpExtrapConfig::default(),
     )
@@ -3763,7 +3934,38 @@ pub fn column_pressure_ppt_with_config<T: FullposFloat>(
         ak,
         bk,
         ps,
-        targets,
+        FloatSlice::F64(targets),
+        resolve_custom_thermo(constants)?,
+        *extrap,
+    )
+    .and_then(FloatOutBuf::into_vec)
+}
+
+/// Interpolate temperature `(ncol, nlev)` to `f32`/`f64` 2D per-column target pressures via
+/// [`fullpos_core::FloatSliceRef`] using `PPT`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_ppt_with_config_slices<T: FullposFloat>(
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: fullpos_core::FloatSliceRef<'_>,
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<T>> {
+    column_pressure_ppt_erased(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        FloatSlice::from_ref(targets),
         resolve_custom_thermo(constants)?,
         *extrap,
     )
@@ -3780,7 +3982,7 @@ fn column_pressure_ppt_erased(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
-    targets: &[f64],
+    targets: FloatSlice<'_>,
     tc: CustomThermo,
     extrap: PpExtrapConfig,
 ) -> Result<FloatOutBuf> {
@@ -3798,10 +4000,6 @@ fn column_pressure_ppt_erased(
             targets.len().to_string(),
         ));
     }
-    validate_per_column_levels(
-        targets,
-        "column_pressure_ppt: target pressure must be positive and finite, got",
-    )?;
     run_pp_tiled_scalar(
         values,
         ncol,
@@ -3810,7 +4008,10 @@ fn column_pressure_ppt_erased(
         ak,
         bk,
         ps,
-        PpTargetKind::Column(targets),
+        PpTargetKind::Column {
+            targets,
+            err_ctx: "column_pressure_ppt: target pressure must be positive and finite, got",
+        },
         PpScalarOpKind::Ppt { tc, extrap },
     )
 }
@@ -3826,7 +4027,7 @@ fn column_pressure_ppuv_erased(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
-    targets: &[f64],
+    targets: FloatSlice<'_>,
 ) -> Result<(FloatOutBuf, FloatOutBuf)> {
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     if u.len() != ncol * nlev || v.len() != ncol * nlev {
@@ -3841,10 +4042,6 @@ fn column_pressure_ppuv_erased(
             targets.len().to_string(),
         ));
     }
-    validate_per_column_levels(
-        targets,
-        "column_pressure_ppuv: target pressure must be positive and finite, got",
-    )?;
     run_pp_tiled_uv(
         u,
         v,
@@ -3854,7 +4051,10 @@ fn column_pressure_ppuv_erased(
         ak,
         bk,
         ps,
-        PpTargetKind::Column(targets),
+        PpTargetKind::Column {
+            targets,
+            err_ctx: "column_pressure_ppuv: target pressure must be positive and finite, got",
+        },
     )
 }
 
@@ -3880,7 +4080,36 @@ pub fn column_pressure_ppuv<T: FullposFloat>(
         ak,
         bk,
         ps,
-        targets,
+        FloatSlice::F64(targets),
+    )?;
+    Ok((uo.into_vec()?, vo.into_vec()?))
+}
+
+/// Interpolate `(u, v)` winds `(ncol, nlev)` to `f32`/`f64` per-column target pressures via
+/// [`fullpos_core::FloatSliceRef`] using `PPUV`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_ppuv_slices<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: fullpos_core::FloatSliceRef<'_>,
+) -> Result<(Vec<T>, Vec<T>)> {
+    let (uo, vo) = column_pressure_ppuv_erased(
+        FloatSlice::from_slice(u),
+        FloatSlice::from_slice(v),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        FloatSlice::from_ref(targets),
     )?;
     Ok((uo.into_vec()?, vo.into_vec()?))
 }
@@ -4466,7 +4695,7 @@ fn run_ppgeop_tile(
     bk: &[f64],
     ps: &[f64],
     orography_geopotential: &[f64],
-    targets: &[f64],
+    targets: FloatSlice<'_>,
     targets_are_1d: bool,
     lnp_1d: &[f64],
     reversed: bool,
@@ -4521,6 +4750,11 @@ fn run_ppgeop_tile(
     let mut zsttf = vec![0.0_f64; nlev + 1];
 
     let mut brackets = Vec::with_capacity(nout);
+    let mut p_col = if targets.is_f32() {
+        vec![0.0_f64; nout]
+    } else {
+        Vec::new()
+    };
     let mut lnp_col = if targets_are_1d {
         Vec::new()
     } else {
@@ -4532,6 +4766,13 @@ fn run_ppgeop_tile(
         let j = col_start + local_j;
         let ps_j = ps[j];
         if !ps_j.is_finite() || ps_j <= 0.0 {
+            if !targets_are_1d {
+                validate_column_target_slice(
+                    targets,
+                    j * nout..(j + 1) * nout,
+                    "ppgeop: target pressure must be positive and finite, got",
+                )?;
+            }
             col_out.fill(f64::NAN);
             out_chunk.write_f64(local_j * nout..(local_j + 1) * nout, &col_out);
             continue;
@@ -4572,13 +4813,36 @@ fn run_ppgeop_tile(
         let (ptstar, _) = ctstar_point_f64(t_col[nlev - 1], ps_j, presf[nlev - 1], orog_j, rd, rg);
 
         let (tgt_p, tgt_lnp): (&[f64], &[f64]) = if targets_are_1d {
-            (targets, lnp_1d)
+            (targets.read_f64(0..nout, &mut p_col), lnp_1d)
         } else {
-            let tp = &targets[j * nout..(j + 1) * nout];
-            for (k, &p) in tp.iter().enumerate() {
-                lnp_col[k] = p.ln();
+            let range = j * nout..(j + 1) * nout;
+            match targets {
+                FloatSlice::F64(s) => {
+                    let tp = &s[range];
+                    for (k, &p) in tp.iter().enumerate() {
+                        if p.is_infinite() || p <= 0.0 {
+                            return Err(FullposError::InvalidArgument(format!(
+                                "ppgeop: target pressure must be positive and finite, got {p}"
+                            )));
+                        }
+                        lnp_col[k] = p.ln();
+                    }
+                    (tp, &lnp_col)
+                }
+                FloatSlice::F32(s) => {
+                    for (k, &v) in s[range].iter().enumerate() {
+                        let p = f64::from(v);
+                        if p.is_infinite() || p <= 0.0 {
+                            return Err(FullposError::InvalidArgument(format!(
+                                "ppgeop: target pressure must be positive and finite, got {p}"
+                            )));
+                        }
+                        p_col[k] = p;
+                        lnp_col[k] = p.ln();
+                    }
+                    (&p_col, &lnp_col)
+                }
             }
-            (tp, &lnp_col)
         };
 
         brackets.clear();
@@ -4631,7 +4895,7 @@ fn ppgeop_tiled_impl(
     bk: &[f64],
     ps: &[f64],
     orography_geopotential: &[f64],
-    targets: &[f64],
+    targets: FloatSlice<'_>,
     targets_are_1d: bool,
     return_height: bool,
     tc: CustomThermo,
@@ -4675,20 +4939,23 @@ fn ppgeop_tiled_impl(
         }
     }
     let (core, _has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
-    // Constant levels must be finite and positive; per-column targets may carry `NaN`
-    // (propagated to `NaN` outputs) but still reject `+/-inf` and non-positive values.
-    for &p in targets {
-        let bad = if targets_are_1d {
-            !p.is_finite() || p <= 0.0
-        } else {
-            p.is_infinite() || p <= 0.0
-        };
-        if bad {
-            return Err(FullposError::InvalidArgument(format!(
-                "ppgeop: target pressure must be positive and finite, got {p}"
-            )));
+    // Constant 1D levels are validated up front; per-column targets validate and widen on the fly
+    // inside `run_ppgeop_tile` (propagating `NaN` and rejecting `+/-inf` and non-positive values).
+    let lnp_1d: Vec<f64> = if targets_are_1d {
+        let mut out_lnp = Vec::with_capacity(nout);
+        for k in 0..nout {
+            let p = targets.get_f64(k);
+            if !p.is_finite() || p <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "ppgeop: target pressure must be positive and finite, got {p}"
+                )));
+            }
+            out_lnp.push(p.ln());
         }
-    }
+        out_lnp
+    } else {
+        Vec::new()
+    };
 
     let reversed = core.reversed;
     let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
@@ -4713,11 +4980,6 @@ fn ppgeop_tiled_impl(
         top_pressure,
         true,
     )?;
-    let lnp_1d: Vec<f64> = if targets_are_1d {
-        targets.iter().map(|&p| p.ln()).collect()
-    } else {
-        Vec::new()
-    };
     let inv_rg = if return_height { 1.0 / tc.g() } else { 1.0 };
     let icao_zp = ppsta_icao_zp(tc.rd(), tc.g(), tc.standard_surface_pressure());
 
@@ -4780,7 +5042,7 @@ pub fn pressure_ppgeop<T: FullposFloat>(
         bk,
         ps,
         orography_geopotential,
-        levels,
+        FloatSlice::F64(levels),
         true,
         return_height,
         resolve_custom_thermo(None)?,
@@ -4815,7 +5077,7 @@ pub fn pressure_ppgeop_with_constants<T: FullposFloat>(
         bk,
         ps,
         orography_geopotential,
-        levels,
+        FloatSlice::F64(levels),
         true,
         return_height,
         constants.into_effective_custom()?,
@@ -4851,7 +5113,7 @@ pub fn pressure_ppgeop_with_config<T: FullposFloat>(
         bk,
         ps,
         orography_geopotential,
-        levels,
+        FloatSlice::F64(levels),
         true,
         return_height,
         resolve_custom_thermo(constants)?,
@@ -4887,7 +5149,7 @@ pub fn column_pressure_ppgeop<T: FullposFloat>(
         bk,
         ps,
         orography_geopotential,
-        targets,
+        FloatSlice::F64(targets),
         false,
         return_height,
         resolve_custom_thermo(None)?,
@@ -4923,7 +5185,7 @@ pub fn column_pressure_ppgeop_with_constants<T: FullposFloat>(
         bk,
         ps,
         orography_geopotential,
-        targets,
+        FloatSlice::F64(targets),
         false,
         return_height,
         constants.into_effective_custom()?,
@@ -4960,7 +5222,45 @@ pub fn column_pressure_ppgeop_with_config<T: FullposFloat>(
         bk,
         ps,
         orography_geopotential,
-        targets,
+        FloatSlice::F64(targets),
+        false,
+        return_height,
+        resolve_custom_thermo(constants)?,
+        extrap,
+    )
+    .and_then(FloatOutBuf::into_vec)
+}
+
+/// Diagnose geopotential `z` [m2 s-2] or `gh` \[m\] on `f32`/`f64` per-column target pressures
+/// via [`fullpos_core::FloatSliceRef`].
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_ppgeop_with_config_slices<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    targets: fullpos_core::FloatSliceRef<'_>,
+    return_height: bool,
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<T>> {
+    ppgeop_tiled_impl(
+        FloatSlice::from_slice(temperature),
+        specific_humidity.map(FloatSlice::from_slice),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        FloatSlice::from_ref(targets),
         false,
         return_height,
         resolve_custom_thermo(constants)?,
