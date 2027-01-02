@@ -2589,9 +2589,10 @@ fn run_pp2dint_tiled(
             targets.len().to_string(),
         ));
     }
+    let need_buf_1d = log_pressure || targets.is_f32();
     let lnp_1d: Vec<f64> = if targets_are_1d {
         let p_label = format!("{ctx}: level pressure must be positive and finite, got");
-        let mut out_lnp = if log_pressure {
+        let mut out_lnp = if need_buf_1d {
             Vec::with_capacity(nout)
         } else {
             Vec::new()
@@ -2601,8 +2602,8 @@ fn run_pp2dint_tiled(
             if !p.is_finite() || p <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!("{p_label}: {p}")));
             }
-            if log_pressure {
-                out_lnp.push(p.ln());
+            if need_buf_1d {
+                out_lnp.push(if log_pressure { p.ln() } else { p });
             }
         }
         out_lnp

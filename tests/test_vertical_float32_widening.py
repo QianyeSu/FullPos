@@ -811,6 +811,17 @@ def test_per_column_f32_targets_ffi_parity_and_validation(
     z_p64 = native.column_pressure_ppgeop(t32, ak, bk, ps, orog, tgt64, q32)
     np.testing.assert_allclose(z_p32, z_p64, rtol=1e-11, atol=1e-12, equal_nan=True)
 
+    vv_p32 = native.column_pressure_ppvvel(v32, ak, bk, ps, tgt32, False)
+    vv_p64 = native.column_pressure_ppvvel(v32, ak, bk, ps, tgt64, False)
+    np.testing.assert_allclose(vv_p32, vv_p64, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    for log_p in (False, True):
+        p2d_32 = native.column_pressure_pp2dint(t32, ak, bk, ps, tgt32, log_p)
+        p2d_64 = native.column_pressure_pp2dint(t32, ak, bk, ps, tgt64, log_p)
+        np.testing.assert_allclose(
+            p2d_32, p2d_64, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
     # 5. Invalid target pressures (0.0, negative, +inf, -inf) raise ValueError for both f32 and f64
     for bad_dtype in (np.float32, np.float64):
         for bad_val in (0.0, -50.0, np.inf, -np.inf):
@@ -835,6 +846,10 @@ def test_per_column_f32_targets_ffi_parity_and_validation(
                 native.column_pressure_ppuv(u32, v32, ak, bk, ps, bad_tgt)
             with pytest.raises(ValueError):
                 native.column_pressure_ppgeop(t32, ak, bk, ps, orog, bad_tgt, q32)
+            with pytest.raises(ValueError):
+                native.column_pressure_ppvvel(v32, ak, bk, ps, bad_tgt, False)
+            with pytest.raises(ValueError):
+                native.column_pressure_pp2dint(t32, ak, bk, ps, bad_tgt, False)
 
 
 def test_per_column_f32_targets_zero_f64_copy_allocation(

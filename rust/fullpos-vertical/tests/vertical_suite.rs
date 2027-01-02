@@ -4307,5 +4307,95 @@ fn test_f32_per_column_targets_parity_and_validation() {
             &PpExtrapConfig::default(),
         )
         .is_err());
+        assert!(fullpos_vertical::column_pressure_ppvvel_slices(
+            &v32,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            FloatSliceRef::F32(&bad_2d),
+            false,
+        )
+        .is_err());
+        assert!(fullpos_vertical::column_pressure_pp2dint_slices(
+            &t32,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            FloatSliceRef::F32(&bad_2d),
+            false,
+        )
+        .is_err());
+    }
+
+    // 5. ppvvel & pp2dint f32 vs f64 target parity (including 1D f32 log_pressure=false)
+    let vv_f32 = fullpos_vertical::column_pressure_ppvvel_slices(
+        &v32,
+        ncol,
+        nlev,
+        nout,
+        &ak,
+        &bk,
+        &ps,
+        FloatSliceRef::F32(&tgt32_2d),
+        false,
+    )
+    .unwrap();
+    let vv_f64 = fullpos_vertical::column_pressure_ppvvel_slices(
+        &v32,
+        ncol,
+        nlev,
+        nout,
+        &ak,
+        &bk,
+        &ps,
+        FloatSliceRef::F64(&tgt64_2d),
+        false,
+    )
+    .unwrap();
+    for log_p in [false, true] {
+        let p2d_f32 = fullpos_vertical::column_pressure_pp2dint_slices(
+            &t32,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            FloatSliceRef::F32(&tgt32_2d),
+            log_p,
+        )
+        .unwrap();
+        let p2d_f64 = fullpos_vertical::column_pressure_pp2dint_slices(
+            &t32,
+            ncol,
+            nlev,
+            nout,
+            &ak,
+            &bk,
+            &ps,
+            FloatSliceRef::F64(&tgt64_2d),
+            log_p,
+        )
+        .unwrap();
+        for i in 0..ncol * nout {
+            if p2d_f64[i].is_nan() {
+                assert!(p2d_f32[i].is_nan());
+            } else {
+                assert_eq!(p2d_f32[i].to_bits(), p2d_f64[i].to_bits());
+            }
+        }
+    }
+    for i in 0..ncol * nout {
+        if vv_f64[i].is_nan() {
+            assert!(vv_f32[i].is_nan());
+        } else {
+            assert_eq!(vv_f32[i].to_bits(), vv_f64[i].to_bits());
+        }
     }
 }
