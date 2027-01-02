@@ -102,6 +102,7 @@ def test_pure_python_pr_runs_l1_on_fast_linux_matrix() -> None:
             "numpy-spec": "numpy>=1.26,<2",
         },
         {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+        {"os": "ubuntu-24.04-arm", "python-version": "3.12", "numpy-spec": "numpy>=2"},
         {"os": "windows-latest", "python-version": "3.12", "numpy-spec": "numpy>=2"},
     )
 
@@ -135,7 +136,7 @@ def test_single_crate_rust_pr_selects_only_touched_crate(
     assert plan.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
     assert plan.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm")
     assert plan.python_matrix == fast_verify.FAST_PYTHON_MATRIX
-    assert len(plan.python_matrix) == 3
+    assert len(plan.python_matrix) == 4
 
 
 def test_core_crate_pr_expands_transitively_to_all_pure_rust_crates() -> None:
@@ -356,6 +357,7 @@ def test_ci_plan_cli_writes_all_expected_github_outputs(
             "numpy-spec": "numpy>=1.26,<2",
         },
         {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+        {"os": "ubuntu-24.04-arm", "python-version": "3.12", "numpy-spec": "numpy>=2"},
         {"os": "windows-latest", "python-version": "3.12", "numpy-spec": "numpy>=2"},
     ]
 

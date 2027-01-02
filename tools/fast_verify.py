@@ -102,6 +102,7 @@ FULL_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
 FAST_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
     {"os": "ubuntu-24.04", "python-version": "3.10", "numpy-spec": "numpy>=1.26,<2"},
     {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+    {"os": "ubuntu-24.04-arm", "python-version": "3.12", "numpy-spec": "numpy>=2"},
     {"os": "windows-latest", "python-version": "3.12", "numpy-spec": "numpy>=2"},
 )
 PRIVATE_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
