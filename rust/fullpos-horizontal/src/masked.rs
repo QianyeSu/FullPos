@@ -18,13 +18,14 @@ use fullpos_core::{runtime_config, FullposError, FullposFloat, GaussianGridSpec,
 use crate::digest::Digest256;
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{
-    build_ring_lon_tables, clamp_fpint12_mono, detect_separable_mesh, digest_row_grid_inputs,
-    should_parallelize, slice_mask_for_field, validate_batch_and_mask, wrap_next, wrap_plus2,
-    wrap_prev, BoundedLruCache, RingLonTable,
+    build_polar_lon_tables, build_ring_lon_tables, clamp_fpint12_mono, detect_separable_mesh,
+    digest_row_grid_inputs, is_regular_stencil_safe_lat, nearest_row_index, polar_guard_flat_index,
+    polar_halo_nearest_rows, should_parallelize, slice_mask_for_field, validate_batch_and_mask,
+    wrap_next, wrap_plus2, wrap_prev, BoundedLruCache, RingLonTable, INVALID_HALO_IDX,
 };
 use crate::suhow::{
     fpnear_spiral_coords, normalize_lon_rad, suhowlsm_bilinear_weights,
-    suhowlsm_quadratic12_weights, InterpolationMethod, MonotonicMode, PolarExtendedRows,
+    suhowlsm_quadratic12_weights, InterpolationMethod, MonotonicMode, PolarExtendedRows, PolarMode,
     SourceRowGrid,
 };
 
@@ -91,6 +92,15 @@ struct MaskedSeparableHaloRow {
     lon_table_idx: Vec<u32>,
 }
 
+#[derive(Debug, Clone)]
+enum MaskedSeparableRow {
+    Stencil(MaskedSeparableLatRow),
+    PolarNearest {
+        src_off: usize,
+        polar_lon_table_idx: u32,
+    },
+}
+
 /// Internal storage backend for [`MaskedHorizontalPlan`].
 #[derive(Debug, Clone)]
 enum MaskedPlanKernel {
@@ -99,14 +109,17 @@ enum MaskedPlanKernel {
         n_tlon: usize,
         unique_lats: Vec<f64>,
         unique_lons: Vec<f64>,
-        rows: Vec<MaskedSeparableLatRow>,
+        rows: Vec<MaskedSeparableRow>,
         ring_tables: Vec<RingLonTable>,
+        polar_lon_tables: Vec<Vec<u32>>,
     },
     /// Unstructured / scattered / reduced-target 4-point bilinear stencil (`FPINT4X`).
     UnstructuredBilinear {
         indices: Vec<[u32; 4]>,
         /// `[zdlat, pdlo1, pdlo2]` per target point.
         coords: Vec<[f64; 3]>,
+        /// Optional flat source index for `PolarMode::Legacy` polar guard points (`u32::MAX` = stencil).
+        polar_guard: Vec<u32>,
         target_lats: Vec<f64>,
         target_lons: Vec<f64>,
     },
@@ -119,6 +132,8 @@ enum MaskedPlanKernel {
         x_params: Vec<[f64; 4]>,
         /// Precomputed unmasked 12-point weights for the fast all-valid branch.
         unmasked_w: Vec<[f64; 12]>,
+        /// Optional flat source index for `PolarMode::Legacy` polar guard points (`u32::MAX` = stencil).
+        polar_guard: Vec<u32>,
         target_lats: Vec<f64>,
         target_lons: Vec<f64>,
     },
@@ -156,6 +171,8 @@ pub struct MaskedHorizontalPlan {
     pub method: InterpolationMethod,
     /// Monotonicity clamping policy (valid for `Quadratic12`).
     pub monotonic: MonotonicMode,
+    /// Polar row treatment policy (`Legacy` polar guard vs `Slextpol` across-pole mirror rows).
+    pub polar_mode: PolarMode,
     /// Halo half-width (`KSLWIDE`, used for `Average` and `Nearest`).
     pub kslwide: usize,
     /// Whether any target coordinate or precomputed plan weight/parameter is non-finite.
@@ -174,6 +191,7 @@ impl MaskedHorizontalPlan {
                 unique_lons,
                 rows,
                 ring_tables,
+                polar_lon_tables,
                 ..
             } => {
                 vec_bytes(unique_lats)
@@ -181,15 +199,19 @@ impl MaskedHorizontalPlan {
                     + vec_bytes(rows)
                     + vec_bytes(ring_tables)
                     + ring_tables.iter().map(ring_lon_table_bytes).sum::<usize>()
+                    + vec_bytes(polar_lon_tables)
+                    + polar_lon_tables.iter().map(vec_bytes).sum::<usize>()
             }
             MaskedPlanKernel::UnstructuredBilinear {
                 indices,
                 coords,
+                polar_guard,
                 target_lats,
                 target_lons,
             } => {
                 vec_bytes(indices)
                     + vec_bytes(coords)
+                    + vec_bytes(polar_guard)
                     + vec_bytes(target_lats)
                     + vec_bytes(target_lons)
             }
@@ -198,6 +220,7 @@ impl MaskedHorizontalPlan {
                 y_params,
                 x_params,
                 unmasked_w,
+                polar_guard,
                 target_lats,
                 target_lons,
             } => {
@@ -205,6 +228,7 @@ impl MaskedHorizontalPlan {
                     + vec_bytes(y_params)
                     + vec_bytes(x_params)
                     + vec_bytes(unmasked_w)
+                    + vec_bytes(polar_guard)
                     + vec_bytes(target_lats)
                     + vec_bytes(target_lons)
             }
@@ -276,6 +300,30 @@ impl MaskedHorizontalPlan {
         monotonic: MonotonicMode,
         kslwide: usize,
     ) -> Result<Self> {
+        Self::build_for_grid_with_polar_mode(
+            source_grid,
+            source_lats,
+            target_lats,
+            target_lons,
+            method,
+            monotonic,
+            kslwide,
+            PolarMode::Slextpol,
+        )
+    }
+
+    /// Build a [`MaskedHorizontalPlan`] from any [`SourceRowGrid`] with explicit [`PolarMode`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_for_grid_with_polar_mode(
+        source_grid: SourceRowGrid,
+        source_lats: &[f64],
+        target_lats: &[f64],
+        target_lons: &[f64],
+        method: InterpolationMethod,
+        monotonic: MonotonicMode,
+        kslwide: usize,
+        polar_mode: PolarMode,
+    ) -> Result<Self> {
         let separable = detect_separable_mesh(target_lats, target_lons);
         Self::build_for_grid_with_hint(
             source_grid,
@@ -285,6 +333,7 @@ impl MaskedHorizontalPlan {
             method,
             monotonic,
             kslwide,
+            polar_mode,
             separable,
         )
     }
@@ -298,6 +347,7 @@ impl MaskedHorizontalPlan {
         method: InterpolationMethod,
         monotonic: MonotonicMode,
         kslwide: usize,
+        polar_mode: PolarMode,
         separable: Option<(usize, usize)>,
     ) -> Result<Self> {
         if monotonic == MonotonicMode::Clamp4Point && method != InterpolationMethod::Quadratic12 {
@@ -320,9 +370,9 @@ impl MaskedHorizontalPlan {
                 format!("{} target longitudes", target_lons.len()),
             ));
         }
-        if source_grid.npoints > u32::MAX as usize {
+        if source_grid.npoints >= u32::MAX as usize {
             return Err(FullposError::InvalidGrid(
-                "source grid exceeds u32::MAX points".to_string(),
+                "source grid exceeds u32::MAX - 1 points".to_string(),
             ));
         }
 
@@ -342,6 +392,8 @@ impl MaskedHorizontalPlan {
             InterpolationMethod::Bilinear | InterpolationMethod::Quadratic12 => {
                 if let Some((n_tlat, n_tlon)) = separable {
                     Self::build_regular_separable(
+                        &source_grid,
+                        source_lats,
                         &ext,
                         target_lats,
                         target_lons,
@@ -349,9 +401,21 @@ impl MaskedHorizontalPlan {
                         n_tlon,
                         p4jp,
                         method,
+                        monotonic,
+                        polar_mode,
                     )
                 } else {
-                    Self::build_regular_unstructured(&ext, target_lats, target_lons, p4jp, method)
+                    Self::build_regular_unstructured(
+                        &source_grid,
+                        source_lats,
+                        &ext,
+                        target_lats,
+                        target_lons,
+                        p4jp,
+                        method,
+                        monotonic,
+                        polar_mode,
+                    )
                 }
             }
             InterpolationMethod::Nearest | InterpolationMethod::Average => Self::build_halo_kernel(
@@ -379,6 +443,7 @@ impl MaskedHorizontalPlan {
             n_targets,
             method,
             monotonic,
+            polar_mode,
             kslwide: eff_kslwide,
             has_nonfinite_targets,
             kernel,
@@ -396,9 +461,12 @@ impl MaskedHorizontalPlan {
             } => {
                 unique_lats.iter().any(|v| !v.is_finite())
                     || unique_lons.iter().any(|v| !v.is_finite())
-                    || rows
-                        .iter()
-                        .any(|r| !r.zdlat.is_finite() || r.zwy.iter().any(|w| !w.is_finite()))
+                    || rows.iter().any(|row| match row {
+                        MaskedSeparableRow::Stencil(r) => {
+                            !r.zdlat.is_finite() || r.zwy.iter().any(|w| !w.is_finite())
+                        }
+                        MaskedSeparableRow::PolarNearest { .. } => false,
+                    })
                     || ring_tables
                         .iter()
                         .any(|rt| rt.zdlo.iter().any(|d| !d.is_finite()))
@@ -454,7 +522,10 @@ impl MaskedHorizontalPlan {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_regular_separable(
+        source_grid: &SourceRowGrid,
+        source_lats: &[f64],
         ext: &PolarExtendedRows,
         target_lats: &[f64],
         target_lons: &[f64],
@@ -462,15 +533,20 @@ impl MaskedHorizontalPlan {
         n_tlon: usize,
         p4jp: f64,
         method: InterpolationMethod,
+        monotonic: MonotonicMode,
+        polar_mode: PolarMode,
     ) -> MaskedPlanKernel {
         let unique_lats: Vec<f64> = (0..n_tlat).map(|ty| target_lats[ty * n_tlon]).collect();
-        let unique_lons: Vec<f64> = target_lons[..n_tlon]
+        let raw_unique_lons = &target_lons[..n_tlon];
+        let unique_lons: Vec<f64> = raw_unique_lons
             .iter()
             .map(|&l| normalize_lon_rad(l))
             .collect();
 
         let mut ring_map: HashMap<(usize, bool), u32> = HashMap::new();
         let mut ring_keys: Vec<(usize, bool)> = Vec::new();
+        let mut polar_map: HashMap<(usize, usize), u32> = HashMap::new();
+        let mut polar_keys: Vec<(usize, usize)> = Vec::new();
         let mut rows = Vec::with_capacity(n_tlat);
 
         let mut get_ring_idx = |nloen: usize, shift_pi: bool| -> u32 {
@@ -485,7 +561,38 @@ impl MaskedHorizontalPlan {
             }
         };
 
+        let mut get_polar_idx = |zls_nloen: usize, row_nloen: usize| -> u32 {
+            if let Some(&idx) = polar_map.get(&(zls_nloen, row_nloen)) {
+                idx
+            } else {
+                let idx = polar_keys.len() as u32;
+                polar_map.insert((zls_nloen, row_nloen), idx);
+                polar_keys.push((zls_nloen, row_nloen));
+                idx
+            }
+        };
+
         for &plat in &unique_lats {
+            if polar_mode == PolarMode::Legacy
+                && plat.is_finite()
+                && !is_regular_stencil_safe_lat(plat, source_lats)
+            {
+                let (src_off, polar_lon_table_idx) = if monotonic == MonotonicMode::Clamp4Point {
+                    let r = nearest_row_index(plat, source_lats);
+                    let n = source_grid.nloen[r];
+                    (source_grid.row_offsets[r], get_polar_idx(0, n))
+                } else {
+                    let (zls_r, row0) = polar_halo_nearest_rows(plat, source_lats, p4jp);
+                    let zls_n = source_grid.nloen[zls_r];
+                    let row_n = source_grid.nloen[row0];
+                    (source_grid.row_offsets[row0], get_polar_idx(zls_n, row_n))
+                };
+                rows.push(MaskedSeparableRow::PolarNearest {
+                    src_off,
+                    polar_lon_table_idx,
+                });
+                continue;
+            }
             let v_kla = ext.locate_vkla(plat, p4jp);
             let r0 = v_kla - 1;
             let r1 = v_kla;
@@ -550,7 +657,7 @@ impl MaskedHorizontalPlan {
                 )
             };
 
-            rows.push(MaskedSeparableLatRow {
+            rows.push(MaskedSeparableRow::Stencil(MaskedSeparableLatRow {
                 src_off: [
                     ext.row_offsets[r0],
                     ext.row_offsets[r1],
@@ -565,10 +672,11 @@ impl MaskedHorizontalPlan {
                 zdy10,
                 zdy21,
                 zdy32,
-            });
+            }));
         }
 
         let ring_tables = build_ring_lon_tables(&ring_keys, &unique_lons);
+        let polar_lon_tables = build_polar_lon_tables(&polar_keys, raw_unique_lons);
 
         MaskedPlanKernel::RegularSeparable {
             n_tlon,
@@ -576,20 +684,55 @@ impl MaskedHorizontalPlan {
             unique_lons,
             rows,
             ring_tables,
+            polar_lon_tables,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_regular_unstructured(
+        source_grid: &SourceRowGrid,
+        source_lats: &[f64],
         ext: &PolarExtendedRows,
         target_lats: &[f64],
         target_lons: &[f64],
         p4jp: f64,
         method: InterpolationMethod,
+        monotonic: MonotonicMode,
+        polar_mode: PolarMode,
     ) -> MaskedPlanKernel {
         let n_targets = target_lats.len();
         let use_par = should_parallelize(n_targets);
         let stored_lats = target_lats.to_vec();
         let stored_lons: Vec<f64> = target_lons.iter().map(|&l| normalize_lon_rad(l)).collect();
+        let polar_guard: Vec<u32> = if polar_mode == PolarMode::Legacy {
+            let mut any_guard = false;
+            let mut guards = vec![u32::MAX; n_targets];
+            for j in 0..n_targets {
+                let plat = target_lats[j];
+                let plon = target_lons[j];
+                if plat.is_finite()
+                    && plon.is_finite()
+                    && !is_regular_stencil_safe_lat(plat, source_lats)
+                {
+                    guards[j] = polar_guard_flat_index(
+                        source_grid,
+                        source_lats,
+                        plat,
+                        plon,
+                        p4jp,
+                        monotonic,
+                    );
+                    any_guard = true;
+                }
+            }
+            if any_guard {
+                guards
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
 
         match method {
             InterpolationMethod::Bilinear => {
@@ -658,6 +801,7 @@ impl MaskedHorizontalPlan {
                 MaskedPlanKernel::UnstructuredBilinear {
                     indices,
                     coords,
+                    polar_guard,
                     target_lats: stored_lats,
                     target_lons: stored_lons,
                 }
@@ -817,6 +961,7 @@ impl MaskedHorizontalPlan {
                     y_params,
                     x_params,
                     unmasked_w,
+                    polar_guard,
                     target_lats: stored_lats,
                     target_lons: stored_lons,
                 }
@@ -1139,51 +1284,83 @@ impl MaskedHorizontalPlan {
                 unique_lons,
                 rows,
                 ring_tables,
+                polar_lon_tables,
             } => {
                 let n_tlon = *n_tlon;
                 let eval_row = |ty: usize, out_row: &mut [T]| {
-                    let row = &rows[ty];
                     let row_tmask = tgt_mask.map(|tm| &tm[ty * n_tlon..(ty + 1) * n_tlon]);
                     let plat = unique_lats[ty];
-                    match method {
-                        InterpolationMethod::Bilinear => {
-                            eval_masked_separable_bilinear_row::<T, CHECK_NONFINITE>(
-                                &self.source_grid,
-                                &self.source_lats,
-                                src,
-                                src_mask,
-                                row_tmask,
-                                row,
-                                ring_tables,
-                                plat,
-                                unique_lons,
-                                missing_val,
-                                fallback_radius,
-                                fill,
-                                missing_mode,
-                                out_row,
-                            )
+                    match &rows[ty] {
+                        MaskedSeparableRow::PolarNearest {
+                            src_off,
+                            polar_lon_table_idx,
+                        } => {
+                            let cols = &polar_lon_tables[*polar_lon_table_idx as usize];
+                            for tx in 0..n_tlon {
+                                if row_tmask.is_some_and(|tm| !tm[tx]) {
+                                    out_row[tx] = fill;
+                                    continue;
+                                }
+                                let col = cols[tx];
+                                if col == INVALID_HALO_IDX || (CHECK_NONFINITE && !plat.is_finite())
+                                {
+                                    out_row[tx] = fill;
+                                    continue;
+                                }
+                                out_row[tx] = eval_masked_polar_point(
+                                    &self.source_grid,
+                                    &self.source_lats,
+                                    src,
+                                    src_mask,
+                                    missing_val,
+                                    fallback_radius,
+                                    fill,
+                                    *src_off + col as usize,
+                                    plat,
+                                    unique_lons[tx],
+                                );
+                            }
                         }
-                        InterpolationMethod::Quadratic12 => {
-                            eval_masked_separable_quad12_row::<T, CHECK_NONFINITE>(
-                                &self.source_grid,
-                                &self.source_lats,
-                                src,
-                                src_mask,
-                                row_tmask,
-                                row,
-                                ring_tables,
-                                plat,
-                                unique_lons,
-                                monotonic,
-                                missing_val,
-                                fallback_radius,
-                                fill,
-                                missing_mode,
-                                out_row,
-                            )
-                        }
-                        _ => unreachable!(),
+                        MaskedSeparableRow::Stencil(row) => match method {
+                            InterpolationMethod::Bilinear => {
+                                eval_masked_separable_bilinear_row::<T, CHECK_NONFINITE>(
+                                    &self.source_grid,
+                                    &self.source_lats,
+                                    src,
+                                    src_mask,
+                                    row_tmask,
+                                    row,
+                                    ring_tables,
+                                    plat,
+                                    unique_lons,
+                                    missing_val,
+                                    fallback_radius,
+                                    fill,
+                                    missing_mode,
+                                    out_row,
+                                )
+                            }
+                            InterpolationMethod::Quadratic12 => {
+                                eval_masked_separable_quad12_row::<T, CHECK_NONFINITE>(
+                                    &self.source_grid,
+                                    &self.source_lats,
+                                    src,
+                                    src_mask,
+                                    row_tmask,
+                                    row,
+                                    ring_tables,
+                                    plat,
+                                    unique_lons,
+                                    monotonic,
+                                    missing_val,
+                                    fallback_radius,
+                                    fill,
+                                    missing_mode,
+                                    out_row,
+                                )
+                            }
+                            _ => unreachable!(),
+                        },
                     }
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
@@ -1199,6 +1376,7 @@ impl MaskedHorizontalPlan {
             MaskedPlanKernel::UnstructuredBilinear {
                 indices,
                 coords,
+                polar_guard,
                 target_lats,
                 target_lons,
             } => {
@@ -1209,6 +1387,24 @@ impl MaskedHorizontalPlan {
                             if let Some(tm) = tgt_mask {
                                 if !tm[j] {
                                     out_c[k] = fill;
+                                    continue;
+                                }
+                            }
+                            if !polar_guard.is_empty() {
+                                let pg = polar_guard[j];
+                                if pg != u32::MAX {
+                                    out_c[k] = eval_masked_polar_point(
+                                        &self.source_grid,
+                                        &self.source_lats,
+                                        src,
+                                        src_mask,
+                                        missing_val,
+                                        fallback_radius,
+                                        fill,
+                                        pg as usize,
+                                        target_lats[j],
+                                        target_lons[j],
+                                    );
                                     continue;
                                 }
                             }
@@ -1257,6 +1453,7 @@ impl MaskedHorizontalPlan {
                 y_params,
                 x_params,
                 unmasked_w,
+                polar_guard,
                 target_lats,
                 target_lons,
             } => {
@@ -1276,10 +1473,30 @@ impl MaskedHorizontalPlan {
                                 }
                             }
                             if CHECK_NONFINITE
-                                && (!target_lats[j].is_finite()
-                                    || !target_lons[j].is_finite()
-                                    || wc[k].iter().any(|w| !w.is_finite()))
+                                && (!target_lats[j].is_finite() || !target_lons[j].is_finite())
                             {
+                                out_c[k] = fill;
+                                continue;
+                            }
+                            if !polar_guard.is_empty() {
+                                let pg = polar_guard[j];
+                                if pg != u32::MAX {
+                                    out_c[k] = eval_masked_polar_point(
+                                        &self.source_grid,
+                                        &self.source_lats,
+                                        src,
+                                        src_mask,
+                                        missing_val,
+                                        fallback_radius,
+                                        fill,
+                                        pg as usize,
+                                        target_lats[j],
+                                        target_lons[j],
+                                    );
+                                    continue;
+                                }
+                            }
+                            if CHECK_NONFINITE && wc[k].iter().any(|w| !w.is_finite()) {
                                 out_c[k] = fill;
                                 continue;
                             }
@@ -1323,10 +1540,30 @@ impl MaskedHorizontalPlan {
                             }
                         }
                         if CHECK_NONFINITE
-                            && (!target_lats[j].is_finite()
-                                || !target_lons[j].is_finite()
-                                || wc[k].iter().any(|wi| !wi.is_finite()))
+                            && (!target_lats[j].is_finite() || !target_lons[j].is_finite())
                         {
+                            out_c[k] = fill;
+                            continue;
+                        }
+                        if !polar_guard.is_empty() {
+                            let pg = polar_guard[j];
+                            if pg != u32::MAX {
+                                out_c[k] = eval_masked_polar_point(
+                                    &self.source_grid,
+                                    &self.source_lats,
+                                    src,
+                                    src_mask,
+                                    missing_val,
+                                    fallback_radius,
+                                    fill,
+                                    pg as usize,
+                                    target_lats[j],
+                                    target_lons[j],
+                                );
+                                continue;
+                            }
+                        }
+                        if CHECK_NONFINITE && wc[k].iter().any(|wi| !wi.is_finite()) {
                             out_c[k] = fill;
                             continue;
                         }
@@ -1627,6 +1864,40 @@ impl MaskedHorizontalPlan {
                 }
             }
         }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_masked_polar_point<T: FullposFloat>(
+    grid: &SourceRowGrid,
+    source_lats: &[f64],
+    src: &[T],
+    src_mask: Option<&[bool]>,
+    missing_val: Option<f64>,
+    fallback_radius: usize,
+    fill: T,
+    si: usize,
+    plat: f64,
+    plon: f64,
+) -> T {
+    let v = src[si];
+    if is_source_valid(si, v.to_f64(), src_mask, missing_val) {
+        v
+    } else if fallback_radius > 0 {
+        nearest_valid_in_halo(
+            grid,
+            source_lats,
+            src,
+            src_mask,
+            missing_val,
+            plat,
+            plon,
+            fallback_radius,
+        )
+        .unwrap_or(fill)
+    } else {
+        fill
     }
 }
 
@@ -2744,6 +3015,7 @@ struct MaskedCacheKey {
     n_tgt_lons: usize,
     method: InterpolationMethod,
     monotonic: MonotonicMode,
+    polar_mode: PolarMode,
     kslwide: usize,
 }
 
@@ -2781,6 +3053,31 @@ impl MaskedPlanCache {
         monotonic: MonotonicMode,
         kslwide: usize,
     ) -> Result<Arc<MaskedHorizontalPlan>> {
+        self.get_or_build_for_grid_with_polar_mode(
+            source_grid,
+            source_lats,
+            target_lats,
+            target_lons,
+            method,
+            monotonic,
+            kslwide,
+            PolarMode::Slextpol,
+        )
+    }
+
+    /// Retrieve a cached [`MaskedHorizontalPlan`] with explicit [`PolarMode`] or build and insert a new one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_build_for_grid_with_polar_mode(
+        &self,
+        source_grid: SourceRowGrid,
+        source_lats: &[f64],
+        target_lats: &[f64],
+        target_lons: &[f64],
+        method: InterpolationMethod,
+        monotonic: MonotonicMode,
+        kslwide: usize,
+        polar_mode: PolarMode,
+    ) -> Result<Arc<MaskedHorizontalPlan>> {
         let eff_kslwide = if matches!(
             method,
             InterpolationMethod::Nearest | InterpolationMethod::Average
@@ -2789,13 +3086,21 @@ impl MaskedPlanCache {
         } else {
             1
         };
+        let eff_polar_mode = if matches!(
+            method,
+            InterpolationMethod::Bilinear | InterpolationMethod::Quadratic12
+        ) {
+            polar_mode
+        } else {
+            PolarMode::Slextpol
+        };
         let digest = digest_row_grid_inputs(
             0x4d41_534b_504c_414e,
             &source_grid.nloen,
             source_lats,
             target_lats,
             target_lons,
-            (method as u64) | 0x200 | ((monotonic as u64) << 8),
+            (method as u64) | 0x200 | ((monotonic as u64) << 8) | ((eff_polar_mode as u64) << 12),
             eff_kslwide as u64,
         );
         let key = MaskedCacheKey {
@@ -2806,6 +3111,7 @@ impl MaskedPlanCache {
             n_tgt_lons: target_lons.len(),
             method,
             monotonic,
+            polar_mode: eff_polar_mode,
             kslwide: eff_kslwide,
         };
         self.cache.get_or_build_with_bytes(
@@ -2820,6 +3126,7 @@ impl MaskedPlanCache {
                     method,
                     monotonic,
                     eff_kslwide,
+                    eff_polar_mode,
                     separable,
                 )
             },
@@ -2896,7 +3203,8 @@ pub fn horizontal_masked_kernel_for_grid<T: FullposFloat>(
     kslwide: usize,
     opts: MaskedApplyOptions<'_>,
 ) -> Result<Vec<T>> {
-    let plan = global_masked_cache().get_or_build_for_grid(
+    horizontal_masked_kernel_for_grid_with_polar_mode(
+        values,
         source_grid,
         source_lats,
         target_lats,
@@ -2904,6 +3212,34 @@ pub fn horizontal_masked_kernel_for_grid<T: FullposFloat>(
         method,
         monotonic,
         kslwide,
+        PolarMode::Slextpol,
+        opts,
+    )
+}
+
+/// High-level single-field masked horizontal interpolation with explicit [`PolarMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn horizontal_masked_kernel_for_grid_with_polar_mode<T: FullposFloat>(
+    values: &[T],
+    source_grid: SourceRowGrid,
+    source_lats: &[f64],
+    target_lats: &[f64],
+    target_lons: &[f64],
+    method: InterpolationMethod,
+    monotonic: MonotonicMode,
+    kslwide: usize,
+    polar_mode: PolarMode,
+    opts: MaskedApplyOptions<'_>,
+) -> Result<Vec<T>> {
+    let plan = global_masked_cache().get_or_build_for_grid_with_polar_mode(
+        source_grid,
+        source_lats,
+        target_lats,
+        target_lons,
+        method,
+        monotonic,
+        kslwide,
+        polar_mode,
     )?;
     plan.apply_single(values, opts)
 }
@@ -2923,7 +3259,9 @@ pub fn horizontal_masked_kernel_batch_field_major_for_grid<T: FullposFloat>(
     kslwide: usize,
     opts: MaskedApplyOptions<'_>,
 ) -> Result<Vec<T>> {
-    let plan = global_masked_cache().get_or_build_for_grid(
+    horizontal_masked_kernel_batch_field_major_for_grid_with_polar_mode(
+        values,
+        nfields,
         source_grid,
         source_lats,
         target_lats,
@@ -2931,6 +3269,35 @@ pub fn horizontal_masked_kernel_batch_field_major_for_grid<T: FullposFloat>(
         method,
         monotonic,
         kslwide,
+        PolarMode::Slextpol,
+        opts,
+    )
+}
+
+/// High-level C-contiguous field-major batch masked horizontal interpolation with explicit [`PolarMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn horizontal_masked_kernel_batch_field_major_for_grid_with_polar_mode<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    source_grid: SourceRowGrid,
+    source_lats: &[f64],
+    target_lats: &[f64],
+    target_lons: &[f64],
+    method: InterpolationMethod,
+    monotonic: MonotonicMode,
+    kslwide: usize,
+    polar_mode: PolarMode,
+    opts: MaskedApplyOptions<'_>,
+) -> Result<Vec<T>> {
+    let plan = global_masked_cache().get_or_build_for_grid_with_polar_mode(
+        source_grid,
+        source_lats,
+        target_lats,
+        target_lons,
+        method,
+        monotonic,
+        kslwide,
+        polar_mode,
     )?;
     plan.apply_batch_field_major(values, nfields, opts)
 }
