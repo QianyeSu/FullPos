@@ -16,8 +16,8 @@ use pyo3::types::PyDict;
 
 use crate::ffi::{
     borrow_1d, borrow_nd_c, borrow_nonneg_usize_1d, borrow_opt_nd_c, dispatch_f32_f64,
-    extract_opt_1d_f64, into_c_pyarray3, into_pyarray1, into_pyarray_dyn, is_f32_ndarray,
-    value_err, BufND, FfiFloat,
+    extract_opt_1d_f64, extract_opt_f64, extract_req_nonneg_usize, into_c_pyarray3, into_pyarray1,
+    into_pyarray_dyn, is_f32_ndarray, value_err, BufND, FfiFloat,
 };
 use crate::horizontal::parse_missing_value_mode;
 use crate::{detach_scoped, error_to_py};
@@ -60,27 +60,26 @@ fn parse_cs_or_conservative_grid(
     let kind: String = kind_obj.extract()?;
     match kind.trim().to_ascii_lowercase().as_str() {
         "cubed_sphere" => {
-            let n: usize = spec
+            let n_obj = spec
                 .get_item("n")?
-                .ok_or_else(|| PyValueError::new_err("cubed_sphere requires 'n'"))?
-                .extract()?;
+                .ok_or_else(|| PyValueError::new_err("cubed_sphere requires 'n'"))?;
+            let n = extract_req_nonneg_usize(&n_obj, "n")?;
             let layout_str: String = match spec.get_item("layout")?.filter(|v| !v.is_none()) {
                 Some(v) => v.extract()?,
                 None => "equiangular".to_string(),
             };
-            let earth_radius: f64 = match spec.get_item("earth_radius")?.filter(|v| !v.is_none()) {
-                Some(v) => v.extract()?,
-                None => RA,
-            };
+            let earth_radius =
+                extract_opt_f64(spec.get_item("earth_radius")?.as_ref(), "earth_radius")?
+                    .unwrap_or(RA);
             let layout = CubedSphereLayout::parse(&layout_str).map_err(error_to_py)?;
             let cs = CubedSphereSpec::new(n, layout, earth_radius).map_err(error_to_py)?;
             Ok(CubedSphereOrConservative::CubedSphere(cs))
         }
         "healpix" => {
-            let nside: usize = spec
+            let nside_obj = spec
                 .get_item("nside")?
-                .ok_or_else(|| PyValueError::new_err("healpix requires 'nside'"))?
-                .extract()?;
+                .ok_or_else(|| PyValueError::new_err("healpix requires 'nside'"))?;
+            let nside = extract_req_nonneg_usize(&nside_obj, "nside")?;
             let order_str: String = match spec.get_item("order")?.filter(|v| !v.is_none()) {
                 Some(v) => v.extract()?,
                 None => "ring".to_string(),
@@ -102,10 +101,8 @@ fn parse_cs_or_conservative_grid(
                 .as_slice()
                 .to_vec();
             let nloen = borrow_nonneg_usize_1d(py, &nloen_obj, "nloen", false)?;
-            let lon0_rad: f64 = match spec.get_item("lon0_rad")?.filter(|v| !v.is_none()) {
-                Some(v) => v.extract()?,
-                None => 0.0,
-            };
+            let lon0_rad =
+                extract_opt_f64(spec.get_item("lon0_rad")?.as_ref(), "lon0_rad")?.unwrap_or(0.0);
             let lat_bounds_rad = extract_opt_1d_f64(
                 py,
                 spec.get_item("lat_bounds_rad")?.as_ref(),
@@ -182,10 +179,11 @@ fn parse_cs_or_conservative_grid(
 #[pyo3(signature = (n, layout="equiangular", earth_radius=RA))]
 fn cubed_sphere_geometry<'py>(
     py: Python<'py>,
-    n: usize,
+    n: crate::ffi::StrictUsize,
     layout: &str,
-    earth_radius: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] earth_radius: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let n = n.0;
     let layout_enum = CubedSphereLayout::parse(layout).map_err(error_to_py)?;
     let spec = CubedSphereSpec::new(n, layout_enum, earth_radius).map_err(error_to_py)?;
     let geom = detach_scoped(py, move || spec.geometry()).map_err(error_to_py)?;
@@ -211,10 +209,11 @@ fn cubed_sphere_geometry<'py>(
 #[pyo3(signature = (n, layout="equiangular", earth_radius=RA))]
 fn cubed_sphere_cell_areas_sr<'py>(
     py: Python<'py>,
-    n: usize,
+    n: crate::ffi::StrictUsize,
     layout: &str,
-    earth_radius: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] earth_radius: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let n = n.0;
     let layout_enum = CubedSphereLayout::parse(layout).map_err(error_to_py)?;
     let spec = CubedSphereSpec::new(n, layout_enum, earth_radius).map_err(error_to_py)?;
     let areas = detach_scoped(py, move || spec.cell_areas_sr());
@@ -226,10 +225,11 @@ fn cubed_sphere_cell_areas_sr<'py>(
 #[pyo3(signature = (n, layout="equiangular", earth_radius=RA))]
 fn cubed_sphere_dual_connectivity<'py>(
     py: Python<'py>,
-    n: usize,
+    n: crate::ffi::StrictUsize,
     layout: &str,
-    earth_radius: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] earth_radius: f64,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let n = n.0;
     let layout_enum = CubedSphereLayout::parse(layout).map_err(error_to_py)?;
     let spec = CubedSphereSpec::new(n, layout_enum, earth_radius).map_err(error_to_py)?;
     let (offsets, vertices) =

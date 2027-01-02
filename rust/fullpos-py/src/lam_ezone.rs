@@ -117,14 +117,16 @@ fn lam_extend_ezone_typed<'py, T: FfiFloat>(
 fn lam_extend_ezone<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    ey: Option<i64>,
-    ex: Option<i64>,
+    ey: Option<crate::ffi::StrictI64>,
+    ex: Option<crate::ffi::StrictI64>,
     method: &str,
-    boyd_scale: Option<f64>,
-    seam_width: Option<i64>,
-    seam_mix_scale: Option<f64>,
+    boyd_scale: Option<crate::ffi::StrictF64>,
+    seam_width: Option<crate::ffi::StrictI64>,
+    seam_mix_scale: Option<crate::ffi::StrictF64>,
     fft_friendly: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let boyd_scale = boyd_scale.map(|v| v.0);
+    let seam_mix_scale = seam_mix_scale.map(|v| v.0);
     let ey_u = parse_opt_nonneg(ey, "ey")?;
     let ex_u = parse_opt_nonneg(ex, "ex")?;
     let seam_w = parse_opt_nonneg(seam_width, "seam_width")?;
@@ -162,15 +164,15 @@ fn lam_crop_ci_domain_typed<'py, T: FfiFloat>(
 fn lam_crop_ci_domain<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    ny_ci: i64,
-    nx_ci: i64,
-    offset_y: i64,
-    offset_x: i64,
+    ny_ci: crate::ffi::StrictI64,
+    nx_ci: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i64)] offset_y: i64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_i64)] offset_x: i64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ny_u = parse_nonneg(ny_ci, "ny_ci")?;
     let nx_u = parse_nonneg(nx_ci, "nx_ci")?;
-    let oy_u = parse_nonneg(offset_y, "offset_y")?;
-    let ox_u = parse_nonneg(offset_x, "offset_x")?;
+    let oy_u = parse_nonneg(crate::ffi::StrictI64(offset_y), "offset_y")?;
+    let ox_u = parse_nonneg(crate::ffi::StrictI64(offset_x), "offset_x")?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, values),
         lam_crop_ci_domain_typed,
@@ -181,7 +183,7 @@ fn lam_crop_ci_domain<'py>(
 /// Return the smallest even 5-smooth (`2^a * 3^b * 5^c`) FFT-friendly dimension `>= n`.
 #[pyfunction]
 #[pyo3(signature = (n))]
-fn lam_next_fft_size(n: i64) -> PyResult<usize> {
+fn lam_next_fft_size(n: crate::ffi::StrictI64) -> PyResult<usize> {
     let n_u = parse_nonneg(n, "n")?;
     Ok(next_fft_smooth(n_u))
 }

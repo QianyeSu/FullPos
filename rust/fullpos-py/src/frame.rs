@@ -86,8 +86,8 @@ fn run_frame_1d<'py, T: FfiFloat + ZeroAllocFloat>(
 fn frame_mask_2d<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    frame: i64,
-    fill_value: f64,
+    frame: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] fill_value: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let f = parse_pos_usize(frame, "frame")?;
     dispatch_f32_f64!(is_f32_ndarray(py, values), |T| run_frame_2d::<T>(
@@ -105,7 +105,7 @@ fn frame_mask_2d<'py>(
 fn frame_extract_2d<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    frame: i64,
+    frame: crate::ffi::StrictI64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let f = parse_pos_usize(frame, "frame")?;
     dispatch_f32_f64!(is_f32_ndarray(py, values), |T| run_frame_2d::<T>(
@@ -129,10 +129,10 @@ fn frame_extract_2d<'py>(
 fn frame_expand_2d<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
-    ny: i64,
-    nx: i64,
-    frame: i64,
-    fill_value: f64,
+    ny: crate::ffi::StrictI64,
+    nx: crate::ffi::StrictI64,
+    frame: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] fill_value: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ny_u = parse_pos_usize(ny, "ny")?;
     let nx_u = parse_pos_usize(nx, "nx")?;
@@ -165,8 +165,8 @@ fn frame_mask_reduced<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    frame: i64,
-    fill_value: f64,
+    frame: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] fill_value: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let f = parse_pos_usize(frame, "frame")?;
     let pl_vec = parse_pl(py, pl)?;
@@ -187,7 +187,7 @@ fn frame_extract_reduced<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    frame: i64,
+    frame: crate::ffi::StrictI64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let f = parse_pos_usize(frame, "frame")?;
     let pl_vec = parse_pl(py, pl)?;
@@ -211,8 +211,8 @@ fn frame_expand_reduced<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     pl: &Bound<'py, PyAny>,
-    frame: i64,
-    fill_value: f64,
+    frame: crate::ffi::StrictI64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] fill_value: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
     let f = parse_pos_usize(frame, "frame")?;
     let pl_vec = parse_pl(py, pl)?;
@@ -252,9 +252,9 @@ fn pack_frame_indices<'py>(
 #[pyo3(signature = (ny, nx, frame))]
 fn frame_indices_2d<'py>(
     py: Python<'py>,
-    ny: i64,
-    nx: i64,
-    frame: i64,
+    ny: crate::ffi::StrictI64,
+    nx: crate::ffi::StrictI64,
+    frame: crate::ffi::StrictI64,
 ) -> PyResult<FrameIndicesTuple<'py>> {
     let ny_u = parse_pos_usize(ny, "ny")?;
     let nx_u = parse_pos_usize(nx, "nx")?;
@@ -270,7 +270,7 @@ fn frame_indices_2d<'py>(
 fn frame_indices_reduced<'py>(
     py: Python<'py>,
     pl: &Bound<'py, PyAny>,
-    frame: i64,
+    frame: crate::ffi::StrictI64,
 ) -> PyResult<FrameIndicesTuple<'py>> {
     let f = parse_pos_usize(frame, "frame")?;
     let pl_vec = parse_pl(py, pl)?;

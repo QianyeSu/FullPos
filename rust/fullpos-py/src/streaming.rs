@@ -807,7 +807,13 @@ macro_rules! impl_stream_state_pymethods {
                 self.inner.reset();
             }
 
-            fn validate_chunk_range(&self, k_start: usize, k_stop: usize) -> PyResult<()> {
+            fn validate_chunk_range(
+                &self,
+                k_start: crate::ffi::StrictUsize,
+                k_stop: crate::ffi::StrictUsize,
+            ) -> PyResult<()> {
+                let k_start = k_start.0;
+                let k_stop = k_stop.0;
                 self.inner
                     .validate_chunk_range(k_start, k_stop)
                     .map_err(error_to_py)
@@ -868,7 +874,11 @@ macro_rules! impl_streaming_pymethods {
                 }
             )?
 
-            fn estimate_memory_bytes(&self, chunk_levels: usize) -> PyResult<StreamingMemoryEstimate> {
+            fn estimate_memory_bytes(
+                &self,
+                chunk_levels: crate::ffi::StrictUsize,
+            ) -> PyResult<StreamingMemoryEstimate> {
+                let chunk_levels = chunk_levels.0;
                 estimate_mem(&self.inner, chunk_levels)
             }
 
@@ -979,12 +989,14 @@ impl_stream_state_pymethods!(
         #[pyo3(signature = (ncol, nlev, reversed=false, phis=None, constants=None))]
         fn new_pressure(
             py: Python<'_>,
-            ncol: usize,
-            nlev: usize,
+            ncol: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
             reversed: bool,
             phis: Option<&Bound<'_, PyAny>>,
             constants: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
+            let ncol = ncol.0;
+            let nlev = nlev.0;
             let phis_v = extract_opt_flat_f64(phis, "phis")?;
             let tc = parse_constants(py, constants)?;
             let inner = RsHydrostaticStreamState::new_pressure(
@@ -1032,14 +1044,16 @@ impl_stream_state_pymethods!(
         #[new]
         #[pyo3(signature = (ncol, nlev, overlap_levels=1, n_fields=1, direction="bottom_up", track_done=false, half_seam=false))]
         fn new(
-            ncol: usize,
-            nlev: usize,
-            overlap_levels: usize,
-            n_fields: usize,
+            ncol: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] overlap_levels: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] n_fields: usize,
             direction: &str,
             track_done: bool,
             half_seam: bool,
         ) -> PyResult<Self> {
+            let ncol = ncol.0;
+            let nlev = nlev.0;
             let dir = parse_direction(direction)?;
             let mut inner =
                 RsChunkSeamState::new(ncol, nlev, overlap_levels, n_fields, dir, track_done)
@@ -1124,7 +1138,7 @@ impl_streaming_pymethods!(
             p_top: Option<&Bound<'_, PyAny>>,
             p_bottom: Option<&Bound<'_, PyAny>>,
             constants: Option<&Bound<'_, PyAny>>,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
             divide_by_g: bool,
             skipna: bool,
             has_q: bool,
@@ -1154,19 +1168,20 @@ impl_streaming_pymethods!(
         fn half_pressure_1d(
             py: Python<'_>,
             mode: &str,
-            ncol: usize,
+            ncol: crate::ffi::StrictUsize,
             p_half_1d: &Bound<'_, PyAny>,
             ps: Option<&Bound<'_, PyAny>>,
             phis: Option<&Bound<'_, PyAny>>,
             p_top: Option<&Bound<'_, PyAny>>,
             p_bottom: Option<&Bound<'_, PyAny>>,
             constants: Option<&Bound<'_, PyAny>>,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
             divide_by_g: bool,
             skipna: bool,
             has_q: bool,
             has_ke: bool,
         ) -> PyResult<Self> {
+            let ncol = ncol.0;
             let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
             let ph_v = extract_1d_f64(p_half_1d, "p_half_1d")?;
             let ps_v = extract_opt_flat_f64(ps, "ps")?;
@@ -1193,20 +1208,22 @@ impl_streaming_pymethods!(
         fn half_pressure_chunked(
             py: Python<'_>,
             mode: &str,
-            ncol: usize,
-            nlev: usize,
+            ncol: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
             reversed: bool,
             ps: Option<&Bound<'_, PyAny>>,
             phis: Option<&Bound<'_, PyAny>>,
             p_top: Option<&Bound<'_, PyAny>>,
             p_bottom: Option<&Bound<'_, PyAny>>,
             constants: Option<&Bound<'_, PyAny>>,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
             divide_by_g: bool,
             skipna: bool,
             has_q: bool,
             has_ke: bool,
         ) -> PyResult<Self> {
+            let ncol = ncol.0;
+            let nlev = nlev.0;
             let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
             let ps_v = extract_opt_flat_f64(ps, "ps")?;
             let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
@@ -1233,19 +1250,20 @@ impl_streaming_pymethods!(
         fn full_pressure_1d(
             py: Python<'_>,
             mode: &str,
-            ncol: usize,
+            ncol: crate::ffi::StrictUsize,
             p_full_1d: &Bound<'_, PyAny>,
             ps: Option<&Bound<'_, PyAny>>,
             phis: Option<&Bound<'_, PyAny>>,
             p_top: Option<&Bound<'_, PyAny>>,
             p_bottom: Option<&Bound<'_, PyAny>>,
             constants: Option<&Bound<'_, PyAny>>,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
             divide_by_g: bool,
             skipna: bool,
             has_q: bool,
             has_ke: bool,
         ) -> PyResult<Self> {
+    let ncol = ncol.0;
             let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
             let pf_v = extract_1d_f64(p_full_1d, "p_full_1d")?;
             let ps_v = extract_opt_flat_f64(ps, "ps")?;
@@ -1272,20 +1290,22 @@ impl_streaming_pymethods!(
         fn full_pressure_chunked(
             py: Python<'_>,
             mode: &str,
-            ncol: usize,
-            nlev: usize,
+            ncol: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
             direction: &str,
             ps: Option<&Bound<'_, PyAny>>,
             phis: Option<&Bound<'_, PyAny>>,
             p_top: Option<&Bound<'_, PyAny>>,
             p_bottom: Option<&Bound<'_, PyAny>>,
             constants: Option<&Bound<'_, PyAny>>,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
             divide_by_g: bool,
             skipna: bool,
             has_q: bool,
             has_ke: bool,
         ) -> PyResult<Self> {
+    let ncol = ncol.0;
+    let nlev = nlev.0;
             let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
             let dir = parse_direction(direction)?;
             let ps_v = extract_opt_flat_f64(ps, "ps")?;
@@ -1311,11 +1331,13 @@ impl_streaming_pymethods!(
         fn update_scalar(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             values: &Bound<'_, PyAny>,
             p_chunk: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<()> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
             let cl = ke - ks;
             let ncol = self.inner.ncol();
@@ -1341,13 +1363,15 @@ impl_streaming_pymethods!(
         fn update_ivt(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             q: &Bound<'_, PyAny>,
             u: &Bound<'_, PyAny>,
             v: &Bound<'_, PyAny>,
             p_chunk: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<()> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
             let cl = ke - ks;
             let ncol = self.inner.ncol();
@@ -1376,8 +1400,8 @@ impl_streaming_pymethods!(
         fn update_energy(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             t: &Bound<'_, PyAny>,
             q: Option<&Bound<'_, PyAny>>,
             phi: Option<&Bound<'_, PyAny>>,
@@ -1385,6 +1409,8 @@ impl_streaming_pymethods!(
             v: Option<&Bound<'_, PyAny>>,
             p_chunk: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<()> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
             let cl = ke - ks;
             let ncol = self.inner.ncol();
@@ -1607,7 +1633,7 @@ impl_streaming_pymethods!(
             skipna: bool,
             enthalpy_reference_temp: Option<&Bound<'_, PyAny>>,
             divide_by_g: bool,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
             formulation: &str,
         ) -> PyResult<Self> {
             let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
@@ -1636,17 +1662,19 @@ impl_streaming_pymethods!(
         #[allow(clippy::too_many_arguments)]
         fn pressure(
             py: Python<'_>,
-            ncol: usize,
-            nlev: usize,
+            ncol: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
             reversed: bool,
             phis: Option<&Bound<'_, PyAny>>,
             constants: Option<&Bound<'_, PyAny>>,
             skipna: bool,
             enthalpy_reference_temp: Option<&Bound<'_, PyAny>>,
             divide_by_g: bool,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
             formulation: &str,
         ) -> PyResult<Self> {
+    let ncol = ncol.0;
+    let nlev = nlev.0;
             let phis_v = extract_opt_flat_f64(phis, "phis")?;
             let tc = parse_constants(py, constants)?;
             let cfg = parse_budget_config(
@@ -1678,8 +1706,8 @@ impl_streaming_pymethods!(
         fn update(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             u: &Bound<'_, PyAny>,
             v: &Bound<'_, PyAny>,
             q: &Bound<'_, PyAny>,
@@ -1687,6 +1715,8 @@ impl_streaming_pymethods!(
             phi: Option<&Bound<'_, PyAny>>,
             p_half: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<()> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
             let cl = ke - ks;
             let ncol = self.inner.ncol();
@@ -1976,7 +2006,7 @@ impl_streaming_pymethods!(
             method: &str,
             out_of_bounds: &str,
             positive_definite: bool,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
         ) -> PyResult<Self> {
             let ak_v = extract_1d_f64(ak, "ak")?;
             let bk_v = extract_1d_f64(bk, "bk")?;
@@ -2003,15 +2033,17 @@ impl_streaming_pymethods!(
         #[pyo3(signature = (ncol, nlev, tgt_p_half, src_p_half_1d=None, method="ppm", out_of_bounds="nan", positive_definite=false, input_itemsize=8))]
         #[allow(clippy::too_many_arguments)]
         fn pressures(
-            ncol: usize,
-            nlev: usize,
+            ncol: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
             tgt_p_half: &Bound<'_, PyAny>,
             src_p_half_1d: Option<&Bound<'_, PyAny>>,
             method: &str,
             out_of_bounds: &str,
             positive_definite: bool,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
         ) -> PyResult<Self> {
+    let ncol = ncol.0;
+    let nlev = nlev.0;
             let src_v = extract_opt_1d_f64(src_p_half_1d, "src_p_half_1d")?;
             let (tgt_v, tgt_is_1d, nout) =
                 extract_target_1d_or_2d(tgt_p_half, ncol, "invalid tgt_p_half shape", 2, true)?;
@@ -2043,7 +2075,7 @@ impl_streaming_pymethods!(
             method: &str,
             out_of_bounds: &str,
             positive_definite: bool,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
         ) -> PyResult<Self> {
             let ak_v = extract_1d_f64(ak, "ak")?;
             let bk_v = extract_1d_f64(bk, "bk")?;
@@ -2073,8 +2105,8 @@ impl_streaming_pymethods!(
         #[pyo3(signature = (ncol, nlev, tgt_ak, tgt_bk, tgt_ps, src_p_half_1d=None, method="ppm", out_of_bounds="nan", positive_definite=false, input_itemsize=8))]
         #[allow(clippy::too_many_arguments)]
         fn pressures_to_hybrid(
-            ncol: usize,
-            nlev: usize,
+            ncol: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
             tgt_ak: &Bound<'_, PyAny>,
             tgt_bk: &Bound<'_, PyAny>,
             tgt_ps: &Bound<'_, PyAny>,
@@ -2082,8 +2114,10 @@ impl_streaming_pymethods!(
             method: &str,
             out_of_bounds: &str,
             positive_definite: bool,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
         ) -> PyResult<Self> {
+    let ncol = ncol.0;
+    let nlev = nlev.0;
             let src_v = extract_opt_1d_f64(src_p_half_1d, "src_p_half_1d")?;
             let tgt_ak_v = extract_1d_f64(tgt_ak, "tgt_ak")?;
             let tgt_bk_v = extract_1d_f64(tgt_bk, "tgt_bk")?;
@@ -2107,11 +2141,13 @@ impl_streaming_pymethods!(
         fn update(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             values: &Bound<'_, PyAny>,
             src_p_half: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<()> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
             let cl = ke - ks;
             let ncol = self.inner.ncol();
@@ -2174,7 +2210,7 @@ impl_streaming_pymethods!(
             orog: Option<&Bound<'_, PyAny>>,
             extrapolate: bool,
             constants: Option<&Bound<'_, PyAny>>,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
             extrap_config: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
             let vm = parse_vertical_interp_mode(mode, extrapolate)?;
@@ -2209,11 +2245,13 @@ impl_streaming_pymethods!(
         fn update(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             f0: &Bound<'_, PyAny>,
             f1: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<()> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
             let cl = ke - ks;
             let ncol = self.inner.ncol();
@@ -2321,18 +2359,20 @@ impl_streaming_pymethods!(
         #[allow(clippy::too_many_arguments)]
         fn create(
             mode: &str,
-            ncol: usize,
-            nlev: usize,
+            ncol: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
             dst_coords: &Bound<'_, PyAny>,
             bottom_depth: Option<&Bound<'_, PyAny>>,
             positive_down: bool,
             method: &str,
             extrapolate: &str,
             eos: &str,
-            p_ref: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] p_ref: f64,
             inversion_mode: &str,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
         ) -> PyResult<Self> {
+    let ncol = ncol.0;
+    let nlev = nlev.0;
             let om = parse_ocean_mode(mode, method, extrapolate, eos, p_ref, inversion_mode)?;
             let subtract_one = matches!(om, OceanStreamMode::ConservativeDepth);
             let (dst_v, dst_1d, nout) = extract_target_1d_or_2d(
@@ -2362,13 +2402,15 @@ impl_streaming_pymethods!(
         fn update(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             values: &Bound<'_, PyAny>,
             coord: &Bound<'_, PyAny>,
             temp: Option<&Bound<'_, PyAny>>,
             sal: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<()> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.inner.nlev())?;
             let cl = ke - ks;
             let ncol = self.inner.ncol();
@@ -2434,11 +2476,11 @@ define_bottom_up_accumulator!(
             bk: &Bound<'_, PyAny>,
             ps: &Bound<'_, PyAny>,
             z_sfc: Option<&Bound<'_, PyAny>>,
-            target_temp: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] target_temp: f64,
             crossing_mode: &str,
             subfreezing_mode: &str,
             constants: Option<&Bound<'_, PyAny>>,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
         ) -> PyResult<Self> {
             let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
             let zs_v = extract_opt_flat_f64(z_sfc, "z_sfc")?;
@@ -2474,11 +2516,13 @@ define_bottom_up_accumulator!(
         fn update(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             t: &Bound<'_, PyAny>,
             q: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<bool> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
             let cl = ke - ks;
             let (tb, qb, no, ni) = extract_t_and_checked_opt_q(t, q, self.ncol, cl)?;
@@ -2521,10 +2565,10 @@ define_bottom_up_accumulator!(
             bk: &Bound<'_, PyAny>,
             ps: &Bound<'_, PyAny>,
             z_sfc: Option<&Bound<'_, PyAny>>,
-            base_threshold: f64,
-            ceiling_threshold: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] base_threshold: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] ceiling_threshold: f64,
             constants: Option<&Bound<'_, PyAny>>,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
         ) -> PyResult<Self> {
             let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
             let zs_v = extract_opt_flat_f64(z_sfc, "z_sfc")?;
@@ -2548,12 +2592,14 @@ define_bottom_up_accumulator!(
         fn update(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             cc: &Bound<'_, PyAny>,
             t: &Bound<'_, PyAny>,
             q: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<bool> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
             let cl = ke - ks;
             let (ccb, no, ni) = extract_strided_chunk(cc, "cc", self.ncol, cl)?;
@@ -2605,9 +2651,9 @@ define_bottom_up_accumulator!(
             storm_u: &Bound<'_, PyAny>,
             storm_v: &Bound<'_, PyAny>,
             orog: Option<&Bound<'_, PyAny>>,
-            top_height_m: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] top_height_m: f64,
             constants: Option<&Bound<'_, PyAny>>,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
         ) -> PyResult<Self> {
             let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
             let su_v = extract_flat_f64(storm_u, "storm_u")?;
@@ -2634,13 +2680,15 @@ define_bottom_up_accumulator!(
         fn update(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             u: &Bound<'_, PyAny>,
             v: &Bound<'_, PyAny>,
             t: &Bound<'_, PyAny>,
             q: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<bool> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
             let cl = ke - ks;
             let (ub, no, ni) = extract_strided_chunk(u, "u", self.ncol, cl)?;
@@ -2717,21 +2765,21 @@ define_bottom_up_accumulator!(
             ps: &Bound<'_, PyAny>,
             u10: &Bound<'_, PyAny>,
             v10: &Bound<'_, PyAny>,
-            c_conv: f64,
-            input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] c_conv: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
             u_star: Option<&Bound<'_, PyAny>>,
             roughness_length: Option<&Bound<'_, PyAny>>,
             obukhov_length: Option<&Bound<'_, PyAny>>,
             t2m: Option<&Bound<'_, PyAny>>,
             t_skin: Option<&Bound<'_, PyAny>>,
             convective_precip: Option<&Bound<'_, PyAny>>,
-            c_ugn: f64,
-            pbl_height: f64,
-            default_roughness: f64,
-            conv_precip_threshold: f64,
-            conv_precip_scale: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] c_ugn: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] pbl_height: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] default_roughness: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] conv_precip_threshold: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] conv_precip_scale: f64,
             constants: Option<&Bound<'_, PyAny>>,
-            von_karman: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] von_karman: f64,
             config: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
             let ak_v = extract_1d_f64(ak, "ak")?;
@@ -2791,11 +2839,13 @@ define_bottom_up_accumulator!(
         fn update(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             u: &Bound<'_, PyAny>,
             v: &Bound<'_, PyAny>,
         ) -> PyResult<bool> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
             let cl = ke - ks;
             let (ub, no, ni) = extract_strided_chunk(u, "u", self.ncol, cl)?;
@@ -2835,16 +2885,18 @@ define_bottom_up_accumulator!(
             ak: &Bound<'_, PyAny>,
             bk: &Bound<'_, PyAny>,
             ps: &Bound<'_, PyAny>,
-            top_pressure_pa: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] top_pressure_pa: f64,
             constants: Option<&Bound<'_, PyAny>>,
-            input_itemsize: usize,
-            t_melt: Option<f64>,
-            warm_nose_offset: Option<f64>,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
+            t_melt: Option<crate::ffi::StrictF64>,
+            warm_nose_offset: Option<crate::ffi::StrictF64>,
             t_sfc: Option<&Bound<'_, PyAny>>,
             use_wet_bulb: bool,
-            precip_threshold: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] precip_threshold: f64,
             thresholds: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
+    let t_melt = t_melt.map(|v| v.0);
+    let warm_nose_offset = warm_nose_offset.map(|v| v.0);
             let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
             let nlev = ak_v.len().saturating_sub(1);
             let ncol = ps_v.len();
@@ -2874,12 +2926,14 @@ define_bottom_up_accumulator!(
         fn update(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             t: &Bound<'_, PyAny>,
             precip: Option<&Bound<'_, PyAny>>,
             q: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<bool> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
             let cl = ke - ks;
             let (tb, q_ext, no, ni) = extract_t_and_checked_opt_q(t, q, self.ncol, cl)?;
@@ -2908,10 +2962,10 @@ define_bottom_up_accumulator!(
             bk: &Bound<'_, PyAny>,
             ps: &Bound<'_, PyAny>,
             orog: Option<&Bound<'_, PyAny>>,
-            top_pressure_pa: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] top_pressure_pa: f64,
             constants: Option<&Bound<'_, PyAny>>,
-            input_itemsize: usize,
-            ladae_rh_factor: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] ladae_rh_factor: f64,
         ) -> PyResult<Self> {
             let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
             let orog_v = extract_opt_flat_f64(orog, "orog")?;
@@ -2938,11 +2992,13 @@ define_bottom_up_accumulator!(
         fn update(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             t: &Bound<'_, PyAny>,
             q: &Bound<'_, PyAny>,
         ) -> PyResult<bool> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
             let cl = ke - ks;
             let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
@@ -3002,15 +3058,18 @@ define_bottom_up_accumulator!(
             ak: &Bound<'_, PyAny>,
             bk: &Bound<'_, PyAny>,
             ps: &Bound<'_, PyAny>,
-            p_min_pa: Option<f64>,
-            p_max_pa: Option<f64>,
+            p_min_pa: Option<crate::ffi::StrictF64>,
+            p_max_pa: Option<crate::ffi::StrictF64>,
             constants: Option<&Bound<'_, PyAny>>,
-            input_itemsize: usize,
-            lapse_rate: Option<f64>,
-            mode: u8,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
+            lapse_rate: Option<crate::ffi::StrictF64>,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_u8)] mode: u8,
             orog: Option<&Bound<'_, PyAny>>,
             config: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
+    let p_min_pa = p_min_pa.map(|v| v.0);
+    let p_max_pa = p_max_pa.map(|v| v.0);
+    let lapse_rate = lapse_rate.map(|v| v.0);
             let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
             let nlev = ak_v.len().saturating_sub(1);
             let ncol = ps_v.len();
@@ -3038,11 +3097,13 @@ define_bottom_up_accumulator!(
         fn update(
             &mut self,
             py: Python<'_>,
-            k_start: isize,
-            k_stop: isize,
+            k_start: crate::ffi::StrictIsize,
+            k_stop: crate::ffi::StrictIsize,
             t: &Bound<'_, PyAny>,
             q: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<bool> {
+    let k_start = k_start.0;
+    let k_stop = k_stop.0;
             let (ks, ke) = validate_k_range(k_start, k_stop, self.nlev)?;
             let cl = ke - ks;
             let (tb, q_ext, no, ni) = extract_t_and_checked_opt_q(t, q, self.ncol, cl)?;

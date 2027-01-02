@@ -17,8 +17,8 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::ffi::{
     borrow_1d, borrow_2d_c, borrow_2d_c_checked, borrow_float_nd_c, borrow_nonneg_usize_1d,
     borrow_opt_2d_c_checked, borrow_opt_nd_c, dispatch_float_2pair, dispatch_float_2vec,
-    extract_opt_1d_f64, into_c_pyarray2, into_pyarray_float_dyn, is_f32_array, Buf2D, BufND,
-    FloatBufND, OwnedFloatVec,
+    extract_opt_1d_f64, extract_opt_f64, extract_req_nonneg_usize, into_c_pyarray2,
+    into_pyarray_float_dyn, is_f32_array, Buf2D, BufND, FloatBufND, OwnedFloatVec,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -243,7 +243,7 @@ fn parse_conservative_spec(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<C
         .extract()?;
     match kind.trim().to_ascii_lowercase().as_str() {
         "healpix" => {
-            let nside: usize = dict_req(dict, "nside", "healpix")?.extract()?;
+            let nside = extract_req_nonneg_usize(&dict_req(dict, "nside", "healpix")?, "nside")?;
             let order_str: String = match dict.get_item("order")? {
                 Some(v) if !v.is_none() => v.extract()?,
                 _ => "ring".to_string(),
@@ -265,10 +265,8 @@ fn parse_conservative_spec(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<C
             let nloen_obj = dict_req(dict, "nloen", "gaussian")?;
             let lats_b = borrow_1d::<f64>(py, &lats_obj, "lats_rad", "float64")?;
             let nloen = borrow_nonneg_usize_1d(py, &nloen_obj, "nloen", false)?;
-            let lon0_rad: f64 = match dict.get_item("lon0_rad")? {
-                Some(v) if !v.is_none() => v.extract()?,
-                _ => 0.0,
-            };
+            let lon0_rad =
+                extract_opt_f64(dict.get_item("lon0_rad")?.as_ref(), "lon0_rad")?.unwrap_or(0.0);
             let lat_bounds_rad = dict_opt_vec_f64(py, dict, "lat_bounds_rad")?;
             Ok(ConservativeGrid::GaussianRings {
                 lats_rad: lats_b.as_slice().to_vec(),
@@ -362,7 +360,7 @@ fn cgrid_infer_geometry<'py>(
     fmask: Option<&Bound<'py, PyAny>>,
     periodic_x: bool,
     north_fold: &str,
-    radius: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] radius: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let t_la = borrow_2d_c::<f64>(py, t_lat_rad, "t_lat_rad", "float64")?;
     let (ny, nx) = t_la.shape();
@@ -755,7 +753,7 @@ fn agrid_to_cgrid<'py>(
     north_fold: &str,
     geographic: bool,
     weighting: &str,
-    dry_value: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] dry_value: f64,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let b_tla = borrow_2d_c::<f64>(py, t_lat_rad, "t_lat_rad", "float64")?;
     let (ny, nx) = b_tla.shape();
@@ -885,7 +883,7 @@ fn regrid_cgrid_vector<'py>(
     target_kind: &str,
     tgt_lats_rad: &Bound<'py, PyAny>,
     tgt_lons_rad: &Bound<'py, PyAny>,
-    tgt_shape: Vec<usize>,
+    tgt_shape: Vec<crate::ffi::StrictUsize>,
     tgt_spec: Option<&Bound<'py, PyAny>>,
     tgt_u_lat_rad: Option<&Bound<'py, PyAny>>,
     tgt_u_lon_rad: Option<&Bound<'py, PyAny>>,
@@ -907,11 +905,12 @@ fn regrid_cgrid_vector<'py>(
     weighting: &str,
     coastline_mode: &str,
     target_weighting: &str,
-    dry_value: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] dry_value: f64,
     e3u: Option<&Bound<'py, PyAny>>,
     e3v: Option<&Bound<'py, PyAny>>,
     tgt_mask: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let tgt_shape: Vec<usize> = tgt_shape.into_iter().map(|v| v.0).collect();
     let s_tla = borrow_2d_c::<f64>(py, src_t_lat_rad, "src_t_lat_rad", "float64")?;
     let (sy, sx) = s_tla.shape();
     let [s_tlo, s_ula, s_ulo, s_vla, s_vlo, s_fla, s_flo, s_e1t, s_e2t, s_e1u, s_e2u, s_e1v, s_e2v] =
