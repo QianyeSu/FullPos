@@ -2034,6 +2034,13 @@ impl_streaming_pymethods!(
     getters: [ncol: usize, nlev: usize, nout: usize],
     finalize_2d: finalize,
     {
+        /// Create an ocean vertical streaming accumulator.
+        ///
+        /// When `mode="isopycnal"`, streamed depth coordinates (`coord`) must be strictly
+        /// ordered surface-to-bottom according to `positive_down` (strictly increasing when
+        /// `positive_down=True`, strictly decreasing when `positive_down=False`), both within
+        /// each chunk and across chunk boundaries. For 3D depth arrays, land columns and
+        /// non-finite or below-seafloor coordinates are masked.
         #[staticmethod]
         #[pyo3(signature = (mode, ncol, nlev, dst_coords, bottom_depth=None, positive_down=true, method="linear", extrapolate="nan", eos="teos10", p_ref=0.0, inversion_mode="first_crossing", input_itemsize=8))]
         #[allow(clippy::too_many_arguments)]

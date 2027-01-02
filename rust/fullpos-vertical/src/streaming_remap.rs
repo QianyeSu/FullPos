@@ -3481,6 +3481,12 @@ fn dst_range_cells(
 }
 
 /// Cross-chunk ocean vertical interpolation and conservative depth remapping accumulator.
+///
+/// In `OceanStreamMode::Isopycnal`, input depth coordinates (`src_z`) must be strictly
+/// monotonic in the surface-to-bottom direction defined by `positive_down` (strictly
+/// increasing when `positive_down == true`, strictly decreasing when `positive_down == false`),
+/// both within each chunk and across chunk boundaries. For 3D depth arrays, land columns
+/// (`is_land_bathymetry`) and non-finite or below-seafloor coordinates are masked.
 #[derive(Debug, Clone)]
 pub struct StreamingOceanVerticalAccumulator {
     ncol: usize,
@@ -3700,6 +3706,11 @@ impl StreamingOceanVerticalAccumulator {
     /// For `ConservativeDepth`, `coord_chunk` has `chunk_levels + 1` edges; for `Depth` / `Isopycnal`,
     /// `coord_chunk` has `chunk_levels` depths (or pressures/depths) and for `Isopycnal`, `sal_chunk` +
     /// `temp_chunk` compute `sigma_k` on the fly with `tracer_chunk` = `values`.
+    ///
+    /// In `OceanStreamMode::Isopycnal`, `coord_chunk` must be strictly ordered surface-to-bottom
+    /// according to `positive_down` (`zk > prev` when `positive_down == true`, `zk < prev` when
+    /// `positive_down == false`); violating chunks return `FullposError::InvalidArgument` without
+    /// mutating accumulator state.
     #[allow(clippy::too_many_arguments)]
     pub fn update_chunk<T: FullposFloat, P: FullposFloat>(
         &mut self,
@@ -3840,9 +3851,23 @@ impl StreamingOceanVerticalAccumulator {
         } else {
             &[]
         };
-        if coord_is_1d && matches!(self.mode, OceanStreamMode::Depth { .. }) {
+        if coord_is_1d
+            && matches!(
+                self.mode,
+                OceanStreamMode::Depth { .. } | OceanStreamMode::Isopycnal { .. }
+            )
+        {
+            let is_iso = matches!(self.mode, OceanStreamMode::Isopycnal { .. });
             let mut prev = self.last_1d_z;
-            let mut sign = self.sign_1d;
+            let mut sign = if is_iso {
+                if self.positive_down {
+                    1
+                } else {
+                    -1
+                }
+            } else {
+                self.sign_1d
+            };
             for (lk, &zk) in coord_1d_buf.iter().enumerate() {
                 let k = k_start + lk;
                 if !zk.is_finite() {
@@ -3851,7 +3876,24 @@ impl StreamingOceanVerticalAccumulator {
                     )));
                 }
                 if prev.is_finite() {
-                    if sign == 0 {
+                    if is_iso {
+                        let ordered = if self.positive_down {
+                            zk > prev
+                        } else {
+                            zk < prev
+                        };
+                        if !ordered {
+                            let dir = if self.positive_down {
+                                "strictly increasing"
+                            } else {
+                                "strictly decreasing"
+                            };
+                            return Err(FullposError::InvalidArgument(format!(
+                                "isopycnal streaming requires src_z to be {dir} surface-to-bottom when positive_down={} (got {prev}, {zk} at index {k})",
+                                self.positive_down
+                            )));
+                        }
+                    } else if sign == 0 {
                         if zk > prev {
                             sign = 1;
                         } else if zk < prev {
@@ -4020,9 +4062,11 @@ impl StreamingOceanVerticalAccumulator {
         n_inner: usize,
         tile_w: usize,
     ) -> Result<()> {
-        if matches!(self.mode, OceanStreamMode::Isopycnal { .. }) || (coord_is_1d && !is_cons) {
+        if coord_is_1d && !is_cons {
             return Ok(());
         }
+        let is_iso = matches!(self.mode, OceanStreamMode::Isopycnal { .. });
+        let iso_sign: i8 = if self.positive_down { 1 } else { -1 };
         let use_par = should_parallelize(self.ncol.saturating_mul(chunk_levels));
         let bottom_depth = self.bottom_depth.as_deref();
         if n_inner == 1 {
@@ -4069,7 +4113,7 @@ impl StreamingOceanVerticalAccumulator {
                     for j in j0..j1 {
                         let c_src =
                             coord_chunk.read_slice_f64(j * chunk_levels, chunk_levels, &mut c_buf);
-                        let mut ss = self.src_sign[j];
+                        let mut ss = if is_iso { iso_sign } else { self.src_sign[j] };
                         let mut lc = self.last_mono_z[j];
                         let mut idx = 0usize;
                         while (ss == 0 || !lc.is_finite()) && idx < c_src.len() {
@@ -4080,7 +4124,7 @@ impl StreamingOceanVerticalAccumulator {
                                 &mut ss,
                                 &mut lc,
                             ) {
-                                return Err(ocean_mono_err());
+                                return Err(ocean_coord_mono_err(is_iso, self.positive_down));
                             }
                             idx += 1;
                         }
@@ -4092,7 +4136,7 @@ impl StreamingOceanVerticalAccumulator {
                                         lc = zk;
                                     }
                                 } else if zk.is_finite() {
-                                    return Err(ocean_mono_err());
+                                    return Err(ocean_coord_mono_err(is_iso, self.positive_down));
                                 }
                             }
                         } else if ss < 0 {
@@ -4102,7 +4146,7 @@ impl StreamingOceanVerticalAccumulator {
                                         lc = zk;
                                     }
                                 } else if zk.is_finite() {
-                                    return Err(ocean_mono_err());
+                                    return Err(ocean_coord_mono_err(is_iso, self.positive_down));
                                 }
                             }
                         }
@@ -4123,13 +4167,13 @@ impl StreamingOceanVerticalAccumulator {
                             seafloor_valid_range(b_depth, self.positive_down);
                         let c_src =
                             coord_chunk.read_slice_f64(j * chunk_levels, chunk_levels, &mut c_buf);
-                        let mut ss = self.src_sign[j];
+                        let mut ss = if is_iso { iso_sign } else { self.src_sign[j] };
                         let mut lc = self.last_mono_z[j];
                         for &zk in c_src {
                             if !validate_ocean_depth_step_range(
                                 floor_min, floor_max, zk, &mut ss, &mut lc,
                             ) {
-                                return Err(ocean_mono_err());
+                                return Err(ocean_coord_mono_err(is_iso, self.positive_down));
                             }
                         }
                     }
@@ -4257,9 +4301,13 @@ impl StreamingOceanVerticalAccumulator {
                         let tile_cols = (n_inner - ci_start).min(tile_w);
                         let row_col_start = o * n_inner + ci_start;
                         ss_buf.clear();
-                        ss_buf.extend_from_slice(
-                            &self.src_sign[row_col_start..row_col_start + tile_cols],
-                        );
+                        if is_iso {
+                            ss_buf.resize(tile_cols, iso_sign);
+                        } else {
+                            ss_buf.extend_from_slice(
+                                &self.src_sign[row_col_start..row_col_start + tile_cols],
+                            );
+                        }
                         lc_buf.clear();
                         lc_buf.extend_from_slice(
                             &self.last_mono_z[row_col_start..row_col_start + tile_cols],
@@ -4290,7 +4338,10 @@ impl StreamingOceanVerticalAccumulator {
                                         &mut ss_buf[lj],
                                         &mut lc_buf[lj],
                                     ) {
-                                        return Err(ocean_mono_err());
+                                        return Err(ocean_coord_mono_err(
+                                            is_iso,
+                                            self.positive_down,
+                                        ));
                                     }
                                 }
                             }
@@ -4307,7 +4358,10 @@ impl StreamingOceanVerticalAccumulator {
                                         &mut ss_buf[lj],
                                         &mut lc_buf[lj],
                                     ) {
-                                        return Err(ocean_mono_err());
+                                        return Err(ocean_coord_mono_err(
+                                            is_iso,
+                                            self.positive_down,
+                                        ));
                                     }
                                 }
                             }
@@ -5126,6 +5180,22 @@ fn ocean_mono_err() -> FullposError {
     FullposError::InvalidArgument(OCEAN_MONO_ERR_MSG.to_string())
 }
 
+#[cold]
+#[inline(never)]
+fn ocean_coord_mono_err(is_iso: bool, positive_down: bool) -> FullposError {
+    if !is_iso {
+        return ocean_mono_err();
+    }
+    let dir = if positive_down {
+        "strictly increasing"
+    } else {
+        "strictly decreasing"
+    };
+    FullposError::InvalidArgument(format!(
+        "isopycnal streaming requires {dir} surface-to-bottom depth coordinates across wet levels when positive_down={positive_down}"
+    ))
+}
+
 #[inline(always)]
 fn validate_ocean_cons_step(
     val: f64,
@@ -5766,12 +5836,11 @@ fn step_ocean_isopycnal_level(
     let dst_off = if ctx.dst_is_1d { 0 } else { j * nout };
     let dst_slice = &ctx.dst_coords[dst_off..dst_off + nout];
     let (floor_min, floor_max) = seafloor_valid_range(b_depth, ctx.positive_down);
-    let wet = zk.is_finite()
-        && val.is_finite()
-        && tk.is_finite()
-        && sk.is_finite()
-        && zk >= floor_min
-        && zk <= floor_max;
+    let coord_valid = zk.is_finite() && zk >= floor_min && zk <= floor_max;
+    if !ctx.coord_is_1d && coord_valid {
+        update_ocean_depth_mono_state(tile, lj, zk);
+    }
+    let wet = coord_valid && val.is_finite() && tk.is_finite() && sk.is_finite();
     let flush_and_reset = |tile: &mut OceanTile<'_>| {
         if tile.pchip_len[lj] == 1 && tile.prev_s[lj].is_finite() && tile.prev_v[lj].is_finite() {
             emit_single_point_match(
@@ -8394,6 +8463,375 @@ mod streaming_remap_parity_tests {
                         &format!("ocean_depth_{method:?}_retry_1d{coord_is_1d}_strided{strided}"),
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn ocean_isopycnal_enforces_surface_to_bottom_depth_order_and_atomicity() {
+        let ncol = 4usize;
+        let nlev = 6usize;
+        let target_sig = [24.8_f64, 25.5, 26.2];
+        let nout = target_sig.len();
+        let z_down = [0.0_f64, 20.0, 50.0, 90.0, 140.0, 200.0];
+        // Profile with a density inversion so MonotoneEnvelope, FirstCrossing, and DeepestCrossing
+        // all depend critically on surface-to-bottom level order.
+        let temp_base = [21.0_f64, 18.0, 20.5, 16.0, 12.0, 8.0];
+        let sal_base = [35.0_f64; 6];
+        let vals_base = [10.0_f64, 30.0, 55.0, 85.0, 120.0, 170.0];
+
+        let mut temp_all = vec![0.0_f64; ncol * nlev];
+        let mut sal_all = vec![0.0_f64; ncol * nlev];
+        let mut vals_all = vec![0.0_f64; ncol * nlev];
+        for j in 0..ncol {
+            for k in 0..nlev {
+                temp_all[j * nlev + k] = temp_base[k] - 0.1 * (j as f64);
+                sal_all[j * nlev + k] = sal_base[k] + 0.05 * (j as f64);
+                vals_all[j * nlev + k] = vals_base[k] + (j as f64);
+            }
+        }
+
+        let pack_chunk = |arr: &[f64], ks: usize, ke: usize, strided: bool| -> Vec<f64> {
+            let cl = ke - ks;
+            let mut out = vec![0.0_f64; ncol * cl];
+            for j in 0..ncol {
+                for lk in 0..cl {
+                    let v = arr[j * nlev + ks + lk];
+                    if strided {
+                        let o = j / 2;
+                        let ci = j % 2;
+                        out[(o * cl + lk) * 2 + ci] = v;
+                    } else {
+                        out[j * cl + lk] = v;
+                    }
+                }
+            }
+            out
+        };
+
+        for positive_down in [true, false] {
+            let z_good_1d: Vec<f64> = z_down
+                .iter()
+                .map(|&z| if positive_down { z } else { -z })
+                .collect();
+            let z_rev_1d: Vec<f64> = z_good_1d.iter().copied().rev().collect();
+            let z_dup_1d = {
+                let mut v = z_good_1d.clone();
+                v[2] = v[1];
+                v
+            };
+            let z_nonmono_1d = {
+                let mut v = z_good_1d.clone();
+                v.swap(1, 2);
+                v
+            };
+            let z_good_3d: Vec<f64> = (0..ncol).flat_map(|_| z_good_1d.iter().copied()).collect();
+            let z_rev_3d: Vec<f64> = (0..ncol).flat_map(|_| z_rev_1d.iter().copied()).collect();
+            let z_dup_3d: Vec<f64> = (0..ncol).flat_map(|_| z_dup_1d.iter().copied()).collect();
+            let z_nonmono_3d: Vec<f64> = (0..ncol)
+                .flat_map(|_| z_nonmono_1d.iter().copied())
+                .collect();
+
+            for inv_mode in [
+                IsopycnalInversionMode::MonotoneEnvelope,
+                IsopycnalInversionMode::FirstCrossing,
+                IsopycnalInversionMode::DeepestCrossing,
+            ] {
+                let mode = OceanStreamMode::Isopycnal {
+                    eos: OceanEos::Teos10,
+                    p_ref: 0.0,
+                    inversion_mode: inv_mode,
+                    extrapolate: OceanExtrapolateMode::Nan,
+                };
+                // Reference valid single-chunk run (1D coord).
+                let mut acc_ref = StreamingOceanVerticalAccumulator::new(
+                    mode,
+                    ncol,
+                    nlev,
+                    &target_sig,
+                    true,
+                    nout,
+                    None,
+                    positive_down,
+                    8,
+                )
+                .unwrap();
+                acc_ref
+                    .update_chunk(
+                        0,
+                        nlev,
+                        &vals_all,
+                        &z_good_1d,
+                        true,
+                        Some(&temp_all),
+                        Some(&sal_all),
+                        ncol,
+                        1,
+                    )
+                    .unwrap();
+                let expected = acc_ref.finalize().unwrap();
+                let est = acc_ref.estimate_memory_bytes(3).unwrap();
+                assert!(est.state_bytes > 0);
+
+                for coord_is_1d in [true, false] {
+                    for strided in [false, true] {
+                        let (n_outer, n_inner) = if strided { (2, 2) } else { (ncol, 1) };
+                        let v_full = pack_chunk(&vals_all, 0, nlev, strided);
+                        let t_full = pack_chunk(&temp_all, 0, nlev, strided);
+                        let s_full = pack_chunk(&sal_all, 0, nlev, strided);
+
+                        // Single-chunk rejection: reversed (bottom-to-top), duplicate, non-monotonic.
+                        for (bad_1d, bad_3d) in [
+                            (&z_rev_1d, &z_rev_3d),
+                            (&z_dup_1d, &z_dup_3d),
+                            (&z_nonmono_1d, &z_nonmono_3d),
+                        ] {
+                            let mut acc_bad = StreamingOceanVerticalAccumulator::new(
+                                mode,
+                                ncol,
+                                nlev,
+                                &target_sig,
+                                true,
+                                nout,
+                                None,
+                                positive_down,
+                                8,
+                            )
+                            .unwrap();
+                            let c_bad = if coord_is_1d {
+                                bad_1d.clone()
+                            } else {
+                                pack_chunk(bad_3d, 0, nlev, strided)
+                            };
+                            let err = acc_bad
+                                .update_chunk(
+                                    0,
+                                    nlev,
+                                    &v_full,
+                                    &c_bad,
+                                    coord_is_1d,
+                                    Some(&t_full),
+                                    Some(&s_full),
+                                    n_outer,
+                                    n_inner,
+                                )
+                                .expect_err("invalid isopycnal src_z must be rejected");
+                            assert!(
+                                matches!(err, FullposError::InvalidArgument(_)),
+                                "expected InvalidArgument, got {err:?}"
+                            );
+                        }
+
+                        // Multi-chunk seam rejection + atomicity recovery on retry.
+                        let v0 = pack_chunk(&vals_all, 0, 3, strided);
+                        let t0 = pack_chunk(&temp_all, 0, 3, strided);
+                        let s0 = pack_chunk(&sal_all, 0, 3, strided);
+                        let v1 = pack_chunk(&vals_all, 3, 6, strided);
+                        let t1 = pack_chunk(&temp_all, 3, 6, strided);
+                        let s1 = pack_chunk(&sal_all, 3, 6, strided);
+
+                        let c0_good = if coord_is_1d {
+                            z_good_1d[0..3].to_vec()
+                        } else {
+                            pack_chunk(&z_good_3d, 0, 3, strided)
+                        };
+                        let c1_good = if coord_is_1d {
+                            z_good_1d[3..6].to_vec()
+                        } else {
+                            pack_chunk(&z_good_3d, 3, 6, strided)
+                        };
+                        // Seam reversal/duplicate: chunk 1 starts at z_good_1d[2] (duplicate) or z_good_1d[1] (reversed).
+                        let c1_seam_bad = if coord_is_1d {
+                            vec![z_good_1d[1], z_good_1d[4], z_good_1d[5]]
+                        } else {
+                            let mut z_seam = z_good_3d.clone();
+                            z_seam[2 * nlev + 3] = z_good_1d[2]; // duplicate at seam on col 2
+                            pack_chunk(&z_seam, 3, 6, strided)
+                        };
+
+                        let mut acc = StreamingOceanVerticalAccumulator::new(
+                            mode,
+                            ncol,
+                            nlev,
+                            &target_sig,
+                            true,
+                            nout,
+                            None,
+                            positive_down,
+                            8,
+                        )
+                        .unwrap();
+                        // Rejected chunk 0 leaves state clean for valid retry.
+                        let c0_bad = if coord_is_1d {
+                            z_rev_1d[0..3].to_vec()
+                        } else {
+                            pack_chunk(&z_rev_3d, 0, 3, strided)
+                        };
+                        let err0 = acc
+                            .update_chunk(
+                                0,
+                                3,
+                                &v0,
+                                &c0_bad,
+                                coord_is_1d,
+                                Some(&t0),
+                                Some(&s0),
+                                n_outer,
+                                n_inner,
+                            )
+                            .expect_err("reversed chunk 0 must fail");
+                        assert!(matches!(err0, FullposError::InvalidArgument(_)));
+
+                        acc.update_chunk(
+                            0,
+                            3,
+                            &v0,
+                            &c0_good,
+                            coord_is_1d,
+                            Some(&t0),
+                            Some(&s0),
+                            n_outer,
+                            n_inner,
+                        )
+                        .unwrap();
+
+                        // Rejected chunk 1 at seam leaves state clean for valid retry.
+                        let err1 = acc
+                            .update_chunk(
+                                3,
+                                6,
+                                &v1,
+                                &c1_seam_bad,
+                                coord_is_1d,
+                                Some(&t1),
+                                Some(&s1),
+                                n_outer,
+                                n_inner,
+                            )
+                            .expect_err("seam violation on chunk 1 must fail");
+                        assert!(matches!(err1, FullposError::InvalidArgument(_)));
+
+                        acc.update_chunk(
+                            3,
+                            6,
+                            &v1,
+                            &c1_good,
+                            coord_is_1d,
+                            Some(&t1),
+                            Some(&s1),
+                            n_outer,
+                            n_inner,
+                        )
+                        .unwrap();
+                        let got = acc.finalize().unwrap();
+                        assert_slice_close_nan(
+                            &got,
+                            &expected,
+                            1e-12,
+                            &format!(
+                                "isopycnal_retry_pd{positive_down}_{inv_mode:?}_1d{coord_is_1d}_s{strided}"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ocean_isopycnal_3d_bathymetry_and_nonfinite_masking_avoids_false_errors() {
+        let ncol = 3usize;
+        let nlev = 5usize;
+        let target_sig = [25.0_f64, 26.0];
+        let temp = vec![20.0, 18.0, 15.0, 12.0, 9.0]
+            .into_iter()
+            .cycle()
+            .take(ncol * nlev)
+            .collect::<Vec<_>>();
+        let sal = vec![35.0_f64; ncol * nlev];
+        let vals = vec![1.0_f64; ncol * nlev];
+
+        for positive_down in [true, false] {
+            // Col 0: land (b_depth = 0.0) with arbitrary reversed/non-monotonic z -> skipped.
+            // Col 1: ocean (b_depth = 80.0) with valid above-seafloor z and out-of-order below-seafloor z -> allowed.
+            // Col 2: ocean (b_depth = 200.0) with NaN coordinate gap and valid surface-to-bottom finite z -> allowed.
+            let bottom_depth = [0.0_f64, 80.0, 200.0];
+            let sgn = if positive_down { 1.0 } else { -1.0 };
+            let z_3d: Vec<f64> = vec![
+                // col 0 (land): reversed
+                sgn * 100.0,
+                sgn * 50.0,
+                sgn * 50.0,
+                sgn * 10.0,
+                sgn * 0.0,
+                // col 1 (ocean, floor at 80): above-seafloor strictly ordered, below-seafloor reversed
+                sgn * 10.0,
+                sgn * 40.0,
+                sgn * 70.0,
+                sgn * 150.0,
+                sgn * 110.0,
+                // col 2 (ocean, floor at 200): NaN gap between strictly ordered levels
+                sgn * 5.0,
+                f64::NAN,
+                sgn * 35.0,
+                f64::INFINITY,
+                sgn * 120.0,
+            ];
+
+            for strided in [false, true] {
+                let (n_outer, n_inner) = if strided { (1, ncol) } else { (ncol, 1) };
+                let to_layout = |arr: &[f64], ks: usize, ke: usize| -> Vec<f64> {
+                    let cl = ke - ks;
+                    let mut out = vec![0.0_f64; ncol * cl];
+                    for j in 0..ncol {
+                        for lk in 0..cl {
+                            let v = arr[j * nlev + ks + lk];
+                            if strided {
+                                out[lk * ncol + j] = v;
+                            } else {
+                                out[j * cl + lk] = v;
+                            }
+                        }
+                    }
+                    out
+                };
+
+                let mut acc = StreamingOceanVerticalAccumulator::new(
+                    OceanStreamMode::Isopycnal {
+                        eos: OceanEos::Teos10,
+                        p_ref: 0.0,
+                        inversion_mode: IsopycnalInversionMode::FirstCrossing,
+                        extrapolate: OceanExtrapolateMode::Nan,
+                    },
+                    ncol,
+                    nlev,
+                    &target_sig,
+                    true,
+                    target_sig.len(),
+                    Some(&bottom_depth),
+                    positive_down,
+                    8,
+                )
+                .unwrap();
+
+                for (ks, ke) in [(0, 2), (2, 5)] {
+                    acc.update_chunk(
+                        ks,
+                        ke,
+                        &to_layout(&vals, ks, ke),
+                        &to_layout(&z_3d, ks, ke),
+                        false,
+                        Some(&to_layout(&temp, ks, ke)),
+                        Some(&to_layout(&sal, ks, ke)),
+                        n_outer,
+                        n_inner,
+                    )
+                    .expect("masked land/non-finite/below-seafloor z should not trigger error");
+                }
+                let out = acc.finalize().unwrap();
+                assert_eq!(out.len(), ncol * target_sig.len());
+                // Land column remains NaN.
+                assert!(out[0].is_nan() && out[1].is_nan());
             }
         }
     }

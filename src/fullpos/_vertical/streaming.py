@@ -2106,6 +2106,15 @@ class StreamingOceanVerticalAccumulator(_AccumulatorMixin):
         input_itemsize: int = 8,
         vertical_axis: int | None = None,
     ) -> StreamingOceanVerticalAccumulator:
+        """Create an ocean vertical streaming accumulator.
+
+        When ``mode="isopycnal"``, streamed depth coordinates must be strictly
+        ordered surface-to-bottom according to ``positive_down`` (strictly
+        increasing when ``positive_down=True``, strictly decreasing when
+        ``positive_down=False``), both within each chunk and across chunk
+        boundaries. For 3D depth arrays, land columns and non-finite or
+        below-seafloor coordinates are masked.
+        """
         bd_flat, dims, _, shape, _ = _flatten_surface(bottom_depth)
         return cls(
             _native_sym("StreamingOceanVerticalAccumulator").create(

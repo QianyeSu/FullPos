@@ -206,6 +206,69 @@ def test_ocean_streaming_rejects_bad_edges_and_nonmono_src() -> None:
             )
 
 
+def test_ocean_isopycnal_streaming_enforces_surface_to_bottom_depth() -> None:
+    """Isopycnal streaming rejects bottom-to-top and non-monotonic depth with ValueError."""
+    z_down = np.array([0.0, 20.0, 50.0, 90.0, 140.0, 200.0], dtype=np.float64)
+    temp = np.array([[21.0, 18.0, 20.5, 16.0, 12.0, 8.0]], dtype=np.float64)
+    sal = np.full_like(temp, 35.0)
+    vals = np.array([[10.0, 30.0, 55.0, 85.0, 120.0, 170.0]], dtype=np.float64)
+    target_sig = np.array([25.2, 26.0], dtype=np.float64)
+
+    for positive_down in (True, False):
+        z_good = z_down if positive_down else -z_down
+        z_rev = z_good[::-1].copy()
+        for inv_mode in ("monotone_envelope", "first_crossing", "deepest_crossing"):
+            acc_ref = StreamingOceanVerticalAccumulator.create(
+                "isopycnal",
+                ncol=1,
+                nlev=z_good.size,
+                dst_coords=target_sig,
+                positive_down=positive_down,
+                inversion_mode=inv_mode,
+            )
+            acc_ref.update(0, z_good.size, vals, z_good, temp=temp, sal=sal)
+            ref_out = acc_ref.finalize()
+
+            acc_rev = StreamingOceanVerticalAccumulator.create(
+                "isopycnal",
+                ncol=1,
+                nlev=z_good.size,
+                dst_coords=target_sig,
+                positive_down=positive_down,
+                inversion_mode=inv_mode,
+            )
+            with pytest.raises(ValueError, match="surface-to-bottom"):
+                acc_rev.update(0, z_good.size, vals, z_rev, temp=temp, sal=sal)
+
+            # Multi-chunk seam rejection leaves state intact for valid retry (1D and 3D).
+            for use_3d in (False, True):
+                acc = StreamingOceanVerticalAccumulator.create(
+                    "isopycnal",
+                    ncol=1,
+                    nlev=z_good.size,
+                    dst_coords=target_sig,
+                    positive_down=positive_down,
+                    inversion_mode=inv_mode,
+                )
+                c0 = z_good[None, :3] if use_3d else z_good[:3]
+                c1_bad = (
+                    np.array([[z_good[1], z_good[4], z_good[5]]], dtype=np.float64)
+                    if use_3d
+                    else np.array([z_good[1], z_good[4], z_good[5]], dtype=np.float64)
+                )
+                c1_good = z_good[None, 3:] if use_3d else z_good[3:]
+                acc.update(0, 3, vals[:, :3], c0, temp=temp[:, :3], sal=sal[:, :3])
+                with pytest.raises(ValueError, match="surface-to-bottom"):
+                    acc.update(
+                        3, 6, vals[:, 3:], c1_bad, temp=temp[:, 3:], sal=sal[:, 3:]
+                    )
+                acc.update(3, 6, vals[:, 3:], c1_good, temp=temp[:, 3:], sal=sal[:, 3:])
+                out = acc.finalize()
+                np.testing.assert_allclose(
+                    out, ref_out, rtol=1e-12, atol=1e-12, equal_nan=True
+                )
+
+
 def test_regridder_non_csr_vector_src_mask_spatial_and_per_field() -> None:
     """#337: Regridder._apply_vector_eager honors spatial & per-field src_mask on non-CSR paths."""
     src_grid = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
