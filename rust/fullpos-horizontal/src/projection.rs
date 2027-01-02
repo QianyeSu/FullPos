@@ -440,7 +440,9 @@ pub struct ProjectedGridGeometry {
 enum PreparedProjection {
     Lambert {
         n: f64,
-        f_scale: f64,
+        af_scale: f64,
+        inv_af_scale: f64,
+        inv_n: f64,
         rho0: f64,
         lon0_rad: f64,
         a: f64,
@@ -568,6 +570,9 @@ enum PreparedProjection {
 
 #[inline]
 fn conformal_m(phi: f64, e2: f64) -> f64 {
+    if e2 == 0.0 {
+        return phi.cos();
+    }
     let (sp, cp) = phi.sin_cos();
     cp / (1.0 - e2 * sp * sp).sqrt()
 }
@@ -1000,11 +1005,16 @@ impl ProjectionSpec {
                     ));
                 }
                 let f_scale = m1 / (n * t1.powf(n));
-                let rho0 = a * f_scale * t0.powf(n);
+                let af_scale = a * f_scale;
+                let inv_af_scale = 1.0 / af_scale;
+                let inv_n = 1.0 / n;
+                let rho0 = af_scale * t0.powf(n);
 
                 Ok(PreparedProjection::Lambert {
                     n,
-                    f_scale,
+                    af_scale,
+                    inv_af_scale,
+                    inv_n,
                     rho0,
                     lon0_rad,
                     a,
@@ -2008,14 +2018,13 @@ impl PreparedProjection {
     fn forward_point(&self, lat_deg: f64, lon_deg: f64) -> (f64, f64) {
         let phi = lat_deg * DEG2RAD;
         let lam = lon_deg * DEG2RAD;
-        match *self {
+        match self {
             Self::Lambert {
-                n,
-                f_scale,
-                rho0,
-                lon0_rad,
-                a,
-                e,
+                n: &n,
+                af_scale: &af_scale,
+                rho0: &rho0,
+                lon0_rad: &lon0_rad,
+                e: &e,
                 ..
             } => {
                 if !lat_deg.is_finite() || !lon_deg.is_finite() {
@@ -2039,7 +2048,7 @@ impl PreparedProjection {
                         if t <= 1.0e-15 {
                             0.0
                         } else {
-                            a * f_scale * t.powf(n)
+                            af_scale * t.powf(n)
                         }
                     }
                 } else {
@@ -2056,7 +2065,7 @@ impl PreparedProjection {
                         if !t.is_finite() || t >= 1.0e15 {
                             0.0
                         } else {
-                            a * f_scale * t.powf(n)
+                            af_scale * t.powf(n)
                         }
                     }
                 };
@@ -2067,10 +2076,10 @@ impl PreparedProjection {
                 (rho * st, rho0 - rho * ct)
             }
             Self::Mercator {
-                ak0,
-                y_off,
-                lon0_rad,
-                e,
+                ak0: &ak0,
+                y_off: &y_off,
+                lon0_rad: &lon0_rad,
+                e: &e,
                 ..
             } => {
                 if !(lat_deg.abs() < 90.0 && lon_deg.is_finite()) {
@@ -2082,10 +2091,10 @@ impl PreparedProjection {
                 (x, y)
             }
             Self::Polar {
-                hemi,
-                e,
-                rho_scale,
-                lon0_rad,
+                hemi: &hemi,
+                e: &e,
+                rho_scale: &rho_scale,
+                lon0_rad: &lon0_rad,
                 ..
             } => {
                 if !(lat_deg.abs() < 90.0 && lon_deg.is_finite()) {
@@ -2107,22 +2116,22 @@ impl PreparedProjection {
                 let (sp, cp) = phi.sin_cos();
                 let (sl, cl) = lam.sin_cos();
                 let rg = [cp * cl, cp * sl, sp];
-                let rr = matvec3_t(&q, rg);
+                let rr = matvec3_t(q, rg);
                 let rlat_deg = rr[2].clamp(-1.0, 1.0).asin() * RAD2DEG;
                 let rlon_deg = rr[1].atan2(rr[0]) * RAD2DEG;
                 (rlon_deg, rlat_deg)
             }
             Self::Laea {
-                lon0_rad,
-                a,
-                e2,
-                e,
-                qp,
-                rq,
-                sin_b1,
-                cos_b1,
-                d_param,
-                polar_hemi,
+                lon0_rad: &lon0_rad,
+                a: &a,
+                e2: &e2,
+                e: &e,
+                qp: &qp,
+                rq: &rq,
+                sin_b1: &sin_b1,
+                cos_b1: &cos_b1,
+                d_param: &d_param,
+                polar_hemi: &polar_hemi,
                 ..
             } => {
                 if !lat_deg.is_finite() || !lon_deg.is_finite() {
@@ -2163,13 +2172,13 @@ impl PreparedProjection {
                 (x, y)
             }
             Self::SpaceView {
-                a,
-                e2,
-                sat_pos,
-                u_sub,
-                e_east,
-                e_north,
-                sweep_axis,
+                a: &a,
+                e2: &e2,
+                sat_pos: &sat_pos,
+                u_sub: &u_sub,
+                e_east: &e_east,
+                e_north: &e_north,
+                sweep_axis: &sweep_axis,
                 ..
             } => {
                 if !lat_deg.is_finite() || !lon_deg.is_finite() {
@@ -2207,21 +2216,21 @@ impl PreparedProjection {
                 }
             }
             Self::TransverseMercator {
-                lon0_rad,
-                e,
-                k_a,
-                y_0,
+                lon0_rad: &lon0_rad,
+                e: &e,
+                k_a: &k_a,
+                y_0: &y_0,
                 alpha,
                 ..
-            } => forward_transverse_mercator(lat_deg, lon_deg, lon0_rad, e, k_a, y_0, &alpha),
+            } => forward_transverse_mercator(lat_deg, lon_deg, lon0_rad, e, k_a, y_0, alpha),
             Self::Albers {
-                lon0_rad,
-                a,
-                e,
-                e2,
-                n,
-                c_param,
-                rho0_a,
+                lon0_rad: &lon0_rad,
+                a: &a,
+                e: &e,
+                e2: &e2,
+                n: &n,
+                c_param: &c_param,
+                rho0_a: &rho0_a,
                 ..
             } => forward_albers(lat_deg, lon_deg, lon0_rad, a, e, e2, n, c_param, rho0_a),
         }
@@ -2232,15 +2241,16 @@ impl PreparedProjection {
         if !x.is_finite() || !y.is_finite() {
             return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
         }
-        match *self {
+        match self {
             Self::Lambert {
-                n,
-                f_scale,
-                rho0,
-                lon0_rad,
-                a,
-                e,
-                e2,
+                n: &n,
+                inv_af_scale: &inv_af_scale,
+                inv_n: &inv_n,
+                rho0: &rho0,
+                lon0_rad: &lon0_rad,
+                a: &a,
+                e: &e,
+                e2: &e2,
                 conformal_coeffs,
                 ..
             } => {
@@ -2254,10 +2264,10 @@ impl PreparedProjection {
                 }
                 let rho = sgn * rho_abs;
                 let theta = (sgn * x).atan2(sgn * yp);
-                let t = (rho / (a * f_scale)).powf(1.0 / n);
+                let t = (rho * inv_af_scale).powf(inv_n);
                 let chi = FRAC_PI_2 - 2.0 * t.atan();
-                let phi = conformal_chi_to_phi(chi, e, e2, Some(&conformal_coeffs));
-                let lam = lon0_rad + theta / n;
+                let phi = conformal_chi_to_phi(chi, e, e2, Some(conformal_coeffs));
+                let lam = lon0_rad + theta * inv_n;
                 let (st, ct) = theta.sin_cos();
                 let m = conformal_m(phi, e2).max(1.0e-12);
                 let mf = (n * rho) / (a * m);
@@ -2271,18 +2281,18 @@ impl PreparedProjection {
                 )
             }
             Self::Mercator {
-                ak0,
-                k0,
-                y_off,
-                lon0_rad,
-                e,
-                e2,
+                ak0: &ak0,
+                k0: &k0,
+                y_off: &y_off,
+                lon0_rad: &lon0_rad,
+                e: &e,
+                e2: &e2,
                 conformal_coeffs,
                 ..
             } => {
                 let lam = lon0_rad + x / ak0;
                 let chi = 2.0 * ((y + y_off) / ak0).exp().atan() - FRAC_PI_2;
-                let phi = conformal_chi_to_phi(chi, e, e2, Some(&conformal_coeffs));
+                let phi = conformal_chi_to_phi(chi, e, e2, Some(conformal_coeffs));
                 let mf = k0 / conformal_m(phi, e2).max(1.0e-12);
                 (
                     phi * RAD2DEG,
@@ -2293,19 +2303,19 @@ impl PreparedProjection {
                 )
             }
             Self::Polar {
-                hemi,
-                a,
-                e,
-                e2,
-                rho_scale,
-                k0_pole,
-                lon0_rad,
+                hemi: &hemi,
+                a: &a,
+                e: &e,
+                e2: &e2,
+                rho_scale: &rho_scale,
+                k0_pole: &k0_pole,
+                lon0_rad: &lon0_rad,
                 conformal_coeffs,
                 ..
             } => {
                 let rho = x.hypot(y);
                 let chi_hemi = FRAC_PI_2 - 2.0 * (rho / rho_scale).atan();
-                let phi = hemi * conformal_chi_to_phi(chi_hemi, e, e2, Some(&conformal_coeffs));
+                let phi = hemi * conformal_chi_to_phi(chi_hemi, e, e2, Some(conformal_coeffs));
                 let dlam = if rho < 1.0e-12 {
                     0.0
                 } else {
@@ -2335,13 +2345,13 @@ impl PreparedProjection {
                 let (srp, crp) = rlat.sin_cos();
                 let (srl, crl) = rlon.sin_cos();
                 let rr = [crp * crl, crp * srl, srp];
-                let rg = matvec3(&q, rr);
+                let rg = matvec3(q, rr);
                 let phi = rg[2].clamp(-1.0, 1.0).asin();
                 let lam = rg[1].atan2(rg[0]);
 
                 // Rotated-grid east unit vector in geographic Cartesian coordinates
                 let e_x_rot = [-srl, crl, 0.0];
-                let e_x_geo = matvec3(&q, e_x_rot);
+                let e_x_geo = matvec3(q, e_x_rot);
 
                 // Geographic local east & north basis vectors
                 let (sp, cp) = phi.sin_cos();
@@ -2366,16 +2376,16 @@ impl PreparedProjection {
                 )
             }
             Self::Laea {
-                lon0_rad,
-                a,
-                e2,
-                e,
-                qp,
-                rq,
-                sin_b1,
-                cos_b1,
-                d_param,
-                polar_hemi,
+                lon0_rad: &lon0_rad,
+                a: &a,
+                e2: &e2,
+                e: &e,
+                qp: &qp,
+                rq: &rq,
+                sin_b1: &sin_b1,
+                cos_b1: &cos_b1,
+                d_param: &d_param,
+                polar_hemi: &polar_hemi,
                 ..
             } => {
                 let (phi, sin_b, dlam, valid) = Self::laea_inverse_rad(
@@ -2432,13 +2442,13 @@ impl PreparedProjection {
                 )
             }
             Self::TransverseMercator {
-                lon0_rad,
-                k0,
-                a,
-                e,
-                e2,
-                k_a,
-                y_0,
+                lon0_rad: &lon0_rad,
+                k0: &k0,
+                a: &a,
+                e: &e,
+                e2: &e2,
+                k_a: &k_a,
+                y_0: &y_0,
                 beta,
                 conformal_coeffs,
                 ..
@@ -2452,18 +2462,18 @@ impl PreparedProjection {
                 e2,
                 k_a,
                 y_0,
-                &beta,
-                &conformal_coeffs,
+                beta,
+                conformal_coeffs,
             ),
             Self::Albers {
-                lon0_rad,
-                a,
-                e,
-                e2,
-                n,
-                c_param,
-                rho0_a,
-                qp,
+                lon0_rad: &lon0_rad,
+                a: &a,
+                e: &e,
+                e2: &e2,
+                n: &n,
+                c_param: &c_param,
+                rho0_a: &rho0_a,
+                qp: &qp,
                 ..
             } => inverse_albers(x, y, lon0_rad, a, e, e2, n, c_param, rho0_a, qp),
         }
@@ -2474,15 +2484,15 @@ impl PreparedProjection {
         if !x.is_finite() || !y.is_finite() {
             return (f64::NAN, f64::NAN);
         }
-        match *self {
+        match self {
             Self::Lambert {
-                n,
-                f_scale,
-                rho0,
-                lon0_rad,
-                a,
-                e,
-                e2,
+                n: &n,
+                inv_af_scale: &inv_af_scale,
+                inv_n: &inv_n,
+                rho0: &rho0,
+                lon0_rad: &lon0_rad,
+                e: &e,
+                e2: &e2,
                 conformal_coeffs,
                 ..
             } => {
@@ -2494,38 +2504,38 @@ impl PreparedProjection {
                 }
                 let rho = sgn * rho_abs;
                 let theta = (sgn * x).atan2(sgn * yp);
-                let t = (rho / (a * f_scale)).powf(1.0 / n);
+                let t = (rho * inv_af_scale).powf(inv_n);
                 let chi = FRAC_PI_2 - 2.0 * t.atan();
-                let phi = conformal_chi_to_phi(chi, e, e2, Some(&conformal_coeffs));
-                let lam = lon0_rad + theta / n;
+                let phi = conformal_chi_to_phi(chi, e, e2, Some(conformal_coeffs));
+                let lam = lon0_rad + theta * inv_n;
                 (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG))
             }
             Self::Mercator {
-                ak0,
-                y_off,
-                lon0_rad,
-                e,
-                e2,
+                ak0: &ak0,
+                y_off: &y_off,
+                lon0_rad: &lon0_rad,
+                e: &e,
+                e2: &e2,
                 conformal_coeffs,
                 ..
             } => {
                 let lam = lon0_rad + x / ak0;
                 let chi = 2.0 * ((y + y_off) / ak0).exp().atan() - FRAC_PI_2;
-                let phi = conformal_chi_to_phi(chi, e, e2, Some(&conformal_coeffs));
+                let phi = conformal_chi_to_phi(chi, e, e2, Some(conformal_coeffs));
                 (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG))
             }
             Self::Polar {
-                hemi,
-                e,
-                e2,
-                rho_scale,
-                lon0_rad,
+                hemi: &hemi,
+                e: &e,
+                e2: &e2,
+                rho_scale: &rho_scale,
+                lon0_rad: &lon0_rad,
                 conformal_coeffs,
                 ..
             } => {
                 let rho = x.hypot(y);
                 let chi_hemi = FRAC_PI_2 - 2.0 * (rho / rho_scale).atan();
-                let phi = hemi * conformal_chi_to_phi(chi_hemi, e, e2, Some(&conformal_coeffs));
+                let phi = hemi * conformal_chi_to_phi(chi_hemi, e, e2, Some(conformal_coeffs));
                 let dlam = if rho < 1.0e-12 {
                     0.0
                 } else {
@@ -2542,22 +2552,22 @@ impl PreparedProjection {
                 let (srp, crp) = rlat.sin_cos();
                 let (srl, crl) = rlon.sin_cos();
                 let rr = [crp * crl, crp * srl, srp];
-                let rg = matvec3(&q, rr);
+                let rg = matvec3(q, rr);
                 let phi = rg[2].clamp(-1.0, 1.0).asin();
                 let lam = rg[1].atan2(rg[0]);
                 (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG))
             }
             Self::Laea {
-                lon0_rad,
-                a,
-                e2,
-                e,
-                qp,
-                rq,
-                sin_b1,
-                cos_b1,
-                d_param,
-                polar_hemi,
+                lon0_rad: &lon0_rad,
+                a: &a,
+                e2: &e2,
+                e: &e,
+                qp: &qp,
+                rq: &rq,
+                sin_b1: &sin_b1,
+                cos_b1: &cos_b1,
+                d_param: &d_param,
+                polar_hemi: &polar_hemi,
                 ..
             } => {
                 let (phi, _, dlam, valid) = Self::laea_inverse_rad(
@@ -2573,11 +2583,11 @@ impl PreparedProjection {
             }
             Self::SpaceView { .. } => self.space_view_ray_latlon(x, y),
             Self::TransverseMercator {
-                lon0_rad,
-                e,
-                e2,
-                k_a,
-                y_0,
+                lon0_rad: &lon0_rad,
+                e: &e,
+                e2: &e2,
+                k_a: &k_a,
+                y_0: &y_0,
                 beta,
                 conformal_coeffs,
                 ..
@@ -2589,18 +2599,18 @@ impl PreparedProjection {
                 e2,
                 k_a,
                 y_0,
-                &beta,
-                &conformal_coeffs,
+                beta,
+                conformal_coeffs,
             ),
             Self::Albers {
-                lon0_rad,
-                a,
-                e,
-                e2,
-                n,
-                c_param,
-                rho0_a,
-                qp,
+                lon0_rad: &lon0_rad,
+                a: &a,
+                e: &e,
+                e2: &e2,
+                n: &n,
+                c_param: &c_param,
+                rho0_a: &rho0_a,
+                qp: &qp,
                 ..
             } => inverse_albers_latlon_only(x, y, lon0_rad, a, e, e2, n, c_param, rho0_a, qp),
         }
