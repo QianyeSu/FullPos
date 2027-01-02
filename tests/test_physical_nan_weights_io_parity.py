@@ -450,7 +450,34 @@ def test_regular_latlon_and_fe_fpw_missing_mode_parity(
 
     live_out = rg_live(field)
     loaded_out = rg_loaded(field)
-    np.testing.assert_array_equal(np.isnan(loaded_out), np.isnan(live_out))
+    if method == "quadratic12":
+        # Live SUHOWLSM falls back to lower-order positive weights when all positive inner
+        # 12-point weights are masked, whereas static CSR renormalization guards non-positive
+        # remaining signed weight sums with NaN.
+        assert np.all(np.isnan(loaded_out)[np.isnan(live_out)])
+        if not kwargs.get("shape_preserving"):
+            rp, ci, ws, _ = rg_loaded.weights_csr()
+            flat_field = field.ravel()
+            non_pos_wsum = np.array(
+                [
+                    bool(
+                        (
+                            fin := np.isfinite(
+                                flat_field[ci[int(rp[i]) : int(rp[i + 1])]]
+                            )
+                        ).any()
+                        and float(ws[int(rp[i]) : int(rp[i + 1])][fin].sum()) <= 0.0
+                    )
+                    for i in range(loaded_out.size)
+                ],
+                dtype=bool,
+            ).reshape(loaded_out.shape)
+            np.testing.assert_array_equal(
+                np.isnan(loaded_out) != np.isnan(live_out),
+                non_pos_wsum,
+            )
+    else:
+        np.testing.assert_array_equal(np.isnan(loaded_out), np.isnan(live_out))
 
     if method == "fe":
         np.testing.assert_allclose(
@@ -469,7 +496,7 @@ def test_regular_latlon_and_fe_fpw_missing_mode_parity(
             atol=1e-12,
         )
         # Partially-missing stencils renormalize to finite values rather than turning into NaN.
-        assert int(np.isnan(strict_out).sum()) > int(np.isnan(live_out).sum())
+        assert int(np.isnan(strict_out).sum()) > int(np.isnan(loaded_out).sum())
         finite_loaded = loaded_out[~np.isnan(loaded_out)]
         assert float(np.min(finite_loaded)) >= field_min - 5.0
         assert float(np.max(finite_loaded)) <= field_max + 5.0
@@ -477,4 +504,4 @@ def test_regular_latlon_and_fe_fpw_missing_mode_parity(
     # Explicit nonlinear override still takes precedence over default CSR missing mode.
     rg_strict_all = Regridder.from_weights(fpw_path, nonlinear="missing_if_any_missing")
     strict_all_out = rg_strict_all(field)
-    assert int(np.isnan(strict_all_out).sum()) > int(np.isnan(live_out).sum())
+    assert int(np.isnan(strict_all_out).sum()) > int(np.isnan(loaded_out).sum())
