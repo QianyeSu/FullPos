@@ -91,6 +91,7 @@ impl FullposFloat for f32 {
     }
 
     #[inline(always)]
+    #[allow(clippy::eq_op)]
     fn finite_or_nan(self) -> Self {
         self - (self - self)
     }
@@ -137,6 +138,7 @@ impl FullposFloat for f64 {
     }
 
     #[inline(always)]
+    #[allow(clippy::eq_op)]
     fn finite_or_nan(self) -> Self {
         self - (self - self)
     }
