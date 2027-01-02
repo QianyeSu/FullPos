@@ -2138,3 +2138,128 @@ def test_laitlif_xarray_accessor_and_dask():
     np.testing.assert_allclose(
         ds_hyb_out_np_sp["u"].values, ref_hyb_u.values, rtol=1.0e-13, atol=1.0e-12
     )
+
+
+def test_sample_trajectories_4d_dict_chunks() -> None:
+    grid = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
+    lats = np.asarray(grid.latitudes, dtype=np.float64)
+    lons = np.asarray(grid.longitudes, dtype=np.float64)
+    levels = np.array([200.0, 500.0, 850.0], dtype=np.float64)
+    times = np.array([0, 1, 2], dtype=np.int64)
+
+    rng = np.random.default_rng(2026)
+    arr_t = rng.normal(size=(times.size, levels.size, lats.size, lons.size))
+    arr_q = rng.normal(size=(times.size, levels.size, lats.size, lons.size))
+
+    da = xr.DataArray(
+        arr_t,
+        dims=("time", "level", "lat", "lon"),
+        coords={"time": times, "level": levels, "lat": lats, "lon": lons},
+        name="t",
+    )
+    ds = xr.Dataset(
+        {
+            "t": da,
+            "q": xr.DataArray(
+                arr_q,
+                dims=("time", "level", "lat", "lon"),
+                coords={"time": times, "level": levels, "lat": lats, "lon": lons},
+            ),
+        }
+    )
+
+    q_lat = np.array(
+        [[10.0, -5.0, 20.0], [-20.0, 15.0, 5.0]], dtype=np.float64
+    )  # (n_traj=2, n_time=3)
+    q_lon = np.array([[30.0, 120.0, 210.0], [45.0, 165.0, 300.0]], dtype=np.float64)
+    q_lev = np.array([[300.0, 550.0, 750.0], [250.0, 600.0, 800.0]], dtype=np.float64)
+
+    ref_da = sample_trajectories(
+        da, q_lat, q_lon, q_lev, source_grid=grid, method="laitlif", chunks=None
+    )
+    ref_ds = sample_trajectories(
+        ds, q_lat, q_lon, q_lev, source_grid=grid, method="laitlif", chunks=None
+    )
+
+    for chunks_arg in ({"time": 1}, {"time": 1, "lat": 2}):
+        out_da = sample_trajectories(
+            da,
+            q_lat,
+            q_lon,
+            q_lev,
+            source_grid=grid,
+            method="laitlif",
+            chunks=chunks_arg,
+        )
+        np.testing.assert_allclose(
+            out_da.values, ref_da.values, rtol=1.0e-13, atol=1.0e-12
+        )
+
+        out_ds = sample_trajectories(
+            ds,
+            q_lat,
+            q_lon,
+            q_lev,
+            source_grid=grid,
+            method="laitlif",
+            chunks=chunks_arg,
+        )
+        for name in ("t", "q"):
+            np.testing.assert_allclose(
+                out_ds[name].values, ref_ds[name].values, rtol=1.0e-13, atol=1.0e-12
+            )
+
+    # Unknown dimension key and invalid chunk values on time_dim must fail fast
+    for obj in (da, ds):
+        with pytest.raises(ValueError, match="bad_dim"):
+            sample_trajectories(
+                obj,
+                q_lat,
+                q_lon,
+                q_lev,
+                source_grid=grid,
+                method="laitlif",
+                chunks={"bad_dim": 1},
+            )
+        for bad_chunks in ({"time": 0}, {"time": True}, True):
+            with pytest.raises(ValueError):
+                sample_trajectories(
+                    obj,
+                    q_lat,
+                    q_lon,
+                    q_lev,
+                    source_grid=grid,
+                    method="laitlif",
+                    chunks=bad_chunks,
+                )
+
+    # Empty time axis (n_time == 0) must still validate chunks before early exit
+    for obj in (da.isel(time=slice(0, 0)), ds.isel(time=slice(0, 0))):
+        with pytest.raises(ValueError, match="bad_dim"):
+            sample_trajectories(
+                obj,
+                q_lat[:, :0],
+                q_lon[:, :0],
+                q_lev[:, :0],
+                source_grid=grid,
+                method="laitlif",
+                chunks={"bad_dim": 1},
+            )
+
+    # Non-standard time dimension name resolved via ref.dims[0]
+    da_step = da.rename({"time": "step"})
+    ref_step = sample_trajectories(
+        da_step, q_lat, q_lon, q_lev, source_grid=grid, method="laitlif", chunks=None
+    )
+    out_step = sample_trajectories(
+        da_step,
+        q_lat,
+        q_lon,
+        q_lev,
+        source_grid=grid,
+        method="laitlif",
+        chunks={"step": 1},
+    )
+    np.testing.assert_allclose(
+        out_step.values, ref_step.values, rtol=1.0e-13, atol=1.0e-12
+    )
