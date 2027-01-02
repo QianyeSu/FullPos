@@ -3475,6 +3475,8 @@ class Regridder:
                 aligned_shape == leading_shape + hshape
                 or aligned_shape == (*leading_shape, n_src)
             ):
+                if aligned_shape != leading_shape + hshape:
+                    aligned_raw = aligned_raw.reshape(leading_shape + hshape)
                 return aligned_raw, bool(has_lead or leading_dims)
             raise ValueError(
                 f"src_mask dims {src_mask.dims} do not match DataArray dims {da.dims} or horizontal dims {hdims}"
@@ -3499,7 +3501,7 @@ class Regridder:
         if leading_shape and (
             m_shape == (nfields, n_src) or m_shape == (*leading_shape, n_src)
         ):
-            return m.reshape((*leading_shape, n_src)), True
+            return m.reshape(full_expected), True
         if leading_shape and m_shape == (nfields, *hshape):
             return m.reshape(full_expected), True
         raise ValueError(

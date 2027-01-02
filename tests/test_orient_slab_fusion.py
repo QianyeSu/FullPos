@@ -688,13 +688,21 @@ def test_masked_regrid_chunks_non_contiguous_and_integer_2d_input() -> None:
 
 
 @pytest.mark.parametrize("mask_layout", ["leading_flat", "fields_flat"])
+@pytest.mark.parametrize("orient_kind", ["canonical", "oriented"])
+@pytest.mark.parametrize("use_dask", [False, True])
 def test_regridder_4d_oriented_data_array_flattened_per_field_mask(
     mask_layout: str,
+    orient_kind: str,
+    use_dask: bool,
 ) -> None:
     src_grid = parse_grid("LL22.5")
     tgt_grid = parse_grid("LL30")
     nlat, nlon = src_grid.nlat, src_grid.work_nlon
-    orient = RegularGridOrient(flip_lat=True, lon_shift=5)
+    orient = (
+        RegularGridOrient()
+        if orient_kind == "canonical"
+        else RegularGridOrient(flip_lat=True, lon_shift=5)
+    )
     rng = np.random.default_rng(707)
     vals_canon = rng.standard_normal((2, 3, nlat, nlon))
     mask_canon = np.ones((2, 3, nlat, nlon), dtype=bool)
@@ -708,10 +716,23 @@ def test_regridder_4d_oriented_data_array_flattened_per_field_mask(
         if mask_layout == "leading_flat"
         else mask_caller.reshape((6, n_src))
     )
+    ref_chunks = (1, 2, nlat, nlon) if use_dask else None
+    nlon_caller = orient.caller_shape((nlat, nlon))[1]
+    in_chunks = (1, 2, nlat, nlon_caller) if use_dask else None
     da_ref = _make_da(
-        vals_canon, src_grid, RegularGridOrient(), lead_dims=("time", "level")
+        vals_canon,
+        src_grid,
+        RegularGridOrient(),
+        lead_dims=("time", "level"),
+        dask_chunks=ref_chunks,
     )
-    da_in = _make_da(vals_canon, src_grid, orient, lead_dims=("time", "level"))
+    da_in = _make_da(
+        vals_canon,
+        src_grid,
+        orient,
+        lead_dims=("time", "level"),
+        dask_chunks=in_chunks,
+    )
 
     rg_ref = Regridder(src_grid, tgt_grid, method="bilinear", source_mask=mask_canon)
     rg_got = Regridder(src_grid, tgt_grid, method="bilinear", source_mask=mask_flat)
