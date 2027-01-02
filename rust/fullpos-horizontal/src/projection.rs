@@ -1095,13 +1095,15 @@ impl ProjectionSpec {
                 let (a, b) =
                     validate_figure_axes("PolarStereographic", semi_major_axis, semi_minor_axis)?;
                 let hemi = if north_pole { 1.0 } else { -1.0 };
+                if !lat_ts_deg.is_finite() || !(-90.0..=90.0).contains(&lat_ts_deg) {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "PolarStereographic lat_ts={lat_ts_deg} must be finite and within [-90, 90]"
+                    )));
+                }
                 let phi_ts = lat_ts_deg * DEG2RAD;
                 let sin_ts = phi_ts.sin();
                 let two_k0_sph = 1.0 + hemi * sin_ts;
-                if !lat_ts_deg.is_finite()
-                    || !(-90.0..=90.0).contains(&lat_ts_deg)
-                    || two_k0_sph <= 1.0e-8
-                {
+                if two_k0_sph <= 1.0e-8 {
                     return Err(FullposError::InvalidArgument(format!(
                         "PolarStereographic lat_ts={lat_ts_deg} is incompatible with north_pole={north_pole}"
                     )));
@@ -4285,6 +4287,61 @@ mod tests {
         assert!((hs - he).abs() <= 1.0e-12 + 1.0e-10 * he);
         assert!((ks - ke).abs() <= 1.0e-12);
         assert!((mfs - mfe).abs() <= 1.0e-12 + 1.0e-10 * mfe);
+    }
+
+    #[test]
+    fn polar_stereographic_lat_ts_validation() {
+        let make_spec = |north_pole: bool, lat_ts_deg: f64| ProjectionSpec::PolarStereographic {
+            north_pole,
+            lat_ts_deg,
+            lon0_deg: 0.0,
+            nx: 4,
+            ny: 4,
+            dx: 10_000.0,
+            dy: 10_000.0,
+            x0: 0.0,
+            y0: 0.0,
+            semi_major_axis: 6_371_229.0,
+            semi_minor_axis: 6_371_229.0,
+        };
+
+        for (north_pole, lat_ts_deg) in [
+            (true, -90.0),
+            (true, 95.0),
+            (true, f64::NAN),
+            (true, f64::INFINITY),
+            (false, 90.0),
+            (false, -95.0),
+            (false, f64::NAN),
+            (false, f64::NEG_INFINITY),
+        ] {
+            match make_spec(north_pole, lat_ts_deg).prepare() {
+                Err(FullposError::InvalidArgument(_)) => {}
+                Err(other) => panic!(
+                    "north_pole={north_pole}, lat_ts={lat_ts_deg}: expected InvalidArgument, got {other:?}"
+                ),
+                Ok(_) => panic!(
+                    "north_pole={north_pole}, lat_ts={lat_ts_deg}: expected InvalidArgument, got Ok"
+                ),
+            }
+        }
+
+        for (north_pole, lat_ts_deg) in [
+            (true, 0.0),
+            (true, -0.0),
+            (true, 60.0),
+            (true, 90.0),
+            (true, -60.0),
+            (false, 0.0),
+            (false, -0.0),
+            (false, -60.0),
+            (false, -90.0),
+            (false, 60.0),
+        ] {
+            make_spec(north_pole, lat_ts_deg)
+                .prepare()
+                .expect("finite PolarStereographic lat_ts with positive scale factor must succeed");
+        }
     }
 
     #[test]

@@ -1667,3 +1667,141 @@ def test_from_grid_spec_rejects_unsupported_scan_modes() -> None:
     np.testing.assert_allclose(
         reg_sub.lon_values(), [45.0, 33.75, 22.5, 11.25], atol=1e-12
     )
+
+
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+def test_from_grid_spec_mercator_and_space_view_orientation_validation() -> None:
+    from fullpos.grids import ProjectedGrid, from_grid_spec
+
+    mercator_base: dict[str, object] = {
+        "family": "projection",
+        "grid_type": "mercator",
+        "ni": 6,
+        "nj": 5,
+        "dx_m": 10_000.0,
+        "dy_m": 10_000.0,
+        "lad": 20.0,
+        "lat_first": 15.0,
+        "lon_first": 8.0,
+        "scanning": {"i_scans_negatively": False, "j_scans_positively": True},
+        "earth": {"is_oblate": False, "radius_m": 6_371_229.0},
+    }
+    merc_ref = from_grid_spec(mercator_base)
+    assert isinstance(merc_ref, ProjectedGrid)
+    assert merc_ref.lon0 == pytest.approx(0.0)
+
+    for valid_orient in (0.0, -0.0, 360.0, -360.0):
+        grid = from_grid_spec({**mercator_base, "orientation_of_grid": valid_orient})
+        assert isinstance(grid, ProjectedGrid)
+        assert grid.lon0 == pytest.approx(0.0)
+        assert grid.x0 == pytest.approx(merc_ref.x0, abs=1e-9)
+        assert grid.y0 == pytest.approx(merc_ref.y0, abs=1e-9)
+
+    for bad_orient in (25.0, -15.0, 180.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="orientation_of_grid"):
+            from_grid_spec({**mercator_base, "orientation_of_grid": bad_orient})
+
+    space_view_base: dict[str, object] = {
+        "family": "projection",
+        "grid_type": "space_view",
+        "ni": 8,
+        "nj": 8,
+        "dx": 36,
+        "dy": 36,
+        "xp": 3.5,
+        "yp": 3.5,
+        "xo": 0.0,
+        "yo": 0.0,
+        "lap": 0.0,
+        "lop": 9.5,
+        "nr": 6.6107,
+        "scanning": {"i_scans_negatively": False, "j_scans_positively": True},
+        "earth": {"is_oblate": False, "radius_m": 6_371_229.0},
+    }
+    for valid_orient in (0.0, -0.0, 360.0, -360.0):
+        sv = from_grid_spec({**space_view_base, "orientation_of_grid": valid_orient})
+        assert isinstance(sv, ProjectedGrid)
+        assert sv.projection == "space_view"
+
+    for bad_orient in (45.0, -10.0, 90.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="orientation_of_grid"):
+            from_grid_spec({**space_view_base, "orientation_of_grid": bad_orient})
+
+
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+def test_from_grid_spec_polar_stereographic_hemisphere_resolution() -> None:
+    from fullpos.grids import ProjectedGrid, from_grid_spec
+
+    base: dict[str, object] = {
+        "family": "projection",
+        "grid_type": "polar_stereographic",
+        "ni": 6,
+        "nj": 5,
+        "dx_m": 10_000.0,
+        "dy_m": 10_000.0,
+        "orientation_of_grid": 15.0,
+        "lat_first": -65.0,
+        "lon_first": 20.0,
+        "scanning": {"i_scans_negatively": False, "j_scans_positively": True},
+        "earth": {"is_oblate": False, "radius_m": 6_371_229.0},
+    }
+
+    # 1. Standard WMO GDT 3.20 projection_centre_flag bit 1 (0x80 = 128)
+    for flag in (128, 192):
+        g_flag = from_grid_spec({**base, "projection_centre_flag": flag, "lad": -60.0})
+        assert isinstance(g_flag, ProjectedGrid)
+        assert g_flag.north_pole is False
+        assert g_flag.lat_ts == pytest.approx(-60.0)
+        assert g_flag.lon0 == pytest.approx(15.0)
+        assert float(g_flag.lat_values()[0, 0]) == pytest.approx(-65.0, abs=1e-9)
+        assert g_flag.to_grib_attrs()["GRIB_projectionCentreFlag"] == 128
+
+    # 2. projection_centre_flag=128 without explicit lad defaults to -60.0
+    g_flag_default = from_grid_spec({**base, "projection_centre_flag": 128})
+    assert isinstance(g_flag_default, ProjectedGrid)
+    assert g_flag_default.north_pole is False
+    assert g_flag_default.lat_ts == pytest.approx(-60.0)
+
+    # 3. Negative lad infers southern hemisphere when no explicit pole flag is set
+    g_neg_lad = from_grid_spec({**base, "lad": -60.0})
+    assert isinstance(g_neg_lad, ProjectedGrid)
+    assert g_neg_lad.north_pole is False
+    assert g_neg_lad.lat_ts == pytest.approx(-60.0)
+    assert g_neg_lad.x0 == pytest.approx(g_flag_default.x0, abs=1e-9)
+    assert g_neg_lad.y0 == pytest.approx(g_flag_default.y0, abs=1e-9)
+
+    # 4. Equatorial lat_ts=0.0 is valid for both hemispheres
+    g_eq_s = from_grid_spec({**base, "projection_centre_flag": 128, "lad": 0.0})
+    assert isinstance(g_eq_s, ProjectedGrid)
+    assert g_eq_s.north_pole is False
+    assert g_eq_s.lat_ts == pytest.approx(0.0)
+
+    g_eq_n = from_grid_spec(
+        {
+            **base,
+            "lat_first": 65.0,
+            "projection_centre_flag": 0,
+            "lad": 0.0,
+        }
+    )
+    assert isinstance(g_eq_n, ProjectedGrid)
+    assert g_eq_n.north_pole is True
+    assert g_eq_n.lat_ts == pytest.approx(0.0)
+
+    # 5. Contradictory explicit pole flags paired with opposite-sign lad are rejected
+    for bad_spec in (
+        {**base, "north_pole": True, "lad": -60.0},
+        {**base, "north_pole": False, "lad": 60.0, "lat_first": 65.0},
+        {**base, "south_pole_on_plane": False, "lad": -60.0},
+        {**base, "south_pole_on_plane": True, "lad": 60.0, "lat_first": 65.0},
+        {**base, "projection_centre_flag": 0, "lad": -60.0},
+        {**base, "projection_centre_flag": 128, "lad": 60.0, "lat_first": 65.0},
+    ):
+        with pytest.raises(ValueError, match="incompatible with north_pole"):
+            from_grid_spec(bad_spec)
