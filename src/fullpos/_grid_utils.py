@@ -667,8 +667,8 @@ def _detect_axis_orient(
     src_lons: np.ndarray | None,
     *,
     require_global_lon: bool,
-) -> tuple[RegularGridOrient, int]:
-    """Detect ``(RegularGridOrient, nlon)`` from 1D numeric latitude/longitude arrays."""
+) -> tuple[RegularGridOrient, int, float | None]:
+    """Detect ``(RegularGridOrient, nlon, global_lon0)`` from 1D numeric latitude/longitude arrays."""
     if src_lats is not None and src_lons is not None and require_global_lon:
         from .interpolation.kernels import _normalize_regular_axes_meta
 
@@ -682,7 +682,11 @@ def _detect_axis_orient(
             shift_i = round(shift_f)
             if abs(shift_f - shift_i) <= 1.0e-4:
                 lon_shift = int(shift_i) % nlon
-        return RegularGridOrient(flip_lat, flip_lon, drop_seam, lon_shift), nlon
+        return (
+            RegularGridOrient(flip_lat, flip_lon, drop_seam, lon_shift),
+            nlon,
+            float(lon0) if nlon > 0 else None,
+        )
 
     flip_lat = False
     if src_lats is not None and src_lats.size >= 2:
@@ -700,6 +704,7 @@ def _detect_axis_orient(
     drop_seam = False
     lon_shift = 0
     nlon = 0
+    global_lon0: float | None = None
     if src_lons is not None and src_lons.size >= 1:
         if not np.all(np.isfinite(src_lons)):
             raise ValueError("source_lons must be finite")
@@ -724,13 +729,17 @@ def _detect_axis_orient(
                     "regular horizontal source_lons must be uniformly spaced over 360 degrees"
                 )
             if is_global:
-                lon0 = float(lons[0])
-                if abs(lon0) > 1.0e-12:
-                    shift_f = lon0 / expected_step
+                global_lon0 = float(lons[0])
+                if require_global_lon and abs(global_lon0) > 1.0e-12:
+                    shift_f = global_lon0 / expected_step
                     shift_i = round(shift_f)
                     if abs(shift_f - shift_i) <= 1.0e-4:
                         lon_shift = int(shift_i) % nlon
-    return RegularGridOrient(flip_lat, flip_lon, drop_seam, lon_shift), nlon
+    return (
+        RegularGridOrient(flip_lat, flip_lon, drop_seam, lon_shift),
+        nlon,
+        global_lon0,
+    )
 
 
 def _extract_numeric_1d_coord(obj: Any, dim: str) -> np.ndarray | None:
@@ -761,7 +770,7 @@ def _resolve_regular_grid_orient(
     if src_lats is None and src_lons is None:
         return _IDENTITY_ORIENT
 
-    da_orient, nlon = _detect_axis_orient(
+    da_orient, nlon, da_lon0 = _detect_axis_orient(
         src_lats, src_lons, require_global_lon=is_reg_gauss
     )
     if is_reg_gauss:
@@ -770,23 +779,35 @@ def _resolve_regular_grid_orient(
     assert isinstance(grid, RegularLatLonGrid)
     g_lats = grid.lat_values()
     g_lons = grid.lon_values()
-    g_orient, g_nlon = _detect_axis_orient(g_lats, g_lons, require_global_lon=False)
-    if da_orient == g_orient:
-        return _IDENTITY_ORIENT
-    if g_orient.is_identity:
-        return da_orient
-    eff_nlon = nlon or g_nlon
-    rel_shift = (da_orient.lon_shift - g_orient.lon_shift) % eff_nlon if eff_nlon else 0
-    return RegularGridOrient(
-        flip_lat=da_orient.flip_lat ^ g_orient.flip_lat,
-        flip_lon=da_orient.flip_lon ^ g_orient.flip_lon,
-        drop_seam=bool(
-            da_orient.drop_seam
-            and not g_orient.drop_seam
-            and (not nlon or nlon == int(grid.nlon))
-        ),
+    g_orient, g_nlon, g_lon0 = _detect_axis_orient(
+        g_lats, g_lons, require_global_lon=False
+    )
+    drop_seam = bool(
+        da_orient.drop_seam
+        and not g_orient.drop_seam
+        and (not nlon or nlon == int(grid.nlon))
+    )
+    rel_shift = 0
+    if da_lon0 is not None and g_lon0 is not None and nlon > 0 and nlon == g_nlon:
+        dlon = 360.0 / float(nlon)
+        shift_f = (da_lon0 - g_lon0) / dlon
+        shift_i = round(shift_f)
+        if abs(shift_f - shift_i) <= 1.0e-4:
+            asc_shift = int(shift_i) % nlon
+            rel_shift = (-asc_shift) % nlon if g_orient.flip_lon else asc_shift
+            if drop_seam and g_orient.flip_lon:
+                rel_shift = (rel_shift - 1) % nlon
+    rel_orient = RegularGridOrient(
+        flip_lat=(da_orient.flip_lat ^ g_orient.flip_lat)
+        if src_lats is not None
+        else False,
+        flip_lon=(da_orient.flip_lon ^ g_orient.flip_lon)
+        if src_lons is not None
+        else False,
+        drop_seam=drop_seam,
         lon_shift=rel_shift,
     )
+    return _IDENTITY_ORIENT if rel_orient.is_identity else rel_orient
 
 
 def _resolve_mask_orient(

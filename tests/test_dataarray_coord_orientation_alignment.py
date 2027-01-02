@@ -2513,3 +2513,347 @@ def test_target_mask_and_target_orography_orientation_normalized() -> None:
         atol=1e-9,
         equal_nan=True,
     )
+
+
+def _assert_orient_roundtrip(
+    orient: RegularGridOrient,
+    src_vals: np.ndarray,
+    expected_canon: np.ndarray,
+) -> None:
+    """Assert to_canonical, to_canonical_into, from_canonical, and from_canonical_into."""
+    got = orient.to_canonical(src_vals)
+    np.testing.assert_allclose(got, expected_canon, rtol=0.0, atol=1e-12)
+
+    got_into = np.empty_like(expected_canon)
+    orient.to_canonical_into(src_vals, got_into)
+    np.testing.assert_allclose(got_into, expected_canon, rtol=0.0, atol=1e-12)
+
+    rt = orient.from_canonical(got)
+    np.testing.assert_allclose(rt, src_vals, rtol=0.0, atol=1e-12)
+
+    rt_into = np.empty_like(src_vals)
+    orient.from_canonical_into(got, rt_into)
+    np.testing.assert_allclose(rt_into, src_vals, rtol=0.0, atol=1e-12)
+
+
+@pytest.mark.parametrize("descending_input", [False, True])
+@pytest.mark.parametrize("origin_deg", [0.0, 90.0, -180.0, -90.0])
+def test_regular_ll_descending_target_shifted_longitude_alignment(
+    descending_input: bool,
+    origin_deg: float,
+) -> None:
+    """Descending target RegularLatLonGrid negates relative shift for ascending and descending inputs."""
+    lats = np.array([60.0, 30.0, 0.0, -30.0, -60.0], dtype=np.float64)
+    g_lons = np.arange(315.0, -1.0, -45.0, dtype=np.float64)
+    src_grid = RegularLatLonGrid(
+        name="LL_DESC_45",
+        nlat=lats.size,
+        nlon=g_lons.size,
+        latitudes=tuple(float(x) for x in lats),
+        longitudes=tuple(float(x) for x in g_lons),
+    )
+    tgt_grid = parse_grid("LL45.0")
+
+    ref_vals = _asymmetric_scalar_field(lats, g_lons)
+    da_ref = xr.DataArray(
+        ref_vals,
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": g_lons},
+    )
+
+    in_lons = origin_deg + np.arange(g_lons.size, dtype=np.float64) * 45.0
+    if descending_input:
+        in_lons = in_lons[::-1].copy()
+    in_vals = _asymmetric_scalar_field(lats, in_lons)
+    da_in = xr.DataArray(
+        in_vals,
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": in_lons},
+    )
+
+    orient = _resolve_regular_grid_orient(da_in, ("latitude", "longitude"), src_grid)
+    lon_2d = np.broadcast_to(in_lons[None, :], in_vals.shape)
+    got_lons = orient.to_canonical(lon_2d)[0]
+    np.testing.assert_allclose(
+        np.mod(got_lons, 360.0), np.mod(g_lons, 360.0), rtol=0.0, atol=1e-12
+    )
+    _assert_orient_roundtrip(orient, in_vals, ref_vals)
+
+    ref_regrid = fp.regrid(
+        da_ref, source_grid=src_grid, target_grid=tgt_grid, method="bilinear"
+    )
+    got_regrid = fp.regrid(
+        da_in, source_grid=src_grid, target_grid=tgt_grid, method="bilinear"
+    )
+    np.testing.assert_allclose(
+        got_regrid.values, ref_regrid.values, rtol=1e-12, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize(
+    ("dlon", "target_origin", "input_origin", "expected_shift"),
+    [
+        (1.0, 0.5, -179.5, 180),
+        (1.0, 0.5, -89.5, 270),
+        (1.0, 0.5, 0.5, 0),
+        (10.0, 5.0, -175.0, 18),
+        (10.0, 5.0, 95.0, 9),
+    ],
+)
+def test_regular_ll_half_step_cell_centered_longitude_alignment(
+    dlon: float,
+    target_origin: float,
+    input_origin: float,
+    expected_shift: int,
+) -> None:
+    """Half-step cell-centered global grids resolve exact relative shifts from origin difference."""
+    nlon = int(round(360.0 / dlon))
+    lats = np.array([60.0, 20.0, -20.0, -60.0], dtype=np.float64)
+    g_lons = target_origin + np.arange(nlon, dtype=np.float64) * dlon
+    src_grid = RegularLatLonGrid(
+        name=f"LL_CC_{dlon}",
+        nlat=lats.size,
+        nlon=nlon,
+        latitudes=tuple(float(x) for x in lats),
+        longitudes=tuple(float(x) for x in g_lons),
+    )
+    tgt_grid = parse_grid("LL45.0")
+
+    ref_vals = _asymmetric_scalar_field(lats, g_lons)
+    da_ref = xr.DataArray(
+        ref_vals,
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": g_lons},
+    )
+
+    in_lons = input_origin + np.arange(nlon, dtype=np.float64) * dlon
+    in_vals = _asymmetric_scalar_field(lats, in_lons)
+    da_in = xr.DataArray(
+        in_vals,
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": in_lons},
+    )
+
+    orient = _resolve_regular_grid_orient(da_in, ("latitude", "longitude"), src_grid)
+    assert orient.lon_shift == expected_shift
+    assert orient.is_identity == (expected_shift == 0)
+    _assert_orient_roundtrip(orient, in_vals, ref_vals)
+
+    ref_regrid = fp.regrid(
+        da_ref, source_grid=src_grid, target_grid=tgt_grid, method="bilinear"
+    )
+    got_regrid = fp.regrid(
+        da_in, source_grid=src_grid, target_grid=tgt_grid, method="bilinear"
+    )
+    np.testing.assert_allclose(
+        got_regrid.values, ref_regrid.values, rtol=1e-12, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("descending_input", [False, True])
+@pytest.mark.parametrize("input_origin", [5.0, -175.0, -85.0, 95.0])
+def test_regular_ll_descending_cell_centered_longitude_alignment(
+    descending_input: bool,
+    input_origin: float,
+) -> None:
+    """Descending cell-centered target grids align shifted ascending and descending inputs."""
+    dlon = 10.0
+    nlon = 36
+    lats = np.array([60.0, 20.0, -20.0, -60.0], dtype=np.float64)
+    g_lons = (5.0 + np.arange(nlon, dtype=np.float64) * dlon)[::-1].copy()
+    src_grid = RegularLatLonGrid(
+        name="LL_CC_DESC_10",
+        nlat=lats.size,
+        nlon=nlon,
+        latitudes=tuple(float(x) for x in lats),
+        longitudes=tuple(float(x) for x in g_lons),
+    )
+    tgt_grid = parse_grid("LL45.0")
+
+    ref_vals = _asymmetric_scalar_field(lats, g_lons)
+    da_ref = xr.DataArray(
+        ref_vals,
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": g_lons},
+    )
+
+    in_lons = input_origin + np.arange(nlon, dtype=np.float64) * dlon
+    if descending_input:
+        in_lons = in_lons[::-1].copy()
+    in_vals = _asymmetric_scalar_field(lats, in_lons)
+    da_in = xr.DataArray(
+        in_vals,
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": in_lons},
+    )
+
+    orient = _resolve_regular_grid_orient(da_in, ("latitude", "longitude"), src_grid)
+    lon_2d = np.broadcast_to(in_lons[None, :], in_vals.shape)
+    np.testing.assert_allclose(
+        np.mod(orient.to_canonical(lon_2d)[0], 360.0),
+        np.mod(g_lons, 360.0),
+        rtol=0.0,
+        atol=1e-12,
+    )
+    _assert_orient_roundtrip(orient, in_vals, ref_vals)
+
+    ref_regrid = fp.regrid(
+        da_ref, source_grid=src_grid, target_grid=tgt_grid, method="bilinear"
+    )
+    got_regrid = fp.regrid(
+        da_in, source_grid=src_grid, target_grid=tgt_grid, method="bilinear"
+    )
+    np.testing.assert_allclose(
+        got_regrid.values, ref_regrid.values, rtol=1e-12, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("descending_input", [False, True])
+@pytest.mark.parametrize(
+    ("target_origin", "input_origin"),
+    [(0.0, 0.0), (0.0, 90.0), (0.0, -180.0), (5.0, -85.0)],
+)
+def test_regular_ll_seam_drop_with_descending_target(
+    descending_input: bool,
+    target_origin: float,
+    input_origin: float,
+) -> None:
+    """Seam-inclusive inputs stay aligned with descending target RegularLatLonGrid."""
+    dlon = 45.0
+    nlon = 8
+    lats = np.array([60.0, 0.0, -60.0], dtype=np.float64)
+    g_lons = (target_origin + np.arange(nlon, dtype=np.float64) * dlon)[::-1].copy()
+    src_grid = RegularLatLonGrid(
+        name="LL_DESC_SEAM",
+        nlat=lats.size,
+        nlon=nlon,
+        latitudes=tuple(float(x) for x in lats),
+        longitudes=tuple(float(x) for x in g_lons),
+    )
+
+    ref_vals = _asymmetric_scalar_field(lats, g_lons)
+    in_lons = input_origin + np.arange(nlon + 1, dtype=np.float64) * dlon
+    if descending_input:
+        in_lons = in_lons[::-1].copy()
+    in_vals = _asymmetric_scalar_field(lats, in_lons)
+    da_in = xr.DataArray(
+        in_vals,
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": in_lons},
+    )
+
+    orient = _resolve_regular_grid_orient(da_in, ("latitude", "longitude"), src_grid)
+    assert orient.drop_seam is True
+    lon_2d = np.broadcast_to(in_lons[None, :], in_vals.shape)
+    np.testing.assert_allclose(
+        np.mod(orient.to_canonical(lon_2d)[0], 360.0),
+        np.mod(g_lons, 360.0),
+        rtol=0.0,
+        atol=1e-12,
+    )
+    _assert_orient_roundtrip(orient, in_vals, ref_vals)
+
+
+def test_regular_ll_no_longitude_roll_edge_cases() -> None:
+    """No longitude roll is applied for missing coords, regional grids, mismatched nlon, or sub-step offsets."""
+    lats = np.array([60.0, 0.0, -60.0], dtype=np.float64)
+
+    # 1. src_lons is None against shifted/descending target grid
+    g_desc_shift = RegularLatLonGrid(
+        name="LL_DESC_SHIFT",
+        nlat=3,
+        nlon=8,
+        latitudes=tuple(float(x) for x in lats),
+        longitudes=tuple(float(x) for x in np.arange(135.0, -181.0, -45.0)),
+    )
+    da_lat_only = xr.DataArray(
+        np.ones((3, 8), dtype=np.float64),
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats[::-1]},
+    )
+    orient_lat_only = _resolve_regular_grid_orient(
+        da_lat_only, ("latitude", "longitude"), g_desc_shift
+    )
+    assert orient_lat_only == RegularGridOrient(flip_lat=True)
+
+    # 2. Regional target/source axis
+    g_regional = RegularLatLonGrid(
+        name="LL_REGIONAL",
+        nlat=3,
+        nlon=4,
+        latitudes=tuple(float(x) for x in lats),
+        longitudes=(10.0, 20.0, 30.0, 40.0),
+    )
+    da_regional = xr.DataArray(
+        np.ones((3, 4), dtype=np.float64),
+        dims=("latitude", "longitude"),
+        coords={
+            "latitude": lats,
+            "longitude": np.array([20.0, 30.0, 40.0, 50.0], dtype=np.float64),
+        },
+    )
+    assert _resolve_regular_grid_orient(
+        da_regional, ("latitude", "longitude"), g_regional
+    ).is_identity
+
+    # 3. Mismatched nlon between source and target
+    g_nlon8 = RegularLatLonGrid(
+        name="LL_N8",
+        nlat=3,
+        nlon=8,
+        latitudes=tuple(float(x) for x in lats),
+        longitudes=tuple(float(x) for x in np.arange(0.0, 360.0, 45.0)),
+    )
+    da_nlon12 = xr.DataArray(
+        np.ones((3, 12), dtype=np.float64),
+        dims=("latitude", "longitude"),
+        coords={
+            "latitude": lats,
+            "longitude": np.arange(-180.0, 180.0, 30.0, dtype=np.float64),
+        },
+    )
+    assert (
+        _resolve_regular_grid_orient(
+            da_nlon12, ("latitude", "longitude"), g_nlon8
+        ).lon_shift
+        == 0
+    )
+
+    # 4. Mismatched sub-step lattice ([0.5..359.5] vs [0.0..359.0], ascending and descending)
+    g_int = RegularLatLonGrid(
+        name="LL_INT_10",
+        nlat=3,
+        nlon=36,
+        latitudes=tuple(float(x) for x in lats),
+        longitudes=tuple(float(x) for x in np.arange(0.0, 360.0, 10.0)),
+    )
+    da_half = xr.DataArray(
+        np.ones((3, 36), dtype=np.float64),
+        dims=("latitude", "longitude"),
+        coords={
+            "latitude": lats,
+            "longitude": np.arange(5.0, 360.0, 10.0, dtype=np.float64),
+        },
+    )
+    assert _resolve_regular_grid_orient(
+        da_half, ("latitude", "longitude"), g_int
+    ).is_identity
+
+    g_int_desc = RegularLatLonGrid(
+        name="LL_INT_DESC_10",
+        nlat=3,
+        nlon=36,
+        latitudes=tuple(float(x) for x in lats),
+        longitudes=tuple(float(x) for x in np.arange(350.0, -1.0, -10.0)),
+    )
+    da_half_desc = xr.DataArray(
+        np.ones((3, 36), dtype=np.float64),
+        dims=("latitude", "longitude"),
+        coords={
+            "latitude": lats,
+            "longitude": np.arange(355.0, 0.0, -10.0, dtype=np.float64),
+        },
+    )
+    assert _resolve_regular_grid_orient(
+        da_half_desc, ("latitude", "longitude"), g_int_desc
+    ).is_identity
