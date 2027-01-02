@@ -1242,3 +1242,116 @@ fn test_streaming_column_tracer_truncated_hybrid_and_pure_pressure_parity() {
         }
     }
 }
+
+#[test]
+fn test_streaming_column_tracer_rejects_incomplete_finalize_and_preserves_state() {
+    let thermo = ThermodynamicConstants::default();
+    let ak = [0.0, 15_000.0, 35_000.0, 55_000.0, 30_000.0, 0.0];
+    let bk = [0.0, 0.0, 0.0, 0.1, 0.5, 1.0];
+    let ps = [101_325.0, 96_500.0, 88_000.0];
+    let ncol = ps.len();
+    let nlev = ak.len() - 1;
+    let q: Vec<f64> = (0..ncol * nlev)
+        .map(|i| 2.0e-3 * (1.0 + (i % 5) as f64 * 0.25))
+        .collect();
+    let ref_tco3 = gptco3_hybrid_batch_with_constants(&ak, &bk, &ps, &q, &thermo).unwrap();
+
+    let slice_chunk = |data: &[f64], k0: usize, k1: usize| -> Vec<f64> {
+        let mut out = Vec::with_capacity(ncol * (k1 - k0));
+        for j in 0..ncol {
+            out.extend_from_slice(&data[j * nlev + k0..j * nlev + k1]);
+        }
+        out
+    };
+
+    // 1. Hybrid mode: zero-chunk and partial-chunk finalize / finalize_with_consume(true)
+    let mut acc_hyb =
+        StreamingColumnTracerAccumulator::new_hybrid(&ak, &bk, &ps, thermo, 8).unwrap();
+    assert!(matches!(
+        acc_hyb.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_hyb.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    let q_first = slice_chunk(&q, 0, 2);
+    acc_hyb.update_hybrid_chunk(0, 2, &q_first).unwrap();
+    assert!(matches!(
+        acc_hyb.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_hyb.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // State was preserved after rejected premature finalize_with_consume(true)
+    let q_rest = slice_chunk(&q, 2, nlev);
+    acc_hyb.update_hybrid_chunk(2, nlev, &q_rest).unwrap();
+    let got_hyb = acc_hyb.finalize().unwrap();
+    assert_close_slice(&got_hyb, &ref_tco3, 1e-14, "hybrid finalize after recovery");
+    let got_hyb_consume = acc_hyb.finalize_with_consume(true).unwrap();
+    assert_close_slice(
+        &got_hyb_consume,
+        &ref_tco3,
+        1e-14,
+        "hybrid finalize_with_consume after recovery",
+    );
+
+    // After reset(), premature finalize is rejected again
+    acc_hyb.reset();
+    assert!(matches!(
+        acc_hyb.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_hyb.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // 2. Explicit delp mode: zero-chunk and partial-chunk finalize / finalize_with_consume(true)
+    let mut delp = Vec::with_capacity(ncol * nlev);
+    for &p_s in &ps {
+        for k in 0..nlev {
+            let p0 = ak[k] + bk[k] * p_s;
+            let p1 = ak[k + 1] + bk[k + 1] * p_s;
+            delp.push(p1 - p0);
+        }
+    }
+    let mut acc_delp = StreamingColumnTracerAccumulator::new_delp(ncol, nlev, thermo, 8).unwrap();
+    assert!(matches!(
+        acc_delp.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_delp.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    let dp_first = slice_chunk(&delp, 0, 2);
+    acc_delp
+        .update_delp_chunk(0, 2, &q_first, &dp_first)
+        .unwrap();
+    assert!(matches!(
+        acc_delp.finalize(),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_delp.finalize_with_consume(true),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    let dp_rest = slice_chunk(&delp, 2, nlev);
+    acc_delp
+        .update_delp_chunk(2, nlev, &q_rest, &dp_rest)
+        .unwrap();
+    let got_delp = acc_delp.finalize_with_consume(true).unwrap();
+    assert_close_slice(
+        &got_delp,
+        &ref_tco3,
+        1e-14,
+        "delp finalize_with_consume after recovery",
+    );
+}

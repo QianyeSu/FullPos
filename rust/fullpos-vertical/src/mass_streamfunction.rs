@@ -3130,6 +3130,12 @@ impl StreamingMassStreamfunctionState {
     /// form in a single `O(2D)` pass without re-reading 3D velocity chunks.
     pub fn finalize_with_barotropic(&self, barotropic_wind: Option<&[f64]>) -> Result<Vec<f64>> {
         ensure_not_consumed(self.consumed)?;
+        for s in &self.seams {
+            s.ensure_finalizable(
+                "StreamingMassStreamfunctionState::finalize_with_barotropic",
+                false,
+            )?;
+        }
         self.validate_barotropic_wind(barotropic_wind)?;
         let mut out = self.psi_accum.clone();
         self.finalize_msf_in_place(&mut out, &self.active_count, barotropic_wind)?;
@@ -3147,10 +3153,20 @@ impl StreamingMassStreamfunctionState {
         if !consume {
             return self.finalize_with_barotropic(barotropic_wind);
         }
+        for s in &self.seams {
+            s.ensure_finalizable(
+                "StreamingMassStreamfunctionState::finalize_with_barotropic_consume",
+                false,
+            )?;
+        }
         self.validate_barotropic_wind(barotropic_wind)?;
         let mut out = std::mem::take(&mut self.psi_accum);
         let cnt = std::mem::take(&mut self.active_count);
-        self.finalize_msf_in_place(&mut out, &cnt, barotropic_wind)?;
+        if let Err(err) = self.finalize_msf_in_place(&mut out, &cnt, barotropic_wind) {
+            self.psi_accum = out;
+            self.active_count = cnt;
+            return Err(err);
+        }
         drop(cnt);
         drop(std::mem::take(&mut self.poisoned));
         self.consumed = true;
@@ -4221,5 +4237,220 @@ mod tests {
                 "ascending full pressure parity mismatch at idx={i}: got={got}, expected={expected}"
             );
         }
+    }
+
+    #[test]
+    fn test_streaming_msf_rejects_incomplete_finalize_and_preserves_state() {
+        let hmap = unit_meridional_map();
+        let tc = ThermodynamicConstants::default();
+        let targets = [25_000.0, 50_000.0, 75_000.0];
+        let n_outer = 1;
+        let nlev = 4;
+        let ak = [0.0, 20_000.0, 45_000.0, 75_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.0, 0.0, 1.0];
+        let ps = [100_000.0];
+        let wind = [1.0, 2.0, -0.5, 1.5];
+
+        let ref_hyb = mass_streamfunction_hybrid(
+            &wind,
+            n_outer,
+            nlev,
+            &hmap,
+            &ak,
+            &bk,
+            &ps,
+            &targets,
+            BelowSurfacePolicy::Clamp,
+            false,
+            None,
+            &tc,
+        )
+        .unwrap();
+
+        let ak_rev: Vec<f64> = ak.iter().copied().rev().collect();
+        let bk_rev: Vec<f64> = bk.iter().copied().rev().collect();
+        let wind_rev: Vec<f64> = wind.iter().copied().rev().collect();
+
+        // Check TopDown, BottomUp, and reversed-hybrid streaming modes
+        let hyb_cases: [(&str, &[f64], &[f64], &[f64], StreamDirection); 4] = [
+            ("hyb_top_down", &ak, &bk, &wind, StreamDirection::TopDown),
+            ("hyb_bottom_up", &ak, &bk, &wind, StreamDirection::BottomUp),
+            (
+                "hyb_rev_top_down",
+                &ak_rev,
+                &bk_rev,
+                &wind_rev,
+                StreamDirection::TopDown,
+            ),
+            (
+                "hyb_rev_bottom_up",
+                &ak_rev,
+                &bk_rev,
+                &wind_rev,
+                StreamDirection::BottomUp,
+            ),
+        ];
+
+        for (label, ak_c, bk_c, w_c, dir) in hyb_cases {
+            let mut st = StreamingMassStreamfunctionState::new_hybrid(
+                n_outer,
+                nlev,
+                hmap.clone(),
+                ak_c,
+                bk_c,
+                &ps,
+                &targets,
+                dir,
+                BelowSurfacePolicy::Clamp,
+                false,
+                tc,
+            )
+            .unwrap();
+
+            // Zero-chunk finalize and finalize_with_barotropic_consume(true) must fail
+            assert!(
+                matches!(st.finalize(), Err(FullposError::InvalidArgument(_))),
+                "{label}: expected InvalidArgument on zero-chunk finalize"
+            );
+            assert!(
+                matches!(
+                    st.finalize_with_barotropic_consume(None, true),
+                    Err(FullposError::InvalidArgument(_))
+                ),
+                "{label}: expected InvalidArgument on zero-chunk consume finalize"
+            );
+
+            // Ingest first half only
+            let (first_range, rest_range) = match dir {
+                StreamDirection::TopDown => ((0, 2), (2, 4)),
+                StreamDirection::BottomUp => ((2, 4), (0, 2)),
+            };
+            st.update_chunk(
+                &w_c[first_range.0..first_range.1],
+                2,
+                Some(first_range.0),
+                Some(first_range.1),
+            )
+            .unwrap();
+
+            // Partial-chunk finalize and consume finalize must fail without corrupting state
+            assert!(
+                matches!(
+                    st.finalize_with_barotropic(None),
+                    Err(FullposError::InvalidArgument(_))
+                ),
+                "{label}: expected InvalidArgument on partial finalize"
+            );
+            assert!(
+                matches!(
+                    st.finalize_with_barotropic_consume(None, true),
+                    Err(FullposError::InvalidArgument(_))
+                ),
+                "{label}: expected InvalidArgument on partial consume finalize"
+            );
+
+            // Remaining chunk still succeeds and matches monolithic reference
+            st.update_chunk(
+                &w_c[rest_range.0..rest_range.1],
+                2,
+                Some(rest_range.0),
+                Some(rest_range.1),
+            )
+            .unwrap();
+            let got = st.finalize().unwrap();
+            let got_consume = st.finalize_with_barotropic_consume(None, true).unwrap();
+            for (i, ((&a, &b), &exp)) in got
+                .iter()
+                .zip(got_consume.iter())
+                .zip(ref_hyb.iter())
+                .enumerate()
+            {
+                assert!(
+                    (a - exp).abs() <= 1e-12 * (1.0 + exp.abs()),
+                    "{label}: finalize mismatch idx={i}: {a} vs {exp}"
+                );
+                assert!(
+                    (b - exp).abs() <= 1e-12 * (1.0 + exp.abs()),
+                    "{label}: consume finalize mismatch idx={i}: {b} vs {exp}"
+                );
+            }
+
+            // Reset restores premature-finalize rejection
+            st.reset();
+            assert!(
+                matches!(st.finalize(), Err(FullposError::InvalidArgument(_))),
+                "{label}: expected InvalidArgument after reset"
+            );
+        }
+
+        // 1D pressure streaming mode (BottomUp)
+        let p_full = [10_000.0, 35_000.0, 65_000.0, 90_000.0];
+        let ref_p1d = mass_streamfunction_pressure_1d(
+            &wind,
+            n_outer,
+            nlev,
+            &hmap,
+            &p_full,
+            true,
+            None,
+            Some(&targets),
+            BelowSurfacePolicy::Clamp,
+            false,
+            None,
+            &tc,
+        )
+        .unwrap();
+        let mut st_p1d = StreamingMassStreamfunctionState::new_pressure_1d(
+            n_outer,
+            nlev,
+            hmap.clone(),
+            &p_full,
+            true,
+            None,
+            &targets,
+            StreamDirection::BottomUp,
+            BelowSurfacePolicy::Clamp,
+            false,
+            tc,
+        )
+        .unwrap();
+        assert!(matches!(
+            st_p1d.finalize(),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        st_p1d
+            .update_chunk(&wind[2..4], 2, Some(2), Some(4))
+            .unwrap();
+        assert!(matches!(
+            st_p1d.finalize_with_barotropic_consume(None, true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        st_p1d
+            .update_chunk(&wind[0..2], 2, Some(0), Some(2))
+            .unwrap();
+        let got_p1d = st_p1d.finalize_with_barotropic_consume(None, true).unwrap();
+        for (i, (&a, &exp)) in got_p1d.iter().zip(ref_p1d.iter()).enumerate() {
+            assert!(
+                (a - exp).abs() <= 1e-12 * (1.0 + exp.abs()),
+                "p1d_bottom_up mismatch idx={i}: {a} vs {exp}"
+            );
+        }
+
+        // n_outer == 0 edge case remains finalizable
+        let st_empty_outer = StreamingMassStreamfunctionState::new_pressure_1d(
+            0,
+            nlev,
+            hmap,
+            &p_full,
+            true,
+            None,
+            &targets,
+            StreamDirection::TopDown,
+            BelowSurfacePolicy::Clamp,
+            false,
+            tc,
+        )
+        .unwrap();
+        assert!(st_empty_outer.finalize().unwrap().is_empty());
     }
 }
