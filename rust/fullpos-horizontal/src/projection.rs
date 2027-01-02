@@ -1561,15 +1561,18 @@ impl ProjectionSpec {
                         let phi = rz.asin();
                         let lam = ry.atan2(rx);
                         let cp = rx.hypot(ry);
-                        let (ca, sa) = if cp < 1.0e-12 {
-                            (1.0, 0.0)
+                        let (sl, cl) = if cp < 1.0e-12 {
+                            lam.sin_cos()
                         } else {
                             let inv_cp = 1.0 / cp;
-                            let sl = ry * inv_cp;
-                            let cl = rx * inv_cp;
-                            let c = -e_x_geo[0] * sl + e_x_geo[1] * cl;
-                            let s = -rz * (e_x_geo[0] * cl + e_x_geo[1] * sl) + cp * e_x_geo[2];
-                            let norm = c.hypot(s).max(1.0e-15);
+                            (ry * inv_cp, rx * inv_cp)
+                        };
+                        let c = -e_x_geo[0] * sl + e_x_geo[1] * cl;
+                        let s = -rz * (e_x_geo[0] * cl + e_x_geo[1] * sl) + cp * e_x_geo[2];
+                        let norm = c.hypot(s);
+                        let (ca, sa) = if norm < 1.0e-15 || !norm.is_finite() {
+                            (1.0, 0.0)
+                        } else {
                             (c / norm, s / norm)
                         };
                         la_r[ix] = phi * RAD2DEG;
@@ -2243,14 +2246,14 @@ impl PreparedProjection {
                 // Geographic local east & north basis vectors
                 let (sp, cp) = phi.sin_cos();
                 let (sl, cl) = lam.sin_cos();
-                let (ca, sa) = if cp < 1.0e-12 {
+                let e_lon = [-sl, cl, 0.0];
+                let e_lat = [-sp * cl, -sp * sl, cp];
+                let c = e_x_geo[0] * e_lon[0] + e_x_geo[1] * e_lon[1] + e_x_geo[2] * e_lon[2];
+                let s = e_x_geo[0] * e_lat[0] + e_x_geo[1] * e_lat[1] + e_x_geo[2] * e_lat[2];
+                let norm = c.hypot(s);
+                let (ca, sa) = if norm < 1.0e-15 || !norm.is_finite() {
                     (1.0, 0.0)
                 } else {
-                    let e_lon = [-sl, cl, 0.0];
-                    let e_lat = [-sp * cl, -sp * sl, cp];
-                    let c = e_x_geo[0] * e_lon[0] + e_x_geo[1] * e_lon[1] + e_x_geo[2] * e_lon[2];
-                    let s = e_x_geo[0] * e_lat[0] + e_x_geo[1] * e_lat[1] + e_x_geo[2] * e_lat[2];
-                    let norm = c.hypot(s).max(1.0e-15);
                     (c / norm, s / norm)
                 };
 
@@ -2308,17 +2311,13 @@ impl PreparedProjection {
                 } else {
                     0.0
                 };
-                let (ca, sa) = if cp < 1.0e-12 {
-                    (1.0, 0.0)
-                } else {
-                    let e_lon = [-sl, cl, 0.0];
-                    let e_lat = [-sp * cl, -sp * sl, cp];
-                    let m00 = dot3(sol.wx, e_lon);
-                    let m01 = dot3(sol.wy, e_lon);
-                    let m10 = dot3(sol.wx, e_lat);
-                    let m11 = dot3(sol.wy, e_lat);
-                    polar_decomp_cos_sin(m00, m10, m01, m11)
-                };
+                let e_lon = [-sl, cl, 0.0];
+                let e_lat = [-sp * cl, -sp * sl, cp];
+                let m00 = dot3(sol.wx, e_lon);
+                let m01 = dot3(sol.wy, e_lon);
+                let m10 = dot3(sol.wx, e_lat);
+                let m11 = dot3(sol.wy, e_lat);
+                let (ca, sa) = polar_decomp_cos_sin(m00, m10, m01, m11);
 
                 (
                     sol.phi * RAD2DEG,
@@ -4151,5 +4150,253 @@ mod tests {
         assert!((hs - he).abs() <= 1.0e-12 + 1.0e-10 * he);
         assert!((ks - ke).abs() <= 1.0e-12);
         assert!((mfs - mfe).abs() <= 1.0e-12 + 1.0e-10 * mfe);
+    }
+
+    fn reconstruct_wind_3d(
+        lat_deg: f64,
+        lon_deg: f64,
+        ca: f64,
+        sa: f64,
+        u_grid: f64,
+        v_grid: f64,
+    ) -> [f64; 3] {
+        let u_geo = ca * u_grid - sa * v_grid;
+        let v_geo = sa * u_grid + ca * v_grid;
+        let (sp, cp) = (lat_deg * DEG2RAD).sin_cos();
+        let (sl, cl) = (lon_deg * DEG2RAD).sin_cos();
+        let e_lon = [-sl, cl, 0.0];
+        let e_lat = [-sp * cl, -sp * sl, cp];
+        [
+            u_geo * e_lon[0] + v_geo * e_lat[0],
+            u_geo * e_lon[1] + v_geo * e_lat[1],
+            u_geo * e_lon[2] + v_geo * e_lat[2],
+        ]
+    }
+
+    fn angle_deg_3d(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let cr = cross3(a, b);
+        let cr_norm = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+        cr_norm.atan2(dot3(a, b)) * RAD2DEG
+    }
+
+    #[test]
+    fn rotated_latlon_polar_wind_rotation_is_continuous_and_matches_grid_eval() {
+        let cases = [
+            (-30.0_f64, 10.0_f64, 0.0_f64),
+            (-30.0_f64, 10.0_f64, 23.5_f64),
+            (-45.0_f64, 0.0_f64, 0.0_f64),
+            (-90.0_f64, 0.0_f64, 35.0_f64),
+        ];
+        let u_grid = 12.0_f64;
+        let v_grid = -5.0_f64;
+        let eps = 1.0e-5_f64;
+
+        for (sp_lat, sp_lon, rot_ang) in cases {
+            let probe = ProjectionSpec::RotatedLatLon {
+                south_pole_lat_deg: sp_lat,
+                south_pole_lon_deg: sp_lon,
+                angle_of_rotation_deg: rot_ang,
+                rlat_start_deg: 0.0,
+                rlon_start_deg: 0.0,
+                dlat_deg: 1.0,
+                dlon_deg: 1.0,
+                nx: 2,
+                ny: 2,
+            };
+            let (xs, ys) = probe.forward(&[90.0, -90.0], &[0.0, 0.0]).unwrap();
+
+            for (pole_idx, &pole_lat) in [90.0_f64, -90.0_f64].iter().enumerate() {
+                let x_pole = xs[pole_idx];
+                let y_pole = ys[pole_idx];
+                let spec = ProjectionSpec::RotatedLatLon {
+                    south_pole_lat_deg: sp_lat,
+                    south_pole_lon_deg: sp_lon,
+                    angle_of_rotation_deg: rot_ang,
+                    rlat_start_deg: y_pole - eps,
+                    rlon_start_deg: x_pole - eps,
+                    dlat_deg: eps,
+                    dlon_deg: eps,
+                    nx: 3,
+                    ny: 3,
+                };
+                let prep = spec.prepare().unwrap();
+                let geom = spec.grid_latlon_and_rotation().unwrap();
+
+                // Center cell (ix=1, iy=1) hits the geographic pole.
+                let center = 4_usize;
+                assert!(
+                    (geom.lats_deg[center] - pole_lat).abs() <= 1.0e-11,
+                    "pole_lat={pole_lat}: got {}",
+                    geom.lats_deg[center]
+                );
+
+                // Parity between grid_latlon_and_rotation (eval_rot_row) and inverse_with_rotation.
+                // At exact poles, O(1e-16) associativity differences in (rx, ry) can shift the
+                // coordinate-singular longitude `lam`, so `(ca, sa)` rotates accordingly while the
+                // reconstructed 3D wind vector must remain invariant.
+                for iy in 0..3 {
+                    for ix in 0..3 {
+                        let idx = iy * 3 + ix;
+                        let (x, y) = prep.grid_xy(ix, iy);
+                        let (lat_p, lon_p, ca_p, sa_p, mf_p) = prep.inverse_with_rotation(x, y);
+                        assert!(
+                            (geom.lats_deg[idx] - lat_p).abs() <= 2.0e-6,
+                            "lat mismatch: {} vs {}",
+                            geom.lats_deg[idx],
+                            lat_p
+                        );
+                        assert!((geom.map_factor[idx] - mf_p).abs() <= 1.0e-12);
+                        assert!((ca_p.hypot(sa_p) - 1.0).abs() <= 1.0e-14);
+                        assert!(
+                            (geom.cos_alpha[idx].hypot(geom.sin_alpha[idx]) - 1.0).abs() <= 1.0e-14
+                        );
+                        if idx != center && (geom.lats_deg[idx].abs() < 89.999_999) {
+                            let dlon =
+                                (geom.lons_deg[idx] - lon_p + 180.0).rem_euclid(360.0) - 180.0;
+                            assert!(dlon.abs() <= 1.0e-7, "dlon={dlon}");
+                            assert!((geom.cos_alpha[idx] - ca_p).abs() <= 1.0e-8);
+                            assert!((geom.sin_alpha[idx] - sa_p).abs() <= 1.0e-8);
+                        }
+                        let w_grid = reconstruct_wind_3d(
+                            geom.lats_deg[idx],
+                            geom.lons_deg[idx],
+                            geom.cos_alpha[idx],
+                            geom.sin_alpha[idx],
+                            u_grid,
+                            v_grid,
+                        );
+                        let w_pt = reconstruct_wind_3d(lat_p, lon_p, ca_p, sa_p, u_grid, v_grid);
+                        let parity_err = angle_deg_3d(w_grid, w_pt);
+                        assert!(
+                            parity_err <= 1.0e-6,
+                            "RotatedLatLon ({sp_lat}, {sp_lon}, {rot_ang}) pole={pole_lat} idx={idx}: grid vs point 3D wind parity err {parity_err} deg"
+                        );
+                    }
+                }
+
+                // 3D wind vector at the pole must match surrounding off-pole neighbors continuously.
+                let w_pole = reconstruct_wind_3d(
+                    geom.lats_deg[center],
+                    geom.lons_deg[center],
+                    geom.cos_alpha[center],
+                    geom.sin_alpha[center],
+                    u_grid,
+                    v_grid,
+                );
+                for &nbr in &[1_usize, 3, 5, 7] {
+                    let w_nbr = reconstruct_wind_3d(
+                        geom.lats_deg[nbr],
+                        geom.lons_deg[nbr],
+                        geom.cos_alpha[nbr],
+                        geom.sin_alpha[nbr],
+                        u_grid,
+                        v_grid,
+                    );
+                    let err_deg = angle_deg_3d(w_pole, w_nbr);
+                    assert!(
+                        err_deg <= 1.0e-3,
+                        "RotatedLatLon ({sp_lat}, {sp_lon}, {rot_ang}) pole={pole_lat} nbr={nbr}: wind dir jump {err_deg} deg"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn space_view_polar_wind_rotation_is_continuous_and_matches_grid_eval() {
+        let a = 6_371_229.0_f64;
+        let alt = 35_785_831.0_f64;
+        let u_grid = 9.0_f64;
+        let v_grid = 7.0_f64;
+        let eps = 1.0e-6_f64;
+
+        for sweep_axis in [SpaceViewSweep::Y, SpaceViewSweep::X] {
+            for (sat_lat, sat_lon, pole_lat) in
+                [(30.0_f64, 45.0_f64, 90.0_f64), (-30.0, 45.0, -90.0)]
+            {
+                let probe = ProjectionSpec::SpaceView {
+                    sat_lon_deg: sat_lon,
+                    sat_lat_deg: sat_lat,
+                    altitude: alt,
+                    sweep_axis,
+                    nx: 2,
+                    ny: 2,
+                    dx: 0.01,
+                    dy: 0.01,
+                    x0: 0.0,
+                    y0: 0.0,
+                    semi_major_axis: a,
+                    semi_minor_axis: a,
+                };
+                let (xs, ys) = probe.forward(&[pole_lat], &[0.0]).unwrap();
+                let x_pole = xs[0];
+                let y_pole = ys[0];
+                assert!(x_pole.is_finite() && y_pole.is_finite());
+
+                let spec = ProjectionSpec::SpaceView {
+                    sat_lon_deg: sat_lon,
+                    sat_lat_deg: sat_lat,
+                    altitude: alt,
+                    sweep_axis,
+                    nx: 3,
+                    ny: 3,
+                    dx: eps,
+                    dy: eps,
+                    x0: x_pole - eps,
+                    y0: y_pole - eps,
+                    semi_major_axis: a,
+                    semi_minor_axis: a,
+                };
+                let prep = spec.prepare().unwrap();
+                let geom = spec.grid_latlon_and_rotation().unwrap();
+
+                let center = 4_usize;
+                assert!(
+                    (geom.lats_deg[center] - pole_lat).abs() <= 1.0e-10,
+                    "sweep={sweep_axis:?} pole_lat={pole_lat}: got {}",
+                    geom.lats_deg[center]
+                );
+
+                // Parity between grid_latlon_and_rotation and inverse_with_rotation.
+                for iy in 0..3 {
+                    for ix in 0..3 {
+                        let idx = iy * 3 + ix;
+                        let (x, y) = prep.grid_xy(ix, iy);
+                        let (lat_p, lon_p, ca_p, sa_p, mf_p) = prep.inverse_with_rotation(x, y);
+                        assert!((geom.lats_deg[idx] - lat_p).abs() <= 1.0e-12);
+                        assert!((geom.lons_deg[idx] - lon_p).abs() <= 1.0e-12);
+                        assert!((geom.cos_alpha[idx] - ca_p).abs() <= 1.0e-12);
+                        assert!((geom.sin_alpha[idx] - sa_p).abs() <= 1.0e-12);
+                        assert!((geom.map_factor[idx] - mf_p).abs() <= 1.0e-12);
+                        assert!((ca_p.hypot(sa_p) - 1.0).abs() <= 1.0e-14);
+                    }
+                }
+
+                // 3D wind vector at the pole must match surrounding off-pole neighbors continuously.
+                let w_pole = reconstruct_wind_3d(
+                    geom.lats_deg[center],
+                    geom.lons_deg[center],
+                    geom.cos_alpha[center],
+                    geom.sin_alpha[center],
+                    u_grid,
+                    v_grid,
+                );
+                for &nbr in &[1_usize, 3, 5, 7] {
+                    let w_nbr = reconstruct_wind_3d(
+                        geom.lats_deg[nbr],
+                        geom.lons_deg[nbr],
+                        geom.cos_alpha[nbr],
+                        geom.sin_alpha[nbr],
+                        u_grid,
+                        v_grid,
+                    );
+                    let err_deg = angle_deg_3d(w_pole, w_nbr);
+                    assert!(
+                        err_deg <= 1.0e-2,
+                        "SpaceView sweep={sweep_axis:?} sat=({sat_lat}, {sat_lon}) pole={pole_lat} nbr={nbr}: wind dir jump {err_deg} deg"
+                    );
+                }
+            }
+        }
     }
 }
