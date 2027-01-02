@@ -35,7 +35,8 @@ grib = [
     "gribx>=0.5.0",
 ]
 zarr = [
-    "zarr>=3",
+    "zarr>=2.18,<3; python_version < '3.12'",
+    "zarr>=3; python_version >= '3.12'",
 ]
 dask = [
     "dask[array]",
@@ -51,7 +52,8 @@ all = [
     "netCDF4",
     "h5netcdf",
     "gribx>=0.5.0",
-    "zarr>=3",
+    "zarr>=2.18,<3; python_version < '3.12'",
+    "zarr>=3; python_version >= '3.12'",
     "dask[array]",
     "scipy",
     "pint",
