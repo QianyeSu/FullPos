@@ -780,8 +780,8 @@ def test_regridder_flat_masks_chunked_and_vector_parity(
         got_d = rg_got.regrid_values(in_arr, chunk_size=2).compute()
         assert np.array_equal(got_d, ref_d, equal_nan=True)
     else:
-        ref_c = rg_ref.regrid_chunked(u_vals, chunk_size=2)
-        got_c = rg_got.regrid_chunked(u_vals, chunk_size=2)
+        ref_c = rg_ref.apply_chunked(u_vals, batch_size=2, chunk_size=2)
+        got_c = rg_got.apply_chunked(u_vals, batch_size=2, chunk_size=2)
         assert np.array_equal(got_c, ref_c, equal_nan=True)
 
     chunks = (1, 2, nlat, nlon) if use_dask else None
@@ -805,8 +805,9 @@ def test_regridder_flat_masks_chunked_and_vector_parity(
         assert np.array_equal(
             np.asarray(got_s.values), np.asarray(ref_s.values), equal_nan=True
         )
-    ru_ref, rv_ref = rg_ref.apply_vector(u_da, v_da, chunk_size=2)
-    ru_got, rv_got = rg_got.apply_vector(u_da, v_da, chunk_size=2)
+    vec_chunks = None if use_dask else {"time": 1, "level": 2}
+    ru_ref, rv_ref = rg_ref.apply_vector(u_da, v_da, chunks=vec_chunks, chunk_size=2)
+    ru_got, rv_got = rg_got.apply_vector(u_da, v_da, chunks=vec_chunks, chunk_size=2)
     assert np.array_equal(
         np.asarray(ru_got.values), np.asarray(ru_ref.values), equal_nan=True
     )
