@@ -53,7 +53,7 @@ Install optional ecosystem stacks directly from PyPI:
    python -m pip install "fullpos[all]"    # io + grib + zarr + dask + scipy + units
    python -m pip install "fullpos[io]"     # netCDF4 + h5netcdf
    python -m pip install "fullpos[grib]"   # pure-Rust GRIB1/GRIB2 (gribx>=0.5.0)
-   python -m pip install "fullpos[zarr]"   # Zarr v3 out-of-core streaming (zarr>=3)
+   python -m pip install "fullpos[zarr]"   # Zarr out-of-core streaming (zarr>=3 on Python 3.12+; zarr>=2.18,<3 with automatic v2 fallback on Python 3.10–3.11)
    python -m pip install "fullpos[dask]"   # Dask lazy array support (dask[array])
    python -m pip install "fullpos[scipy]"  # SciPy sparse weights interop
    python -m pip install "fullpos[units]"  # Pint + pint-xarray physical unit awareness
