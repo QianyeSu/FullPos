@@ -650,3 +650,249 @@ def test_multi_outer_mixed_precision_and_singleton_edges(
         np.testing.assert_array_equal(packed, expected_2d)
         assert unpacked.dtype == np.dtype(dst_dt)
         np.testing.assert_array_equal(unpacked, src.astype(dst_dt))
+
+
+@pytest.mark.parametrize("layout", ["col_lev", "lev_col"])
+@pytest.mark.parametrize(
+    "src_dtype,dst_dtype",
+    [
+        (np.float32, np.float32),
+        (np.float64, np.float64),
+        (np.float32, np.float64),
+        (np.float64, np.float32),
+    ],
+)
+def test_pack_vertical_broadcast_views_and_special_floats_parity(
+    layout: str,
+    src_dtype: type[np.floating],
+    dst_dtype: type[np.floating],
+) -> None:
+    """Zero-stride broadcast views preserve bit-exact values (including NaN/Inf/-0.0) across all broadcast topologies."""
+    rng = np.random.default_rng(20270101)
+
+    def _populate_specials(a: np.ndarray) -> np.ndarray:
+        if a.size >= 4:
+            a.flat[0] = np.nan
+            a.flat[1] = np.inf
+            a.flat[2] = -np.inf
+            a.flat[3] = -0.0
+        return a
+
+    lead_base = _populate_specials(
+        rng.standard_normal((1, 24, 32, 16)).astype(src_dtype)
+    )
+    mid_base = _populate_specials(rng.standard_normal((16, 1, 24)).astype(src_dtype))
+    trail_base = _populate_specials(rng.standard_normal((24, 16, 1)).astype(src_dtype))
+    interleaved_base = _populate_specials(
+        rng.standard_normal((1, 8, 1, 12, 1)).astype(src_dtype)
+    )
+    vaxis_bcast_base = _populate_specials(
+        rng.standard_normal((12, 1, 16)).astype(src_dtype)
+    )
+    scalar_base = np.array([[[np.nan]]], dtype=src_dtype)
+    xpose_raw = _populate_specials(rng.standard_normal((16, 12, 18)).astype(src_dtype))
+    neg_raw = _populate_specials(rng.standard_normal((1, 16, 1)).astype(src_dtype))
+
+    cases: list[tuple[np.ndarray, int]] = [
+        (np.broadcast_to(lead_base, (4, 24, 32, 16)), -1),
+        (np.broadcast_to(mid_base, (16, 40, 24)), -1),
+        (np.broadcast_to(trail_base, (24, 16, 32)), 0),
+        (np.broadcast_to(interleaved_base, (3, 8, 5, 12, 4)), 1),
+        (np.broadcast_to(vaxis_bcast_base, (12, 20, 16)), 1),
+        (np.broadcast_to(scalar_base, (8, 32, 32)), 1),
+        (
+            np.broadcast_to(np.moveaxis(xpose_raw, 0, -1)[None, ...], (3, 12, 18, 16)),
+            -1,
+        ),
+        (np.broadcast_to(neg_raw[:, ::-1, :], (4, 16, 10)), 1),
+    ]
+
+    for view, v_axis in cases:
+        norm_ax = v_axis + view.ndim if v_axis < 0 else v_axis
+        moved = np.moveaxis(view, norm_ax, 0 if layout == "lev_col" else -1)
+        nlev = view.shape[norm_ax]
+        ncol = view.size // nlev
+        expected = np.ascontiguousarray(moved, dtype=dst_dtype).reshape(
+            (nlev, ncol) if layout == "lev_col" else (ncol, nlev)
+        )
+        with scoped_threads(4):
+            got = _column_layout.pack_vertical_2d(
+                view, v_axis, dst_dtype, layout=layout
+            )
+        assert got.flags.c_contiguous
+        assert got.dtype == np.dtype(dst_dtype)
+        assert got.shape == expected.shape
+        np.testing.assert_allclose(
+            got, expected, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("leading_shape", [(), (1,), (2,), (2, 3), (0,)])
+@pytest.mark.parametrize("v_axis", [None, 0, 1, 2])
+def test_sl3d_restore_vertical_axis_leading_dims_parity(
+    leading_shape: tuple[int, ...],
+    v_axis: int | None,
+) -> None:
+    """_restore_vertical_axis preserves arbitrary leading dimensions, C-contiguity, and exact values."""
+    from fullpos._vertical.sl3d import _restore_vertical_axis
+
+    rng = np.random.default_rng(20270102)
+    moved_q_shape = (5, 4, 6)
+    full_shape = leading_shape + moved_q_shape
+    nelem = int(np.prod(full_shape))
+    arr = rng.standard_normal(nelem).astype(np.float64).reshape(full_shape)
+    if nelem > 2:
+        arr.flat[1] = np.nan
+
+    restored = _restore_vertical_axis(
+        arr,
+        batch_shape=leading_shape,
+        moved_q_shape=moved_q_shape,
+        v_axis=v_axis,
+    )
+    if v_axis is None or v_axis == 0:
+        expected = arr
+    else:
+        offset = len(leading_shape)
+        expected = np.ascontiguousarray(np.moveaxis(arr, offset, offset + v_axis))
+
+    assert restored.flags.c_contiguous
+    assert restored.shape == expected.shape
+    np.testing.assert_array_equal(restored, expected)
+
+
+def test_migrated_vertical_and_ocean_helpers_delegate_to_native_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All five migrated modules delegate vertical transposes to native pack/unpack_vertical_2d with exact parity."""
+    from fullpos._vertical.conservative import vertical_conservative_remap
+    from fullpos._vertical.hybrid_dynamics import _reshape_chunk_to_2d
+    from fullpos._vertical.sl3d import (
+        _reorder_comad_for_vertical,
+        _reorder_query_for_vertical,
+        apply_qm_limiter,
+    )
+    from fullpos._vertical.vfe import _to_col_lev
+    from fullpos.ocean import _finalize_ocean_acc_output, _prepare_acc_dst_coords
+
+    counts = {"pack": 0, "unpack": 0}
+    real_pack = _column_layout._get_pack_vertical_2d()
+    real_unpack = _column_layout._get_unpack_vertical_2d()
+
+    def counted_pack(*args: object, **kwargs: object) -> np.ndarray:
+        counts["pack"] += 1
+        return real_pack(*args, **kwargs)
+
+    def counted_unpack(*args: object, **kwargs: object) -> np.ndarray:
+        counts["unpack"] += 1
+        return real_unpack(*args, **kwargs)
+
+    monkeypatch.setattr(_column_layout, "_get_pack_vertical_2d", lambda: counted_pack)
+    monkeypatch.setattr(
+        _column_layout, "_get_unpack_vertical_2d", lambda: counted_unpack
+    )
+
+    rng = np.random.default_rng(20270103)
+
+    # 1. vfe._to_col_lev
+    vfe_arr = rng.standard_normal((3, 7, 5)).astype(np.float64)
+    vfe_out = _to_col_lev(vfe_arr, 1, np.dtype(np.float64))
+    np.testing.assert_array_equal(
+        vfe_out, np.ascontiguousarray(np.moveaxis(vfe_arr, 1, -1)).reshape((15, 7))
+    )
+    assert counts["pack"] >= 1
+
+    # 2. hybrid_dynamics._reshape_chunk_to_2d
+    hd_before = counts["pack"]
+    hd_out = _reshape_chunk_to_2d(vfe_arr, ncol=15, chunk_nlev=7, vertical_axis=1)
+    np.testing.assert_array_equal(hd_out, vfe_out)
+    assert counts["pack"] > hd_before
+
+    # 3. sl3d query helpers and apply_qm_limiter
+    sl_before_p, sl_before_u = counts["pack"], counts["unpack"]
+    comad = rng.standard_normal((4, 6, 5)).astype(np.float64)
+    comad_reord = _reorder_comad_for_vertical(comad, 1)
+    assert comad_reord is not None
+    np.testing.assert_array_equal(
+        comad_reord, np.ascontiguousarray(np.moveaxis(comad, 1, 0)).reshape(-1)
+    )
+    la, lo, lv, mshape = _reorder_query_for_vertical(
+        comad.reshape(-1), comad.reshape(-1), comad.reshape(-1), comad.shape, 1
+    )
+    assert mshape == (6, 4, 5)
+    np.testing.assert_array_equal(la, comad_reord)
+    np.testing.assert_array_equal(lo, comad_reord)
+    np.testing.assert_array_equal(lv, comad_reord)
+
+    f_in = rng.standard_normal((4, 6, 5)).astype(np.float64)
+    f_min = f_in - 0.5
+    f_max = f_in + 0.5
+    limited = apply_qm_limiter(f_in, f_min, f_max, axis=1)
+    assert limited.shape == f_in.shape
+    assert limited.flags.c_contiguous
+    assert counts["pack"] >= sl_before_p + 7
+    assert counts["unpack"] >= sl_before_u + 1
+
+    # 4. ocean destination coord prep (broadcast float32 -> float64) & output finalize
+    oc_before_p, oc_before_u = counts["pack"], counts["unpack"]
+    dst_z_src = np.linspace(10.0, 500.0, 5, dtype=np.float32)[None, :] * np.ones(
+        (3, 1), dtype=np.float32
+    )
+    dst_2d, n_out = _prepare_acc_dst_coords(
+        method_kind="linear",
+        levels_arr=None,
+        dst_z=(dst_z_src, ("lat", "depth")),
+        dst_e=None,
+        dst_th=None,
+        base_dims=("time", "depth", "lat", "lon"),
+        vdim="depth",
+        outer_shape=(2,),
+        inner_shape=(3, 4),
+        eff_pos_down=True,
+    )
+    assert n_out == 5
+    assert dst_2d.shape == (24, 5)
+    assert dst_2d.dtype == np.float64
+    assert counts["pack"] > oc_before_p
+
+    class _StubAcc:
+        def __init__(self, arr_2d: np.ndarray) -> None:
+            self._arr = arr_2d
+
+        def finalize(self, consume: bool = True) -> np.ndarray:
+            return self._arr
+
+    stub_2d = rng.standard_normal((24, 5)).astype(np.float64)
+    fin = _finalize_ocean_acc_output(
+        _StubAcc(stub_2d),
+        outer_shape=(2,),
+        inner_shape=(3, 4),
+        axis=1,
+        nout=5,
+        out_dtype=np.dtype(np.float64),
+    )
+    assert fin.shape == (2, 5, 3, 4)
+    assert fin.flags.c_contiguous
+    np.testing.assert_array_equal(
+        fin, np.moveaxis(stub_2d.reshape((2, 3, 4, 5)), -1, 1)
+    )
+    assert counts["unpack"] > oc_before_u
+
+    # 5. conservative streaming remap with float32 3D target half-level pressures
+    cons_before_p = counts["pack"]
+    nlev, nout_c, nlat, nlon = 6, 4, 3, 4
+    p_src_1d = np.linspace(10000.0, 100000.0, nlev + 1, dtype=np.float64)
+    p_tgt_3d = np.linspace(10000.0, 100000.0, nout_c + 1, dtype=np.float32)[
+        :, None, None
+    ] * np.ones((1, nlat, nlon), dtype=np.float32)
+    vals_3d = rng.standard_normal((nlev, nlat, nlon)).astype(np.float64)
+    remapped = vertical_conservative_remap(
+        vals_3d,
+        source_half_pressures=p_src_1d,
+        target_half_pressures=p_tgt_3d,
+        axis=0,
+        auto_stream=True,
+    )
+    assert remapped.shape == (nout_c, nlat, nlon)
+    assert counts["pack"] > cons_before_p

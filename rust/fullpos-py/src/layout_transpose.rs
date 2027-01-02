@@ -3,8 +3,9 @@
 use std::mem::{align_of, ManuallyDrop};
 
 use fullpos_core::{
-    pack_c_contiguous, pack_strided, stitch_bytes_into, unpack_c_contiguous, unpack_strided_2d,
-    ColumnLayout, SyncConstBytePtr, SyncMutBytePtr, PAR_WORK_THRESHOLD,
+    pack_c_contiguous, pack_c_contiguous_copy, pack_strided, pack_strided_copy, stitch_bytes_into,
+    unpack_c_contiguous, unpack_strided_2d, ColumnLayout, SyncConstBytePtr, SyncMutBytePtr,
+    PAR_WORK_THRESHOLD,
 };
 use numpy::npyffi::NPY_ARRAY_WRITEABLE;
 use numpy::{
@@ -219,7 +220,7 @@ fn pack_pod<'py, T: Copy + Send + Sync>(
             unsafe { std::slice::from_raw_parts(data_ptr.cast::<T>(), nelem) }
         };
         Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
-            pack_c_contiguous(src_slice, n_outer, nlev, n_inner, layout, |x| x)
+            pack_c_contiguous_copy(src_slice, n_outer, nlev, n_inner, layout)
         }))
     } else {
         let shape = arr.shape().to_vec();
@@ -227,12 +228,12 @@ fn pack_pod<'py, T: Copy + Send + Sync>(
         let src_p = SyncConstBytePtr(data_ptr);
         Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
             // SAFETY: `src_p` points into the pinned NumPy array described by `shape` and `strides`.
-            unsafe { pack_strided::<T, T>(src_p, &shape, &strides, v_axis, layout, |x| x) }
+            unsafe { pack_strided_copy::<T>(src_p, &shape, &strides, v_axis, layout) }
         }))
     }
 }
 
-fn pack_cast<'py, S: Copy + Sync, D: Element + Copy + Send + Sync>(
+fn pack_cast<'py, S: Copy + Sync, D: Element + Copy + Send + Sync, F: Fn(S) -> D + Copy + Sync>(
     py: Python<'py>,
     arr: &Bound<'py, PyUntypedArray>,
     v_axis: usize,
@@ -240,7 +241,7 @@ fn pack_cast<'py, S: Copy + Sync, D: Element + Copy + Send + Sync>(
     n_outer: usize,
     n_inner: usize,
     layout: ColumnLayout,
-    cast: fn(S) -> D,
+    cast: F,
 ) -> PyResult<Vec<D>> {
     let nelem = arr.len();
     let data_ptr = untyped_data_ptr(arr)?;
@@ -261,7 +262,7 @@ fn pack_cast<'py, S: Copy + Sync, D: Element + Copy + Send + Sync>(
         let src_p = SyncConstBytePtr(data_ptr);
         Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
             // SAFETY: `src_p` points into the pinned NumPy array described by `shape` and `strides`.
-            unsafe { pack_strided::<S, D>(src_p, &shape, &strides, v_axis, layout, cast) }
+            unsafe { pack_strided::<S, D, F>(src_p, &shape, &strides, v_axis, layout, cast) }
         }))
     }
 }
@@ -398,15 +399,23 @@ fn pack_vertical_to_2d<'py>(
             into_c_pyarray2(py, casted, rows, cols)?
         }
         (DTypeKind::F64, DTypeKind::F32) => {
-            let v = pack_cast::<f64, f32>(py, arr, ax, nlev, n_outer, n_inner, col_layout, |x| {
-                x as f32
-            })?;
+            let v =
+                pack_cast::<f64, f32, _>(py, arr, ax, nlev, n_outer, n_inner, col_layout, |x| {
+                    x as f32
+                })?;
             into_c_pyarray2(py, v, rows, cols)?
         }
         (DTypeKind::F32, DTypeKind::F64) => {
-            let v = pack_cast::<f32, f64>(py, arr, ax, nlev, n_outer, n_inner, col_layout, |x| {
-                x as f64
-            })?;
+            let v = pack_cast::<f32, f64, _>(
+                py,
+                arr,
+                ax,
+                nlev,
+                n_outer,
+                n_inner,
+                col_layout,
+                f64::from,
+            )?;
             into_c_pyarray2(py, v, rows, cols)?
         }
         _ => unreachable!(),
