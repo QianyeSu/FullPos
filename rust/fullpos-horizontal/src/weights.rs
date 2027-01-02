@@ -1247,24 +1247,25 @@ pub(crate) fn is_stable_renorm_wsum(wsum: f64, abs_wsum: f64) -> bool {
     wsum.is_finite() && abs_wsum.is_finite() && wsum > 0.0 && wsum > RENORM_WSUM_REL_EPS * abs_wsum
 }
 
-/// Precompute `2 * RENORM_WSUM_REL_EPS * max(|w|)` once per batch or tile so masked rows
+/// Precompute `2 * RENORM_WSUM_REL_EPS * max(|w|)` once per batch so masked rows
 /// can prove renormalization stability inline in a single multiply-compare.
 ///
+/// Kept non-generic and `#[inline(never)]` so the scan always compiles at the kernel
+/// crate's optimization level rather than being inlined into size-optimized FFI wrappers.
 /// Returns `f64::INFINITY` if any weight is non-finite (`NaN` or `±inf`) or if
-/// `max(|w|) < 1e-290` (forcing exact cold verification without subnormal underflow).
-#[inline]
+/// `max(|w|)` falls outside `[1e-290, 1e290]`.
+#[inline(never)]
 pub(crate) fn precompute_renorm_eps_max_w(weights: &[f64]) -> f64 {
     let mut max_abs_w = 0.0_f64;
+    let mut any_bad = false;
     for &w in weights {
         let aw = w.abs();
-        if !aw.is_finite() {
-            return f64::INFINITY;
-        }
+        any_bad |= !aw.is_finite();
         if aw > max_abs_w {
             max_abs_w = aw;
         }
     }
-    if max_abs_w >= 1.0e-290 {
+    if !any_bad && (1.0e-290..=1.0e290).contains(&max_abs_w) {
         (2.0 * RENORM_WSUM_REL_EPS) * max_abs_w
     } else {
         f64::INFINITY
@@ -1425,7 +1426,7 @@ fn eval_csr_row_missing_bounded<T: FullposFloat>(
     if n_missing == 0 && !always_normalize {
         return T::from_f64(acc);
     }
-    let fast_ok = wsum.is_finite() && wsum > 0.0 && wsum > fast_eps_max_w * (ws.len() as f64);
+    let fast_ok = wsum.is_finite() && wsum > fast_eps_max_w * (ws.len() as f64);
     if n_missing == cols.len()
         || (check_heaviest && heaviest_missing)
         || (!fast_ok && !eval_csr_row_missing_is_stable(wsum, src, mask, cols, ws))
@@ -1530,17 +1531,9 @@ fn eval_csr_field<T: FullposFloat>(
     parallelize_inner: bool,
     oob: &AtomicBool,
     bad_rp: &AtomicBool,
+    fast_eps_max_w: f64,
 ) {
     let n_tgt = out.len();
-    let fast_eps_max_w = if mask.is_some()
-        && matches!(
-            mode,
-            MissingValueMode::Renormalize | MissingValueMode::MissingIfHeaviest
-        ) {
-        precompute_renorm_eps_max_w(weights)
-    } else {
-        f64::INFINITY
-    };
     if parallelize_inner && should_parallelize(n_tgt) {
         let tile = target_tile_size();
         par_chunks_mut(out, tile, true, |start, chunk| {
@@ -1935,6 +1928,15 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
     let bad_rp = AtomicBool::new(false);
     let nan = T::from_f64(f64::NAN);
     let tile_size = target_tile_size();
+    let fast_eps_max_w = if src_mask.is_some()
+        && matches!(
+            missing_mode,
+            MissingValueMode::Renormalize | MissingValueMode::MissingIfHeaviest
+        ) {
+        precompute_renorm_eps_max_w(weights)
+    } else {
+        f64::INFINITY
+    };
 
     // Target-row-tiled SpMM fast path: streams in bounded field slabs and bounded waves of
     // `tile_size` target rows with a single reusable flat slice buffer (zero `Vec<Vec<...>>`).
@@ -1953,6 +1955,7 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
                 nfields == 1,
                 &oob,
                 &bad_rp,
+                fast_eps_max_w,
             );
         }
     } else if nfields >= 2 && src_mask.is_none() && missing_mode != MissingValueMode::Heaviest {
@@ -1991,6 +1994,7 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
                     true,
                     &oob,
                     &bad_rp,
+                    f64::INFINITY,
                 );
                 continue;
             }
@@ -2063,6 +2067,7 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
                     par_inner,
                     &oob,
                     &bad_rp,
+                    fast_eps_max_w,
                 );
             });
         } else {
@@ -2090,6 +2095,7 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
                     nfields == 1,
                     &oob,
                     &bad_rp,
+                    fast_eps_max_w,
                 );
             }
         }

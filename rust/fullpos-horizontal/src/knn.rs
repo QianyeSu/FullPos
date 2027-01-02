@@ -2085,6 +2085,15 @@ impl KnnPlan {
                 col_idx,
                 weights,
             } => {
+                let fast_eps_max_w = if src_mask.is_some()
+                    && matches!(
+                        missing_mode,
+                        MissingValueMode::Renormalize | MissingValueMode::MissingIfHeaviest
+                    ) {
+                    precompute_renorm_eps_max_w(weights)
+                } else {
+                    f64::INFINITY
+                };
                 let eval_range = |base: usize, out_slice: &mut [T]| {
                     if missing_mode == MissingValueMode::Heaviest {
                         for (k, dst) in out_slice.iter_mut().enumerate() {
@@ -2139,7 +2148,6 @@ impl KnnPlan {
                         } else {
                             let check_heaviest =
                                 missing_mode == MissingValueMode::MissingIfHeaviest;
-                            let fast_eps_max_w = precompute_renorm_eps_max_w(weights);
                             for (k, dst) in out_slice.iter_mut().enumerate() {
                                 let t = base + k;
                                 let start = row_ptr[t] as usize;
@@ -2174,7 +2182,6 @@ impl KnnPlan {
                                 } else {
                                     let n_entries = end - start;
                                     let fast_ok = wsum.is_finite()
-                                        && wsum > 0.0
                                         && wsum > fast_eps_max_w * (n_entries as f64);
                                     let bad_wsum = n_missing == n_entries
                                         || (check_heaviest && heaviest_missing)
