@@ -717,7 +717,8 @@ impl SpherePoly {
     }
 }
 
-/// Exact `[z_min, z_max]` of a spherical convex polygon (including bowed great-circle arcs).
+/// Exact `[z_min, z_max]` of a CCW spherical convex polygon (including bowed great-circle arcs
+/// and interior pole extrema).
 #[inline]
 fn poly_z_bounds(verts: &[[f64; 3]]) -> (f64, f64) {
     let mut z_min = 1.0_f64;
@@ -727,10 +728,14 @@ fn poly_z_bounds(verts: &[[f64; 3]]) -> (f64, f64) {
         z_max = z_max.max(v[2]);
     }
     let len = verts.len();
+    let mut north_all_in = len >= 3;
+    let mut north_any_strict = false;
+    let mut south_all_in = len >= 3;
+    let mut south_any_strict = false;
     for k in 0..len {
         let a = verts[k];
         let b = verts[(k + 1) % len];
-        // Normal to the plane of the great circle a -> b
+        // Normal to the plane of the great circle a -> b (inward for CCW spherical polygons).
         let n = cross3(a, b);
         let n_len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         if n_len <= 1.0e-15 {
@@ -739,6 +744,16 @@ fn poly_z_bounds(verts: &[[f64; 3]]) -> (f64, f64) {
         // The point on the great circle with extreme z lies in span(a, b) with tangent z == 0,
         // i.e. p_ext = +/- norm(z_hat - (z_hat . n_hat) n_hat) = +/- norm((-nx*nz, -ny*nz, 1 - nz^2)).
         let nz = n[2] / n_len;
+        if nz < -1.0e-12 {
+            north_all_in = false;
+        } else if nz > 1.0e-12 {
+            north_any_strict = true;
+        }
+        if nz > 1.0e-12 {
+            south_all_in = false;
+        } else if nz < -1.0e-12 {
+            south_any_strict = true;
+        }
         let one_m_nz2 = 1.0 - nz * nz;
         if one_m_nz2 <= 1.0e-15 {
             continue;
@@ -752,6 +767,12 @@ fn poly_z_bounds(verts: &[[f64; 3]]) -> (f64, f64) {
                 z_max = z_max.max(p[2]);
             }
         }
+    }
+    if north_all_in && north_any_strict {
+        z_max = 1.0;
+    }
+    if south_all_in && south_any_strict {
+        z_min = -1.0;
     }
     (z_min.clamp(-1.0, 1.0), z_max.clamp(-1.0, 1.0))
 }
@@ -2131,6 +2152,281 @@ mod tests {
                     (mass_src - mass_tgt).abs() < 1.0e-12,
                     "n={n} layout={layout:?}: mass_src={mass_src}, mass_tgt={mass_tgt}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn poly_z_bounds_handles_interior_poles_non_polar_and_degenerate_edges() {
+        for layout in [
+            CubedSphereLayout::Equiangular,
+            CubedSphereLayout::Equidistant,
+        ] {
+            for n in [1_usize, 3, 5] {
+                let (_, edge_1d) = gnomonic_1d_axes(n, layout);
+                let mid = n / 2;
+
+                // Panel 4 center cell strictly contains the North Pole (+Z).
+                let np_quad = cubed_cell_quad(&edge_1d, 4, mid, mid);
+                let (np_lo, np_hi) = quad_z_bounds(np_quad);
+                assert_eq!(np_hi, 1.0, "{layout:?} C{n} panel 4 center z_max");
+                assert!(np_lo > 0.0 && np_lo < 1.0);
+                assert_eq!(poly_z_bounds(&np_quad), (np_lo, np_hi));
+
+                // Panel 5 center cell strictly contains the South Pole (-Z).
+                let sp_quad = cubed_cell_quad(&edge_1d, 5, mid, mid);
+                let (sp_lo, sp_hi) = quad_z_bounds(sp_quad);
+                assert_eq!(sp_lo, -1.0, "{layout:?} C{n} panel 5 center z_min");
+                assert!(sp_hi < 0.0 && sp_hi > -1.0);
+                assert_eq!(poly_z_bounds(&sp_quad), (sp_lo, sp_hi));
+
+                // Non-polar cells on all panels must not expand to +/-1.0.
+                if n > 1 {
+                    for panel in 0..6 {
+                        for j in 0..n {
+                            for i in 0..n {
+                                if (panel == 4 || panel == 5) && i == mid && j == mid {
+                                    continue;
+                                }
+                                let q = cubed_cell_quad(&edge_1d, panel, j, i);
+                                let (z_lo, z_hi) = quad_z_bounds(q);
+                                assert!(
+                                    z_hi < 1.0 - 1.0e-6,
+                                    "{layout:?} C{n} p={panel} ({j},{i}) unexpected z_max={z_hi}"
+                                );
+                                assert!(
+                                    z_lo > -1.0 + 1.0e-6,
+                                    "{layout:?} C{n} p={panel} ({j},{i}) unexpected z_min={z_lo}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Degenerate polygons (< 3 vertices) must not trigger pole expansion.
+        let (two_lo, two_hi) = poly_z_bounds(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        assert!(two_lo.abs() < 1.0e-12 && two_hi.abs() < 1.0e-12);
+
+        // Degenerate meridian-only polygon (all edges have nz == 0) must not expand to +/-1.0.
+        let z_mid = 0.5_f64;
+        let r_mid = (1.0 - z_mid * z_mid).sqrt();
+        let meridian_poly = [
+            [r_mid, 0.0, z_mid],
+            [1.0, 0.0, 0.0],
+            [r_mid, 0.0, -z_mid],
+            [1.0, 0.0, 0.0],
+        ];
+        let (m_lo, m_hi) = poly_z_bounds(&meridian_poly);
+        assert!((m_lo + z_mid).abs() < 1.0e-12 && (m_hi - z_mid).abs() < 1.0e-12);
+
+        // Equatorial hemisphere triangles (nz == +/-1, one_m_nz2 == 0) still detect interior poles.
+        let eq_ccw = [
+            [1.0, 0.0, 0.0],
+            [-0.5, 0.75_f64.sqrt(), 0.0],
+            [-0.5, -0.75_f64.sqrt(), 0.0],
+        ];
+        let (eq_n_lo, eq_n_hi) = poly_z_bounds(&eq_ccw);
+        assert!(eq_n_lo.abs() < 1.0e-12 && eq_n_hi == 1.0);
+        let eq_cw = [eq_ccw[0], eq_ccw[2], eq_ccw[1]];
+        let (eq_s_lo, eq_s_hi) = poly_z_bounds(&eq_cw);
+        assert!(eq_s_lo == -1.0 && eq_s_hi.abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn odd_cubed_sphere_conservative_csr_preserves_polar_caps_all_targets() {
+        let regular_ll_5deg = {
+            let nlat = 36_usize;
+            let nlon = 72_usize;
+            let dlat = PI / (nlat as f64);
+            let dlon = TWO_PI / (nlon as f64);
+            let lats_rad: Vec<f64> = (0..nlat)
+                .map(|j| HALF_PI - ((j as f64) + 0.5) * dlat)
+                .collect();
+            let lons_rad: Vec<f64> = (0..nlon).map(|i| (i as f64) * dlon).collect();
+            let lat_bounds_rad: Vec<f64> =
+                (0..=nlat).map(|j| HALF_PI - (j as f64) * dlat).collect();
+            let lon_bounds_rad: Vec<f64> = (0..=nlon).map(|i| ((i as f64) - 0.5) * dlon).collect();
+            ConservativeGrid::RegularLatLon {
+                lats_rad,
+                lons_rad,
+                lat_bounds_rad: Some(lat_bounds_rad),
+                lon_bounds_rad: Some(lon_bounds_rad),
+            }
+        };
+
+        let gaussian_rings = {
+            let nlat = 18_usize;
+            let lats_rad: Vec<f64> = (0..nlat)
+                .map(|j| HALF_PI - ((j as f64) + 0.5) * PI / (nlat as f64))
+                .collect();
+            let nloen: Vec<usize> = (0..nlat)
+                .map(|j| {
+                    let ring_from_pole = j.min(nlat - 1 - j);
+                    16 + 4 * ring_from_pole
+                })
+                .collect();
+            ConservativeGrid::GaussianRings {
+                lats_rad,
+                nloen,
+                lon0_rad: 0.0,
+                lat_bounds_rad: None,
+            }
+        };
+
+        let healpix_grid =
+            ConservativeGrid::Healpix(HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap());
+
+        let targets = [
+            ("RegularLatLon", regular_ll_5deg),
+            ("GaussianRings", gaussian_rings),
+            ("Healpix", healpix_grid),
+        ];
+
+        for (target_name, cg) in &targets {
+            let cg_areas = crate::conservative::grid_cell_areas(cg).unwrap();
+            let n_cg = cg_areas.len();
+            let ones_cg = vec![1.0_f64; n_cg];
+
+            for layout in [
+                CubedSphereLayout::Equiangular,
+                CubedSphereLayout::Equidistant,
+            ] {
+                for n in [1_usize, 3, 5] {
+                    let cs = CubedSphereSpec::new(n, layout, RA).unwrap();
+                    let cs_areas = cs.cell_areas_sr();
+                    let n_cs = cs.npoints();
+                    let mid = n / 2;
+                    let np_idx = 4 * n * n + mid * n + mid;
+                    let sp_idx = 5 * n * n + mid * n + mid;
+
+                    // Forward: CubedSphere -> Target
+                    let csr_fwd = build_cubed_sphere_conservative_csr(
+                        &CubedSphereOrConservative::CubedSphere(cs),
+                        &CubedSphereOrConservative::Conservative(cg.clone()),
+                    )
+                    .unwrap();
+                    let zero_weight_rows = (0..n_cg)
+                        .filter(|&r| csr_fwd.row_ptr[r] == csr_fwd.row_ptr[r + 1])
+                        .count();
+                    assert_eq!(
+                        zero_weight_rows, 0,
+                        "fwd {target_name} {layout:?} C{n}: {zero_weight_rows} empty target rows"
+                    );
+
+                    let ones_cs = vec![1.0_f64; n_cs];
+                    let out_ones_cg = apply_csr_batch(
+                        &csr_fwd.row_ptr,
+                        &csr_fwd.col_idx,
+                        &csr_fwd.weights,
+                        n_cs,
+                        &ones_cs,
+                        1,
+                        None,
+                        MissingValueMode::MissingIfAll,
+                    )
+                    .unwrap();
+                    for (idx, &v) in out_ones_cg.iter().enumerate() {
+                        assert!(
+                            (v - 1.0).abs() < 1.0e-10,
+                            "fwd const {target_name} {layout:?} C{n} cell={idx}: v={v}"
+                        );
+                    }
+
+                    // Polar-cap mass conservation (North & South Pole center cells).
+                    for (pole_name, pole_idx) in [("NP", np_idx), ("SP", sp_idx)] {
+                        let mut pulse = vec![0.0_f64; n_cs];
+                        pulse[pole_idx] = 1.0;
+                        let remapped = apply_csr_batch(
+                            &csr_fwd.row_ptr,
+                            &csr_fwd.col_idx,
+                            &csr_fwd.weights,
+                            n_cs,
+                            &pulse,
+                            1,
+                            None,
+                            MissingValueMode::MissingIfAll,
+                        )
+                        .unwrap();
+                        let mass_src = cs_areas[pole_idx];
+                        let mass_tgt: f64 = remapped
+                            .iter()
+                            .zip(cg_areas.iter())
+                            .map(|(v, a)| v * a)
+                            .sum();
+                        let rel_err = (mass_src - mass_tgt).abs() / mass_src;
+                        assert!(
+                            rel_err < 1.0e-10,
+                            "fwd {pole_name} {target_name} {layout:?} C{n}: src={mass_src}, tgt={mass_tgt}, rel={rel_err}"
+                        );
+                    }
+
+                    // Reverse: Target -> CubedSphere
+                    let csr_rev = build_cubed_sphere_conservative_csr(
+                        &CubedSphereOrConservative::Conservative(cg.clone()),
+                        &CubedSphereOrConservative::CubedSphere(cs),
+                    )
+                    .unwrap();
+                    let zero_cs_rows = (0..n_cs)
+                        .filter(|&r| csr_rev.row_ptr[r] == csr_rev.row_ptr[r + 1])
+                        .count();
+                    assert_eq!(
+                        zero_cs_rows, 0,
+                        "rev {target_name} {layout:?} C{n}: {zero_cs_rows} empty CS rows"
+                    );
+
+                    let out_ones_cs = apply_csr_batch(
+                        &csr_rev.row_ptr,
+                        &csr_rev.col_idx,
+                        &csr_rev.weights,
+                        n_cg,
+                        &ones_cg,
+                        1,
+                        None,
+                        MissingValueMode::MissingIfAll,
+                    )
+                    .unwrap();
+                    for (idx, &v) in out_ones_cs.iter().enumerate() {
+                        assert!(
+                            (v - 1.0).abs() < 1.0e-10,
+                            "rev const {target_name} {layout:?} C{n} cell={idx}: v={v}"
+                        );
+                    }
+
+                    // Reverse polar-cap mass conservation: pulse on first & last target cells (poles).
+                    let mut polar_pulse = vec![0.0_f64; n_cg];
+                    polar_pulse[0] = 1.0;
+                    polar_pulse[n_cg - 1] = 1.0;
+                    let remapped_cs = apply_csr_batch(
+                        &csr_rev.row_ptr,
+                        &csr_rev.col_idx,
+                        &csr_rev.weights,
+                        n_cg,
+                        &polar_pulse,
+                        1,
+                        None,
+                        MissingValueMode::MissingIfAll,
+                    )
+                    .unwrap();
+                    let mass_src = cg_areas[0] + cg_areas[n_cg - 1];
+                    let mass_tgt: f64 = remapped_cs
+                        .iter()
+                        .zip(cs_areas.iter())
+                        .map(|(v, a)| v * a)
+                        .sum();
+                    let rel_err = (mass_src - mass_tgt).abs() / mass_src;
+                    assert!(
+                        rel_err < 1.0e-10,
+                        "rev polar mass {target_name} {layout:?} C{n}: src={mass_src}, tgt={mass_tgt}, rel={rel_err}"
+                    );
+                    assert!(
+                        remapped_cs[np_idx] > 0.0 && remapped_cs[sp_idx] > 0.0,
+                        "rev polar cells {target_name} {layout:?} C{n}: np={}, sp={}",
+                        remapped_cs[np_idx],
+                        remapped_cs[sp_idx]
+                    );
+                }
             }
         }
     }
