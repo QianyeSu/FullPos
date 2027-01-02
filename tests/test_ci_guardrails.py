@@ -1167,17 +1167,26 @@ def test_tool_version_parity_stdlib_fallbacks(
         "        with:\n"
         "          version: 0.17.6 # unquoted\n"
         "        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89\n"
+        "      - with:\n"
+        "          version: '0.17.6'\n"
+        "        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89\n"
     )
     _write_tool_version_parity_fixture(tmp_path, ci_workflow_text=ci_with_decoy)
     assert guardrails.scan_tool_version_parity(tmp_path) == []
     assert guardrails.scan_tool_version_parity(REPO_ROOT) == []
 
-    # Fallback must also catch mismatched and missing versions.
-    bad_ci = ci_with_decoy.replace("version: '0.17.6'", "version: '0.17.5'").replace(
-        "          version: 0.17.6 # unquoted\n", ""
+    # Fallback must also catch mismatched and missing versions (including `- with:` steps).
+    bad_ci = (
+        ci_with_decoy.replace("version: '0.17.6'", "version: '0.17.5'", 1)
+        .replace("          version: 0.17.6 # unquoted\n", "")
+        .replace(
+            "      - with:\n          version: '0.17.6'\n",
+            "      - with:\n          version: '0.17.4'\n",
+        )
     )
     _write_tool_version_parity_fixture(tmp_path, ci_workflow_text=bad_ci)
     errs = guardrails.scan_tool_version_parity(tmp_path)
     assert any("ruff version mismatch" in e and "'0.17.5'" in e for e in errs)
+    assert any("ruff version mismatch" in e and "'0.17.4'" in e for e in errs)
     assert any("missing 'with.version' input" in e for e in errs)
-    assert len(errs) == 2
+    assert len(errs) == 3

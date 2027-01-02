@@ -2595,7 +2595,8 @@ def _extract_ruff_action_steps_fallback(
             after_dash = stripped[1:].lstrip()
             kv_match = re.match(r"^([A-Za-z0-9_-]+):(.*)$", after_dash)
             if kv_match:
-                _consume_step_kv(kv_match.group(1), kv_match.group(2), indent)
+                key_indent = indent + (len(stripped) - len(after_dash))
+                _consume_step_kv(kv_match.group(1), kv_match.group(2), key_indent)
             continue
 
         if not in_step:
