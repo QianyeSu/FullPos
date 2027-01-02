@@ -56,6 +56,7 @@ from ._lazy_blocks import (
 from ._level_order import hybrid_levels_reversed
 from ._shape_utils import shapes_equal
 from ._stream_dispatch import (
+    TargetPressureCache,
     align_surface_pressure,
     build_vertical_operator_profile,
     dispatch_geopotential_interp,
@@ -2124,6 +2125,7 @@ def _compute_derived_geopotential_column_target(
     extrap_config: PpExtrapConfigLike = None,
     lazy_spec: TargetPressureSpec | None = None,
     lazy_aux: Sequence[tuple[Any, bool]] = (),
+    tp_cache: TargetPressureCache | None = None,
 ) -> xr.DataArray:
     """Diagnose derived `z`/`gh` on arbitrary per-column target pressures via native `column_pressure_ppgeop`."""
     tc = coerce_constants(constants)
@@ -2185,6 +2187,7 @@ def _compute_derived_geopotential_column_target(
         lazy_spec=lazy_spec,
         lazy_aux=lazy_aux,
         lazy_kernel_name="column_pressure_ppgeop",
+        tp_cache=tp_cache,
     )
 
     return _wrap_geopotential_output(
