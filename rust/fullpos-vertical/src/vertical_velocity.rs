@@ -31,7 +31,8 @@ use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, layer_overlap, prepare_nd_full_col,
     prepare_nd_half_col, reset_vec_with, resolve_col_bounds, validate_coord_empty_full,
     validate_coord_empty_half, validate_coord_empty_hybrid, validate_surface_pressures, FloatSlice,
-    NdColStatus, NdPressureScratch, RowBuf, StreamingAccumulator, StreamingMemoryEstimate,
+    NdColStatus, NdPressureScratch, OptionalPresenceLock, RowBuf, StreamingAccumulator,
+    StreamingMemoryEstimate,
 };
 
 /// Physical output quantity for continuity [`vertical_velocity_strided`].
@@ -1359,6 +1360,8 @@ pub struct StreamingVerticalVelocityState {
     prev_ug: Vec<f64>,
     prev_t: Vec<f64>,
     prev_q: Option<Vec<f64>>,
+    has_ug: OptionalPresenceLock,
+    has_q: OptionalPresenceLock,
     consumed: bool,
 }
 
@@ -1445,6 +1448,8 @@ impl StreamingVerticalVelocityState {
             prev_ug,
             prev_t,
             prev_q: None,
+            has_ug: OptionalPresenceLock::new(),
+            has_q: OptionalPresenceLock::new(),
             consumed: false,
         })
     }
@@ -1529,6 +1534,8 @@ impl StreamingVerticalVelocityState {
             prev_ug: Vec::new(),
             prev_t,
             prev_q: None,
+            has_ug: OptionalPresenceLock::new(),
+            has_q: OptionalPresenceLock::new(),
             consumed: false,
         })
     }
@@ -1621,6 +1628,8 @@ impl StreamingVerticalVelocityState {
         if let Some(ref mut pq) = self.prev_q {
             reset_vec_with(pq, ncol, 0.0);
         }
+        self.has_ug.reset();
+        self.has_q.reset();
         self.consumed = false;
     }
 
@@ -1745,6 +1754,20 @@ impl StreamingVerticalVelocityState {
                 }
             }
         }
+        let has_ug = !matches!(ug_src, UgSource::None);
+        self.has_ug.validate(
+            has_ug,
+            "u_grad_lnps_chunk",
+            "StreamingVerticalVelocityState",
+        )?;
+        let has_q = specific_humidity_chunk.is_some();
+        if self.config.output == VerticalVelocityOutput::W {
+            self.has_q.validate(
+                has_q,
+                "specific_humidity_chunk",
+                "StreamingVerticalVelocityState",
+            )?;
+        }
 
         let (ks, ke) = self
             .cumsum
@@ -1771,6 +1794,10 @@ impl StreamingVerticalVelocityState {
             tile_w,
             TypeId::of::<T>() == TypeId::of::<f32>(),
         )?;
+        self.has_ug.commit(has_ug);
+        if self.config.output == VerticalVelocityOutput::W {
+            self.has_q.commit(has_q);
+        }
 
         out_buf.into_vec()
     }
@@ -5259,5 +5286,126 @@ mod tests {
             .finalize_surface_pressure_tendency()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn streaming_vertical_velocity_enforces_optional_presence_consistency() {
+        let ak = [0.0, 2000.0, 1000.0, 500.0, 0.0];
+        let bk = [0.0, 0.2, 0.5, 0.8, 1.0];
+        let ps = [100_000.0, 101_000.0];
+        let ncol = ps.len();
+        let nlev = 4;
+        let tc = ThermodynamicConstants::default();
+        let cfg_w = VerticalVelocityConfig {
+            output: VerticalVelocityOutput::W,
+            level_location: LevelLocation::Half,
+            skipna: false,
+        };
+        let mut state = StreamingVerticalVelocityState::new_hybrid(
+            ncol, nlev, 1, &ak, &bk, &ps, None, cfg_w, tc,
+        )
+        .unwrap();
+
+        let div_c = vec![1e-5_f64; ncol * 2];
+        let ug_c = vec![2e-6_f64; ncol * 2];
+        let t_c = vec![270.0_f64; ncol * 2];
+        let q_c = vec![0.005_f64; ncol * 2];
+
+        // Failed first-chunk validation must not prematurely lock has_ug or has_q.
+        assert!(matches!(
+            state.update_chunk(
+                &div_c[..1],
+                Some(&ug_c),
+                Some(&t_c),
+                Some(&q_c),
+                2,
+                Some(0),
+                Some(2),
+            ),
+            Err(FullposError::DimensionMismatch { .. })
+        ));
+        assert_eq!(state.steps_done(), 0);
+
+        // Retry chunk 1 cleanly with None/None; locks both to None.
+        state
+            .update_chunk(&div_c, None, Some(&t_c), None, 2, Some(0), Some(2))
+            .unwrap();
+        assert_eq!(state.steps_done(), 2);
+
+        // None -> Some for specific_humidity_chunk must fail without advancing steps_done.
+        let err_q = state
+            .update_chunk(&div_c, None, Some(&t_c), Some(&q_c), 2, Some(2), Some(4))
+            .unwrap_err();
+        assert!(matches!(err_q, FullposError::InvalidArgument(_)));
+        assert_eq!(state.steps_done(), 2);
+
+        // None -> Some for u_grad_lnps_chunk must fail without advancing steps_done.
+        let err_ug = state
+            .update_chunk(&div_c, Some(&ug_c), Some(&t_c), None, 2, Some(2), Some(4))
+            .unwrap_err();
+        assert!(matches!(err_ug, FullposError::InvalidArgument(_)));
+        assert_eq!(state.steps_done(), 2);
+
+        // Consistent None/None continuation still succeeds.
+        state
+            .update_chunk(&div_c, None, Some(&t_c), None, 2, Some(2), Some(4))
+            .unwrap();
+        assert_eq!(state.steps_done(), 4);
+
+        // reset() clears presence locks so the accumulator can be reused with Some/Some.
+        state.reset();
+        state
+            .update_chunk(
+                &div_c,
+                Some(&ug_c),
+                Some(&t_c),
+                Some(&q_c),
+                2,
+                Some(0),
+                Some(2),
+            )
+            .unwrap();
+        // Some -> None must fail for either optional input.
+        assert!(matches!(
+            state.update_chunk(&div_c, Some(&ug_c), Some(&t_c), None, 2, Some(2), Some(4)),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            state.update_chunk(&div_c, None, Some(&t_c), Some(&q_c), 2, Some(2), Some(4)),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert_eq!(state.steps_done(), 2);
+
+        // Precomputed on chunk 1 + Fused on chunk 2 both count as present for has_ug.
+        let u_c = vec![5.0_f64; ncol * 2];
+        let v_c = vec![-2.0_f64; ncol * 2];
+        let gx = vec![1e-6_f64; ncol];
+        let gy = vec![-1e-6_f64; ncol];
+        let fused = FusedUGradLnps {
+            u: &u_c,
+            v: &v_c,
+            grad_lnps_x: &gx,
+            grad_lnps_y: &gy,
+        };
+        state
+            .update_chunk_fused(&div_c, fused, Some(&t_c), Some(&q_c), 2, Some(2), Some(4))
+            .unwrap();
+        assert_eq!(state.steps_done(), 4);
+
+        // ncol == 0 early-return path still commits presence locks.
+        let mut empty_state =
+            StreamingVerticalVelocityState::new_hybrid(1, nlev, 0, &ak, &bk, &[], None, cfg_w, tc)
+                .unwrap();
+        empty_state
+            .update_chunk::<f64>(&[], None, Some(&[]), None, 2, Some(0), Some(2))
+            .unwrap();
+        assert!(matches!(
+            empty_state.update_chunk::<f64>(&[], None, Some(&[]), Some(&[]), 2, Some(2), Some(4)),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            empty_state.update_chunk::<f64>(&[], Some(&[]), Some(&[]), None, 2, Some(2), Some(4)),
+            Err(FullposError::InvalidArgument(_))
+        ));
     }
 }

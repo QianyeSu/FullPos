@@ -29,7 +29,7 @@ use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, finite_positive_surface_pressure_range,
     reset_vec_with, take_or_clone_vec, validate_hybrid_coeffs, validate_hybrid_monotonicity_range,
     validate_top_pressure_pa, ChunkSeamState, FloatSlice, FloatSliceIn, HydrostaticStreamState,
-    RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    OptionalPresenceLock, RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::weather::{
     cloud_threshold_hits, effective_ptype_temp, freezing_crossing_accept,
@@ -357,6 +357,7 @@ pub struct StreamingFreezingLevelAccumulator {
     found_up: Vec<u8>,
     t_state: Vec<u8>,
     has_invalid_col: bool,
+    has_q: OptionalPresenceLock,
     input_itemsize: usize,
     consumed: bool,
 }
@@ -430,6 +431,7 @@ impl StreamingFreezingLevelAccumulator {
             found_up: vec![0; ncol],
             t_state,
             has_invalid_col,
+            has_q: OptionalPresenceLock::new(),
             input_itemsize,
             consumed: false,
         })
@@ -498,6 +500,9 @@ impl StreamingFreezingLevelAccumulator {
             t_chunk.len(),
             &[q_chunk.map(FloatSlice::len)],
         )?;
+        let has_q = q_chunk.is_some();
+        self.has_q
+            .validate(has_q, "q_chunk", "StreamingFreezingLevelAccumulator")?;
         let ncol = self.ncol;
         let nlev = self.nlev;
         let target_temp = self.target_temp;
@@ -662,7 +667,9 @@ impl StreamingFreezingLevelAccumulator {
 
         hydro.commit_chunk_range(k_start, k_stop)?;
         seam.commit_chunk_range(k_start, k_stop, 1)?;
-        Ok(seam.is_complete() || seam.is_all_done())
+        let all_done = seam.is_complete() || seam.is_all_done();
+        self.has_q.commit(has_q);
+        Ok(all_done)
     }
 
     fn finalize_outputs(&self, h: &mut [f64], h_agl: &mut [f64], p: &mut [f64]) {
@@ -863,6 +870,7 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
         } else {
             reset_vec_with(&mut self.t_state, self.ncol, 0);
         }
+        self.has_q.reset();
         self.consumed = false;
     }
 
@@ -928,6 +936,7 @@ pub struct StreamingCloudBaseAccumulator {
     ceiling_p: Vec<f64>,
     found_base: Vec<u8>,
     found_ceil: Vec<u8>,
+    has_q: OptionalPresenceLock,
     input_itemsize: usize,
     consumed: bool,
 }
@@ -991,6 +1000,7 @@ impl StreamingCloudBaseAccumulator {
             ceiling_p: vec![f64::NAN; ncol],
             found_base: vec![0; ncol],
             found_ceil: vec![0; ncol],
+            has_q: OptionalPresenceLock::new(),
             input_itemsize,
             consumed: false,
         })
@@ -1066,6 +1076,9 @@ impl StreamingCloudBaseAccumulator {
             cc_chunk.len(),
             &[Some(t_chunk.len()), q_chunk.map(FloatSlice::len)],
         )?;
+        let has_q = q_chunk.is_some();
+        self.has_q
+            .validate(has_q, "q_chunk", "StreamingCloudBaseAccumulator")?;
         let ncol = self.ncol;
         let nlev = self.nlev;
         let base_threshold = self.base_threshold;
@@ -1203,7 +1216,9 @@ impl StreamingCloudBaseAccumulator {
         *sm.done_count += newly_done;
         hydro.commit_chunk_range(k_start, k_stop)?;
         seam.commit_chunk_range(k_start, k_stop, 0)?;
-        Ok(seam.is_all_done())
+        let all_done = seam.is_all_done();
+        self.has_q.commit(has_q);
+        Ok(all_done)
     }
 
     fn mark_invalid_columns(seam: &mut ChunkSeamState, ps: &[f64], zs: &[f64]) {
@@ -1332,6 +1347,7 @@ impl StreamingAccumulator for StreamingCloudBaseAccumulator {
         reset_vec_with(&mut self.ceiling_p, self.ncol, f64::NAN);
         reset_vec_with(&mut self.found_base, self.ncol, 0);
         reset_vec_with(&mut self.found_ceil, self.ncol, 0);
+        self.has_q.reset();
         self.consumed = false;
     }
 
@@ -1389,6 +1405,7 @@ pub struct StreamingSrhAccumulator {
     seam: ChunkSeamState,
     srh: Vec<f64>,
     has_invalid_surface: bool,
+    has_q: OptionalPresenceLock,
     input_itemsize: usize,
     consumed: bool,
 }
@@ -1454,6 +1471,7 @@ impl StreamingSrhAccumulator {
             seam,
             srh,
             has_invalid_surface,
+            has_q: OptionalPresenceLock::new(),
             input_itemsize,
             consumed: false,
         })
@@ -1539,6 +1557,9 @@ impl StreamingSrhAccumulator {
                 q_chunk.map(FloatSlice::len),
             ],
         )?;
+        let has_q = q_chunk.is_some();
+        self.has_q
+            .validate(has_q, "q_chunk", "StreamingSrhAccumulator")?;
 
         let ncol = self.ncol;
         let nlev = self.nlev;
@@ -1703,7 +1724,9 @@ impl StreamingSrhAccumulator {
         *sm.done_count += newly_done;
         hydro.commit_chunk_range(k_start, k_stop)?;
         seam.commit_chunk_range(k_start, k_stop, 1)?;
-        Ok(seam.is_all_done())
+        let all_done = seam.is_all_done();
+        self.has_q.commit(has_q);
+        Ok(all_done)
     }
 
     fn mark_invalid_columns(seam: &mut ChunkSeamState, srh: &mut [f64], ps: &[f64], orog: &[f64]) {
@@ -1851,6 +1874,7 @@ impl StreamingAccumulator for StreamingSrhAccumulator {
         if self.has_invalid_surface {
             Self::mark_invalid_columns(&mut self.seam, &mut self.srh, self.hydro.ps(), &self.orog);
         }
+        self.has_q.reset();
         self.consumed = false;
     }
 
@@ -2518,6 +2542,7 @@ pub struct StreamingPrecipitationTypeAccumulator {
     t_warm_max: Vec<f64>,
     flags: Vec<u8>,
     ptype: Vec<f64>,
+    has_q: OptionalPresenceLock,
     input_itemsize: usize,
     consumed: bool,
 }
@@ -2589,6 +2614,7 @@ impl StreamingPrecipitationTypeAccumulator {
             t_warm_max: vec![f64::NEG_INFINITY; ncol],
             flags: vec![0; ncol],
             ptype: vec![0.0; ncol],
+            has_q: OptionalPresenceLock::new(),
             input_itemsize,
             consumed: false,
         })
@@ -2746,6 +2772,9 @@ impl StreamingPrecipitationTypeAccumulator {
                 actual: precip_rate.map_or(0, <[f64]>::len).to_string(),
             });
         }
+        let has_q = q_chunk.is_some();
+        self.has_q
+            .validate(has_q, "q_chunk", "StreamingPrecipitationTypeAccumulator")?;
         let ncol = self.ncol;
         let nlev = self.nlev;
         let top_pressure_pa = self.top_pressure_pa;
@@ -2870,7 +2899,9 @@ impl StreamingPrecipitationTypeAccumulator {
         );
         *sm.done_count += newly_done;
         seam.commit_chunk_range(k_start, k_stop, 0)?;
-        Ok(seam.is_all_done())
+        let all_done = seam.is_all_done();
+        self.has_q.commit(has_q);
+        Ok(all_done)
     }
 }
 
@@ -3149,6 +3180,7 @@ impl StreamingAccumulator for StreamingPrecipitationTypeAccumulator {
         reset_vec_with(&mut self.t_warm_max, self.ncol, f64::NEG_INFINITY);
         reset_vec_with(&mut self.flags, self.ncol, 0);
         reset_vec_with(&mut self.ptype, self.ncol, 0.0);
+        self.has_q.reset();
         self.consumed = false;
     }
 
@@ -4336,6 +4368,7 @@ pub struct StreamingTropopauseAccumulator {
     out_t: Vec<f64>,
     out_z: Vec<f64>,
     out_level: Vec<i32>,
+    has_q: OptionalPresenceLock,
     input_itemsize: usize,
     consumed: bool,
 }
@@ -4507,6 +4540,7 @@ impl StreamingTropopauseAccumulator {
             out_t: vec![f64::NAN; ncol],
             out_z,
             out_level: vec![-1_i32; ncol],
+            has_q: OptionalPresenceLock::new(),
             input_itemsize,
             consumed: false,
         })
@@ -4597,6 +4631,9 @@ impl StreamingTropopauseAccumulator {
             t_chunk.len(),
             &[q_chunk.map(FloatSlice::len)],
         )?;
+        let has_q = q_chunk.is_some();
+        self.has_q
+            .validate(has_q, "q_chunk", "StreamingTropopauseAccumulator")?;
 
         let rg = self.thermo.g();
         let rkappa = self.thermo.rkappa();
@@ -4785,7 +4822,9 @@ impl StreamingTropopauseAccumulator {
 
         *sm.done_count += newly_done;
         seam.commit_chunk_range(k_start, k_stop, 1)?;
-        Ok(seam.is_all_done())
+        let all_done = seam.is_all_done();
+        self.has_q.commit(has_q);
+        Ok(all_done)
     }
 
     fn resolve_pending_wmo_into(
@@ -5707,6 +5746,7 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
             reset_vec_with(&mut self.out_z, self.ncol, f64::NAN);
         }
         reset_vec_with(&mut self.out_level, self.ncol, -1_i32);
+        self.has_q.reset();
         self.consumed = false;
     }
 
@@ -8545,5 +8585,188 @@ mod tests {
             trop.finalize(),
             Err(FullposError::NumericalError(_))
         ));
+    }
+
+    #[test]
+    fn streaming_weather_accumulators_enforce_q_chunk_presence() {
+        let ak = [0.0, 2000.0, 1000.0, 500.0, 0.0];
+        let bk = [0.0, 0.2, 0.5, 0.8, 1.0];
+        let ps = [100_000.0, 101_000.0];
+        let ncol = ps.len();
+        let tc = ThermodynamicConstants::default();
+        let t_lo = vec![285.0_f64; ncol * 2];
+        let t_hi = vec![255.0_f64; ncol * 2];
+        let q_lo = vec![0.008_f64; ncol * 2];
+        let q_hi = vec![0.002_f64; ncol * 2];
+        let cc_c = vec![0.1_f64; ncol * 2];
+        let u_c = vec![8.0_f64; ncol * 2];
+        let v_c = vec![4.0_f64; ncol * 2];
+        let storm_u = [5.0, 5.0];
+        let storm_v = [2.0, 2.0];
+        let orog = [0.0, 100.0];
+        let pr = [1.0e-4, 2.0e-4];
+
+        // 1. StreamingFreezingLevelAccumulator
+        let mut fz = StreamingFreezingLevelAccumulator::new_hybrid(
+            &ak,
+            &bk,
+            &ps,
+            None,
+            273.15,
+            FreezingCrossingMode::Highest,
+            SubfreezingMode::Surface,
+            tc,
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            fz.update_chunk(2, 4, &t_lo[..1], Some(&q_lo), ncol, 1),
+            Err(FullposError::DimensionMismatch { .. })
+        ));
+        fz.update_chunk(2, 4, &t_lo, None, ncol, 1).unwrap();
+        assert!(matches!(
+            fz.update_chunk(0, 2, &t_hi, Some(&q_hi), ncol, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        fz.update_chunk(0, 2, &t_hi, None, ncol, 1).unwrap();
+        fz.reset();
+        fz.update_chunk(2, 4, &t_lo, Some(&q_lo), ncol, 1).unwrap();
+        assert!(matches!(
+            fz.update_chunk(0, 2, &t_hi, None, ncol, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        fz.update_chunk(0, 2, &t_hi, Some(&q_hi), ncol, 1).unwrap();
+
+        // 2. StreamingCloudBaseAccumulator
+        let mut cb =
+            StreamingCloudBaseAccumulator::new_hybrid(&ak, &bk, &ps, None, 0.2, 0.5, tc, 8)
+                .unwrap();
+        assert!(matches!(
+            cb.update_chunk(2, 4, &cc_c[..1], &t_lo, Some(&q_lo), ncol, 1),
+            Err(FullposError::DimensionMismatch { .. })
+        ));
+        cb.update_chunk(2, 4, &cc_c, &t_lo, None, ncol, 1).unwrap();
+        assert!(matches!(
+            cb.update_chunk(0, 2, &cc_c, &t_hi, Some(&q_hi), ncol, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        cb.update_chunk(0, 2, &cc_c, &t_hi, None, ncol, 1).unwrap();
+        cb.reset();
+        cb.update_chunk(2, 4, &cc_c, &t_lo, Some(&q_lo), ncol, 1)
+            .unwrap();
+        assert!(matches!(
+            cb.update_chunk(0, 2, &cc_c, &t_hi, None, ncol, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        cb.update_chunk(0, 2, &cc_c, &t_hi, Some(&q_hi), ncol, 1)
+            .unwrap();
+
+        // 3. StreamingSrhAccumulator
+        let mut srh = StreamingSrhAccumulator::new_hybrid(
+            &ak,
+            &bk,
+            &ps,
+            Some(&orog),
+            3000.0,
+            &storm_u,
+            &storm_v,
+            tc,
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            srh.update_chunk(2, 4, &u_c[..1], &v_c, &t_lo, Some(&q_lo), ncol, 1),
+            Err(FullposError::DimensionMismatch { .. })
+        ));
+        srh.update_chunk(2, 4, &u_c, &v_c, &t_lo, None, ncol, 1)
+            .unwrap();
+        assert!(matches!(
+            srh.update_chunk(0, 2, &u_c, &v_c, &t_hi, Some(&q_hi), ncol, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        srh.update_chunk(0, 2, &u_c, &v_c, &t_hi, None, ncol, 1)
+            .unwrap();
+        srh.reset();
+        srh.update_chunk(2, 4, &u_c, &v_c, &t_lo, Some(&q_lo), ncol, 1)
+            .unwrap();
+        assert!(matches!(
+            srh.update_chunk(0, 2, &u_c, &v_c, &t_hi, None, ncol, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        srh.update_chunk(0, 2, &u_c, &v_c, &t_hi, Some(&q_hi), ncol, 1)
+            .unwrap();
+
+        // 4. StreamingPrecipitationTypeAccumulator (wet-bulb; 2D precip_rate stays unlocked)
+        let mut pt = StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+            &ak,
+            &bk,
+            &ps,
+            PtypeOptions {
+                use_wet_bulb: true,
+                top_pressure_pa: 10_000.0,
+                constants: Some(&tc),
+                ..PtypeOptions::default()
+            },
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            pt.update_chunk_with_humidity(2, 4, &t_lo[..1], Some(&q_lo), Some(&pr), ncol, 1),
+            Err(FullposError::DimensionMismatch { .. })
+        ));
+        pt.update_chunk_with_humidity(2, 4, &t_lo, None, Some(&pr), ncol, 1)
+            .unwrap();
+        assert!(matches!(
+            pt.update_chunk_with_humidity(0, 2, &t_hi, Some(&q_hi), None, ncol, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        // Passing precip_rate=Some on chunk 1 and None on chunk 2 remains valid.
+        pt.update_chunk_with_humidity(0, 2, &t_hi, None, None, ncol, 1)
+            .unwrap();
+        pt.reset();
+        pt.update_chunk_with_humidity(2, 4, &t_lo, Some(&q_lo), Some(&pr), ncol, 1)
+            .unwrap();
+        assert!(matches!(
+            pt.update_chunk_with_humidity(0, 2, &t_hi, None, None, ncol, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        pt.update_chunk_with_humidity(0, 2, &t_hi, Some(&q_hi), None, ncol, 1)
+            .unwrap();
+
+        // 5. StreamingTropopauseAccumulator
+        let mut trop = StreamingTropopauseAccumulator::new_hybrid_with_options(
+            &ak,
+            &bk,
+            &ps,
+            TropopauseOptions {
+                mode: 2,
+                config: None,
+                orography_geopotential: Some(&orog),
+                constants: Some(&tc),
+            },
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            trop.update_chunk_with_humidity(2, 4, &t_lo[..1], Some(&q_lo), ncol, 1),
+            Err(FullposError::DimensionMismatch { .. })
+        ));
+        trop.update_chunk_with_humidity(2, 4, &t_lo, None, ncol, 1)
+            .unwrap();
+        assert!(matches!(
+            trop.update_chunk_with_humidity(0, 2, &t_hi, Some(&q_hi), ncol, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        trop.update_chunk_with_humidity(0, 2, &t_hi, None, ncol, 1)
+            .unwrap();
+        trop.reset();
+        trop.update_chunk_with_humidity(2, 4, &t_lo, Some(&q_lo), ncol, 1)
+            .unwrap();
+        assert!(matches!(
+            trop.update_chunk_with_humidity(0, 2, &t_hi, None, ncol, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        trop.update_chunk_with_humidity(0, 2, &t_hi, Some(&q_hi), ncol, 1)
+            .unwrap();
     }
 }

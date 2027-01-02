@@ -87,6 +87,67 @@ fn dim_mismatch(expected: impl Into<String>, actual: usize) -> FullposError {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn optional_presence_mismatch(
+    field_name: &str,
+    accumulator_name: &str,
+    expected: bool,
+    actual: bool,
+) -> FullposError {
+    FullposError::InvalidArgument(format!(
+        "cannot mix {field_name} presence across chunks in {accumulator_name} (first chunk had {}, got {})",
+        if expected { "Some" } else { "None" },
+        if actual { "Some" } else { "None" },
+    ))
+}
+
+/// Cross-chunk presence lock for optional streaming inputs (`Some` vs `None`).
+///
+/// Records whether an optional input was supplied on the first committed chunk and
+/// rejects subsequent chunks that flip between `Some` and `None` before mutating state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OptionalPresenceLock(Option<bool>);
+
+impl OptionalPresenceLock {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub(crate) fn validate(
+        self,
+        present: bool,
+        field_name: &str,
+        accumulator_name: &str,
+    ) -> Result<()> {
+        if let Some(expected) = self.0 {
+            if present != expected {
+                return Err(optional_presence_mismatch(
+                    field_name,
+                    accumulator_name,
+                    expected,
+                    present,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn commit(&mut self, present: bool) {
+        if self.0.is_none() {
+            self.0 = Some(present);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// Public borrowed per-field `f32`/`f64` slice view accepted by non-generic streaming
 /// accumulator chunk update entrypoints.
 pub type FloatSliceIn<'a> = fullpos_core::FloatSliceRef<'a>;

@@ -33,8 +33,8 @@ use crate::pp_chain::{
 };
 use crate::stream_state::{
     ensure_not_consumed, fmax_fast, fmin_fast, reset_vec_with, validate_hybrid_stream_grid,
-    ChunkSeamState, FloatSlice, FloatSliceIn, HydrostaticStreamState, RowBuf, StreamDirection,
-    StreamingAccumulator, StreamingMemoryEstimate,
+    ChunkSeamState, FloatSlice, FloatSliceIn, HydrostaticStreamState, OptionalPresenceLock, RowBuf,
+    StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 
 #[inline]
@@ -1824,6 +1824,7 @@ pub struct StreamingVerticalInterpAccumulator {
     out1: Vec<f64>,
     cursor: Vec<u32>,
     assigned: Vec<u8>,
+    has_f1: OptionalPresenceLock,
     input_itemsize: usize,
     consumed: bool,
 }
@@ -1993,6 +1994,7 @@ impl StreamingVerticalInterpAccumulator {
             out1,
             cursor,
             assigned,
+            has_f1: OptionalPresenceLock::new(),
             input_itemsize,
             consumed: false,
         })
@@ -2072,6 +2074,11 @@ impl StreamingVerticalInterpAccumulator {
                 });
             }
         }
+        self.has_f1.validate(
+            f1_s.is_some(),
+            "f1_chunk",
+            "StreamingVerticalInterpAccumulator",
+        )?;
         let thermo = self.constants.into_effective_custom()?;
         if f0_s.is_f64() || f1_s.is_some_and(FloatSlice::is_f64) {
             self.input_itemsize = self.input_itemsize.max(std::mem::size_of::<f64>());
@@ -2108,6 +2115,7 @@ impl StreamingVerticalInterpAccumulator {
                 h.commit_chunk_range(k_start, k_stop)?;
             }
             self.seam.commit_chunk_range(k_start, k_stop, 3)?;
+            self.has_f1.commit(has_f1);
             return Ok(());
         }
 
@@ -2239,6 +2247,7 @@ impl StreamingVerticalInterpAccumulator {
             h.commit_chunk_range(k_start, k_stop)?;
         }
         seam.commit_chunk_range(k_start, k_stop, 3)?;
+        self.has_f1.commit(has_f1);
         Ok(())
     }
 
@@ -2367,6 +2376,7 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
         } else {
             reset_vec_with(&mut self.assigned, out_len, 0);
         }
+        self.has_f1.reset();
         self.consumed = false;
     }
 
