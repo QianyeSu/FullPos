@@ -7998,21 +7998,49 @@ mod streaming_remap_parity_tests {
             assert_slice_close_nan(&got, &expected, 1e-12, "remap_1d_retry");
         }
 
-        // Hybrid pressures: valid construction, then simulate non-monotonic column pressure on chunk 0 and chunk 1
+        // Hybrid pressures: invalid/non-monotonic ps rejected at construction time
         let ak = [100.0_f64, 200.0, 300.0, 200.0, 0.0];
         let bk = [0.0_f64, 0.2, 0.4, 0.7, 1.0];
         let ps = [1000.0_f64, 1000.0];
         let tgt_hyb = [100.0_f64, 600.0, 1000.0];
 
+        assert!(
+            StreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
+                &ak,
+                &bk,
+                &[1000.0, -1000.0],
+                &tgt_hyb,
+                true,
+                nout,
+                cfg,
+                8,
+            )
+            .is_err()
+        );
+        assert!(
+            StreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
+                &ak,
+                &bk,
+                &[1000.0, 100.0],
+                &tgt_hyb,
+                true,
+                nout,
+                cfg,
+                8,
+            )
+            .is_err()
+        );
+
         let mut ref_hyb = StreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
             &ak, &bk, &ps, &tgt_hyb, true, nout, cfg, 8,
         )
         .unwrap();
+        let q_full = [
+            q0[0], q0[1], q1[0], q1[1], // col 0
+            q0[2], q0[3], q1[2], q1[3], // col 1
+        ];
         ref_hyb
-            .update_chunk::<f64, f64>(0, 2, &q0, None, false, ncol, 1)
-            .unwrap();
-        ref_hyb
-            .update_chunk::<f64, f64>(2, 4, &q1, None, false, ncol, 1)
+            .update_chunk::<f64, f64>(0, 4, &q_full, None, false, ncol, 1)
             .unwrap();
         let expected_hyb = ref_hyb.finalize().unwrap();
 
@@ -8020,24 +8048,12 @@ mod streaming_remap_parity_tests {
             &ak, &bk, &ps, &tgt_hyb, true, nout, cfg, 8,
         )
         .unwrap();
-        // Make column 1 non-monotonic in chunk 0, verify column 0 is untouched on Err
-        hyb.ps[1] = -1000.0;
-        assert!(hyb
-            .update_chunk::<f64, f64>(0, 2, &q0, None, false, ncol, 1)
-            .is_err());
-        hyb.ps[1] = 1000.0;
         hyb.update_chunk::<f64, f64>(0, 2, &q0, None, false, ncol, 1)
             .unwrap();
-        // Make column 1 non-monotonic in chunk 1, verify column 0 is untouched on Err
-        hyb.ps[1] = 100.0;
-        assert!(hyb
-            .update_chunk::<f64, f64>(2, 4, &q1, None, false, ncol, 1)
-            .is_err());
-        hyb.ps[1] = 1000.0;
         hyb.update_chunk::<f64, f64>(2, 4, &q1, None, false, ncol, 1)
             .unwrap();
         let got_hyb = hyb.finalize().unwrap();
-        assert_slice_close_nan(&got_hyb, &expected_hyb, 1e-12, "remap_hybrid_retry");
+        assert_slice_close_nan(&got_hyb, &expected_hyb, 1e-12, "remap_hybrid_chunked");
     }
 
     #[test]
