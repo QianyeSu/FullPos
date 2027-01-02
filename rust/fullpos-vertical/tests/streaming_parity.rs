@@ -3340,10 +3340,26 @@ fn test_vertical_interp_edge_cases_and_f32_typed() {
         InterpOutBuf::F32(v) => v,
         InterpOutBuf::F64(_) => panic!("expected InterpOutBuf::F32 for input_itemsize=4"),
     };
-    let q_f64_compat = a_q32.finalize_with_consume(true).unwrap().0;
+    let (q_f64_non_consume, q_nc_none) = a_q32.finalize_with_consume(false).unwrap();
+    assert!(q_nc_none.is_none());
+    let (q_f64_consume, q_c_none) = a_q32.finalize_with_consume(true).unwrap();
+    assert!(q_c_none.is_none());
+    assert_eq!(
+        q_f64_non_consume.len(),
+        q_f64_consume.len(),
+        "ppq f32 finalize_with_consume len"
+    );
+    for (a, b) in q_f64_non_consume.iter().zip(q_f64_consume.iter()) {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "ppq f32 finalize_with_consume(false) vs (true) must be bit-identical"
+        );
+    }
     let q_f32_as_f64: Vec<f64> = q_f32_vec.iter().map(|&x| x as f64).collect();
-    assert_close_slice(&q_f64_compat, &q_f32_as_f64, 0.0, 0.0, "ppq f32 compat");
-    assert_close_slice(&q_f64_compat, &ref_ppq, 1e-5, 1e-6, "ppq f32 vs f64 ref");
+    let q_f64_rounded: Vec<f64> = q_f64_consume.iter().map(|&x| x as f32 as f64).collect();
+    assert_close_slice(&q_f64_rounded, &q_f32_as_f64, 0.0, 0.0, "ppq f32 downcast");
+    assert_close_slice(&q_f64_consume, &ref_ppq, 1e-5, 1e-6, "ppq f32 vs f64 ref");
 
     let (t_typed, _) = a_t32.finalize_typed_with_consume(true).unwrap();
     let t_f32_as_f64: Vec<f64> = match t_typed {

@@ -1797,13 +1797,6 @@ impl InterpOutBuf {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
-    fn into_f64_vec(self) -> Vec<f64> {
-        match self {
-            Self::F64(v) => v,
-            Self::F32(v) => v.into_iter().map(|x| x as f64).collect(),
-        }
-    }
 }
 
 /// Cross-chunk vertical interpolation accumulator for OpenIFS `PPQ`, `PPT`, `PPUV`, and `PPGEOP`.
@@ -2249,12 +2242,7 @@ impl StreamingVerticalInterpAccumulator {
         Ok(())
     }
 
-    /// Finalize accumulated state, preserving native precision (`F32` when `input_itemsize == 4`,
-    /// `F64` otherwise) and optionally consuming internal buffers for zero-copy transfer.
-    pub fn finalize_typed_with_consume(
-        &mut self,
-        consume: bool,
-    ) -> Result<(InterpOutBuf, Option<InterpOutBuf>)> {
+    fn consume_raw_buffers(&mut self) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
         ensure_not_consumed(self.consumed)?;
         if !self.seam.is_complete() {
             return Err(FullposError::InvalidArgument(
@@ -2262,26 +2250,6 @@ impl StreamingVerticalInterpAccumulator {
             ));
         }
         let is_ppuv = matches!(self.mode, VerticalStreamInterpMode::Ppuv);
-        let downcast_f32 = self.input_itemsize == 4;
-        if !consume {
-            if downcast_f32 {
-                let out0 = InterpOutBuf::F32(self.out0.iter().map(|&x| x as f32).collect());
-                let opt1 = if is_ppuv {
-                    Some(InterpOutBuf::F32(
-                        self.out1.iter().map(|&x| x as f32).collect(),
-                    ))
-                } else {
-                    None
-                };
-                return Ok((out0, opt1));
-            }
-            let opt1 = if is_ppuv {
-                Some(InterpOutBuf::F64(self.out1.clone()))
-            } else {
-                None
-            };
-            return Ok((InterpOutBuf::F64(self.out0.clone()), opt1));
-        }
         let out0_raw = std::mem::take(&mut self.out0);
         let out1_raw = std::mem::take(&mut self.out1);
         drop(std::mem::take(&mut self.cursor));
@@ -2290,24 +2258,41 @@ impl StreamingVerticalInterpAccumulator {
             h.release_working_buffers();
         }
         self.consumed = true;
-        if downcast_f32 {
-            let out0 = InterpOutBuf::F32(out0_raw.into_iter().map(|x| x as f32).collect());
-            let opt1 = if is_ppuv {
-                Some(InterpOutBuf::F32(
-                    out1_raw.into_iter().map(|x| x as f32).collect(),
+        let opt1 = if is_ppuv {
+            Some(out1_raw)
+        } else {
+            drop(out1_raw);
+            None
+        };
+        Ok((out0_raw, opt1))
+    }
+
+    /// Finalize accumulated state, preserving native precision (`F32` when `input_itemsize == 4`,
+    /// `F64` otherwise) and optionally consuming internal buffers for zero-copy transfer.
+    pub fn finalize_typed_with_consume(
+        &mut self,
+        consume: bool,
+    ) -> Result<(InterpOutBuf, Option<InterpOutBuf>)> {
+        let downcast_f32 = self.input_itemsize == 4;
+        if !consume {
+            let (out0, opt1) = self.finalize()?;
+            return if downcast_f32 {
+                Ok((
+                    InterpOutBuf::F32(out0.into_iter().map(|x| x as f32).collect()),
+                    opt1.map(|v| InterpOutBuf::F32(v.into_iter().map(|x| x as f32).collect())),
                 ))
             } else {
-                drop(out1_raw);
-                None
+                Ok((InterpOutBuf::F64(out0), opt1.map(InterpOutBuf::F64)))
             };
-            Ok((out0, opt1))
+        }
+        let (out0_raw, opt1_raw) = self.consume_raw_buffers()?;
+        if downcast_f32 {
+            Ok((
+                InterpOutBuf::F32(out0_raw.into_iter().map(|x| x as f32).collect()),
+                opt1_raw.map(|v| InterpOutBuf::F32(v.into_iter().map(|x| x as f32).collect())),
+            ))
         } else {
-            let opt1 = if is_ppuv {
-                Some(InterpOutBuf::F64(out1_raw))
-            } else {
-                None
-            };
-            Ok((InterpOutBuf::F64(out0_raw), opt1))
+            Ok((InterpOutBuf::F64(out0_raw), opt1_raw.map(InterpOutBuf::F64)))
         }
     }
 }
@@ -2392,8 +2377,7 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
         if !consume {
             return self.finalize();
         }
-        let (out0, opt1) = self.finalize_typed_with_consume(true)?;
-        Ok((out0.into_f64_vec(), opt1.map(InterpOutBuf::into_f64_vec)))
+        self.consume_raw_buffers()
     }
 }
 
