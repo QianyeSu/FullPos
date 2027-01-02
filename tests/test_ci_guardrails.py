@@ -972,3 +972,221 @@ jobs:
         guardrails._check_workflow_supply_chain_fallback,
     ):
         assert checker(good_pip_workflow, ".github/workflows/good_pip.yml") == []
+
+
+def _write_tool_version_parity_fixture(
+    root: pathlib.Path,
+    *,
+    pyproject_text: str | None = None,
+    ci_workflow_text: str | None = None,
+    type_check_req_text: str | None = None,
+    test_constraints_text: str | None = None,
+) -> None:
+    """Write a minimal synthetic repository tree for `scan_tool_version_parity` tests."""
+    if pyproject_text is None:
+        pyproject_text = (
+            "[project]\n"
+            'name = "fullpos"\n'
+            "[project.optional-dependencies]\n"
+            "dev = [\n"
+            '    "pytest",\n'
+            '    "ruff==0.17.6",\n'
+            '    "mypy==2.5.0",\n'
+            "]\n"
+        )
+    if ci_workflow_text is None:
+        ci_workflow_text = (
+            "name: CI\n"
+            "jobs:\n"
+            "  hygiene-check:\n"
+            "    runs-on: ubuntu-24.04\n"
+            "    steps:\n"
+            "      - name: Python static lint (ruff)\n"
+            "        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0\n"
+            "        with:\n"
+            '          version: "0.17.6"\n'
+            '          args: "check --no-cache"\n'
+            "      - name: Python formatting check (ruff)\n"
+            "        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0\n"
+            "        with:\n"
+            '          version: "0.17.6"\n'
+            '          args: "format --check --no-cache"\n'
+        )
+    if type_check_req_text is None:
+        type_check_req_text = (
+            "# CI type-check pins\nmypy==2.5.0  # inline comment\npytest==9.2.0\n"
+        )
+    if test_constraints_text is None:
+        test_constraints_text = (
+            "# CI test constraints\n"
+            'mypy==2.5.0; python_version >= "3.10" # marker and comment\n'
+            "pytest==9.2.0\n"
+        )
+
+    (root / "pyproject.toml").write_text(pyproject_text, encoding="utf-8")
+    workflows_dir = root / ".github" / "workflows"
+    workflows_dir.mkdir(parents=True, exist_ok=True)
+    (workflows_dir / "ci.yml").write_text(ci_workflow_text, encoding="utf-8")
+    req_dir = root / ".github" / "requirements"
+    req_dir.mkdir(parents=True, exist_ok=True)
+    (req_dir / "type-check.txt").write_text(type_check_req_text, encoding="utf-8")
+    (req_dir / "test-constraints.txt").write_text(
+        test_constraints_text, encoding="utf-8"
+    )
+
+
+def test_live_repo_passes_tool_version_parity() -> None:
+    assert guardrails.scan_tool_version_parity(REPO_ROOT) == []
+
+
+def test_tool_version_parity_detects_ruff_workflow_mismatch_and_missing_version(
+    tmp_path: pathlib.Path,
+) -> None:
+    _write_tool_version_parity_fixture(tmp_path)
+    assert guardrails.scan_tool_version_parity(tmp_path) == []
+
+    # 1. Mismatched ruff version (e.g. Dependabot bumps pyproject.toml only).
+    bumped_pyproject = (
+        (tmp_path / "pyproject.toml")
+        .read_text(encoding="utf-8")
+        .replace("ruff==0.17.6", "ruff==0.17.8")
+    )
+    _write_tool_version_parity_fixture(tmp_path, pyproject_text=bumped_pyproject)
+    errs = guardrails.scan_tool_version_parity(tmp_path)
+    assert sum("ruff version mismatch" in e for e in errs) == 2
+    assert all("'0.17.6'" in e and "'0.17.8'" in e for e in errs)
+
+    # 2. Missing with.version input on a ruff-action step.
+    missing_ver_ci = (
+        "name: CI\n"
+        "jobs:\n"
+        "  hygiene-check:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    steps:\n"
+        "      - name: Python static lint (ruff)\n"
+        "        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89\n"
+        "        with:\n"
+        '          args: "check --no-cache"\n'
+        "      - uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89\n"
+        "        with:\n"
+        '          version: "0.17.6"\n'
+    )
+    _write_tool_version_parity_fixture(tmp_path, ci_workflow_text=missing_ver_ci)
+    errs = guardrails.scan_tool_version_parity(tmp_path)
+    assert len(errs) == 1
+    assert "missing 'with.version' input on astral-sh/ruff-action step" in errs[0]
+
+    # 3. No ruff-action steps at all in ci.yml.
+    no_ruff_ci = (
+        "name: CI\n"
+        "jobs:\n"
+        "  hygiene-check:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    _write_tool_version_parity_fixture(tmp_path, ci_workflow_text=no_ruff_ci)
+    errs = guardrails.scan_tool_version_parity(tmp_path)
+    assert len(errs) == 1
+    assert "missing astral-sh/ruff-action step" in errs[0]
+
+
+def test_tool_version_parity_detects_mypy_requirement_mismatch_and_missing_pin(
+    tmp_path: pathlib.Path,
+) -> None:
+    _write_tool_version_parity_fixture(
+        tmp_path,
+        type_check_req_text="mypy==2.4.0\npytest==9.2.0\n",
+        test_constraints_text="pytest==9.2.0\n",
+    )
+    errs = guardrails.scan_tool_version_parity(tmp_path)
+    assert any(
+        "mypy version mismatch in .github/requirements/type-check.txt" in e
+        and "mypy==2.4.0" in e
+        and "mypy==2.5.0" in e
+        for e in errs
+    )
+    assert any(
+        "missing 'mypy==2.5.0' pin in .github/requirements/test-constraints.txt" in e
+        for e in errs
+    )
+    assert len(errs) == 2
+
+    # Non-exact mypy specifier in requirement file must also be rejected.
+    _write_tool_version_parity_fixture(
+        tmp_path,
+        type_check_req_text="mypy>=2.5.0\n",
+    )
+    errs = guardrails.scan_tool_version_parity(tmp_path)
+    assert len(errs) == 1
+    assert "non-exact mypy pin in .github/requirements/type-check.txt" in errs[0]
+
+
+def test_tool_version_parity_detects_missing_pyproject_pins(
+    tmp_path: pathlib.Path,
+) -> None:
+    _write_tool_version_parity_fixture(
+        tmp_path,
+        pyproject_text=(
+            "[project]\n"
+            'name = "fullpos"\n'
+            "[project.optional-dependencies]\n"
+            'dev = ["pytest", "ruff>=0.17.6"]\n'
+        ),
+    )
+    errs = guardrails.scan_tool_version_parity(tmp_path)
+    assert any("non-exact ruff pin in pyproject.toml" in e for e in errs)
+    assert any(
+        "missing exact 'mypy==<version>' pin in pyproject.toml" in e for e in errs
+    )
+
+
+def test_tool_version_parity_stdlib_fallbacks(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(guardrails, "yaml", None)
+    monkeypatch.setattr(guardrails, "tomllib", None)
+
+    # Matching pins with decoy text inside a run block scalar and inline comments.
+    ci_with_decoy = (
+        "name: CI\n"
+        "jobs:\n"
+        "  hygiene-check:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    steps:\n"
+        "      - name: Decoy shell block\n"
+        "        run: |\n"
+        "          cat <<'EOF'\n"
+        "          uses: astral-sh/ruff-action@deadbeef\n"
+        '          version: "0.0.0"\n'
+        "          EOF\n"
+        "      - uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0\n"
+        "        with:\n"
+        "          version: '0.17.6' # pinned\n"
+        "      - name: Python formatting check (ruff)\n"
+        "        with:\n"
+        "          version: 0.17.6 # unquoted\n"
+        "        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89\n"
+        "      - with:\n"
+        "          version: '0.17.6'\n"
+        "        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89\n"
+    )
+    _write_tool_version_parity_fixture(tmp_path, ci_workflow_text=ci_with_decoy)
+    assert guardrails.scan_tool_version_parity(tmp_path) == []
+    assert guardrails.scan_tool_version_parity(REPO_ROOT) == []
+
+    # Fallback must also catch mismatched and missing versions (including `- with:` steps).
+    bad_ci = (
+        ci_with_decoy.replace("version: '0.17.6'", "version: '0.17.5'", 1)
+        .replace("          version: 0.17.6 # unquoted\n", "")
+        .replace(
+            "      - with:\n          version: '0.17.6'\n",
+            "      - with:\n          version: '0.17.4'\n",
+        )
+    )
+    _write_tool_version_parity_fixture(tmp_path, ci_workflow_text=bad_ci)
+    errs = guardrails.scan_tool_version_parity(tmp_path)
+    assert any("ruff version mismatch" in e and "'0.17.5'" in e for e in errs)
+    assert any("ruff version mismatch" in e and "'0.17.4'" in e for e in errs)
+    assert any("missing 'with.version' input" in e for e in errs)
+    assert len(errs) == 3
