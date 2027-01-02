@@ -5201,4 +5201,63 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_streaming_vertical_velocity_hybrid_empty_grid_validation_and_reversed_order() {
+        let cfg = VerticalVelocityConfig::default();
+        let tc = ThermodynamicConstants::default();
+
+        let invalid_cases: [(&str, [f64; 3], [f64; 3]); 5] = [
+            ("nan_ak", [0.0, f64::NAN, 0.0], [0.0, 0.5, 1.0]),
+            ("nan_bk", [0.0, 2000.0, 0.0], [0.0, f64::NAN, 1.0]),
+            ("inf_ak", [0.0, f64::INFINITY, 0.0], [0.0, 0.5, 1.0]),
+            (
+                "neg_inf_bk",
+                [0.0, 2000.0, 0.0],
+                [0.0, f64::NEG_INFINITY, 1.0],
+            ),
+            ("non_monotonic", [0.0, 80_000.0, 0.0], [0.0, 0.5, 1.0]),
+        ];
+        for (label, ak, bk) in invalid_cases {
+            let err =
+                StreamingVerticalVelocityState::new_hybrid(1, 2, 0, &ak, &bk, &[], None, cfg, tc)
+                    .unwrap_err();
+            assert!(
+                matches!(err, FullposError::InvalidArgument(_)),
+                "expected InvalidArgument for {label}, got {err:?}"
+            );
+        }
+
+        let ak_rev = [0.0, 2000.0, 0.0];
+        let bk_rev = [1.0, 0.5, 0.0];
+        let mut state = StreamingVerticalVelocityState::new_hybrid(
+            1,
+            2,
+            0,
+            &ak_rev,
+            &bk_rev,
+            &[],
+            None,
+            cfg,
+            tc,
+        )
+        .unwrap();
+        assert!(state.hyb.as_ref().unwrap().reversed);
+        assert!(matches!(
+            state.update_chunk::<f64>(&[], None, None, None, 1, Some(0), Some(1)),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(state
+            .update_chunk::<f64>(&[], None, None, None, 1, Some(1), Some(2))
+            .unwrap()
+            .is_empty());
+        assert!(state
+            .update_chunk::<f64>(&[], None, None, None, 1, Some(0), Some(1))
+            .unwrap()
+            .is_empty());
+        assert!(state
+            .finalize_surface_pressure_tendency()
+            .unwrap()
+            .is_empty());
+    }
 }
