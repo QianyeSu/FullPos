@@ -569,6 +569,18 @@ def _call_ectrans_tracked(fn: Callable[..., Any], *args: Any, err_msg: str) -> A
     return res
 
 
+def _into_buf_view(buf: np.ndarray, chunk: np.ndarray, npoints: int) -> np.ndarray:
+    """Return a zero-copy 1D/2D view of a C-contiguous ``(nfld, nlat, nlon)`` slab buffer."""
+    expected = (chunk.shape[0], npoints) if chunk.ndim == 2 else (npoints,)
+    if (
+        buf.flags.c_contiguous
+        and buf.shape != expected
+        and buf.size == int(np.prod(expected))
+    ):
+        return buf.reshape(expected)
+    return buf
+
+
 def _invoke_ectrans_synthesis_into(
     _ectrans: Any,
     chunk: np.ndarray,
@@ -584,12 +596,13 @@ def _invoke_ectrans_synthesis_into(
         out_buf[...] = out_chunk.reshape(out_buf.shape)
         return out_buf
     chunk_c = _ensure_work_contiguous(chunk, work_dtype)
+    out_view = _into_buf_view(out_buf, chunk_c, int(np.sum(pl)))
     _call_ectrans_tracked(
         into_fn,
         chunk_c,
         pl,
         int(ntrunc),
-        out_buf,
+        out_view,
         err_msg="native FULLPOS/ECTRANS backend failed during spectral synthesis",
     )
     return out_buf
@@ -616,14 +629,17 @@ def _invoke_ectrans_vordiv_into(
         return u_buf, v_buf
     vor_c = _ensure_work_contiguous(vor_chunk, work_dtype)
     div_c = _ensure_work_contiguous(div_chunk, work_dtype)
+    npoints = int(np.sum(pl))
+    u_view = _into_buf_view(u_buf, vor_c, npoints)
+    v_view = _into_buf_view(v_buf, vor_c, npoints)
     _call_ectrans_tracked(
         into_fn,
         vor_c,
         div_c,
         pl,
         int(ntrunc),
-        u_buf,
-        v_buf,
+        u_view,
+        v_view,
         err_msg="native FULLPOS/ECTRANS backend failed during wind synthesis",
     )
     return u_buf, v_buf

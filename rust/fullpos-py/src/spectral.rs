@@ -30,9 +30,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 
 use crate::ffi::{
-    borrow_1d, borrow_1d_or_2d, borrow_2d_or_3d, borrow_mut_c_array, dispatch_f32_f64,
-    extract_grid_spec, into_pyarray_1d_or_2d, is_f32_ndarray, parse_nonneg_usize as parse_nonneg,
-    parse_opt_nonneg_usize as parse_opt_nonneg, run_into_c_1d_or_2d, run_into_c_pair_1d_or_2d,
+    borrow_1d, borrow_1d_or_2d, borrow_2d_or_3d, borrow_mut_c_array, check_disjoint_ranges,
+    check_out_shape_1d_or_2d, dispatch_f32_f64, extract_grid_spec, into_pyarray_1d_or_2d,
+    is_f32_ndarray, parse_nonneg_usize as parse_nonneg, parse_opt_nonneg_usize as parse_opt_nonneg,
+    resolve_pair_f32_strict, run_into_c_1d_or_2d, run_into_c_pair_1d_or_2d, untyped_array_data_ptr,
     value_err, Buf1D, Buf1Or2D, Buf2Or3D, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
@@ -255,19 +256,37 @@ fn synthesis_into_typed<'py, T: FfiFloat>(
     trunc: usize,
     out: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (arr, _ndim, nfld, input_coeffs) = extract_1d_or_2d::<T>(
+    let (arr, ndim, nfld, input_coeffs) = extract_1d_or_2d::<T>(
         py,
         coefficients,
         "coefficients must be 1D or 2D with shape (nfield, nspec2); pl must be a 1D array",
     )?;
     check_trunc_nspec2(input_coeffs, trunc, "coefficients")?;
     let expected_out_len = checked_out_len(nfld, grid.npoints)?;
+    let out_arr = out.cast::<PyArrayDyn<T>>().map_err(|_| {
+        crate::argument_err(format!("out must be a {} NumPy ndarray", T::DTYPE_NAME))
+    })?;
+    check_out_shape_1d_or_2d(out_arr.shape(), ndim, nfld, grid.npoints, "out")?;
+    if !out_arr.is_c_contiguous() {
+        return Err(crate::argument_err(
+            "out buffer must be C-contiguous".to_string(),
+        ));
+    }
+    let in_slice = arr.as_slice();
+    let out_ptr = untyped_array_data_ptr(out_arr.as_untyped())?;
+    check_disjoint_ranges(
+        in_slice.as_ptr().cast::<u8>(),
+        in_slice.len(),
+        out_ptr,
+        expected_out_len,
+        std::mem::size_of::<T>(),
+        "out buffer must not overlap coefficients",
+    )?;
     let mut out_rw = borrow_mut_c_array::<T>(out, T::DTYPE_NAME, "out", expected_out_len)?;
     let out_slice = out_rw
         .as_slice_mut()
         .map_err(|e| value_err(format!("out buffer error: {e}")))?;
     let plan = get_spectral_plan(py, grid, trunc)?;
-    let in_slice = arr.as_slice();
     detach_scoped(py, || plan.synthesis_into(in_slice, nfld, out_slice)).map_err(error_to_py)?;
     Ok(out.clone())
 }
@@ -388,8 +407,9 @@ fn vordiv_synthesis<'py>(
     let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
+    let use_f32 = resolve_pair_f32_strict(py, vorticity, divergence, "vorticity", "divergence")?;
     dispatch_f32_f64!(
-        is_f32_ndarray(py, vorticity) && is_f32_ndarray(py, divergence),
+        use_f32,
         vordiv_synthesis_typed,
         (py, vorticity, divergence, grid, trunc)
     )
@@ -405,7 +425,7 @@ fn vordiv_synthesis_into_typed<'py, T: FfiFloat>(
     v_out: &Bound<'py, PyAny>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let err_msg = "vorticity/divergence must be 1D or 2D arrays; pl must be a 1D array";
-    let (vor_arr, div_arr, _vor_ndim, nvordiv, vor_coeffs) = extract_pair_1d_or_2d::<T>(
+    let (vor_arr, div_arr, vor_ndim, nvordiv, vor_coeffs) = extract_pair_1d_or_2d::<T>(
         py,
         vorticity,
         divergence,
@@ -421,14 +441,68 @@ fn vordiv_synthesis_into_typed<'py, T: FfiFloat>(
     let expected_nspec2 = check_trunc_nspec2(vor_coeffs, trunc, "vorticity/divergence")?;
     let npoints = grid.npoints;
     let expected_out_len = checked_out_len(nvordiv, npoints)?;
+    let elem_bytes = std::mem::size_of::<T>();
+
+    let u_arr = u_out.cast::<PyArrayDyn<T>>().map_err(|_| {
+        crate::argument_err(format!("u_out must be a {} NumPy ndarray", T::DTYPE_NAME))
+    })?;
+    let v_arr = v_out.cast::<PyArrayDyn<T>>().map_err(|_| {
+        crate::argument_err(format!("v_out must be a {} NumPy ndarray", T::DTYPE_NAME))
+    })?;
+    check_out_shape_1d_or_2d(u_arr.shape(), vor_ndim, nvordiv, npoints, "u_out")?;
+    check_out_shape_1d_or_2d(v_arr.shape(), vor_ndim, nvordiv, npoints, "v_out")?;
+    if !u_arr.is_c_contiguous() {
+        return Err(crate::argument_err(
+            "u_out buffer must be C-contiguous".to_string(),
+        ));
+    }
+    if !v_arr.is_c_contiguous() {
+        return Err(crate::argument_err(
+            "v_out buffer must be C-contiguous".to_string(),
+        ));
+    }
+
+    let vor_slice = vor_arr.as_slice();
+    let div_slice = div_arr.as_slice();
+    let u_ptr = untyped_array_data_ptr(u_arr.as_untyped())?;
+    let v_ptr = untyped_array_data_ptr(v_arr.as_untyped())?;
+    for (in_ptr, in_len, out_ptr, msg) in [
+        (
+            vor_slice.as_ptr().cast::<u8>(),
+            vor_slice.len(),
+            u_ptr,
+            "u_out buffer must not overlap vorticity",
+        ),
+        (
+            vor_slice.as_ptr().cast::<u8>(),
+            vor_slice.len(),
+            v_ptr,
+            "v_out buffer must not overlap vorticity",
+        ),
+        (
+            div_slice.as_ptr().cast::<u8>(),
+            div_slice.len(),
+            u_ptr,
+            "u_out buffer must not overlap divergence",
+        ),
+        (
+            div_slice.as_ptr().cast::<u8>(),
+            div_slice.len(),
+            v_ptr,
+            "v_out buffer must not overlap divergence",
+        ),
+        (
+            u_ptr,
+            expected_out_len,
+            v_ptr,
+            "u_out and v_out buffers must not overlap",
+        ),
+    ] {
+        check_disjoint_ranges(in_ptr, in_len, out_ptr, expected_out_len, elem_bytes, msg)?;
+    }
 
     let mut u_rw = borrow_mut_c_array::<T>(u_out, T::DTYPE_NAME, "u_out", expected_out_len)?;
     let mut v_rw = borrow_mut_c_array::<T>(v_out, T::DTYPE_NAME, "v_out", expected_out_len)?;
-    if u_rw.shape() != v_rw.shape() {
-        return Err(value_err(
-            "u_out and v_out must have matching shapes".to_string(),
-        ));
-    }
     let u_slice = u_rw
         .as_slice_mut()
         .map_err(|e| value_err(format!("u_out buffer error: {e}")))?;
@@ -437,35 +511,59 @@ fn vordiv_synthesis_into_typed<'py, T: FfiFloat>(
         .map_err(|e| value_err(format!("v_out buffer error: {e}")))?;
 
     let plan = get_spectral_plan(py, grid, trunc)?;
-    let vor_slice = vor_arr.as_slice();
-    let div_slice = div_arr.as_slice();
 
     detach_scoped(py, || {
         // Bound temporary interleaved (u, v) scratch to <= 72 MiB while keeping batched DGEMM.
         let pair_bytes = 2_usize
-            .saturating_mul(npoints)
-            .saturating_mul(std::mem::size_of::<T>())
+            .checked_mul(npoints)
+            .and_then(|v| v.checked_mul(elem_bytes))
+            .ok_or_else(|| {
+                FullposError::InvalidArgument("scratch byte size overflows usize".to_string())
+            })?
             .max(1);
         let max_pairs = (72 * 1024 * 1024 / pair_bytes).clamp(1, nvordiv);
-        let mut scratch_uv = vec![T::ZERO; 2 * max_pairs * npoints];
+        let scratch_len = 2_usize
+            .checked_mul(max_pairs)
+            .and_then(|v| v.checked_mul(npoints))
+            .ok_or_else(|| {
+                FullposError::InvalidArgument("scratch buffer length overflows usize".to_string())
+            })?;
+        let mut scratch_uv = vec![T::ZERO; scratch_len];
         let mut p0 = 0_usize;
         while p0 < nvordiv {
             let cnt = (nvordiv - p0).min(max_pairs);
-            let spec_start = p0 * expected_nspec2;
-            let spec_end = (p0 + cnt) * expected_nspec2;
-            let gp_start = p0 * npoints;
-            let gp_end = (p0 + cnt) * npoints;
-            let uv_buf = &mut scratch_uv[..2 * cnt * npoints];
+            let p1 = p0 + cnt;
+            let spec_start = p0.checked_mul(expected_nspec2).ok_or_else(|| {
+                FullposError::InvalidArgument("spectral offset overflows usize".to_string())
+            })?;
+            let spec_end = p1.checked_mul(expected_nspec2).ok_or_else(|| {
+                FullposError::InvalidArgument("spectral end offset overflows usize".to_string())
+            })?;
+            let gp_start = p0.checked_mul(npoints).ok_or_else(|| {
+                FullposError::InvalidArgument("grid offset overflows usize".to_string())
+            })?;
+            let gp_end = p1.checked_mul(npoints).ok_or_else(|| {
+                FullposError::InvalidArgument("grid end offset overflows usize".to_string())
+            })?;
+            let cnt_npoints = cnt.checked_mul(npoints).ok_or_else(|| {
+                FullposError::InvalidArgument("chunk grid length overflows usize".to_string())
+            })?;
+            let uv_len = 2_usize.checked_mul(cnt_npoints).ok_or_else(|| {
+                FullposError::InvalidArgument(
+                    "chunk interleaved length overflows usize".to_string(),
+                )
+            })?;
+            let uv_buf = &mut scratch_uv[..uv_len];
             plan.vordiv_synthesis_into(
                 &vor_slice[spec_start..spec_end],
                 &div_slice[spec_start..spec_end],
                 cnt,
                 uv_buf,
             )?;
-            let (u_part, v_part) = uv_buf.split_at(cnt * npoints);
+            let (u_part, v_part) = uv_buf.split_at(cnt_npoints);
             u_slice[gp_start..gp_end].copy_from_slice(u_part);
             v_slice[gp_start..gp_end].copy_from_slice(v_part);
-            p0 += cnt;
+            p0 = p1;
         }
         Ok(())
     })
@@ -490,8 +588,9 @@ fn vordiv_synthesis_into<'py>(
     let trunc = trunc.0;
     let trunc = parse_trunc(trunc)?;
     let grid = extract_grid_spec(py, pl, "pl")?;
+    let use_f32 = resolve_pair_f32_strict(py, vorticity, divergence, "vorticity", "divergence")?;
     dispatch_f32_f64!(
-        is_f32_ndarray(py, vorticity) && is_f32_ndarray(py, divergence),
+        use_f32,
         vordiv_synthesis_into_typed,
         (py, vorticity, divergence, grid, trunc, u_out, v_out)
     )
