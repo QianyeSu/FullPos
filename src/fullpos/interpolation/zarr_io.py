@@ -16,6 +16,7 @@ import contextlib
 import errno
 import html
 import importlib.util
+import inspect
 import math
 import os
 import re
@@ -33,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import numpy as np
 
+from .._accessor_signature import bind_signature_kwargs, derive_signature
 from .._grid_utils import (
     _referenced_grid_mapping_names,
     _strip_grid_mapping_coords,
@@ -5206,50 +5208,7 @@ def stream_regrid(
 def stream_regrid(
     source: Any,
     *,
-    target_grid: Any = None,
-    regridder: Regridder | None = None,
-    source_grid: Any = None,
-    method: str = "linear",
-    ntrunc: int | None = None,
-    chunk_size: int | Literal["auto"] | None = "auto",
-    missing_policy: str = "error",
-    nonlinear: str | None = None,
-    polar_mode: str = "legacy",
-    missing_value: Any = None,
-    chunks: Any = None,
-    batch_size: int | str | None = "auto",
-    max_mem: int | float | str | None = "auto",
-    variables: Sequence[str] | None = None,
-    vector_pairs: Any = None,
-    vertical_fn: Any = None,
     output_store: Any = None,
-    zarr_format: int | None = 3,
-    mode: str = "w",
-    overwrite: bool = False,
-    consolidated: bool | None = None,
-    commit_message: str | None = None,
-    keep_attrs: bool = True,
-    skip_non_horizontal: bool = True,
-    rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False,
-    src_mask: Any = None,
-    group: str | None = None,
-    source_group: str | None = None,
-    target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None,
-    temp_store: Any = None,
-    num_workers: int | None = None,
-    num_threads: int | None = None,
-    extra_private_bytes: int | None = None,
-    shared_mmap_bytes: int | None = None,
-    total_levels: int | None = None,
-    per_level_bytes: int | None = None,
-    storage_chunk_levels: int | None = None,
-    prefetch_buffers: int | None = None,
-    clamp_low_ram: bool | None = None,
-    memory_estimate: Any = None,
-    accumulator: Any = None,
-    policy: Any = None,
     **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset:
     """Stream out-of-core horizontal (and optional vertical) regridding over xarray, Zarr v3, or Icechunk.
@@ -5259,28 +5218,51 @@ def stream_regrid(
     ``vector_pairs`` directly into memory, Zarr v3 sharded stores, or two-stage
     temporary rechunking stores, and commits Icechunk sessions atomically.
     """
-    eff_target_group = target_group if target_group is not None else group
-    chunks = _normalize_chunks_spec(chunks)
+    opts, extra_method_kwargs = bind_signature_kwargs(
+        _STREAM_REGRID_SIG,
+        source,
+        output_store=output_store,
+        var_kw_name="method_kwargs",
+        **method_kwargs,
+    )
+    eff_target_group = (
+        opts["target_group"] if opts["target_group"] is not None else opts["group"]
+    )
+    chunks = _normalize_chunks_spec(opts["chunks"])
+    regridder = opts["regridder"]
+    chunk_size = opts["chunk_size"]
+    accumulator = opts["accumulator"]
+    num_threads = opts["num_threads"]
+    variables = opts["variables"]
+    skip_non_horizontal = opts["skip_non_horizontal"]
+    vertical_fn = opts["vertical_fn"]
+    keep_attrs = opts["keep_attrs"]
+    rotate_from_grid = opts["rotate_from_grid"]
+    rotate_to_grid = opts["rotate_to_grid"]
+    src_mask = opts["src_mask"]
+    encoding = opts["encoding"]
+    commit_message = opts["commit_message"]
+    temp_store = opts["temp_store"]
 
     with _open_resolved_stream_source(
         source,
-        source_group=source_group,
-        group=group,
-        target_grid=target_grid,
+        source_group=opts["source_group"],
+        group=opts["group"],
+        target_grid=opts["target_grid"],
         regridder=regridder,
-        source_grid=source_grid,
-        method=method,
-        ntrunc=ntrunc,
+        source_grid=opts["source_grid"],
+        method=opts["method"],
+        ntrunc=opts["ntrunc"],
         chunk_size=chunk_size,
-        missing_policy=missing_policy,
-        nonlinear=nonlinear,
-        polar_mode=polar_mode,
-        missing_value=missing_value,
+        missing_policy=opts["missing_policy"],
+        nonlinear=opts["nonlinear"],
+        polar_mode=opts["polar_mode"],
+        missing_value=opts["missing_value"],
         variables=variables,
-        vector_pairs=vector_pairs,
+        vector_pairs=opts["vector_pairs"],
         skip_non_horizontal=skip_non_horizontal,
         src_mask=src_mask,
-        method_kwargs=method_kwargs,
+        method_kwargs=extra_method_kwargs,
     ) as (
         src_obj,
         src_ds,
@@ -5298,10 +5280,10 @@ def stream_regrid(
             _resolve_output_target(
                 output_store,
                 target_group=eff_target_group,
-                zarr_format=zarr_format,
-                mode=mode,
-                overwrite=overwrite,
-                consolidated=consolidated,
+                zarr_format=opts["zarr_format"],
+                mode=opts["mode"],
+                overwrite=opts["overwrite"],
+                consolidated=opts["consolidated"],
             )
             if output_store is not None
             else None
@@ -5323,22 +5305,22 @@ def stream_regrid(
                     horiz_specs=horiz_specs,
                     candidate_vars=candidate_vars,
                     chunks=chunks,
-                    batch_size=batch_size,
-                    max_mem=max_mem,
+                    batch_size=opts["batch_size"],
+                    max_mem=opts["max_mem"],
                     vertical_fn=vertical_fn,
-                    zarr_format=zarr_format,
+                    zarr_format=opts["zarr_format"],
                     zarr_v3_sharding_available=sharding_ok,
-                    num_workers=num_workers,
-                    extra_private_bytes=extra_private_bytes,
-                    shared_mmap_bytes=shared_mmap_bytes,
-                    total_levels=total_levels,
-                    per_level_bytes=per_level_bytes,
-                    storage_chunk_levels=storage_chunk_levels,
-                    prefetch_buffers=prefetch_buffers,
-                    clamp_low_ram=clamp_low_ram,
-                    memory_estimate=memory_estimate,
+                    num_workers=opts["num_workers"],
+                    extra_private_bytes=opts["extra_private_bytes"],
+                    shared_mmap_bytes=opts["shared_mmap_bytes"],
+                    total_levels=opts["total_levels"],
+                    per_level_bytes=opts["per_level_bytes"],
+                    storage_chunk_levels=opts["storage_chunk_levels"],
+                    prefetch_buffers=opts["prefetch_buffers"],
+                    clamp_low_ram=opts["clamp_low_ram"],
+                    memory_estimate=opts["memory_estimate"],
                     accumulator=accumulator,
-                    policy=policy,
+                    policy=opts["policy"],
                     chunk_size=chunk_size,
                 )
             )
@@ -5430,49 +5412,6 @@ def stream_regrid(
 def regrid_zarr(
     source_store: Any,
     target_store: Any,
-    *,
-    target_grid: Any = None,
-    regridder: Regridder | None = None,
-    source_grid: Any = None,
-    method: str = "linear",
-    ntrunc: int | None = None,
-    chunk_size: int | Literal["auto"] | None = "auto",
-    missing_policy: str = "error",
-    nonlinear: str | None = None,
-    polar_mode: str = "legacy",
-    missing_value: Any = None,
-    chunks: Any = None,
-    batch_size: int | str | None = "auto",
-    max_mem: int | float | str | None = "auto",
-    variables: Sequence[str] | None = None,
-    vector_pairs: Any = None,
-    vertical_fn: Any = None,
-    zarr_format: int | None = 3,
-    mode: str = "w",
-    overwrite: bool = False,
-    consolidated: bool | None = None,
-    commit_message: str | None = None,
-    keep_attrs: bool = True,
-    skip_non_horizontal: bool = True,
-    rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False,
-    src_mask: Any = None,
-    source_group: str | None = None,
-    target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None,
-    temp_store: Any = None,
-    num_workers: int | None = None,
-    num_threads: int | None = None,
-    extra_private_bytes: int | None = None,
-    shared_mmap_bytes: int | None = None,
-    total_levels: int | None = None,
-    per_level_bytes: int | None = None,
-    storage_chunk_levels: int | None = None,
-    prefetch_buffers: int | None = None,
-    clamp_low_ram: bool | None = None,
-    memory_estimate: Any = None,
-    accumulator: Any = None,
-    policy: Any = None,
     **method_kwargs: Any,
 ) -> xr.Dataset:
     """Regrid a Zarr v3 / Icechunk store out-of-core into ``target_store``.
@@ -5481,17 +5420,45 @@ def regrid_zarr(
     """
     if target_store is None:
         raise ValueError("target_store is required")
-    kwargs = {
-        k: v
-        for k, v in locals().items()
-        if k not in ("source_store", "target_store", "method_kwargs")
-    }
+    opts, extra = bind_signature_kwargs(
+        _REGRID_ZARR_SIG,
+        source_store,
+        target_store,
+        var_kw_name="method_kwargs",
+        **method_kwargs,
+    )
+    opts.pop("source_store", None)
+    opts.pop("target_store", None)
     return cast(
         "xr.Dataset",
-        stream_regrid(
-            source_store, output_store=target_store, **kwargs, **method_kwargs
-        ),
+        stream_regrid(source_store, output_store=target_store, **opts, **extra),
     )
+
+
+_PLAN_STREAM_REGRID_SIG = inspect.signature(plan_stream_regrid)
+_STREAM_REGRID_SIG = derive_signature(
+    _PLAN_STREAM_REGRID_SIG,
+    return_annotation="xr.DataArray | xr.Dataset",
+)
+_REGRID_ZARR_SIG = derive_signature(
+    _PLAN_STREAM_REGRID_SIG,
+    pos_params=(
+        inspect.Parameter(
+            "source_store",
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            annotation="Any",
+        ),
+        inspect.Parameter(
+            "target_store",
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            annotation="Any",
+        ),
+    ),
+    drop=("output_store", "group"),
+    return_annotation="xr.Dataset",
+)
+stream_regrid.__signature__ = _STREAM_REGRID_SIG  # type: ignore[attr-defined]
+regrid_zarr.__signature__ = _REGRID_ZARR_SIG  # type: ignore[attr-defined]
 
 
 __all__ = [
