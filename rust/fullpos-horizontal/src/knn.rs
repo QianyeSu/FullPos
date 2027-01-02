@@ -59,7 +59,7 @@ use crate::spatial::{
     approx_eq_d2, chord_m_to_unit_chord2_with_radius, latlon_to_unit_xyz,
     unit_chord2_to_chord_m_with_radius, KdScratch, SphereKdTree, EARTH_RADIUS_M,
 };
-use crate::weights::eval_csr_row_missing;
+use crate::weights::{eval_csr_row_missing, eval_csr_row_missing_is_stable, RENORM_WSUM_REL_EPS};
 
 /// Default `MIR` `lsm-weight-adjustment` (`DefaultParametrisation`).
 pub const DEFAULT_LSM_WEIGHT_ADJUSTMENT: f64 = 0.2;
@@ -2226,10 +2226,28 @@ impl KnnPlan {
                                     *dst = T::from_f64(acc);
                                 } else {
                                     let n_entries = end - start;
-                                    let force_nan = n_missing == n_entries
+                                    let bad_wsum = if n_missing == n_entries
                                         || (check_heaviest && heaviest_missing)
-                                        || wsum.abs() <= 1.0e-15;
-                                    *dst = if force_nan {
+                                        || !wsum.is_finite()
+                                        || wsum <= 0.0
+                                    {
+                                        true
+                                    } else {
+                                        let mut total_abs = 0.0_f64;
+                                        for &w in &weights[start..end] {
+                                            total_abs += w.abs();
+                                        }
+                                        !(total_abs.is_finite()
+                                            && wsum > RENORM_WSUM_REL_EPS * total_abs)
+                                            && !eval_csr_row_missing_is_stable(
+                                                wsum,
+                                                src,
+                                                Some(mask),
+                                                &col_idx[start..end],
+                                                &weights[start..end],
+                                            )
+                                    };
+                                    *dst = if bad_wsum {
                                         nan
                                     } else {
                                         T::from_f64(acc / wsum)
@@ -5231,5 +5249,91 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn knn_pseudo_laplace_renormalization_rejects_negative_and_cancelled_wsum() {
+        // Construct an asymmetric 4-point stencil around target (0, 0) where pseudo_laplace
+        // produces both positive and negative weights summing to 1.0.
+        let src_lats = [
+            0.0_f64.to_radians(),
+            0.2_f64.to_radians(),
+            -0.2_f64.to_radians(),
+            0.0_f64.to_radians(),
+        ];
+        let src_lons = [
+            0.05_f64.to_radians(),
+            0.4_f64.to_radians(),
+            0.4_f64.to_radians(),
+            0.9_f64.to_radians(),
+        ];
+        let tgt_lats = [0.0_f64.to_radians()];
+        let tgt_lons = [0.0_f64.to_radians()];
+
+        let plan = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::PseudoLaplace,
+            None,
+        )
+        .unwrap();
+        let csr = plan.to_csr().unwrap();
+        assert!(
+            csr.weights.iter().any(|&w| w < 0.0),
+            "expected negative weight in pseudo_laplace stencil, got {:?}",
+            csr.weights
+        );
+
+        let vals = [10.0_f64, 14.0, 16.0, 20.0];
+        let mut mask = vec![true; src_lats.len()];
+        let mut vals_nan = vals.to_vec();
+        for (&c, &w) in csr.col_idx.iter().zip(csr.weights.iter()) {
+            if w > 0.0 {
+                mask[c as usize] = false;
+                vals_nan[c as usize] = f64::NAN;
+            }
+        }
+
+        // Both masked SparseCsr loop and unmasked NaN fallback must return NaN
+        let out_masked = plan
+            .apply_single(&vals, Some(&mask), MissingValueMode::Renormalize)
+            .unwrap();
+        let out_nan = plan
+            .apply_single(&vals_nan, None, MissingValueMode::Renormalize)
+            .unwrap();
+        assert!(
+            out_masked[0].is_nan(),
+            "masked pseudo_laplace negative remaining wsum must be NaN, got {}",
+            out_masked[0]
+        );
+        assert!(
+            out_nan[0].is_nan(),
+            "unmasked pseudo_laplace negative remaining wsum must be NaN, got {}",
+            out_nan[0]
+        );
+
+        // Non-negative kNN stencil with one missing point continues to renormalize cleanly
+        let idw_plan = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::InverseDistance,
+            None,
+        )
+        .unwrap();
+        let idw_mask = vec![false, true, true, true];
+        let idw_out = idw_plan
+            .apply_single(&vals, Some(&idw_mask), MissingValueMode::Renormalize)
+            .unwrap();
+        assert!(
+            idw_out[0].is_finite() && (14.0..=20.0).contains(&idw_out[0]),
+            "non-negative kNN renormalization should remain bounded, got {}",
+            idw_out[0]
+        );
     }
 }

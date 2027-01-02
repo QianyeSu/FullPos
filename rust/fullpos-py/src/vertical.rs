@@ -17,11 +17,11 @@ use crate::constants::extract_constants;
 use crate::ffi::{
     apply_f64_mapping_overrides, apply_f64_usize_mapping_overrides, borrow_1d, borrow_1d_or_2d,
     borrow_2d_c, borrow_float_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_float_nd_c,
-    borrow_opt_2d_c_checked, borrow_opt_float_2d_c_checked, check_shape_2d, dispatch_f32_f64,
-    dispatch_float_2pair, dispatch_float_2vec, dispatch_float_vec, extract_opt_1d_f64,
-    extract_opt_float_1d, into_c_pyarray2, into_pyarray1, into_pyarray_float_1d,
-    into_pyarray_float_2d, into_pyarray_float_dyn, is_f32_ndarray, is_f32_ndim, value_err, Buf1D,
-    Buf1Or2D, Buf2D, FfiFloat, FloatBuf1D, FloatBuf2D, FloatSlice, OwnedFloatVec,
+    borrow_opt_float_2d_c_checked, check_shape_2d, dispatch_f32_f64, dispatch_float_2pair,
+    dispatch_float_2vec, dispatch_float_vec, extract_opt_1d_f64, extract_opt_float_1d,
+    into_c_pyarray2, into_pyarray1, into_pyarray_float_1d, into_pyarray_float_2d,
+    into_pyarray_float_dyn, is_f32_ndarray, is_f32_ndim, value_err, Buf1D, Buf1Or2D, Buf2D,
+    FfiFloat, FloatBuf1D, FloatBuf2D, FloatSlice, OwnedFloatVec,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
@@ -880,32 +880,45 @@ fn theta_pressures<'py>(
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
-    let t_b = borrow_2d_c::<f64>(py, temperature, "temperature", "float64")?;
+    let t_b = borrow_float_2d_c(
+        py,
+        temperature,
+        "temperature",
+        is_f32_ndim(py, temperature, 2),
+    )?;
     let (ncol, nlev) = t_b.shape();
     let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4(py, ak, bk, ps, levels, "levels")?;
-    let q_b = borrow_opt_2d_c_checked::<f64>(
+    let q_f32 = specific_humidity.is_some_and(|o| is_f32_ndim(py, o, 2));
+    let q_b = borrow_opt_float_2d_c_checked(
         py,
         specific_humidity,
         "specific_humidity",
-        "float64",
         (ncol, nlev),
+        q_f32,
     )?;
-    let (t_s, ak_s, bk_s, ps_s, lv_s) = (
-        t_b.as_slice(),
+    let (ak_s, bk_s, ps_s, lv_s) = (
         ak_b.as_slice(),
         bk_b.as_slice(),
         ps_b.as_slice(),
         lv_b.as_slice(),
     );
-    let q_s = q_b.as_ref().map(Buf2D::as_slice);
+    let t_s = t_b.as_slice_ref();
+    let q_s = q_b.as_ref().map(FloatBuf2D::as_slice_ref);
     let nout = lv_s.len();
-    let out = call_tc!(
-        detach py,
-        tc_opt.as_ref(),
-        fullpos_vertical::pplteta_with_constants,
-        fullpos_vertical::pplteta,
-        (t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
-    );
+    let out = detach_scoped(py, || {
+        fullpos_vertical::targets::pplteta_slices(
+            t_s,
+            q_s,
+            ncol,
+            nlev,
+            ak_s,
+            bk_s,
+            ps_s,
+            lv_s,
+            tc_opt.as_ref(),
+        )
+    })
+    .map_err(error_to_py)?;
     into_c_pyarray2(py, out, ncol, nout)
 }
 
@@ -925,19 +938,24 @@ fn temperature_pressures<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
     let extrap = pp_extrap_config_from_opt(py, extrap_config)?;
-    let t_b = borrow_2d_c::<f64>(py, temperature, "temperature", "float64")?;
+    let t_b = borrow_float_2d_c(
+        py,
+        temperature,
+        "temperature",
+        is_f32_ndim(py, temperature, 2),
+    )?;
     let (ncol, nlev) = t_b.shape();
     let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4(py, ak, bk, ps, levels, "levels")?;
-    let (t_s, ak_s, bk_s, ps_s, lv_s) = (
-        t_b.as_slice(),
+    let (ak_s, bk_s, ps_s, lv_s) = (
         ak_b.as_slice(),
         bk_b.as_slice(),
         ps_b.as_slice(),
         lv_b.as_slice(),
     );
+    let t_s = t_b.as_slice_ref();
     let nout = lv_s.len();
     let out = detach_scoped(py, || {
-        fullpos_vertical::temperature_pressures_with_config(
+        fullpos_vertical::targets::temperature_pressures_slices(
             t_s,
             ncol,
             nlev,
@@ -970,7 +988,12 @@ fn height_pressures_impl<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
     let extrap = pp_extrap_config_from_opt(py, extrap_config)?;
-    let t_b = borrow_2d_c::<f64>(py, temperature, "temperature", "float64")?;
+    let t_b = borrow_float_2d_c(
+        py,
+        temperature,
+        "temperature",
+        is_f32_ndim(py, temperature, 2),
+    )?;
     let (ncol, nlev) = t_b.shape();
     let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4(py, ak, bk, ps, levels, "levels")?;
     let orog_b = borrow_1d::<f64>(
@@ -979,53 +1002,39 @@ fn height_pressures_impl<'py>(
         "orography_geopotential",
         "float64",
     )?;
-    let q_b = borrow_opt_2d_c_checked::<f64>(
+    let q_f32 = specific_humidity.is_some_and(|o| is_f32_ndim(py, o, 2));
+    let q_b = borrow_opt_float_2d_c_checked(
         py,
         specific_humidity,
         "specific_humidity",
-        "float64",
         (ncol, nlev),
+        q_f32,
     )?;
-    let (t_s, ak_s, bk_s, ps_s, orog_s, lv_s) = (
-        t_b.as_slice(),
+    let (ak_s, bk_s, ps_s, orog_s, lv_s) = (
         ak_b.as_slice(),
         bk_b.as_slice(),
         ps_b.as_slice(),
         orog_b.as_slice(),
         lv_b.as_slice(),
     );
-    let q_s = q_b.as_ref().map(Buf2D::as_slice);
+    let t_s = t_b.as_slice_ref();
+    let q_s = q_b.as_ref().map(FloatBuf2D::as_slice_ref);
     let nout = lv_s.len();
     let out = detach_scoped(py, || {
-        if above_sea {
-            fullpos_vertical::height_above_sea_pressures_with_config(
-                t_s,
-                q_s,
-                ncol,
-                nlev,
-                ak_s,
-                bk_s,
-                ps_s,
-                orog_s,
-                lv_s,
-                tc_opt.as_ref(),
-                &extrap,
-            )
-        } else {
-            fullpos_vertical::height_above_orography_pressures_with_config(
-                t_s,
-                q_s,
-                ncol,
-                nlev,
-                ak_s,
-                bk_s,
-                ps_s,
-                orog_s,
-                lv_s,
-                tc_opt.as_ref(),
-                &extrap,
-            )
-        }
+        fullpos_vertical::targets::fpps_slices(
+            t_s,
+            q_s,
+            ncol,
+            nlev,
+            ak_s,
+            bk_s,
+            ps_s,
+            orog_s,
+            lv_s,
+            above_sea,
+            tc_opt.as_ref(),
+            &extrap,
+        )
     })
     .map_err(error_to_py)?;
     into_c_pyarray2(py, out, ncol, nout)
@@ -1105,23 +1114,21 @@ fn potential_vorticity_pressures<'py>(
     coriolis: &Bound<'py, PyAny>,
     levels: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let pv_b = borrow_2d_c::<f64>(py, pv, "pv", "float64")?;
+    let pv_b = borrow_float_2d_c(py, pv, "pv", is_f32_ndim(py, pv, 2))?;
     let (ncol, nlev) = pv_b.shape();
     let (ak_b, bk_b, ps_b, cor_b) = extract_hybrid_4(py, ak, bk, ps, coriolis, "coriolis")?;
     let lv_b = borrow_1d::<f64>(py, levels, "levels", "float64")?;
-    let (pv_s, ak_s, bk_s, ps_s, cor_s, lv_s) = (
-        pv_b.as_slice(),
+    let (ak_s, bk_s, ps_s, cor_s, lv_s) = (
         ak_b.as_slice(),
         bk_b.as_slice(),
         ps_b.as_slice(),
         cor_b.as_slice(),
         lv_b.as_slice(),
     );
+    let pv_s = pv_b.as_slice_ref();
     let nout = lv_s.len();
     let out = detach_scoped(py, || {
-        fullpos_vertical::potential_vorticity_pressures(
-            pv_s, ncol, nlev, ak_s, bk_s, ps_s, cor_s, lv_s,
-        )
+        fullpos_vertical::targets::ppltp_slices(pv_s, ncol, nlev, ak_s, bk_s, ps_s, cor_s, lv_s)
     })
     .map_err(error_to_py)?;
     into_c_pyarray2(py, out, ncol, nout)
@@ -1736,28 +1743,31 @@ fn diagnose_tropopause_pressure<'py>(
     } else {
         let (p_is_1d, d0, d1, p_buf) = extract_pressure_1d_or_2d_opt(py, pressure)?;
         let p_s = p_buf.as_slice();
-        let g_b = match geopotential.filter(|o| !o.is_none()) {
-            Some(o) => Some(borrow_2d_c::<f64>(py, o, "geopotential", "float64")?),
-            None => None,
-        };
-        let t_b = borrow_float_2d_c(py, temperature, "temperature", use_f32)?;
+        let t_b = borrow_float_2d_c(
+            py,
+            temperature,
+            "temperature",
+            is_f32_ndim(py, temperature, 2),
+        )?;
         let (ncol, nlev) = t_b.shape();
         check_pressure_1d_or_2d(p_is_1d, d0, d1, ncol, nlev)?;
+        let q_f32 = specific_humidity.is_some_and(|o| is_f32_ndim(py, o, 2));
         let q_b = borrow_opt_float_2d_c_checked(
             py,
             specific_humidity,
             "specific_humidity",
             (ncol, nlev),
-            use_f32,
+            q_f32,
         )?;
-        if let Some(gb) = &g_b {
-            check_shape_2d((ncol, nlev), gb.shape(), "geopotential")?;
-        }
-        let g_s = g_b.as_ref().map(Buf2D::as_slice);
+        let g_f32 = geopotential.is_some_and(|o| is_f32_ndim(py, o, 2));
+        let g_b =
+            borrow_opt_float_2d_c_checked(py, geopotential, "geopotential", (ncol, nlev), g_f32)?;
+        let t_s = t_b.as_slice_ref();
+        let q_s = q_b.as_ref().map(FloatBuf2D::as_slice_ref);
+        let g_s = g_b.as_ref().map(FloatBuf2D::as_slice_ref);
         Ok(dispatch_f32_f64!(use_f32, |T| {
-            let (t_s, q_s) = (T::from_2d(&t_b)?, T::opt_2d(&q_b)?);
             let r = detach_scoped(py, || {
-                fullpos_vertical::diagnose_tropopause_pressure_with_config(
+                fullpos_vertical::diagnostics::diagnose_tropopause_pressure_slices::<T>(
                     t_s,
                     q_s,
                     p_s,
@@ -2383,19 +2393,28 @@ fn diagnose_srh<'py>(
                 "geopotential must be provided when hybrid coordinates are omitted".to_owned(),
             )
         })?;
-        let g_b = borrow_2d_c::<f64>(py, g_obj, "geopotential", "float64")?;
-        let (gn, gl) = g_b.shape();
-        let p_b = borrow_opt_2d_c_checked::<f64>(py, pressure, "pressure", "float64", (gn, gl))?;
-        let dp_b = borrow_opt_2d_c_checked::<f64>(py, delp_neg, "delp_neg", "float64", (gn, gl))?;
-        let g_s = g_b.as_slice();
-        let p_s = p_b.as_ref().map(Buf2D::as_slice);
-        let dp_s = dp_b.as_ref().map(Buf2D::as_slice);
-        let (u_b, v_b, ncol, nlev) = borrow_2d_uv_with(py, u, v, use_f32)?;
-        check_shape_2d((ncol, nlev), (gn, gl), "geopotential")?;
+        let u_b = borrow_float_2d_c(py, u, "u", is_f32_ndim(py, u, 2))?;
+        let (ncol, nlev) = u_b.shape();
+        let v_b = borrow_float_2d_c_checked(py, v, "v", (ncol, nlev), is_f32_ndim(py, v, 2))?;
+        let g_b = borrow_float_2d_c_checked(
+            py,
+            g_obj,
+            "geopotential",
+            (ncol, nlev),
+            is_f32_ndim(py, g_obj, 2),
+        )?;
+        let p_f32 = pressure.is_some_and(|o| is_f32_ndim(py, o, 2));
+        let p_b = borrow_opt_float_2d_c_checked(py, pressure, "pressure", (ncol, nlev), p_f32)?;
+        let dp_f32 = delp_neg.is_some_and(|o| is_f32_ndim(py, o, 2));
+        let dp_b = borrow_opt_float_2d_c_checked(py, delp_neg, "delp_neg", (ncol, nlev), dp_f32)?;
+        let u_s = u_b.as_slice_ref();
+        let v_s = v_b.as_slice_ref();
+        let g_s = g_b.as_slice_ref();
+        let p_s = p_b.as_ref().map(FloatBuf2D::as_slice_ref);
+        let dp_s = dp_b.as_ref().map(FloatBuf2D::as_slice_ref);
         dispatch_f32_f64!(use_f32, |T| {
-            let (u_s, v_s) = (T::from_2d(&u_b)?, T::from_2d(&v_b)?);
             let res = detach_scoped(py, || {
-                fullpos_vertical::diagnose_srh_geopotential_with_bunkers(
+                fullpos_vertical::diagnostics::diagnose_srh_geopotential_slices::<T>(
                     u_s,
                     v_s,
                     g_s,

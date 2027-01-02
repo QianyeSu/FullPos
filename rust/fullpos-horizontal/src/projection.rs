@@ -1829,6 +1829,9 @@ impl PreparedProjection {
 
     #[inline]
     fn scale_factors_at_xy(&self, x: f64, y: f64) -> (f64, f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
         match *self {
             Self::Laea {
                 a,
@@ -1988,7 +1991,7 @@ impl PreparedProjection {
                 lon0_rad,
                 ..
             } => {
-                if !lat_deg.is_finite() || !lon_deg.is_finite() {
+                if !(lat_deg.abs() < 90.0 && lon_deg.is_finite()) {
                     return (f64::NAN, f64::NAN);
                 }
                 let dlam = wrap_lon_rad_pm_pi(lam - lon0_rad);
@@ -2002,12 +2005,22 @@ impl PreparedProjection {
                 lon0_rad,
                 ..
             } => {
+                if !(lat_deg.abs() < 90.0 && lon_deg.is_finite()) {
+                    return if lat_deg.is_finite() && lon_deg.is_finite() && hemi * lat_deg >= 90.0 {
+                        (0.0, 0.0)
+                    } else {
+                        (f64::NAN, f64::NAN)
+                    };
+                }
                 let dlam = wrap_lon_rad_pm_pi(lam - lon0_rad);
                 let rho = two_r_k0 * (FRAC_PI_4 - 0.5 * hemi * phi).tan();
                 let (sd, cd) = dlam.sin_cos();
                 (rho * sd, -hemi * rho * cd)
             }
             Self::Rotated { q, .. } => {
+                if !lat_deg.is_finite() || !lon_deg.is_finite() {
+                    return (f64::NAN, f64::NAN);
+                }
                 let (sp, cp) = phi.sin_cos();
                 let (sl, cl) = lam.sin_cos();
                 let rg = [cp * cl, cp * sl, sp];
@@ -2133,6 +2146,9 @@ impl PreparedProjection {
 
     #[inline]
     fn inverse_with_rotation(&self, x: f64, y: f64) -> (f64, f64, f64, f64, f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        }
         match *self {
             Self::Lambert {
                 n,
@@ -2350,6 +2366,9 @@ impl PreparedProjection {
 
     #[inline]
     fn inverse_latlon_only(&self, x: f64, y: f64) -> (f64, f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
         match *self {
             Self::Lambert {
                 n,
@@ -3793,6 +3812,167 @@ mod tests {
                 assert_eq!(h_pt, 1.0);
                 assert!((k_pt - k_grid[idx]).abs() <= 1.0e-12 * expected_k);
                 assert!((mf_pt - geom.map_factor[idx]).abs() <= 1.0e-12 * expected_k);
+            }
+        }
+    }
+
+    #[test]
+    fn pole_and_nonfinite_projection_guards() {
+        let merc = ProjectionSpec::Mercator {
+            lat_ts_deg: 20.0,
+            lat0_deg: 0.0,
+            lon0_deg: 10.0,
+            nx: 4,
+            ny: 4,
+            dx: 10_000.0,
+            dy: 10_000.0,
+            x0: 0.0,
+            y0: 0.0,
+            earth_radius: 6_371_229.0,
+        };
+        let (mx, my) = merc
+            .forward(&[90.0, -90.0, 90.01, -90.01, 45.0], &[10.0; 5])
+            .unwrap();
+        for i in 0..4 {
+            assert!(
+                mx[i].is_nan() && my[i].is_nan(),
+                "mercator pole i={i}: ({}, {})",
+                mx[i],
+                my[i]
+            );
+        }
+        assert!(mx[4].is_finite() && my[4].is_finite());
+
+        let polar_n = ProjectionSpec::PolarStereographic {
+            north_pole: true,
+            lat_ts_deg: 60.0,
+            lon0_deg: 10.0,
+            nx: 4,
+            ny: 4,
+            dx: 10_000.0,
+            dy: 10_000.0,
+            x0: 0.0,
+            y0: 0.0,
+            earth_radius: 6_371_229.0,
+        };
+        let (pnx, pny) = polar_n
+            .forward(
+                &[90.0, -90.0, -90.01, f64::NAN, 70.0, 70.0],
+                &[25.0, 25.0, 25.0, 25.0, f64::INFINITY, 25.0],
+            )
+            .unwrap();
+        assert_eq!((pnx[0], pny[0]), (0.0, 0.0));
+        for i in 1..5 {
+            assert!(
+                pnx[i].is_nan() && pny[i].is_nan(),
+                "north polar i={i}: ({}, {})",
+                pnx[i],
+                pny[i]
+            );
+        }
+        assert!(pnx[5].is_finite() && pny[5].is_finite());
+
+        let polar_s = ProjectionSpec::PolarStereographic {
+            north_pole: false,
+            lat_ts_deg: -60.0,
+            lon0_deg: 10.0,
+            nx: 4,
+            ny: 4,
+            dx: 10_000.0,
+            dy: 10_000.0,
+            x0: 0.0,
+            y0: 0.0,
+            earth_radius: 6_371_229.0,
+        };
+        let (psx, psy) = polar_s
+            .forward(&[-90.0, 90.0, 90.01, -70.0], &[25.0; 4])
+            .unwrap();
+        assert_eq!((psx[0], psy[0]), (0.0, 0.0));
+        assert!(psx[1].is_nan() && psy[1].is_nan());
+        assert!(psx[2].is_nan() && psy[2].is_nan());
+        assert!(psx[3].is_finite() && psy[3].is_finite());
+
+        let lcc_n = ProjectionSpec::LambertConformal {
+            lat1_deg: 30.0,
+            lat2_deg: 60.0,
+            lat0_deg: 45.0,
+            lon0_deg: 0.0,
+            nx: 4,
+            ny: 4,
+            dx: 10_000.0,
+            dy: 10_000.0,
+            x0: 0.0,
+            y0: 0.0,
+            earth_radius: 6_371_229.0,
+        };
+        let lcc_s = ProjectionSpec::LambertConformal {
+            lat1_deg: -30.0,
+            lat2_deg: -60.0,
+            lat0_deg: -45.0,
+            lon0_deg: 0.0,
+            nx: 4,
+            ny: 4,
+            dx: 10_000.0,
+            dy: 10_000.0,
+            x0: 0.0,
+            y0: 0.0,
+            earth_radius: 6_371_229.0,
+        };
+        let rot = ProjectionSpec::RotatedLatLon {
+            south_pole_lat_deg: -90.0,
+            south_pole_lon_deg: 0.0,
+            angle_of_rotation_deg: 0.0,
+            rlat_start_deg: -10.0,
+            rlon_start_deg: -10.0,
+            dlat_deg: 5.0,
+            dlon_deg: 5.0,
+            nx: 4,
+            ny: 4,
+        };
+
+        let (rx_nf, ry_nf) = rot
+            .forward(&[0.0, f64::NAN, f64::INFINITY], &[f64::NAN, 0.0, 0.0])
+            .unwrap();
+        for i in 0..3 {
+            assert!(rx_nf[i].is_nan() && ry_nf[i].is_nan());
+        }
+
+        let bad_xs = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            f64::NAN,
+        ];
+        let bad_ys = [
+            f64::INFINITY,
+            f64::NAN,
+            0.0,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            0.0,
+        ];
+        for spec in [&lcc_n, &lcc_s, &merc, &polar_n, &polar_s, &rot] {
+            let prep = spec.prepare().unwrap();
+            let (inv_la, inv_lo) = spec.inverse(&bad_xs, &bad_ys).unwrap();
+            for i in 0..bad_xs.len() {
+                assert!(
+                    inv_la[i].is_nan() && inv_lo[i].is_nan(),
+                    "inverse i={i}: ({}, {})",
+                    inv_la[i],
+                    inv_lo[i]
+                );
+                let (la, lo, ca, sa, mf) = prep.inverse_with_rotation(bad_xs[i], bad_ys[i]);
+                assert!(
+                    la.is_nan() && lo.is_nan() && ca.is_nan() && sa.is_nan() && mf.is_nan(),
+                    "inverse_with_rotation i={i}: ({la}, {lo}, {ca}, {sa}, {mf})"
+                );
+                let (sh, sk) = prep.scale_factors_at_xy(bad_xs[i], bad_ys[i]);
+                assert!(
+                    sh.is_nan() && sk.is_nan(),
+                    "scale_factors_at_xy i={i}: ({sh}, {sk})"
+                );
             }
         }
     }

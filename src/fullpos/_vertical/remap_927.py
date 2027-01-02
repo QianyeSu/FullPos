@@ -1277,15 +1277,23 @@ def _compute_target_sp(
         ).reshape(lead_shape)
     if norm in {"corphy", "surface", "correct_surface_orography", "hydrostatic"}:
         from ..surface import correct_surface_orography
+        from ._level_order import hybrid_levels_reversed
 
-        # Extract lowest full-level temperature (n_outer, n_inner) matching OpenIFS surface layer.
-        t_bot = np.ascontiguousarray(t_3d[:, -1, :], dtype=np.float64).reshape(-1)
+        # Extract lowest atmospheric full-level temperature matching OpenIFS surface layer
+        # regardless of top-down vs bottom-up hybrid coordinate ordering.
+        t_bot_idx = (
+            0 if hybrid_levels_reversed(ak_src, bk_src, ps_h.reshape(-1)) else -1
+        )
+        t_bot = np.ascontiguousarray(t_3d[:, t_bot_idx, :], dtype=np.float64).reshape(
+            -1
+        )
         res = correct_surface_orography(
             oro1.reshape(-1),
             oro2.reshape(-1),
             sp=ps_h.reshape(-1),
             ts=t_bot,
             orography_is_geopotential=True,
+            constants=constants,
         )
         return np.ascontiguousarray(res["sp"], dtype=np.float64).reshape(lead_shape)
     raise ValueError(

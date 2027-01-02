@@ -45,6 +45,7 @@ from ._stream_dispatch import (
     construct_dataset_nan_safe,
     flatten_surface_columns,
     leading_chunk_selections,
+    native_float_dtype,
     output_selection,
     parse_chunks_arg,
     pressure_coord_in_pa,
@@ -683,13 +684,13 @@ def diagnose_tropopause(
                     ),
                 }
 
-            t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
-            q_flat = (
-                None
-                if q_block is None
-                else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
-            )
             if coord_mode == "hybrid":
+                t_flat = _flatten_vertical_columns_typed(t_block, vert_dim, out_dtype)
+                q_flat = (
+                    None
+                    if q_block is None
+                    else _flatten_vertical_columns_typed(q_block, vert_dim, out_dtype)
+                )
                 assert ps is not None
                 ps_block = slice_aligned(ps, selection)
                 orog_block = None if orog is None else slice_aligned(orog, selection)
@@ -707,6 +708,16 @@ def diagnose_tropopause(
                     config=cfg_dict,
                 )
             else:
+                t_flat = _flatten_vertical_columns_typed(
+                    t_block, vert_dim, native_float_dtype(t_block)
+                )
+                q_flat = (
+                    None
+                    if q_block is None
+                    else _flatten_vertical_columns_typed(
+                        q_block, vert_dim, native_float_dtype(q_block)
+                    )
+                )
                 p_arg = _resolve_pressure_arg(
                     coord_mode, p_resolved, selection, vert_dim
                 )
@@ -715,7 +726,7 @@ def diagnose_tropopause(
                     None
                     if g_block is None
                     else _flatten_vertical_columns_typed(
-                        g_block, vert_dim, np.dtype(np.float64)
+                        g_block, vert_dim, native_float_dtype(g_block)
                     )
                 )
                 lvls, pr, tp, gp = fn(
@@ -2443,9 +2454,9 @@ def diagnose_srh(
                     ),
                 }
 
-            u_flat = _flatten_vertical_columns_typed(u_block, vert_dim, out_dtype)
-            v_flat = _flatten_vertical_columns_typed(v_block, vert_dim, out_dtype)
             if not use_geop:
+                u_flat = _flatten_vertical_columns_typed(u_block, vert_dim, out_dtype)
+                v_flat = _flatten_vertical_columns_typed(v_block, vert_dim, out_dtype)
                 assert temperature is not None and ps is not None
                 t_block = slice_aligned(temperature, selection)
                 q_block = slice_aligned(specific_humidity, selection)
@@ -2475,6 +2486,12 @@ def diagnose_srh(
                 )
             else:
                 assert geopotential is not None
+                u_flat = _flatten_vertical_columns_typed(
+                    u_block, vert_dim, native_float_dtype(u_block)
+                )
+                v_flat = _flatten_vertical_columns_typed(
+                    v_block, vert_dim, native_float_dtype(v_block)
+                )
                 g_block = slice_aligned(geopotential, selection)
                 p_block = slice_aligned(pressure, selection)
                 dp_block = slice_aligned(delp_neg, selection)
@@ -2488,17 +2505,17 @@ def diagnose_srh(
                     None,
                     None,
                     _flatten_vertical_columns_typed(
-                        g_block, vert_dim, np.dtype(np.float64)
+                        g_block, vert_dim, native_float_dtype(g_block)
                     ),
                     None
                     if p_block is None
                     else _flatten_vertical_columns_typed(
-                        p_block, vert_dim, np.dtype(np.float64)
+                        p_block, vert_dim, native_float_dtype(p_block)
                     ),
                     None
                     if dp_block is None
                     else _flatten_vertical_columns_typed(
-                        dp_block, vert_dim, np.dtype(np.float64)
+                        dp_block, vert_dim, native_float_dtype(dp_block)
                     ),
                     float(top_height),
                     resolved_motion,
