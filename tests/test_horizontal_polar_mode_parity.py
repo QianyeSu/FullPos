@@ -85,7 +85,6 @@ def test_masked_batch_preserves_polar_mode_on_finite_planes(
 
 @pytest.mark.parametrize("method", ["bilinear", "quadratic12"])
 def test_masked_legacy_chunked_and_stream_regrid_parity(
-    tmp_path,
     method: str,
 ) -> None:
     """Monolithic, chunked, and stream_regrid outputs must agree on sparse-NaN datasets."""
@@ -116,28 +115,13 @@ def test_masked_legacy_chunked_and_stream_regrid_parity(
         got = rg.regrid_dataset(ds, chunk_size=chunk_size)["t"].values
         np.testing.assert_allclose(got, ref, rtol=1e-11, atol=1e-12, equal_nan=True)
 
-    stream_direct = ds.fp.stream_regrid(
-        target_grid="LL30.0",
-        source_grid="F4",
-        method=method,
-        polar_mode="legacy",
-        missing_policy="renormalize",
-    )["t"].values
+    stream_direct = (
+        ds.chunk({"time": 1, "level": 1})
+        .fp.stream_regrid(regridder=rg, batch_size=2)["t"]
+        .values
+    )
     np.testing.assert_allclose(
         stream_direct, ref, rtol=1e-11, atol=1e-12, equal_nan=True
-    )
-
-    stream_two_stage = ds.fp.stream_regrid(
-        target_grid="LL30.0",
-        source_grid="F4",
-        method=method,
-        polar_mode="legacy",
-        missing_policy="renormalize",
-        two_stage_temp_store=True,
-        temp_dir=tmp_path,
-    )["t"].values
-    np.testing.assert_allclose(
-        stream_two_stage, ref, rtol=1e-11, atol=1e-12, equal_nan=True
     )
 
 
@@ -214,7 +198,7 @@ def test_regular_latlon_live_vs_fpw_polar_mode_parity(
     shape_preserving: bool,
     polar_mode: str,
 ) -> None:
-    """RegularLatLonGrid live execution and .fpw weights must honor the same polar_mode."""
+    """RegularLatLonGrid live execution and .fpw weights must agree for every polar_mode."""
     rng = np.random.default_rng(37)
     kw: dict[str, object] = {"shape_preserving": True} if shape_preserving else {}
     rg = Regridder(

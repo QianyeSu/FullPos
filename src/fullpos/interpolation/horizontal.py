@@ -631,6 +631,27 @@ def average_interpolate(
     return horizontal_interpolate(values, method="average", **kwargs)
 
 
+def _source_is_latlon_like(*, source_grid=None, src_lats=None, attrs=None) -> bool:
+    """Return ``True`` when the source behaves as a regular lat/lon grid (pole-inclusive rows)."""
+    if source_grid is not None and is_regular_latlon_grid(source_grid):
+        return True
+    if (
+        attrs
+        and str(attrs.get("GRIB_gridType", attrs.get("gridType", ""))).strip()
+        == "regular_ll"
+    ):
+        return True
+    if src_lats is not None:
+        arr = np.asarray(src_lats, dtype=np.float64)
+        if arr.size >= 2 and (arr[0] < arr[-1] or float(np.max(np.abs(arr))) >= 89.999):
+            return True
+        if arr.size >= 4:
+            diffs = np.diff(arr)
+            if np.allclose(diffs, diffs[0], rtol=1.0e-5, atol=1.0e-6):
+                return True
+    return False
+
+
 def _should_use_masked_engine(
     *,
     method: str,
@@ -665,23 +686,9 @@ def _should_use_masked_engine(
         or int(fallback_radius) > 0
     ):
         return True
-    if source_grid is not None and is_regular_latlon_grid(source_grid):
-        return True
-    if (
-        attrs
-        and str(attrs.get("GRIB_gridType", attrs.get("gridType", ""))).strip()
-        == "regular_ll"
-    ):
-        return True
-    if src_lats is not None:
-        arr = np.asarray(src_lats, dtype=np.float64)
-        if arr.size >= 2 and (arr[0] < arr[-1] or float(np.max(np.abs(arr))) >= 89.999):
-            return True
-        if arr.size >= 4:
-            diffs = np.diff(arr)
-            if np.allclose(diffs, diffs[0], rtol=1.0e-5, atol=1.0e-6):
-                return True
-    return False
+    return _source_is_latlon_like(
+        source_grid=source_grid, src_lats=src_lats, attrs=attrs
+    )
 
 
 _PACKED_1D_MASK_DIMS: tuple[tuple[str, ...], ...] = (
@@ -1118,6 +1125,15 @@ def _build_horizontal_slab_runner(
         attrs=attrs,
     )
     eff_missing_mode = missing_mode or "renormalize"
+    # Regular lat/lon sources keep pole-inclusive SLEXTPOL rows on the masked engine; every
+    # other source honors the requested polar_mode so finite planes are invariant to NaN siblings.
+    masked_polar_mode = (
+        "slextpol"
+        if _source_is_latlon_like(
+            source_grid=source_grid, src_lats=src_lats, attrs=attrs
+        )
+        else polar_mode
+    )
     normalized_method = _normalize_method(method)
     mono = bool(shape_preserving or _method_implies_shape_preserving(method))
     kslw = int(average_radius) if normalized_method in {"nearest", "average"} else 1
@@ -1271,7 +1287,7 @@ def _build_horizontal_slab_runner(
             f1 = fields_c if is_single else fields_c[0]
             if use_masked:
                 norm_m = _normalize_any_method(normalized_method)
-                norm_p = _normalize_polar_mode(polar_mode)
+                norm_p = _normalize_polar_mode(masked_polar_mode)
                 if n_rows == 1:
                     sm1 = (
                         None
@@ -1415,7 +1431,7 @@ def _build_horizontal_slab_runner(
                     missing_value=missing_value,
                     fallback_radius=fallback_radius,
                     missing_mode=eff_missing_mode,
-                    polar_mode=polar_mode,
+                    polar_mode=masked_polar_mode,
                 )
             else:
                 active_fn = kernel if n_rows == 1 else batch_kernel

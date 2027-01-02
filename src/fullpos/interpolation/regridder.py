@@ -5014,6 +5014,8 @@ def _extract_regular_or_halo_csr(
     )
 
     if extract_stencil and eff_method == "quadratic12":
+        # RegularLatLon sources always execute on MaskedHorizontalPlan (slextpol polar rows).
+        eff_polar = "slextpol" if isinstance(src, RegularLatLonGrid) else polar_mode
         row_ptr, col_idx, weights, shape = _load_rs_fn(
             "stencil_extract_quadratic12_monotonic"
         )(
@@ -5022,9 +5024,11 @@ def _extract_regular_or_halo_csr(
             t_lats_rad,
             t_lons_rad,
             monotonic=True,
-            polar_mode=polar_mode,
+            polar_mode=eff_polar,
         )
     elif eff_method in {"bilinear", "quadratic12"}:
+        # RegularLatLon sources always execute on MaskedHorizontalPlan (slextpol polar rows).
+        eff_polar = "slextpol" if isinstance(src, RegularLatLonGrid) else polar_mode
         row_ptr, col_idx, weights, shape = _load_rs_fn("csr_extract_regular")(
             nloen,
             s_lats_rad,
@@ -5032,7 +5036,7 @@ def _extract_regular_or_halo_csr(
             t_lons_rad,
             method=eff_method,
             monotonic=False,
-            polar_mode=polar_mode,
+            polar_mode=eff_polar,
         )
     else:
         kslwide = int(kw.get("average_radius", 1)) if eff_method == "average" else 1
