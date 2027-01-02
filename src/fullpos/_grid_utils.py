@@ -6,7 +6,7 @@ time to preserve PEP 562 lazy startup and zero-xarray NumPy fast paths.
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Iterator, Sequence
+from collections.abc import Hashable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -19,7 +19,6 @@ from .grids import (
     _native_pl_i32,
     _packed_latitudes_ro,
     _packed_longitudes_ro,
-    _regular_latlon_axes_ro,
     parse_grid,
 )
 
@@ -438,7 +437,7 @@ def _move_horizontal_from_end(
 
 @dataclass(frozen=True, slots=True)
 class RegularGridOrient:
-    """Orientation transform mapping a regular 2D DataArray to canonical N->S [0, 360) order."""
+    """Forward and inverse orientation transform for regular ``(..., lat, lon)`` arrays."""
 
     flip_lat: bool = False
     flip_lon: bool = False
@@ -446,132 +445,198 @@ class RegularGridOrient:
     lon_shift: int = 0
 
     @property
-    def is_canonical(self) -> bool:
-        return not (self.flip_lat or self.flip_lon or self.drop_seam or self.lon_shift)
+    def is_identity(self) -> bool:
+        return not (
+            self.flip_lat or self.flip_lon or self.drop_seam or self.lon_shift != 0
+        )
+
+    def to_canonical(self, arr: np.ndarray) -> np.ndarray:
+        """Transform ``(..., lat, lon)`` from caller orientation to canonical N-to-S ``[0, 360)``."""
+        if self.is_identity:
+            return arr
+        out = arr
+        if self.flip_lat:
+            out = out[..., ::-1, :]
+        if self.flip_lon:
+            out = out[..., :, ::-1]
+        if self.drop_seam:
+            out = out[..., :, :-1]
+        if self.lon_shift:
+            out = np.roll(out, self.lon_shift, axis=-1)
+        return out
+
+    def from_canonical(self, arr: np.ndarray) -> np.ndarray:
+        """Invert :meth:`to_canonical`, restoring caller ``(..., lat, lon)`` orientation."""
+        if self.is_identity:
+            return arr
+        out = arr
+        if self.lon_shift:
+            out = np.roll(out, -self.lon_shift, axis=-1)
+        if self.drop_seam:
+            out = np.concatenate([out, out[..., :, :1]], axis=-1)
+        if self.flip_lon:
+            out = out[..., :, ::-1]
+        if self.flip_lat:
+            out = out[..., ::-1, :]
+        return out
 
 
-_CANONICAL_ORIENT = RegularGridOrient()
+_IDENTITY_ORIENT = RegularGridOrient()
 
 
-def resolve_regular_grid_orient(
-    obj: xr.DataArray,
+def _detect_axis_orient(
+    src_lats: np.ndarray | None,
+    src_lons: np.ndarray | None,
+    *,
+    require_global_lon: bool,
+) -> tuple[RegularGridOrient, int]:
+    """Detect ``(RegularGridOrient, nlon)`` from 1D numeric latitude/longitude arrays."""
+    if src_lats is not None and src_lons is not None and require_global_lon:
+        from .interpolation.kernels import _normalize_regular_axes_meta
+
+        flip_lat, flip_lon, drop_seam, _, lon0, nlon = _normalize_regular_axes_meta(
+            src_lats, src_lons
+        )
+        lon_shift = 0
+        if nlon > 0 and abs(lon0) > 1.0e-12:
+            dlon = 360.0 / float(nlon)
+            shift_f = lon0 / dlon
+            shift_i = round(shift_f)
+            if abs(shift_f - shift_i) <= 1.0e-4:
+                lon_shift = int(shift_i) % nlon
+        return RegularGridOrient(flip_lat, flip_lon, drop_seam, lon_shift), nlon
+
+    flip_lat = False
+    if src_lats is not None and src_lats.size >= 2:
+        if not np.all(np.isfinite(src_lats)):
+            raise ValueError("source_lats must be finite")
+        diffs = np.diff(src_lats)
+        if np.all(diffs > 0.0):
+            flip_lat = True
+        elif not np.all(diffs < 0.0):
+            raise ValueError(
+                "source_lats must be strictly monotonic (ascending or descending)"
+            )
+
+    flip_lon = False
+    drop_seam = False
+    lon_shift = 0
+    nlon = 0
+    if src_lons is not None and src_lons.size >= 1:
+        if not np.all(np.isfinite(src_lons)):
+            raise ValueError("source_lons must be finite")
+        lons = src_lons
+        if lons.size >= 2 and lons[1] < lons[0]:
+            flip_lon = True
+            lons = lons[::-1]
+        if lons.size >= 3 and np.isclose(
+            abs(lons[-1] - lons[0]), 360.0, rtol=0.0, atol=1.0e-5
+        ):
+            drop_seam = True
+            lons = lons[:-1]
+        nlon = int(lons.size)
+        if nlon >= 2:
+            expected_step = 360.0 / float(nlon)
+            lon_diffs = np.diff(lons)
+            is_global = bool(
+                np.allclose(lon_diffs, expected_step, rtol=1.0e-4, atol=1.0e-4)
+            )
+            if require_global_lon and not is_global:
+                raise ValueError(
+                    "regular horizontal source_lons must be uniformly spaced over 360 degrees"
+                )
+            if is_global:
+                lon0 = float(lons[0])
+                if abs(lon0) > 1.0e-12:
+                    shift_f = lon0 / expected_step
+                    shift_i = round(shift_f)
+                    if abs(shift_f - shift_i) <= 1.0e-4:
+                        lon_shift = int(shift_i) % nlon
+    return RegularGridOrient(flip_lat, flip_lon, drop_seam, lon_shift), nlon
+
+
+def _extract_numeric_1d_coord(obj: Any, dim: str) -> np.ndarray | None:
+    if dim not in obj.coords:
+        return None
+    coord = obj.coords[dim]
+    if coord.ndim != 1 or not np.issubdtype(coord.dtype, np.number):
+        return None
+    return np.asarray(coord.values, dtype=np.float64)
+
+
+def _resolve_regular_grid_orient(
+    obj: Any,
     horizontal_dims: tuple[str, ...],
     grid: Any,
 ) -> RegularGridOrient:
-    """Detect latitude flips, longitude reversals, cyclic seams, and cyclic shifts on regular 2D DataArrays."""
+    """Resolve the relative regular-grid orientation transform from ``obj`` to ``grid``."""
     if len(horizontal_dims) != 2:
-        return _CANONICAL_ORIENT
-    if isinstance(grid, GaussianGrid):
-        if grid.is_reduced:
-            return _CANONICAL_ORIENT
-    elif not isinstance(grid, RegularLatLonGrid):
-        return _CANONICAL_ORIENT
+        return _IDENTITY_ORIENT
+    is_reg_gauss = isinstance(grid, GaussianGrid) and not grid.is_reduced
+    is_reg_ll = isinstance(grid, RegularLatLonGrid)
+    if not (is_reg_gauss or is_reg_ll):
+        return _IDENTITY_ORIENT
 
     lat_dim, lon_dim = horizontal_dims
-    if lat_dim not in obj.coords or lon_dim not in obj.coords:
-        return _CANONICAL_ORIENT
-    lat_coord = obj.coords[lat_dim]
-    lon_coord = obj.coords[lon_dim]
-    if lat_coord.ndim != 1 or lon_coord.ndim != 1:
-        return _CANONICAL_ORIENT
-    if not (
-        np.issubdtype(lat_coord.dtype, np.number)
-        and np.issubdtype(lon_coord.dtype, np.number)
-    ):
-        return _CANONICAL_ORIENT
+    src_lats = _extract_numeric_1d_coord(obj, lat_dim)
+    src_lons = _extract_numeric_1d_coord(obj, lon_dim)
+    if src_lats is None and src_lons is None:
+        return _IDENTITY_ORIENT
 
-    src_lats = np.asarray(lat_coord.values, dtype=np.float64)
-    src_lons = np.asarray(lon_coord.values, dtype=np.float64)
-
-    if isinstance(grid, RegularLatLonGrid):
-        grid_lats, grid_lons = _regular_latlon_axes_ro(grid)
-        if (
-            src_lats.shape == grid_lats.shape
-            and src_lons.shape == grid_lons.shape
-            and np.allclose(src_lats, grid_lats, rtol=1.0e-5, atol=1.0e-5)
-            and np.allclose(src_lons, grid_lons, rtol=1.0e-5, atol=1.0e-5)
-        ):
-            return _CANONICAL_ORIENT
-
-    from .interpolation.kernels import _normalize_regular_axes_meta
-
-    flip_lat, flip_lon, drop_seam, _, lon0, nlon = _normalize_regular_axes_meta(
-        src_lats, src_lons
+    da_orient, nlon = _detect_axis_orient(
+        src_lats, src_lons, require_global_lon=is_reg_gauss
     )
-    lon_shift = 0
-    if nlon > 0 and abs(lon0) > 1.0e-12:
-        dlon = 360.0 / float(nlon)
-        shift_f = lon0 / dlon
-        shift_i = round(shift_f)
-        if abs(shift_f - shift_i) <= 1.0e-4:
-            lon_shift = int(shift_i) % nlon
-    if not (flip_lat or flip_lon or drop_seam or lon_shift):
-        return _CANONICAL_ORIENT
+    if is_reg_gauss:
+        return da_orient
+
+    assert isinstance(grid, RegularLatLonGrid)
+    g_lats = grid.lat_values()
+    g_lons = grid.lon_values()
+    g_orient, g_nlon = _detect_axis_orient(g_lats, g_lons, require_global_lon=False)
+    if da_orient == g_orient:
+        return _IDENTITY_ORIENT
+    if g_orient.is_identity:
+        return da_orient
+    eff_nlon = nlon or g_nlon
+    rel_shift = (da_orient.lon_shift - g_orient.lon_shift) % eff_nlon if eff_nlon else 0
     return RegularGridOrient(
-        flip_lat=flip_lat,
-        flip_lon=flip_lon,
-        drop_seam=drop_seam,
-        lon_shift=lon_shift,
+        flip_lat=da_orient.flip_lat ^ g_orient.flip_lat,
+        flip_lon=da_orient.flip_lon ^ g_orient.flip_lon,
+        drop_seam=da_orient.drop_seam and not g_orient.drop_seam,
+        lon_shift=rel_shift,
     )
 
 
-def apply_regular_orient_forward(
-    arr: np.ndarray,
-    orient: RegularGridOrient,
-) -> np.ndarray:
-    """Transform trailing ``(..., nlat, nlon)`` array into canonical N->S [0, 360) order."""
-    if orient.is_canonical:
-        return arr
-    out = arr
-    if orient.flip_lat:
-        out = out[..., ::-1, :]
-    if orient.flip_lon:
-        out = out[..., :, ::-1]
-    if orient.drop_seam:
-        out = out[..., :, :-1]
-    if orient.lon_shift:
-        out = np.roll(out, orient.lon_shift, axis=-1)
-    return out
-
-
-def apply_regular_orient_inverse(
-    arr: np.ndarray,
-    orient: RegularGridOrient,
-) -> np.ndarray:
-    """Restore trailing ``(..., nlat, nlon)`` array from canonical order back to input orientation."""
-    if orient.is_canonical:
-        return arr
-    out = arr
-    if orient.lon_shift:
-        out = np.roll(out, -orient.lon_shift, axis=-1)
-    if orient.drop_seam:
-        out = np.concatenate([out, out[..., :, :1]], axis=-1)
-    if orient.flip_lon:
-        out = out[..., :, ::-1]
-    if orient.flip_lat:
-        out = out[..., ::-1, :]
-    return out
-
-
-def validate_same_regular_coords(
-    a: xr.DataArray,
-    b: xr.DataArray,
-    dims: Sequence[str] | None = None,
+def _validate_regular_coord_alignment(
+    ref: Any,
+    other: Any,
+    horizontal_dims: tuple[str, ...],
     *,
-    label: str = "u and v",
+    ref_label: str = "u",
+    other_label: str = "v",
+    grid: Any = None,
 ) -> None:
-    """Require paired DataArrays to share identical 1D coordinate values on checked dims."""
-    check_dims = a.dims if dims is None else dims
-    a_coords = a.coords
-    b_coords = b.coords
-    for dim in check_dims:
-        if dim in a_coords and dim in b_coords:
-            ca = a_coords[dim]
-            cb = b_coords[dim]
-            if ca.ndim == 1 and cb.ndim == 1:
-                av = ca.values
-                bv = cb.values
-                if av is bv:
-                    continue
-                if not np.array_equal(av, bv):
-                    raise ValueError(f"{label} coordinate {dim!r} must match")
+    """Validate that paired DataArrays share identical regular horizontal coordinates/orientation."""
+    if len(horizontal_dims) != 2:
+        return
+    if not (hasattr(ref, "coords") and hasattr(other, "coords")):
+        return
+    for dim in horizontal_dims:
+        if dim not in ref.dims or dim not in other.dims:
+            continue
+        ref_vals = _extract_numeric_1d_coord(ref, dim)
+        other_vals = _extract_numeric_1d_coord(other, dim)
+        if ref_vals is not None and other_vals is not None:
+            if ref_vals.shape != other_vals.shape or not np.allclose(
+                ref_vals, other_vals, rtol=1.0e-6, atol=1.0e-6
+            ):
+                raise ValueError(
+                    f"{ref_label} and {other_label} have mismatched {dim!r} coordinates/orientation"
+                )
+    if grid is not None and all(d in other.dims for d in horizontal_dims):
+        ref_orient = _resolve_regular_grid_orient(ref, horizontal_dims, grid)
+        other_orient = _resolve_regular_grid_orient(other, horizontal_dims, grid)
+        if ref_orient != other_orient:
+            raise ValueError(
+                f"{ref_label} and {other_label} have mismatched regular horizontal coordinate orientation"
+            )

@@ -16,10 +16,8 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .._grid_utils import (
-    apply_regular_orient_forward,
-    apply_regular_orient_inverse,
-    resolve_regular_grid_orient,
-    validate_same_regular_coords,
+    _resolve_regular_grid_orient,
+    _validate_regular_coord_alignment,
 )
 from .._resource_budget import scoped_threads
 from .._xarray_compat import (
@@ -240,7 +238,9 @@ def _compute_divergence_from_uv_da(
 ) -> xr.DataArray:
     horiz_shape = _grid_horiz_shape(grid_obj)
     hdims = _find_horiz_dims_da(u_da, vdim, horiz_shape, grid=grid_obj)
-    validate_same_regular_coords(u_da, v_da, hdims, label="u and v")
+    _validate_regular_coord_alignment(
+        u_da, v_da, hdims, ref_label="u", other_label="v", grid=grid_obj
+    )
     if isinstance(grid_obj, GaussianGrid):
         lead_dims = tuple(str(d) for d in u_da.dims if str(d) not in hdims)
         ordered_dims = (*lead_dims, *hdims)
@@ -254,20 +254,21 @@ def _compute_divergence_from_uv_da(
             if tuple(str(d) for d in v_da.dims) == ordered_dims
             else v_da.transpose(*ordered_dims)
         )
-        orient = resolve_regular_grid_orient(u_ord, hdims, grid_obj)
+        orient = _resolve_regular_grid_orient(u_ord, hdims, grid_obj)
         h_axes = tuple(range(len(lead_dims), len(ordered_dims)))
         axis_arg: int | tuple[int, ...] = h_axes[0] if len(h_axes) == 1 else h_axes
-        u_arr = apply_regular_orient_forward(np.asarray(u_ord.values), orient)
-        v_arr = apply_regular_orient_forward(np.asarray(v_ord.values), orient)
+        u_in = orient.to_canonical(np.asarray(u_ord.values))
+        v_in = orient.to_canonical(np.asarray(v_ord.values))
         _vor, div_spec = spectral_vordiv(
-            u_arr,
-            v_arr,
+            u_in,
+            v_in,
             grid=grid_obj,
             ntrunc=ntrunc,
             axis=axis_arg,
         )
-        div_vals = spectral_synthesis(div_spec, grid=grid_obj, ntrunc=ntrunc, axis=-1)
-        div_vals = apply_regular_orient_inverse(div_vals, orient)
+        div_vals = orient.from_canonical(
+            spectral_synthesis(div_spec, grid=grid_obj, ntrunc=ntrunc, axis=-1)
+        )
         coords = {
             str(k): (c.dims, c.values, dict(c.attrs))
             for k, c in u_ord.coords.items()
@@ -705,15 +706,37 @@ def _vertical_velocity_impl(
         elif u is not None and v is not None:
             u = _align_matching_da(u, ref_da, vdim, "u", xr_mod)
             v = _align_matching_da(v, ref_da, vdim, "v", xr_mod)
-        if ps is not None and is_dataarray(ps):
-            shared_ps_dims = tuple(str(d) for d in ref_da.dims if d in ps.dims)
-            if shared_ps_dims:
-                validate_same_regular_coords(
+
+        noncanonical_regular = False
+        if grid_obj is not None:
+            ref_hdims = _find_horiz_dims_da(
+                ref_da, vdim, _grid_horiz_shape(grid_obj), grid=grid_obj
+            )
+            if is_dataarray(u) and is_dataarray(v):
+                _validate_regular_coord_alignment(
+                    u, v, ref_hdims, ref_label="u", other_label="v", grid=grid_obj
+                )
+            if is_dataarray(ps):
+                _validate_regular_coord_alignment(
                     ref_da,
                     ps,
-                    shared_ps_dims,
-                    label="input and surface_pressure",
+                    ref_hdims,
+                    ref_label="input",
+                    other_label="surface_pressure",
+                    grid=grid_obj,
                 )
+            if is_dataarray(temperature):
+                _validate_regular_coord_alignment(
+                    ref_da,
+                    temperature,
+                    ref_hdims,
+                    ref_label="input",
+                    other_label="temperature",
+                    grid=grid_obj,
+                )
+            noncanonical_regular = not _resolve_regular_grid_orient(
+                ref_da, ref_hdims, grid_obj
+            ).is_identity
 
         n_3d_fields = (
             (2 if div is None else 1)
@@ -756,6 +779,7 @@ def _vertical_velocity_impl(
 
         can_stream = (
             should_stream
+            and not noncanonical_regular
             and (coord_mode == "hybrid" or p_1d)
             and _single_pass_stream_supported(
                 output=eff_out,
@@ -1860,18 +1884,23 @@ class StreamingVerticalVelocityAccumulator:
             if is_dataarray(u_chunk):
                 hdims = tuple(str(u_chunk.dims[ax]) for ax in self._h_axes)
                 if is_dataarray(v_chunk):
-                    validate_same_regular_coords(
-                        u_chunk, v_chunk, hdims, label="u and v"
+                    _validate_regular_coord_alignment(
+                        u_chunk,
+                        v_chunk,
+                        hdims,
+                        ref_label="u",
+                        other_label="v",
+                        grid=self._grid,
                     )
-                orient = resolve_regular_grid_orient(u_chunk, hdims, self._grid)
-            if orient is not None and not orient.is_canonical:
+                orient = _resolve_regular_grid_orient(u_chunk, hdims, self._grid)
+            if orient is not None and not orient.is_identity:
                 other_axes = tuple(
                     i for i in range(u_raw.ndim) if i not in self._h_axes
                 )
                 perm = other_axes + self._h_axes
                 inv_perm = tuple(int(v) for v in np.argsort(perm))
-                u_t = apply_regular_orient_forward(np.transpose(u_raw, perm), orient)
-                v_t = apply_regular_orient_forward(np.transpose(v_raw, perm), orient)
+                u_t = orient.to_canonical(np.transpose(u_raw, perm))
+                v_t = orient.to_canonical(np.transpose(v_raw, perm))
                 tail_axes = tuple(range(len(other_axes), u_t.ndim))
                 div_t = _compute_divergence_from_uv(
                     u_t,
@@ -1880,9 +1909,7 @@ class StreamingVerticalVelocityAccumulator:
                     h_axes=tail_axes,
                     ntrunc=self._ntrunc,
                 )
-                div_nd = np.transpose(
-                    apply_regular_orient_inverse(div_t, orient), inv_perm
-                )
+                div_nd = np.transpose(orient.from_canonical(div_t), inv_perm)
             else:
                 div_nd = _compute_divergence_from_uv(
                     u_raw,

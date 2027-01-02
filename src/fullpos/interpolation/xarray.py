@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from .._grid_utils import _leading_coords, resolve_regular_grid_orient
+from .._grid_utils import _leading_coords, _resolve_regular_grid_orient
 from .._resource_budget import (
     active_num_threads,
     map_blocks_with_context,
@@ -35,7 +35,7 @@ def _resolve_regular_gaussian_orient(
     source_grid: GaussianGrid,
 ) -> tuple[bool, bool, bool, int]:
     """Detect latitude/longitude orientation flips and longitude origin shift on regular Gaussian DataArrays."""
-    orient = resolve_regular_grid_orient(obj, horizontal_dims, source_grid)
+    orient = _resolve_regular_grid_orient(obj, horizontal_dims, source_grid)
     return orient.flip_lat, orient.flip_lon, orient.drop_seam, orient.lon_shift
 
 

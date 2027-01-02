@@ -11,10 +11,8 @@ from .._grid_utils import (
     RegularGridOrient,
     _find_packed_dim,
     _native_pl,
-    apply_regular_orient_forward,
-    apply_regular_orient_inverse,
-    resolve_regular_grid_orient,
-    validate_same_regular_coords,
+    _resolve_regular_grid_orient,
+    _validate_regular_coord_alignment,
 )
 from .._resource_budget import resolve_slab_chunk_size, scoped_threads
 from .._units import (
@@ -674,7 +672,26 @@ def _run_ectrans_diagnostics_block(
             f"horizontal dimensions contain {point_count} points, but {grid.name} expects {grid.size}"
         )
 
-    orient = resolve_regular_grid_orient(temperature, horizontal_dims, grid)
+    _validate_regular_coord_alignment(
+        u, v, horizontal_dims, ref_label="u", other_label="v", grid=grid
+    )
+    _validate_regular_coord_alignment(
+        u,
+        temperature,
+        horizontal_dims,
+        ref_label="u",
+        other_label="temperature",
+        grid=grid,
+    )
+    _validate_regular_coord_alignment(
+        u,
+        surface_pressure,
+        horizontal_dims,
+        ref_label="u",
+        other_label="surface_pressure",
+        grid=grid,
+    )
+    orient = _resolve_regular_grid_orient(temperature, horizontal_dims, grid)
 
     u_flat = _flatten_grid_block(
         u,
@@ -844,15 +861,14 @@ def _auto_coriolis(
             name="coriolis",
         )
     else:
-        if "latitude" in reference.coords and reference.coords["latitude"].ndim == 1:
-            ref_lats = np.asarray(reference.coords["latitude"].values, dtype=np.float64)
-            if ref_lats.size >= 2 and ref_lats[-1] > ref_lats[0]:
-                lats = lats[::-1]
+        lat_dim = horizontal_dims[0] if horizontal_dims else "latitude"
+        orient = _resolve_regular_grid_orient(reference, horizontal_dims, grid)
+        lat_values = lats[::-1] if orient.flip_lat else lats
         coriolis = xr.DataArray(
-            2.0 * omega * np.sin(np.deg2rad(lats)),
-            dims=("latitude",),
-            coords={"latitude": reference.coords["latitude"]}
-            if "latitude" in reference.coords
+            2.0 * omega * np.sin(np.deg2rad(lat_values)),
+            dims=(lat_dim,),
+            coords={lat_dim: reference.coords[lat_dim]}
+            if lat_dim in reference.coords
             else None,
             name="coriolis",
         )
@@ -921,8 +937,8 @@ def _flatten_grid_block(
         if obj.dims == target_dims
         else np.transpose(raw, tuple(obj.dims.index(d) for d in target_dims))
     )
-    if orient is not None and not orient.is_canonical:
-        moved = apply_regular_orient_forward(moved, orient)
+    if orient is not None and not orient.is_identity:
+        moved = orient.to_canonical(moved)
     point_count = int(
         np.prod([obj.sizes[dim] for dim in horizontal_dims], dtype=np.int64)
     )
@@ -941,8 +957,8 @@ def _unflatten_grid_block(
 ) -> np.ndarray:
     """Restore a native ECTRANS block to ``template.dims`` order."""
     arr = np.asarray(values, dtype=np.dtype(dtype)).reshape(shape)
-    if orient is not None and not orient.is_canonical:
-        arr = apply_regular_orient_inverse(arr, orient)
+    if orient is not None and not orient.is_identity:
+        arr = orient.from_canonical(arr)
     if dims == template.dims:
         return arr
     return np.transpose(arr, tuple(dims.index(d) for d in template.dims))
@@ -966,11 +982,6 @@ def _broadcast_surface_vector(
         if shapes_equal(aligned.shape, base.shape):
             validate_same_coords(base, aligned, label=f"reference and {name}")
             return aligned
-    shared_dims = tuple(str(d) for d in base.dims if d in obj.dims)
-    if shared_dims:
-        validate_same_regular_coords(
-            base, obj, shared_dims, label=f"reference and {name}"
-        )
     try:
         return obj.broadcast_like(base)
     except Exception as exc:
