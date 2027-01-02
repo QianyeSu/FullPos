@@ -11,7 +11,9 @@ use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Resu
 
 use crate::aerosol::{RRHTAB, RSSDENS_RHTAB, RSSGROWTH_RHTAB};
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
-use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
+use crate::execution::{
+    adaptive_tile_plan, validate_top_down_tile, TopDownOrderField, VerticalOrder,
+};
 
 // ---------------------------------------------------------------------------
 // OpenIFS CY50R1 `su_aerp.F90` growth-factor & aerosol tables
@@ -1883,14 +1885,6 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
             verify_len(name, s, ncol)?;
         }
     }
-    validate_top_down_field(
-        "diagnose_eqsam4clim_ifs",
-        "pressure",
-        pressure,
-        nlev,
-        ncol,
-        VerticalOrder::Pressure,
-    )?;
 
     let env = resolve_eqsam_env(constants, eqsam_constants)?;
 
@@ -1996,9 +1990,21 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |mut tile: IfsTile<'_, T>| {
+    let run_tile = |mut tile: IfsTile<'_, T>| -> Result<()> {
         let start = tile.ptno3_1.col_start();
         let tile_w = tile.ptno3_1.width();
+        validate_top_down_tile(
+            "diagnose_eqsam4clim_ifs",
+            ncol,
+            start,
+            tile_w,
+            &[TopDownOrderField {
+                name: "pressure",
+                slice: pressure,
+                nlev,
+                order: VerticalOrder::Pressure,
+            }],
+        )?;
         let mut start_ks = [0_usize; STREAM_TILE_COLS];
         let mut f_ca1s = [0.0_f64; STREAM_TILE_COLS];
         let mut f_ca2s = [0.0_f64; STREAM_TILE_COLS];
@@ -2110,8 +2116,9 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
             tile.pfnh4[lj] = T::from_f64(sum_nh4[lj]);
             tile.pad[lj] = T::from_f64(pad_val[lj]);
         }
+        Ok(())
     };
-    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+    fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
 
     Ok(out)
 }

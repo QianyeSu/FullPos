@@ -24,7 +24,8 @@ use fullpos_core::streaming::{
     STREAM_TILE_COLS,
 };
 use fullpos_core::streaming::{
-    par_chunks_mut, par_chunks_mut_2, par_for_each_vec, try_par_for_each_range,
+    par_chunks_mut, par_chunks_mut_2, par_for_each_vec, try_par_chunks_mut_2,
+    try_par_for_each_range,
 };
 use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::thermo_constants::{
@@ -35,7 +36,9 @@ use fullpos_core::{
 };
 
 use crate::aerosol::AerosolExtinctionModel;
-use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
+use crate::execution::{
+    adaptive_tile_plan, validate_top_down_tile, TopDownOrderField, VerticalOrder,
+};
 use crate::moist_thermo::{
     resolve_liquid_r2es, resolve_liquid_tetens, satur_liquid_qsat_with_moist_opt,
     MoistThermoConstants,
@@ -763,7 +766,7 @@ macro_rules! dispatch_acc {
     ($acc:expr, $method:ident($($arg:expr),*)) => {{
         let tc = $acc.consts.custom_tc;
         let cf = $acc.consts.custom_cf;
-        $acc.$method($($arg,)* &tc, &cf);
+        $acc.$method($($arg,)* &tc, &cf)
     }};
 }
 
@@ -3120,21 +3123,8 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
         )?;
         let ncol = self.tracker.ncol;
         let par = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels)).0;
-        match dp_src {
-            DpSlice::HalfP(ph) => {
-                validate_top_down_field(
-                    caller,
-                    "p_half",
-                    ph,
-                    self.tracker.nlev + 1,
-                    ncol,
-                    VerticalOrder::HalfLevelPressure,
-                )?;
-            }
-            DpSlice::LayerDp(dp) => {
-                validate_non_negative_dp(caller, dp, k_start, chunk_levels, ncol, par)?;
-            }
-            DpSlice::None => {}
+        if let DpSlice::LayerDp(dp) = dp_src {
+            validate_non_negative_dp(caller, dp, k_start, chunk_levels, ncol, par)?;
         }
         validate_top_down_p_geom(
             caller,
@@ -3161,6 +3151,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
         dispatch_acc!(
             self,
             feed_chunk_typed(
+                caller,
                 t,
                 q,
                 p,
@@ -3174,7 +3165,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                 k_start,
                 chunk_levels
             )
-        );
+        )?;
         Ok(self.tracker.all_done())
     }
 
@@ -3218,6 +3209,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
     #[allow(clippy::too_many_arguments)]
     fn feed_chunk_typed(
         &mut self,
+        caller: &str,
         t: &[T],
         q: &[T],
         p: &[T],
@@ -3232,7 +3224,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
         chunk_levels: usize,
         tc: &CustomThermo,
         cf: &CustomCloudFog,
-    ) {
+    ) -> Result<()> {
         let ncol = self.tracker.ncol;
         let nlev = self.tracker.nlev;
         let inv_g = 1.0 / tc.g();
@@ -3246,145 +3238,161 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
         let any_active = AtomicBool::new(false);
         let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
 
-        let run_tile =
-            |(tile_idx, (cols_tile, done_tile)): (usize, (&mut [SeaFogColState], &mut [u8]))| {
-                let start = tile_idx * tile_cols;
-                let mut tile_active = false;
-                for lk in (0..chunk_levels).rev() {
-                    let k_glob = k_start + lk;
-                    let row_off = lk * ncol + start;
-                    for (lj, (c, done)) in
-                        cols_tile.iter_mut().zip(done_tile.iter_mut()).enumerate()
-                    {
-                        if *done != 0 {
-                            continue;
-                        }
-                        tile_active = true;
-                        let j = start + lj;
-                        let idx = row_off + lj;
-                        let tk = t[idx].to_f64();
-                        let qk = q[idx].to_f64();
-                        let pk = p[idx].to_f64();
-                        let gk = geom[idx].to_f64();
-                        let qlk = ql[idx].to_f64();
-                        let cck = cc[idx].to_f64();
-                        let zk = gk * inv_g;
+        let run_tile = |(tile_idx, (cols_tile, done_tile)): (
+            usize,
+            (&mut [SeaFogColState], &mut [u8]),
+        )|
+         -> Result<()> {
+            let start = tile_idx * tile_cols;
+            if let DpSlice::HalfP(ph) = dp_src {
+                validate_top_down_tile(
+                    caller,
+                    ncol,
+                    start,
+                    cols_tile.len(),
+                    &[TopDownOrderField {
+                        name: "p_half",
+                        slice: ph,
+                        nlev: nlev + 1,
+                        order: VerticalOrder::HalfLevelPressure,
+                    }],
+                )?;
+            }
+            let mut tile_active = false;
+            for lk in (0..chunk_levels).rev() {
+                let k_glob = k_start + lk;
+                let row_off = lk * ncol + start;
+                for (lj, (c, done)) in cols_tile.iter_mut().zip(done_tile.iter_mut()).enumerate() {
+                    if *done != 0 {
+                        continue;
+                    }
+                    tile_active = true;
+                    let j = start + lj;
+                    let idx = row_off + lj;
+                    let tk = t[idx].to_f64();
+                    let qk = q[idx].to_f64();
+                    let pk = p[idx].to_f64();
+                    let gk = geom[idx].to_f64();
+                    let qlk = ql[idx].to_f64();
+                    let cck = cc[idx].to_f64();
+                    let zk = gk * inv_g;
 
-                        let dp_opt = match dp_src {
-                            DpSlice::LayerDp(s) => {
-                                let d = s[idx].to_f64();
-                                Some(if d.is_finite() && d >= 0.0 {
-                                    d
+                    let dp_opt = match dp_src {
+                        DpSlice::LayerDp(s) => {
+                            let d = s[idx].to_f64();
+                            Some(if d.is_finite() && d >= 0.0 {
+                                d
+                            } else {
+                                f64::NAN
+                            })
+                        }
+                        DpSlice::HalfP(ph) => {
+                            let ph_top = ph[idx].to_f64();
+                            let ph_bot = ph[idx + ncol].to_f64();
+                            let dp = ph_bot - ph_top;
+                            Some(
+                                if ph_top >= 0.0 && ph_bot >= ph_top && ph_bot < f64::INFINITY {
+                                    dp
                                 } else {
                                     f64::NAN
-                                })
-                            }
-                            DpSlice::HalfP(ph) => {
-                                let ph_top = ph[idx].to_f64();
-                                let ph_bot = ph[idx + ncol].to_f64();
-                                let dp = ph_bot - ph_top;
-                                Some(
-                                    if ph_top >= 0.0 && ph_bot >= ph_top && ph_bot < f64::INFINITY {
-                                        dp
-                                    } else {
-                                        f64::NAN
-                                    },
-                                )
-                            }
-                            DpSlice::None => None,
-                        };
-                        let rho_k = if pk.is_finite() && tk.is_finite() && pk > 0.0 && tk > 0.0 {
-                            pk * inv_rd / tk
-                        } else {
-                            f64::NAN
-                        };
-
-                        if k_glob == nlev - 1 {
-                            let aer = aer_sfc.map_or(0.0, |s| s[j]);
-                            let (va, _, vc, _, _, _) = eval_radvis_point(
-                                pk,
-                                tk,
-                                qlk,
-                                qi[idx].to_f64(),
-                                qr[idx].to_f64(),
-                                qs[idx].to_f64(),
-                                aer,
-                                alg,
-                                tc,
-                                cf,
-                            );
-                            let (rh, t_td) = eval_surface_rh_and_td_dep(tk, qk, pk, tc, mc_opt);
-                            c.vis_all_sfc = va;
-                            c.vis_cld_sfc = vc;
-                            c.ql_sfc = qlk;
-                            c.cc_sfc = cck;
-                            c.t_sfc = tk;
-                            c.rh_sfc = rh;
-                            c.t_td_sfc = t_td;
+                                },
+                            )
                         }
+                        DpSlice::None => None,
+                    };
+                    let rho_k = if pk.is_finite() && tk.is_finite() && pk > 0.0 && tk > 0.0 {
+                        pk * inv_rd / tk
+                    } else {
+                        f64::NAN
+                    };
 
-                        if !zk.is_finite() {
+                    if k_glob == nlev - 1 {
+                        let aer = aer_sfc.map_or(0.0, |s| s[j]);
+                        let (va, _, vc, _, _, _) = eval_radvis_point(
+                            pk,
+                            tk,
+                            qlk,
+                            qi[idx].to_f64(),
+                            qr[idx].to_f64(),
+                            qs[idx].to_f64(),
+                            aer,
+                            alg,
+                            tc,
+                            cf,
+                        );
+                        let (rh, t_td) = eval_surface_rh_and_td_dep(tk, qk, pk, tc, mc_opt);
+                        c.vis_all_sfc = va;
+                        c.vis_cld_sfc = vc;
+                        c.ql_sfc = qlk;
+                        c.cc_sfc = cck;
+                        c.t_sfc = tk;
+                        c.rh_sfc = rh;
+                        c.t_td_sfc = t_td;
+                    }
+
+                    if !zk.is_finite() {
+                        c.poison();
+                    } else if zk <= max_z {
+                        let bad_dp = dp_opt.is_some_and(|d| !d.is_finite());
+                        if !qlk.is_finite() || !cck.is_finite() || !rho_k.is_finite() || bad_dp {
                             c.poison();
-                        } else if zk <= max_z {
-                            let bad_dp = dp_opt.is_some_and(|d| !d.is_finite());
-                            if !qlk.is_finite() || !cck.is_finite() || !rho_k.is_finite() || bad_dp
-                            {
-                                c.poison();
-                            } else if c.poisoned == 0 {
-                                if let Some(dp_val) = dp_opt {
-                                    c.lwp_kg_m2 += clamp_min_nan(qlk, 0.0) * dp_val * inv_g;
-                                } else if k_glob == nlev - 1 {
-                                    c.lwp_kg_m2 +=
-                                        clamp_min_nan(qlk, 0.0) * rho_k * clamp_min_nan(zk, 0.0);
-                                } else {
-                                    let dz = (zk - c.prev_z).abs();
-                                    c.lwp_kg_m2 += 0.5
-                                        * (clamp_min_nan(c.prev_ql, 0.0) * c.prev_rho
-                                            + clamp_min_nan(qlk, 0.0) * rho_k)
-                                        * dz;
-                                }
+                        } else if c.poisoned == 0 {
+                            if let Some(dp_val) = dp_opt {
+                                c.lwp_kg_m2 += clamp_min_nan(qlk, 0.0) * dp_val * inv_g;
+                            } else if k_glob == nlev - 1 {
+                                c.lwp_kg_m2 +=
+                                    clamp_min_nan(qlk, 0.0) * rho_k * clamp_min_nan(zk, 0.0);
+                            } else {
+                                let dz = (zk - c.prev_z).abs();
+                                c.lwp_kg_m2 += 0.5
+                                    * (clamp_min_nan(c.prev_ql, 0.0) * c.prev_rho
+                                        + clamp_min_nan(qlk, 0.0) * rho_k)
+                                    * dz;
+                            }
 
-                                if c.found_layer == 0 {
-                                    if qlk >= ql_min && cck >= cc_min {
-                                        if c.cur_active == 0 {
-                                            c.cur_active = 1;
-                                            c.cur_base_z = zk;
-                                        }
-                                        c.cur_top_z = zk;
-                                    } else {
-                                        c.close_layer();
+                            if c.found_layer == 0 {
+                                if qlk >= ql_min && cck >= cc_min {
+                                    if c.cur_active == 0 {
+                                        c.cur_active = 1;
+                                        c.cur_base_z = zk;
                                     }
-                                }
-                                if k_glob == 0 {
+                                    c.cur_top_z = zk;
+                                } else {
                                     c.close_layer();
                                 }
                             }
-                        } else {
-                            if c.poisoned == 0 {
+                            if k_glob == 0 {
                                 c.close_layer();
                             }
-                            *done = 1;
                         }
-
-                        c.prev_z = zk;
-                        c.prev_ql = qlk;
-                        c.prev_rho = rho_k;
+                    } else {
+                        if c.poisoned == 0 {
+                            c.close_layer();
+                        }
+                        *done = 1;
                     }
+
+                    c.prev_z = zk;
+                    c.prev_ql = qlk;
+                    c.prev_rho = rho_k;
                 }
-                if tile_active {
-                    any_active.store(true, Ordering::Relaxed);
-                }
-            };
-        par_chunks_mut_2(
+            }
+            if tile_active {
+                any_active.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        };
+        try_par_chunks_mut_2(
             &mut self.cols,
             &mut self.tracker.done,
             tile_cols,
             par,
             |start, c, d| run_tile((start / tile_cols, (c, d))),
-        );
+        )?;
         if any_active.load(Ordering::Relaxed) {
             self.tracker.done_count = self.tracker.done.iter().filter(|&&d| d != 0).count();
         }
+        Ok(())
     }
 
     fn finalize_typed(&self, cf: &CustomCloudFog) -> SeaFogBatch<T> {

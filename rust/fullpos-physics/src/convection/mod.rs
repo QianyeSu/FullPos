@@ -23,7 +23,7 @@ use fullpos_core::constants::RG;
 use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
 
-use crate::execution::{validate_top_down_fields, VerticalOrder};
+use crate::execution::{validate_top_down_tile, TopDownOrderField, VerticalOrder};
 use crate::moist_thermo::{cuadjtq_conv_point, cuadjtqs_env_init, CuadjtqMode, RLPTRC};
 
 /// Sentinel `u32` value indicating no convective/cloud level (`-1` in OpenIFS Fortran).
@@ -1055,15 +1055,6 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
     if let Some(v) = v_en {
         verify_len("v_en", v, n_full)?;
     }
-    validate_top_down_fields(
-        "diagnose_convective_env_init_batch_with_constants",
-        ncol,
-        &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
-        ],
-    )?;
 
     let mut out = ConvectiveEnvInitBatch {
         t_enh: vec![T::ZERO; n_full],
@@ -1153,9 +1144,35 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
     }
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        let run_tile = |mut tile: EnvInitTile<'_, T>| {
+        let run_tile = |mut tile: EnvInitTile<'_, T>| -> Result<()> {
             let j0 = tile.t_enh.col_start();
             let width = tile.t_enh.width();
+            validate_top_down_tile(
+                "diagnose_convective_env_init_batch_with_constants",
+                ncol,
+                j0,
+                width,
+                &[
+                    TopDownOrderField {
+                        name: "p_h",
+                        slice: p_h,
+                        nlev: nlev + 1,
+                        order: VerticalOrder::HalfLevelPressure,
+                    },
+                    TopDownOrderField {
+                        name: "geom",
+                        slice: geom,
+                        nlev,
+                        order: VerticalOrder::Geopotential,
+                    },
+                    TopDownOrderField {
+                        name: "geom_h",
+                        slice: geom_h,
+                        nlev: nlev + 1,
+                        order: VerticalOrder::Geopotential,
+                    },
+                ],
+            )?;
             let mut t_enh_col = vec![0.0_f64; nlev];
             let mut q_enh_col = vec![0.0_f64; nlev];
             let mut q_senh_col = vec![0.0_f64; nlev];
@@ -1203,8 +1220,9 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
                     tile.v_d.set_local(k, lj, vu);
                 }
             }
+            Ok(())
         };
-        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+        fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
         Ok(out)
     })
 }

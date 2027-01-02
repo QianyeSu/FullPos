@@ -1,14 +1,14 @@
 //! Pure-Rust ECMWF OpenIFS CY49R1 subgrid-scale orographic (SSO) gravity wave drag
 //! and low-level flow blocking kernels (`gwsetup.F90`, `gwprofil.F90`, `gwdrag.F90`).
 
-use fullpos_core::streaming::par_for_each_vec_with_scratch;
+use fullpos_core::streaming::try_par_for_each_vec_with_scratch;
 use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{
     gather_level_major_tile_f64, split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
 };
 
 use crate::convection::adaptive_tile_plan;
-use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
+use crate::execution::{validate_top_down_tile, TopDownOrderField, VerticalOrder};
 
 use super::{
     column_has_finite_levels, column_has_finite_scalars, column_slices_are_finite, dispatch_gwd,
@@ -564,15 +564,6 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
     if let Some(mask) = ld_gwd {
         verify_len("ld_gwd", mask, ncol)?;
     }
-    validate_top_down_fields(
-        "diagnose_sso_setup_batch_with_constants",
-        ncol,
-        &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("p", p, nlev, VerticalOrder::Pressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-        ],
-    )?;
 
     let mut out = SsoSetupBatch {
         kkcrith: vec![0; ncol],
@@ -712,9 +703,36 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
     let nh = nlev + 1;
     dispatch_gwd!(constants, gwd_constants, |tc, gc| {
         let run_tile = |(sc, mt): &mut (SsoColScratch, SsoSetupMicroTileScratch),
-                        mut tile: SsoSetupTile<'_, T>| {
+                        mut tile: SsoSetupTile<'_, T>|
+         -> Result<()> {
             let j0 = tile.zdep.col_start();
             let width = tile.zdep.width();
+            validate_top_down_tile(
+                "diagnose_sso_setup_batch_with_constants",
+                ncol,
+                j0,
+                width,
+                &[
+                    TopDownOrderField {
+                        name: "p_h",
+                        slice: p_h,
+                        nlev: nh,
+                        order: VerticalOrder::HalfLevelPressure,
+                    },
+                    TopDownOrderField {
+                        name: "p",
+                        slice: p,
+                        nlev,
+                        order: VerticalOrder::Pressure,
+                    },
+                    TopDownOrderField {
+                        name: "geom",
+                        slice: geom,
+                        nlev,
+                        order: VerticalOrder::Geopotential,
+                    },
+                ],
+            )?;
             let micro_cap = width.min(max_micro_cap);
             let mut sub_off = 0usize;
             while sub_off < width {
@@ -824,8 +842,9 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
                 tile.zdep.scatter_tile_f64(sub_off, sub_w, &mt.zdep);
                 sub_off += sub_w;
             }
+            Ok(())
         };
-        par_for_each_vec_with_scratch(
+        try_par_for_each_vec_with_scratch(
             tiles,
             par,
             || {
@@ -835,7 +854,7 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
                 )
             },
             |tile, state| run_tile(state, tile),
-        );
+        )?;
         Ok(out)
     })
 }
@@ -920,14 +939,6 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
     if let Some(gc) = gwd_constants {
         gc.validate()?;
     }
-    validate_top_down_field(
-        "diagnose_sso_profile_batch_with_constants",
-        "p_h",
-        p_h,
-        nlev + 1,
-        ncol,
-        VerticalOrder::HalfLevelPressure,
-    )?;
 
     let hstd_min = gwd_constants.map_or(SSO_ACTIVE_HSTD_MIN_M, |c| c.sso_active_hstd_min_m);
     for j in 0..ncol {
@@ -982,9 +993,21 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
     }
 
     dispatch_gwd!(None, gwd_constants, |_tc, gc| {
-        let run_tile = |sc: &mut GwprofilScratch, mut tau_tile: ColTileMut<'_, T>| {
+        let run_tile = |sc: &mut GwprofilScratch, mut tau_tile: ColTileMut<'_, T>| -> Result<()> {
             let j0 = tau_tile.col_start();
             let width = tau_tile.width();
+            validate_top_down_tile(
+                "diagnose_sso_profile_batch_with_constants",
+                ncol,
+                j0,
+                width,
+                &[TopDownOrderField {
+                    name: "p_h",
+                    slice: p_h,
+                    nlev: nlev + 1,
+                    order: VerticalOrder::HalfLevelPressure,
+                }],
+            )?;
             for lj in 0..width {
                 let j = j0 + lj;
                 let finite_ok = column_has_finite_levels(
@@ -1032,13 +1055,14 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
 
                 tau_tile.write_col_f64(lj, &sc.tau_col);
             }
+            Ok(())
         };
-        par_for_each_vec_with_scratch(
+        try_par_for_each_vec_with_scratch(
             tiles,
             par,
             || GwprofilScratch::new(nlev),
             |tile, sc| run_tile(sc, tile),
-        );
+        )?;
         Ok(out)
     })
 }
@@ -1106,15 +1130,6 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
             ("sig", sig),
         ],
         ncol,
-    )?;
-    validate_top_down_fields(
-        "diagnose_sso_drag_batch_with_constants",
-        ncol,
-        &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("p", p, nlev, VerticalOrder::Pressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-        ],
     )?;
 
     let mut out = SsoDragBatch {
@@ -1195,9 +1210,36 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
         let gtenlim = gc.gtenlim();
 
         let run_tile = |(sc, mt): &mut (SsoColScratch, SsoDragMicroTileScratch),
-                        mut tile: SsoDragTile<'_, T>| {
+                        mut tile: SsoDragTile<'_, T>|
+         -> Result<()> {
             let j0 = tile.soteu.col_start();
             let width = tile.soteu.width();
+            validate_top_down_tile(
+                "diagnose_sso_drag_batch_with_constants",
+                ncol,
+                j0,
+                width,
+                &[
+                    TopDownOrderField {
+                        name: "p_h",
+                        slice: p_h,
+                        nlev: nh,
+                        order: VerticalOrder::HalfLevelPressure,
+                    },
+                    TopDownOrderField {
+                        name: "p",
+                        slice: p,
+                        nlev,
+                        order: VerticalOrder::Pressure,
+                    },
+                    TopDownOrderField {
+                        name: "geom",
+                        slice: geom,
+                        nlev,
+                        order: VerticalOrder::Geopotential,
+                    },
+                ],
+            )?;
             let micro_cap = width.min(max_micro_cap);
             let mut sub_off = 0usize;
             while sub_off < width {
@@ -1358,8 +1400,9 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                 tile.tau.scatter_tile_f64(sub_off, sub_w, &mt.tau);
                 sub_off += sub_w;
             }
+            Ok(())
         };
-        par_for_each_vec_with_scratch(
+        try_par_for_each_vec_with_scratch(
             tiles,
             par,
             || {
@@ -1369,7 +1412,7 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                 )
             },
             |tile, state| run_tile(state, tile),
-        );
+        )?;
         Ok(out)
     })
 }

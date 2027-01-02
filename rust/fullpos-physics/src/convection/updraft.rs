@@ -3,7 +3,7 @@
 //! and convective cloud radiation diagnostics (`CUCCDIA`).
 
 use fullpos_core::fast_math::fast_exp_f64;
-use fullpos_core::streaming::{par_chunks_mut_3, par_for_each_vec_with_scratch};
+use fullpos_core::streaming::{par_chunks_mut_3, try_par_for_each_vec_with_scratch};
 use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, gather_level_major_tile, gather_level_major_tile_f64,
@@ -15,7 +15,7 @@ use super::{
     verify_all_lens, verify_len, verify_nlev_min, ConvectionConstSource, ConvectionConstants,
     CustomConvection, NO_LEVEL_U32,
 };
-use crate::execution::{validate_top_down_fields, VerticalOrder};
+use crate::execution::{validate_top_down_tile, TopDownOrderField, VerticalOrder};
 use crate::moist_thermo::{cuadjtq_conv_point, foealfcu_with_span, CuadjtqMode, MoistThermoSource};
 
 // ---------------------------------------------------------------------------
@@ -734,16 +734,6 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
             )));
         }
     }
-    validate_top_down_fields(
-        "diagnose_convective_ascent_batch_with_constants",
-        ncol,
-        &[
-            ("p", p, nlev, VerticalOrder::Pressure),
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
-        ],
-    )?;
 
     let mut out = ConvectiveAscentBatch {
         t_u: vec![T::ZERO; n_full],
@@ -887,118 +877,152 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
     let max_micro_cap = ncol.min(tile_cols).min(ASCENT_MICRO_TILE_COLS);
     let nh = nlev + 1;
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        let run_tile = |mt: &mut AscentMicroTileScratch, mut tile: AscentTile<'_, T>| {
-            let j0 = tile.t_u.col_start();
-            let width = tile.t_u.width();
-            let micro_cap = width.min(max_micro_cap);
-            let mut sub_off = 0usize;
-            while sub_off < width {
-                let sub_w = (width - sub_off).min(micro_cap);
-                let col_off = j0 + sub_off;
-                gather_level_major_tile_f64(t_enh, nlev, ncol, col_off, sub_w, &mut mt.t_enh);
-                gather_level_major_tile_f64(q_enh, nlev, ncol, col_off, sub_w, &mut mt.q_enh);
-                gather_level_major_tile_f64(t_en, nlev, ncol, col_off, sub_w, &mut mt.t_en);
-                gather_level_major_tile_f64(q_en, nlev, ncol, col_off, sub_w, &mut mt.q_en);
-                gather_level_major_tile_f64(q_sen, nlev, ncol, col_off, sub_w, &mut mt.q_sen);
-                gather_level_major_tile_f64(litot, nlev, ncol, col_off, sub_w, &mut mt.litot);
-                gather_level_major_tile_f64(geom, nlev, ncol, col_off, sub_w, &mut mt.geom);
-                gather_level_major_tile_f64(geom_h, nh, ncol, col_off, sub_w, &mut mt.geom_h);
-                gather_level_major_tile_f64(p, nlev, ncol, col_off, sub_w, &mut mt.p);
-                gather_level_major_tile_f64(p_h, nh, ncol, col_off, sub_w, &mut mt.p_h);
-                gather_level_major_tile_f64(vervel, nlev, ncol, col_off, sub_w, &mut mt.vervel);
-                gather_level_major_tile_f64(t_u, nlev, ncol, col_off, sub_w, &mut mt.t_u);
-                gather_level_major_tile_f64(q_u, nlev, ncol, col_off, sub_w, &mut mt.q_u);
-                gather_level_major_tile_f64(l_u, nlev, ncol, col_off, sub_w, &mut mt.l_u);
-                gather_level_major_tile(klab, nlev, ncol, col_off, sub_w, &mut mt.klab);
+        let run_tile =
+            |mt: &mut AscentMicroTileScratch, mut tile: AscentTile<'_, T>| -> Result<()> {
+                let j0 = tile.t_u.col_start();
+                let width = tile.t_u.width();
+                validate_top_down_tile(
+                    "diagnose_convective_ascent_batch_with_constants",
+                    ncol,
+                    j0,
+                    width,
+                    &[
+                        TopDownOrderField {
+                            name: "p",
+                            slice: p,
+                            nlev,
+                            order: VerticalOrder::Pressure,
+                        },
+                        TopDownOrderField {
+                            name: "p_h",
+                            slice: p_h,
+                            nlev: nh,
+                            order: VerticalOrder::HalfLevelPressure,
+                        },
+                        TopDownOrderField {
+                            name: "geom",
+                            slice: geom,
+                            nlev,
+                            order: VerticalOrder::Geopotential,
+                        },
+                        TopDownOrderField {
+                            name: "geom_h",
+                            slice: geom_h,
+                            nlev: nh,
+                            order: VerticalOrder::Geopotential,
+                        },
+                    ],
+                )?;
+                let micro_cap = width.min(max_micro_cap);
+                let mut sub_off = 0usize;
+                while sub_off < width {
+                    let sub_w = (width - sub_off).min(micro_cap);
+                    let col_off = j0 + sub_off;
+                    gather_level_major_tile_f64(t_enh, nlev, ncol, col_off, sub_w, &mut mt.t_enh);
+                    gather_level_major_tile_f64(q_enh, nlev, ncol, col_off, sub_w, &mut mt.q_enh);
+                    gather_level_major_tile_f64(t_en, nlev, ncol, col_off, sub_w, &mut mt.t_en);
+                    gather_level_major_tile_f64(q_en, nlev, ncol, col_off, sub_w, &mut mt.q_en);
+                    gather_level_major_tile_f64(q_sen, nlev, ncol, col_off, sub_w, &mut mt.q_sen);
+                    gather_level_major_tile_f64(litot, nlev, ncol, col_off, sub_w, &mut mt.litot);
+                    gather_level_major_tile_f64(geom, nlev, ncol, col_off, sub_w, &mut mt.geom);
+                    gather_level_major_tile_f64(geom_h, nh, ncol, col_off, sub_w, &mut mt.geom_h);
+                    gather_level_major_tile_f64(p, nlev, ncol, col_off, sub_w, &mut mt.p);
+                    gather_level_major_tile_f64(p_h, nh, ncol, col_off, sub_w, &mut mt.p_h);
+                    gather_level_major_tile_f64(vervel, nlev, ncol, col_off, sub_w, &mut mt.vervel);
+                    gather_level_major_tile_f64(t_u, nlev, ncol, col_off, sub_w, &mut mt.t_u);
+                    gather_level_major_tile_f64(q_u, nlev, ncol, col_off, sub_w, &mut mt.q_u);
+                    gather_level_major_tile_f64(l_u, nlev, ncol, col_off, sub_w, &mut mt.l_u);
+                    gather_level_major_tile(klab, nlev, ncol, col_off, sub_w, &mut mt.klab);
 
-                for mj in 0..sub_w {
-                    let lj = sub_off + mj;
-                    let j = col_off + mj;
-                    let f0 = mj * nlev;
-                    let f1 = f0 + nlev;
-                    let h0 = mj * nh;
-                    let h1 = h0 + nh;
+                    for mj in 0..sub_w {
+                        let lj = sub_off + mj;
+                        let j = col_off + mj;
+                        let f0 = mj * nlev;
+                        let f1 = f0 + nlev;
+                        let h0 = mj * nh;
+                        let h1 = h0 + nh;
 
-                    let p_col = &mt.p[f0..f1];
-                    let njkt7_col = njkt7
-                        .unwrap_or_else(|| compute_njkt_from_pressure(p_col).njkt7)
-                        .min(nlev - 1);
-                    let mut col_out = AscentColOut {
-                        t_enh: &mut mt.t_enh[f0..f1],
-                        q_enh: &mut mt.q_enh[f0..f1],
-                        t_u: &mut mt.t_u[f0..f1],
-                        q_u: &mut mt.q_u[f0..f1],
-                        l_u: &mut mt.l_u[f0..f1],
-                        l_rain: &mut mt.l_rain[f0..f1],
-                        mfu: &mut mt.mfu[f0..f1],
-                        mfu_s: &mut mt.mfu_s[f0..f1],
-                        mfu_q: &mut mt.mfu_q[f0..f1],
-                        mfu_l: &mut mt.mfu_l[f0..f1],
-                        lude: &mut mt.lude[f0..f1],
-                        mfude_rate: &mut mt.mfude_rate[f0..f1],
-                        dmfup: &mut mt.dmfup[f0..f1],
-                        dmfen: &mut mt.dmfen[f0..f1],
-                        kine_u: &mut mt.kine_u[f0..f1],
-                        zbuo: &mut mt.zbuo,
-                        klab: &mut mt.klab[f0..f1],
-                    };
-                    let s = cuascn_col(
-                        &mt.t_en[f0..f1],
-                        &mt.q_en[f0..f1],
-                        &mt.q_sen[f0..f1],
-                        &mt.litot[f0..f1],
-                        &mt.geom[f0..f1],
-                        &mt.geom_h[h0..h1],
-                        p_col,
-                        &mt.p_h[h0..h1],
-                        &mt.vervel[f0..f1],
-                        w_ubase[j].to_f64(),
-                        mfub[j].to_f64(),
-                        ldcum[j],
-                        ktype[j],
-                        kcbot[j],
-                        kdpl[j],
-                        ptsphy,
-                        ldtdkmf,
-                        ldphylin,
-                        njkt7_col,
-                        nlev,
-                        tc,
-                        cc,
-                        &mut col_out,
-                    );
-                    tile.w_mean[lj] = T::from_f64(s.w_mean);
-                    tile.kctop[lj] = s.kctop;
-                    tile.kcbot[lj] = s.kcbot;
-                    tile.ktype[lj] = s.ktype;
-                    tile.ldcum[lj] = s.ldcum;
-                    tile.lscvflag[lj] = s.lscvflag;
+                        let p_col = &mt.p[f0..f1];
+                        let njkt7_col = njkt7
+                            .unwrap_or_else(|| compute_njkt_from_pressure(p_col).njkt7)
+                            .min(nlev - 1);
+                        let mut col_out = AscentColOut {
+                            t_enh: &mut mt.t_enh[f0..f1],
+                            q_enh: &mut mt.q_enh[f0..f1],
+                            t_u: &mut mt.t_u[f0..f1],
+                            q_u: &mut mt.q_u[f0..f1],
+                            l_u: &mut mt.l_u[f0..f1],
+                            l_rain: &mut mt.l_rain[f0..f1],
+                            mfu: &mut mt.mfu[f0..f1],
+                            mfu_s: &mut mt.mfu_s[f0..f1],
+                            mfu_q: &mut mt.mfu_q[f0..f1],
+                            mfu_l: &mut mt.mfu_l[f0..f1],
+                            lude: &mut mt.lude[f0..f1],
+                            mfude_rate: &mut mt.mfude_rate[f0..f1],
+                            dmfup: &mut mt.dmfup[f0..f1],
+                            dmfen: &mut mt.dmfen[f0..f1],
+                            kine_u: &mut mt.kine_u[f0..f1],
+                            zbuo: &mut mt.zbuo,
+                            klab: &mut mt.klab[f0..f1],
+                        };
+                        let s = cuascn_col(
+                            &mt.t_en[f0..f1],
+                            &mt.q_en[f0..f1],
+                            &mt.q_sen[f0..f1],
+                            &mt.litot[f0..f1],
+                            &mt.geom[f0..f1],
+                            &mt.geom_h[h0..h1],
+                            p_col,
+                            &mt.p_h[h0..h1],
+                            &mt.vervel[f0..f1],
+                            w_ubase[j].to_f64(),
+                            mfub[j].to_f64(),
+                            ldcum[j],
+                            ktype[j],
+                            kcbot[j],
+                            kdpl[j],
+                            ptsphy,
+                            ldtdkmf,
+                            ldphylin,
+                            njkt7_col,
+                            nlev,
+                            tc,
+                            cc,
+                            &mut col_out,
+                        );
+                        tile.w_mean[lj] = T::from_f64(s.w_mean);
+                        tile.kctop[lj] = s.kctop;
+                        tile.kcbot[lj] = s.kcbot;
+                        tile.ktype[lj] = s.ktype;
+                        tile.ldcum[lj] = s.ldcum;
+                        tile.lscvflag[lj] = s.lscvflag;
+                    }
+
+                    tile.t_u.scatter_tile_f64(sub_off, sub_w, &mt.t_u);
+                    tile.q_u.scatter_tile_f64(sub_off, sub_w, &mt.q_u);
+                    tile.l_u.scatter_tile_f64(sub_off, sub_w, &mt.l_u);
+                    tile.l_rain.scatter_tile_f64(sub_off, sub_w, &mt.l_rain);
+                    tile.mfu.scatter_tile_f64(sub_off, sub_w, &mt.mfu);
+                    tile.mfu_s.scatter_tile_f64(sub_off, sub_w, &mt.mfu_s);
+                    tile.mfu_q.scatter_tile_f64(sub_off, sub_w, &mt.mfu_q);
+                    tile.mfu_l.scatter_tile_f64(sub_off, sub_w, &mt.mfu_l);
+                    tile.lude.scatter_tile_f64(sub_off, sub_w, &mt.lude);
+                    tile.mfude_rate
+                        .scatter_tile_f64(sub_off, sub_w, &mt.mfude_rate);
+                    tile.dmfup.scatter_tile_f64(sub_off, sub_w, &mt.dmfup);
+                    tile.dmfen.scatter_tile_f64(sub_off, sub_w, &mt.dmfen);
+                    tile.kine_u.scatter_tile_f64(sub_off, sub_w, &mt.kine_u);
+                    tile.klab.scatter_tile(sub_off, sub_w, &mt.klab);
+                    sub_off += sub_w;
                 }
-
-                tile.t_u.scatter_tile_f64(sub_off, sub_w, &mt.t_u);
-                tile.q_u.scatter_tile_f64(sub_off, sub_w, &mt.q_u);
-                tile.l_u.scatter_tile_f64(sub_off, sub_w, &mt.l_u);
-                tile.l_rain.scatter_tile_f64(sub_off, sub_w, &mt.l_rain);
-                tile.mfu.scatter_tile_f64(sub_off, sub_w, &mt.mfu);
-                tile.mfu_s.scatter_tile_f64(sub_off, sub_w, &mt.mfu_s);
-                tile.mfu_q.scatter_tile_f64(sub_off, sub_w, &mt.mfu_q);
-                tile.mfu_l.scatter_tile_f64(sub_off, sub_w, &mt.mfu_l);
-                tile.lude.scatter_tile_f64(sub_off, sub_w, &mt.lude);
-                tile.mfude_rate
-                    .scatter_tile_f64(sub_off, sub_w, &mt.mfude_rate);
-                tile.dmfup.scatter_tile_f64(sub_off, sub_w, &mt.dmfup);
-                tile.dmfen.scatter_tile_f64(sub_off, sub_w, &mt.dmfen);
-                tile.kine_u.scatter_tile_f64(sub_off, sub_w, &mt.kine_u);
-                tile.klab.scatter_tile(sub_off, sub_w, &mt.klab);
-                sub_off += sub_w;
-            }
-        };
-        par_for_each_vec_with_scratch(
+                Ok(())
+            };
+        try_par_for_each_vec_with_scratch(
             tiles,
             par,
             || AscentMicroTileScratch::new(max_micro_cap, nlev),
             |tile, mt| run_tile(mt, tile),
-        );
+        )?;
         Ok(out)
     })
 }
