@@ -12,6 +12,7 @@ import numpy as np
 from .._dataset_dispatch import dispatch_dataset_variables
 from .._grid_utils import (
     _IDENTITY_ORIENT,
+    RegularGridOrient,
     _apply_regular_grid_orient,
     _apply_regular_grid_orient_to_mask,
     _effective_dataset_var_source_grid,
@@ -472,9 +473,15 @@ def _run_horiz_lazy_array(
             aux_np = np.asarray(aux)
             if inv_perm is not None:
                 aux_np = aux_np.transpose(perm)
-            aux_da = da.from_array(aux_np, chunks=moved.chunks)
-        if aux_da.chunks != moved.chunks:
-            aux_da = aux_da.rechunk(moved.chunks)
+            aux_chunks = leading_chunks + tuple(
+                (int(s),) for s in aux_np.shape[horiz_start:]
+            )
+            aux_da = da.from_array(aux_np, chunks=aux_chunks)
+        aux_target_chunks = leading_chunks + tuple(
+            (int(s),) for s in aux_da.shape[horiz_start:]
+        )
+        if aux_da.chunks != aux_target_chunks:
+            aux_da = aux_da.rechunk(aux_target_chunks)
         aligned_aux.append(aux_da)
 
     for s_aux in aux_spatial_arrays:
@@ -2162,6 +2169,7 @@ def mass_weighted_conservative_interpolate(
         nlev: int,
         inner_stride: int,
         mask_arg: np.ndarray | None,
+        orient: RegularGridOrient = _IDENTITY_ORIENT,
     ) -> tuple[np.ndarray, np.ndarray | None]:
         work_dtype = (
             np.dtype(np.float32)
@@ -2211,11 +2219,16 @@ def mass_weighted_conservative_interpolate(
             )
 
         if not leading_shape:
-            q_c = (
-                moved_q
-                if (moved_q.dtype == work_dtype and moved_q.flags.c_contiguous)
-                else np.ascontiguousarray(moved_q, dtype=work_dtype)
-            )
+            if not orient.is_identity:
+                q_c = orient.to_canonical_into(
+                    moved_q, np.empty(src_shape, dtype=work_dtype)
+                )
+            else:
+                q_c = (
+                    moved_q
+                    if (moved_q.dtype == work_dtype and moved_q.flags.c_contiguous)
+                    else np.ascontiguousarray(moved_q, dtype=work_dtype)
+                )
             with scoped_threads(num_threads):
                 q_raw, dp_raw = _call_mw(
                     q_c.reshape((n_src,)), mask_arg, flat_dp, sp_flat, da_c, db_c, nlev
@@ -2225,7 +2238,11 @@ def mass_weighted_conservative_interpolate(
             )
 
         n_fields = math.prod(leading_shape)
-        inputs_contig = bool(moved_q.flags.c_contiguous and moved_q.dtype == work_dtype)
+        inputs_contig = bool(
+            orient.is_identity
+            and moved_q.flags.c_contiguous
+            and moved_q.dtype == work_dtype
+        )
         eff_k = _resolve_horiz_slab_size(
             n_fields,
             n_src=n_src,
@@ -2240,11 +2257,17 @@ def mass_weighted_conservative_interpolate(
         )
         with scoped_threads(num_threads):
             if eff_k >= n_fields:
-                q_c = (
-                    moved_q
-                    if inputs_contig
-                    else np.ascontiguousarray(moved_q, dtype=work_dtype)
-                )
+                if not orient.is_identity:
+                    q_c = orient.to_canonical_into(
+                        moved_q,
+                        np.empty((*leading_shape, *src_shape), dtype=work_dtype),
+                    )
+                else:
+                    q_c = (
+                        moved_q
+                        if inputs_contig
+                        else np.ascontiguousarray(moved_q, dtype=work_dtype)
+                    )
                 q_raw, dp_raw = _call_mw(
                     q_c.reshape((n_fields, n_src)),
                     mask_arg,
@@ -2261,6 +2284,21 @@ def mass_weighted_conservative_interpolate(
                     else dp_raw.reshape(leading_shape + tgt_shape),
                 )
 
+            def _extract_q_slab(
+                q_scratch: np.ndarray | None, s0: int, s1: int
+            ) -> np.ndarray:
+                if q_scratch is not None:
+                    return orient.extract_slab_into(
+                        moved_q,
+                        s0,
+                        s1,
+                        lead_shape=leading_shape,
+                        out=q_scratch[: s1 - s0],
+                    ).reshape((s1 - s0, n_src))
+                return _extract_contiguous_slab_flat(
+                    moved_q, leading_shape, n_src, work_dtype, s0, s1
+                )
+
             if flat_dp is not None or nlev == 1:
                 q_buf = np.empty((n_fields, *tgt_shape), dtype=work_dtype)
                 dp_buf = (
@@ -2268,11 +2306,14 @@ def mass_weighted_conservative_interpolate(
                     if return_dp
                     else None
                 )
+                q_scratch = (
+                    None
+                    if orient.is_identity
+                    else np.empty((eff_k, *src_shape), dtype=work_dtype)
+                )
                 for start in range(0, n_fields, eff_k):
                     stop = min(n_fields, start + eff_k)
-                    q_slab = _extract_contiguous_slab_flat(
-                        moved_q, leading_shape, n_src, work_dtype, start, stop
-                    )
+                    q_slab = _extract_q_slab(q_scratch, start, stop)
                     m_slab = _slice_per_field_arg(
                         mask_arg, n_fields=n_fields, start=start, stop=stop
                     )
@@ -2306,12 +2347,15 @@ def mass_weighted_conservative_interpolate(
                     if return_dp
                     else None
                 )
+                q_scratch = (
+                    None
+                    if orient.is_identity
+                    else np.empty((eff_k, *src_shape), dtype=work_dtype)
+                )
                 assert da_c is not None and db_c is not None
                 for start in range(0, n_fields, eff_k):
                     stop = min(n_fields, start + eff_k)
-                    q_slab = _extract_contiguous_slab_flat(
-                        moved_q, leading_shape, n_src, work_dtype, start, stop
-                    )
+                    q_slab = _extract_q_slab(q_scratch, start, stop)
                     m_slab = _slice_per_field_arg(
                         mask_arg, n_fields=n_fields, start=start, stop=stop
                     )
@@ -2348,12 +2392,15 @@ def mass_weighted_conservative_interpolate(
                         if return_dp
                         else None
                     )
+                    q_scratch = (
+                        None
+                        if orient.is_identity
+                        else np.empty((outer_k * nlev, *src_shape), dtype=work_dtype)
+                    )
                     for o0 in range(0, n_outer, outer_k):
                         o1 = min(n_outer, o0 + outer_k)
                         f0, f1 = o0 * nlev, o1 * nlev
-                        q_slab = _extract_contiguous_slab_flat(
-                            moved_q, leading_shape, n_src, work_dtype, f0, f1
-                        )
+                        q_slab = _extract_q_slab(q_scratch, f0, f1)
                         m_slab = _slice_per_field_arg(
                             mask_arg, n_fields=n_fields, start=f0, stop=f1
                         )
@@ -2375,11 +2422,16 @@ def mass_weighted_conservative_interpolate(
                         else dp_buf.reshape(leading_shape + tgt_shape),
                     )
 
-            q_c = (
-                moved_q
-                if inputs_contig
-                else np.ascontiguousarray(moved_q, dtype=work_dtype)
-            )
+            if not orient.is_identity:
+                q_c = orient.to_canonical_into(
+                    moved_q, np.empty((*leading_shape, *src_shape), dtype=work_dtype)
+                )
+            else:
+                q_c = (
+                    moved_q
+                    if inputs_contig
+                    else np.ascontiguousarray(moved_q, dtype=work_dtype)
+                )
             q_raw, dp_raw = _call_mw(
                 q_c.reshape((n_fields, n_src)),
                 mask_arg,
@@ -2413,7 +2465,6 @@ def mass_weighted_conservative_interpolate(
         actual_hshape = tuple(int(transposed.sizes[d]) for d in hdims)
         n_src = _grid_size(src_parsed)
         orient = _resolve_regular_grid_orient(transposed, hdims, src_parsed)
-        has_orient = not orient.is_identity
         mask_orient = _resolve_mask_orient(
             raw_mask, hdims, src_parsed, fallback_orient=orient
         )
@@ -2609,17 +2660,13 @@ def mass_weighted_conservative_interpolate(
                     nlev=blk_nlev,
                     inner_stride=blk_inner_stride,
                     mask_arg=blk_mask,
+                    orient=orient,
                 )
                 return q_b
 
-            aligned_data = (
-                _apply_regular_grid_orient(aligned.data, orient)
-                if has_orient
-                else aligned.data
-            )
             q_dask = _run_horiz_lazy_array(
-                aligned_data,
-                horiz_shape=src_shape,
+                aligned.data,
+                horiz_shape=actual_hshape,
                 tgt_shape=tgt_shape,
                 axis=-1,
                 chunk_size=chunk_size,
@@ -2630,8 +2677,6 @@ def mass_weighted_conservative_interpolate(
             return q_dask, None
 
         raw_q = np.asarray(transposed.data)
-        if has_orient:
-            raw_q = _apply_regular_grid_orient(raw_q, orient)
         flat_dp: np.ndarray[Any, Any] | None = None
         sp_flat = None
         da_c = None
@@ -2742,6 +2787,7 @@ def mass_weighted_conservative_interpolate(
             nlev=nlev,
             inner_stride=inner_stride,
             mask_arg=mask_arg,
+            orient=orient,
         )
 
     if is_dataset(values):

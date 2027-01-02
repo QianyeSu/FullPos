@@ -10,6 +10,8 @@ import numpy as np
 
 from ._dataset_dispatch import dispatch_dataset_variables
 from ._grid_utils import (
+    _IDENTITY_ORIENT,
+    RegularGridOrient,
     _chunk_slices,
     _find_packed_dim,
     _horizontal_shape,
@@ -250,15 +252,19 @@ def _lazy_masked_regrid_array(
     missing_policy: str | None,
     nonlinear: str | None,
     budget: ResourceBudget | None,
+    orient: RegularGridOrient = _IDENTITY_ORIENT,
+    mask_orient: RegularGridOrient = _IDENTITY_ORIENT,
 ) -> Any:
     import dask.array as dask_da
 
     _validate_chunk_size_arg(chunk_size, 1)
     expected_shape = _horizontal_shape(src_grid)
+    caller_hshape = orient.caller_shape(expected_shape)
+    mask_caller_hshape = mask_orient.caller_shape(expected_shape)
     target_shape = _horizontal_shape(tgt_grid)
     horiz_ndim = len(expected_shape)
     moved, lead_shape, inv_perm, axes_norm = _lazy_move_axes_to_end(
-        darr, expected_shape, axis
+        darr, caller_hshape, axis
     )
     rechunk_spec = {moved.ndim - horiz_ndim + i: -1 for i in range(horiz_ndim)}
     moved_r = moved.rechunk(rechunk_spec)
@@ -307,7 +313,11 @@ def _lazy_masked_regrid_array(
             sm_in = source_mask
         if is_dask_array(sm_in):
             sm_bool: Any = coerce_lazy_bool_mask(sm_in, name="source_mask")
-            if sm_bool.shape == expected_shape:
+            sm_per_field_chunks = lead_chunks + tuple(
+                (int(s),) for s in mask_caller_hshape
+            )
+            sm_full_shape = lead_shape + mask_caller_hshape
+            if sm_bool.shape == mask_caller_hshape:
                 mask_is_static_dask = True
                 if lead_shape:
                     sm_exp = sm_bool[
@@ -318,27 +328,29 @@ def _lazy_masked_regrid_array(
                     )
                 else:
                     sm_d = sm_bool.rechunk({i: -1 for i in range(horiz_ndim)})
-            elif is_da_mask and sm_bool.shape == moved_r.shape:
-                sm_d = sm_bool.rechunk(moved_r.chunks)
+            elif sm_bool.shape == sm_full_shape:
+                sm_d = sm_bool.rechunk(sm_per_field_chunks)
             elif not is_da_mask and sm_bool.shape == darr.shape:
                 sm_moved, _, _, _ = _lazy_move_axes_to_end(
-                    sm_bool, expected_shape, axis
+                    sm_bool, mask_caller_hshape, axis
                 )
-                sm_d = sm_moved.rechunk(moved_r.chunks)
+                sm_d = sm_moved.rechunk(sm_per_field_chunks)
             else:
                 raise ValueError(
-                    f"source_mask shape {sm_bool.shape} does not match source shape {expected_shape} or {darr.shape}"
+                    f"source_mask shape {sm_bool.shape} does not match source shape {mask_caller_hshape} or {darr.shape}"
                 )
         else:
             sm = coerce_bool_mask(sm_in, name="source_mask")
+            sm_full_shape = lead_shape + expected_shape
+            sm_per_field_chunks = lead_chunks + tuple((int(s),) for s in expected_shape)
             if sm.shape == expected_shape or sm.shape == (src_grid.size,):
                 static_src_mask = sm.reshape((src_grid.size,))
-            elif is_da_mask and sm.shape == moved_r.shape:
+            elif sm.shape == sm_full_shape:
                 sm_moved = np.ascontiguousarray(sm)
-                sm_d = dask_da.from_array(sm_moved, chunks=moved_r.chunks)
+                sm_d = dask_da.from_array(sm_moved, chunks=sm_per_field_chunks)
             elif not is_da_mask and sm.shape == darr.shape:
                 sm_moved, _, _ = _move_horizontal_to_end(sm, expected_shape, axis)
-                sm_d = dask_da.from_array(sm_moved, chunks=moved_r.chunks)
+                sm_d = dask_da.from_array(sm_moved, chunks=sm_per_field_chunks)
             else:
                 raise ValueError(
                     f"source_mask shape {sm.shape} does not match source shape {expected_shape} or {darr.shape}"
@@ -351,12 +363,13 @@ def _lazy_masked_regrid_array(
         b_lead = block.shape[: len(lead_shape)]
         if block.size == 0:
             return np.empty(b_lead + target_shape, dtype=val_dtype)
-        b_flat = block.reshape((-1, src_grid.size))
         aux_idx = 0
         b_mask: np.ndarray[Any, Any] | None
         if sm_d is not None:
             m_block = aux_blocks[aux_idx]
             aux_idx += 1
+            if not mask_orient.is_identity:
+                m_block = mask_orient.to_canonical(m_block)
             b_mask = (
                 m_block.reshape((src_grid.size,))
                 if mask_is_static_dask
@@ -369,8 +382,10 @@ def _lazy_masked_regrid_array(
             b_tgt_mask: Any = np.asarray(t_block, dtype=bool).reshape(target_shape)
         else:
             b_tgt_mask = static_tgt_mask
-        out_flat = masked_regrid_chunks(
-            b_flat,
+        out_flat = _masked_regrid_slabs_impl(
+            block,
+            leading_shape=b_lead,
+            orient=orient,
             source_grid=src_grid,
             target_grid=tgt_grid,
             chunk_size=chunk_size,
@@ -705,7 +720,6 @@ def masked_regrid_data_array(
     actual_hshape = tuple(int(transposed.sizes[d]) for d in horizontal_dims)
 
     from ._grid_utils import (
-        _apply_regular_grid_orient,
         _apply_regular_grid_orient_to_mask,
         _resolve_mask_orient,
         _resolve_regular_grid_orient,
@@ -741,6 +755,7 @@ def masked_regrid_data_array(
         aligned_shape = tuple(int(s) for s in aligned_raw.shape)
         if (
             aligned_shape != expected_hshape
+            and aligned_shape != actual_hshape
             and aligned_shape != (src_grid.size,)
             and aligned_shape != transposed.shape
         ):
@@ -768,10 +783,14 @@ def masked_regrid_data_array(
                 f"source_mask shape {sm_raw.shape} does not match source shape {expected_hshape} or {transposed.shape}"
             )
 
+    defer_mask_orient = _IDENTITY_ORIENT
     if aligned_source_mask is not None and not mask_orient.is_identity:
-        aligned_source_mask = _apply_regular_grid_orient_to_mask(
-            aligned_source_mask, mask_orient, horiz_shape=actual_hshape
-        )
+        if is_dask_array(aligned_source_mask):
+            defer_mask_orient = mask_orient
+        else:
+            aligned_source_mask = _apply_regular_grid_orient_to_mask(
+                aligned_source_mask, mask_orient, horiz_shape=actual_hshape
+            )
 
     eff_target_mask = _align_target_mask_da(target_mask, tgt_grid, keep_lazy=True)
 
@@ -791,8 +810,6 @@ def masked_regrid_data_array(
                 if is_dask_array(aligned_source_mask)
                 else dask_da.from_array(np.asarray(d_vals), chunks="auto")
             )
-        if not orient.is_identity:
-            d_vals = _apply_regular_grid_orient(d_vals, orient)
         stacked: Any = _lazy_masked_regrid_array(
             d_vals,
             src_grid=src_grid,
@@ -809,15 +826,11 @@ def masked_regrid_data_array(
             missing_policy=missing_policy,
             nonlinear=nonlinear,
             budget=budget,
+            orient=orient,
+            mask_orient=defer_mask_orient,
         )
     else:
         raw_vals = np.asarray(transposed.values)
-        if not orient.is_identity:
-            raw_vals = _apply_regular_grid_orient(raw_vals, orient)
-        if not raw_vals.flags.c_contiguous:
-            val_dtype = np.float32 if raw_vals.dtype == np.float32 else np.float64
-            raw_vals = np.ascontiguousarray(raw_vals, dtype=val_dtype)
-        flat = raw_vals.reshape((-1, src_grid.size))
 
         flat_src_mask: np.ndarray[Any, Any] | None = None
         if aligned_source_mask is not None:
@@ -825,10 +838,12 @@ def masked_regrid_data_array(
             if sm.shape == expected_hshape:
                 flat_src_mask = sm.reshape((src_grid.size,))
             else:
-                flat_src_mask = sm.reshape(flat.shape)
+                flat_src_mask = sm.reshape((-1, src_grid.size))
 
-        out = masked_regrid_chunks(
-            flat,
+        out = _masked_regrid_slabs_impl(
+            raw_vals,
+            leading_shape=leading_shape,
+            orient=orient,
             source_grid=src_grid,
             target_grid=tgt_grid,
             chunk_size=chunk_size,
@@ -912,13 +927,6 @@ def masked_regrid_chunks(
     budget: ResourceBudget | None = None,
 ) -> np.ndarray:
     """Chunk a flattened field batch for native Pure-Rust masked horizontal interpolation."""
-    from .interpolation._policy import normalize_nonlinear_policy
-
-    resolved_missing_mode = normalize_nonlinear_policy(
-        nonlinear=nonlinear,
-        missing_policy=missing_policy,
-        default="missing_if_all_missing",
-    )
     src_grid = _ensure_surface_grid(source_grid)
     tgt_grid = _ensure_surface_grid(target_grid)
     arr = np.asarray(values)
@@ -930,6 +938,60 @@ def masked_regrid_chunks(
         )
     if arr.shape[0] == 0:
         raise ValueError("cannot regrid an empty field batch")
+    return _masked_regrid_slabs_impl(
+        arr,
+        leading_shape=(arr.shape[0],),
+        orient=_IDENTITY_ORIENT,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        chunk_size=chunk_size,
+        missing_value=missing_value,
+        method=method,
+        shape_preserving=shape_preserving,
+        source_mask=source_mask,
+        target_mask=target_mask,
+        average_radius=average_radius,
+        fallback_radius=fallback_radius,
+        missing_policy=missing_policy,
+        nonlinear=nonlinear,
+        budget=budget,
+    )
+
+
+def _masked_regrid_slabs_impl(
+    values: np.ndarray,
+    *,
+    leading_shape: tuple[int, ...],
+    orient: RegularGridOrient = _IDENTITY_ORIENT,
+    source_grid: GaussianGrid | RegularLatLonGrid,
+    target_grid: GaussianGrid | RegularLatLonGrid,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    missing_value=None,
+    method: str = "bilinear",
+    shape_preserving: bool = False,
+    source_mask=None,
+    target_mask=None,
+    average_radius: int = 1,
+    fallback_radius: int = 0,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    budget: ResourceBudget | None = None,
+) -> np.ndarray:
+    """Slabbed Pure-Rust masked regridding with fused per-slab regular-grid orientation."""
+    from .interpolation._policy import normalize_nonlinear_policy
+
+    resolved_missing_mode = normalize_nonlinear_policy(
+        nonlinear=nonlinear,
+        missing_policy=missing_policy,
+        default="missing_if_all_missing",
+    )
+    src_grid = source_grid
+    tgt_grid = target_grid
+    arr = np.asarray(values)
+    n_fields = math.prod(leading_shape) if leading_shape else 1
+    if n_fields == 0:
+        raise ValueError("cannot regrid an empty field batch")
+    expected_hshape = _horizontal_shape(src_grid)
 
     val_dtype = (
         np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
@@ -964,8 +1026,9 @@ def masked_regrid_chunks(
         from .interpolation.unstructured import fe_interpolate, knn_interpolate
 
         ill_tgt_shape = _horizontal_shape(tgt_grid)
-        arr_work = np.asarray(arr, dtype=val_dtype).reshape(
-            (arr.shape[0], src_grid.nlat, src_grid.nlon)
+        arr_orient = arr if orient.is_identity else orient.to_canonical(arr)
+        arr_work = np.asarray(arr_orient, dtype=val_dtype).reshape(
+            (n_fields, src_grid.nlat, src_grid.nlon)
         )
         if missing_value is not None:
             mv = val_dtype.type(missing_value)
@@ -974,10 +1037,8 @@ def masked_regrid_chunks(
         src_mask_work: np.ndarray | None = None
         if source_mask is not None:
             sm_raw = coerce_bool_mask(source_mask, name="source_mask")
-            if sm_raw.ndim == 2 and sm_raw.shape == (arr.shape[0], src_grid.size):
-                src_mask_work = sm_raw.reshape(
-                    (arr.shape[0], src_grid.nlat, src_grid.nlon)
-                )
+            if sm_raw.ndim == 2 and sm_raw.shape == (n_fields, src_grid.size):
+                src_mask_work = sm_raw.reshape((n_fields, src_grid.nlat, src_grid.nlon))
             else:
                 src_mask_work = sm_raw.reshape((src_grid.nlat, src_grid.nlon))
         n_threads = budget.num_threads if budget is not None else None
@@ -1006,7 +1067,7 @@ def masked_regrid_chunks(
                 num_threads=n_threads,
             )
         out_typed = np.asarray(out_arr, dtype=val_dtype).reshape(
-            (arr.shape[0], *ill_tgt_shape)
+            (n_fields, *ill_tgt_shape)
         )
         if target_mask is not None:
             raw_tm = _align_target_mask_da(target_mask, tgt_grid)
@@ -1095,7 +1156,7 @@ def masked_regrid_chunks(
             )
 
     eff_chunk_size = resolve_slab_chunk_size(
-        arr.shape[0],
+        n_fields,
         src_grid.size,
         val_dtype.itemsize,
         chunk_size=chunk_size,
@@ -1104,20 +1165,42 @@ def masked_regrid_chunks(
             src_grid.size, math.prod(tgt_shape), val_dtype.itemsize
         ),
     )
-    slices = list(_chunk_slices(arr.shape[0], eff_chunk_size))
+    slices = list(_chunk_slices(n_fields, eff_chunk_size))
     single_chunk = len(slices) == 1
     out_all: np.ndarray | None = (
-        None if single_chunk else np.empty((arr.shape[0],) + tgt_shape, dtype=val_dtype)
+        None if single_chunk else np.empty((n_fields,) + tgt_shape, dtype=val_dtype)
+    )
+    can_direct_flat = (
+        orient.is_identity and arr.flags.c_contiguous and arr.dtype == val_dtype
+    )
+    arr_flat: np.ndarray | None = (
+        arr.reshape((n_fields, src_grid.size)) if can_direct_flat else None
+    )
+    orient_scratch: np.ndarray | None = (
+        None
+        if can_direct_flat
+        else np.empty((eff_chunk_size, *expected_hshape), dtype=val_dtype)
     )
     with scoped_threads(budget.num_threads if budget is not None else None):
         for start, stop in slices:
+            slab_n = stop - start
             block_mask: np.ndarray | None
-            chunk_view = arr[start:stop]
+            if arr_flat is not None:
+                chunk_view = arr_flat[start:stop]
+            else:
+                assert orient_scratch is not None
+                chunk_view = orient.extract_slab_into(
+                    arr,
+                    start,
+                    stop,
+                    lead_shape=leading_shape,
+                    out=orient_scratch[:slab_n],
+                ).reshape((slab_n, src_grid.size))
             if not src_grid.is_reduced and (flip_lat or flip_lon or drop_seam):
-                bshape = (stop - start, src_grid.nlat, src_grid.work_nlon)
+                bshape = (slab_n, src_grid.nlat, src_grid.work_nlon)
                 block_in = _orient_regular_slab(
                     chunk_view, bshape, flip_lat, flip_lon, drop_seam, val_dtype
-                ).reshape((stop - start, nsrc_n))
+                ).reshape((slab_n, nsrc_n))
                 if per_field_mask:
                     assert src_mask_arr is not None
                     block_mask = _orient_regular_slab(
@@ -1127,7 +1210,7 @@ def masked_regrid_chunks(
                         flip_lon,
                         drop_seam,
                         bool,
-                    ).reshape((stop - start, nsrc_n))
+                    ).reshape((slab_n, nsrc_n))
                 else:
                     block_mask = flat_static_mask
             else:

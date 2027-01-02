@@ -31,6 +31,7 @@ import numpy as np
 
 from ._grid_utils import (
     _IDENTITY_ORIENT,
+    RegularGridOrient,
     _chunk_slices,
     _resolve_regular_grid_orient,
     _validate_regular_coord_alignment,
@@ -631,7 +632,35 @@ def _extract_slab_flat(
     eff_shape: tuple[int, ...],
     npoints: int,
     work_dtype: np.dtype[Any],
+    orient: RegularGridOrient = _IDENTITY_ORIENT,
+    scratch: np.ndarray | None = None,
 ) -> np.ndarray:
+    cnt = stop - start
+    if not orient.is_identity:
+        if not lead_shape:
+            buf = (
+                scratch
+                if (
+                    scratch is not None
+                    and scratch.shape == eff_shape
+                    and scratch.dtype == work_dtype
+                )
+                else np.empty(eff_shape, dtype=work_dtype)
+            )
+            orient.to_canonical_into(arr, buf)
+            return buf.reshape((npoints,))
+        buf = (
+            scratch[:cnt]
+            if (
+                scratch is not None
+                and scratch.shape[0] >= cnt
+                and scratch.shape[1:] == eff_shape
+                and scratch.dtype == work_dtype
+            )
+            else np.empty((cnt, *eff_shape), dtype=work_dtype)
+        )
+        orient.extract_slab_into(arr, start, stop, lead_shape=lead_shape, out=buf)
+        return buf.reshape((cnt, npoints))
     if not lead_shape:
         return _ensure_contiguous_dtype(arr, work_dtype).reshape((npoints,))
     if len(lead_shape) == 1:
@@ -641,7 +670,6 @@ def _extract_slab_flat(
     if arr.flags.c_contiguous:
         slab = arr.reshape((-1, npoints))[start:stop]
         return _ensure_contiguous_dtype(slab, work_dtype)
-    cnt = stop - start
     buf = np.empty((cnt, *eff_shape), dtype=work_dtype)
     for idx_i, flat_idx in enumerate(range(start, stop)):
         buf[idx_i] = arr[np.unravel_index(flat_idx, lead_shape)]
@@ -664,8 +692,10 @@ def _run_nabla_slabs(
     radius: float,
     eff_chunk_size: int,
     num_threads: int | None,
+    orient: RegularGridOrient = _IDENTITY_ORIENT,
 ) -> tuple[np.ndarray, ...]:
-    out_shape = lead_shape + eff_shape
+    caller_shape = orient.caller_shape(eff_shape)
+    out_shape = lead_shape + caller_shape
     if lead_shape and 0 in lead_shape:
         return tuple(np.empty(out_shape, dtype=work_dtype) for _ in range(n_outputs))
 
@@ -695,13 +725,19 @@ def _run_nabla_slabs(
                     eff_shape=eff_shape,
                     npoints=npoints,
                     work_dtype=work_dtype,
+                    orient=orient,
                 )
                 for a in raw_inputs
             )
             raw_outs = _call_native(flat_args, merged_mask)
             outs: list[np.ndarray] = []
             for ro in raw_outs:
-                arr_o = np.asarray(ro, dtype=work_dtype).reshape(out_shape)
+                arr_c = np.asarray(ro, dtype=work_dtype).reshape(lead_shape + eff_shape)
+                if orient.is_identity:
+                    arr_o = arr_c
+                else:
+                    arr_o = np.empty(out_shape, dtype=work_dtype)
+                    orient.from_canonical_into(arr_c, arr_o)
                 if disk_mask is not None:
                     arr_o = _apply_space_view_mask(arr_o, disk_mask, lead_shape)
                 outs.append(arr_o)
@@ -710,7 +746,19 @@ def _run_nabla_slabs(
         out_arrs = tuple(
             np.empty(out_shape, dtype=work_dtype) for _ in range(n_outputs)
         )
-        out_flats = tuple(o.reshape((nfields, npoints)) for o in out_arrs)
+        out_views = tuple(
+            o.reshape((nfields, npoints))
+            if orient.is_identity
+            else o.reshape((nfields, *caller_shape))
+            for o in out_arrs
+        )
+        scratches: tuple[np.ndarray | None, ...] = (
+            (None,) * len(raw_inputs)
+            if orient.is_identity
+            else tuple(
+                np.empty((slab_k, *eff_shape), dtype=work_dtype) for _ in raw_inputs
+            )
+        )
         per_field_mask = merged_mask is not None and merged_mask.ndim == 2
         for start, stop in _chunk_slices(nfields, slab_k):
             slab_args = tuple(
@@ -722,8 +770,10 @@ def _run_nabla_slabs(
                     eff_shape=eff_shape,
                     npoints=npoints,
                     work_dtype=work_dtype,
+                    orient=orient,
+                    scratch=sc,
                 )
-                for a in raw_inputs
+                for a, sc in zip(raw_inputs, scratches, strict=True)
             )
             slab_mask = (
                 merged_mask[start:stop]
@@ -731,10 +781,17 @@ def _run_nabla_slabs(
                 else merged_mask
             )
             slab_outs = _call_native(slab_args, slab_mask)
-            for out_flat, slab_o in zip(out_flats, slab_outs, strict=True):
-                out_flat[start:stop] = np.asarray(slab_o, dtype=work_dtype).reshape(
-                    (stop - start, npoints)
-                )
+            cnt = stop - start
+            for out_view, slab_o in zip(out_views, slab_outs, strict=True):
+                if orient.is_identity:
+                    out_view[start:stop] = np.asarray(slab_o, dtype=work_dtype).reshape(
+                        (cnt, npoints)
+                    )
+                else:
+                    orient.from_canonical_into(
+                        np.asarray(slab_o, dtype=work_dtype).reshape((cnt, *eff_shape)),
+                        out_view[start:stop],
+                    )
         for o in out_arrs:
             _apply_space_view_mask_inplace(o, disk_mask)
         return out_arrs
@@ -742,19 +799,28 @@ def _run_nabla_slabs(
 
 def _orient_flat_mask(
     mask: np.ndarray | None,
-    orient: Any,
+    orient: RegularGridOrient,
     eff_shape: tuple[int, ...],
     npoints: int,
 ) -> np.ndarray | None:
     if mask is None or orient.is_identity or len(eff_shape) != 2:
         return mask
+    caller_shape = orient.caller_shape(eff_shape)
     if mask.ndim == 1:
-        return np.ascontiguousarray(
-            orient.to_canonical(mask.reshape(eff_shape))
-        ).reshape((npoints,))
+        m_in = mask.reshape(
+            caller_shape
+            if mask.size == caller_shape[0] * caller_shape[1]
+            else eff_shape
+        )
+        return np.ascontiguousarray(orient.to_canonical(m_in)).reshape((npoints,))
+    m_shape = (
+        caller_shape
+        if mask.shape[-1] == caller_shape[0] * caller_shape[1]
+        else eff_shape
+    )
     return np.ascontiguousarray(
-        orient.to_canonical(mask.reshape((-1, *eff_shape)))
-    ).reshape(mask.shape)
+        orient.to_canonical(mask.reshape((-1, *m_shape)))
+    ).reshape((mask.shape[0], npoints))
 
 
 def _run_nabla_operator(
@@ -1040,23 +1106,21 @@ def _run_nabla_operator(
 
         def _lazy_block(*blocks: np.ndarray) -> np.ndarray:
             if d_mask is not None:
-                arr_blocks = tuple(
-                    orient.to_canonical(np.asarray(b)) for b in blocks[:-1]
-                )
+                arr_blocks = tuple(np.asarray(b) for b in blocks[:-1])
                 blk_lead = arr_blocks[0].shape[:d_lead_ndim]
                 blk_n = 1 if not blk_lead else int(np.prod(blk_lead))
                 coerced_m = coerce_bool_mask(blocks[-1], name="src_mask")
                 blk_mask: np.ndarray | None = (
-                    coerced_m.reshape((npoints,))
+                    coerced_m.reshape((-1,))
                     if mask_is_static_dask
-                    else coerced_m.reshape((blk_n, npoints))
+                    else coerced_m.reshape((blk_n, -1))
                 )
                 if mask_is_dask:
                     if disk_mask is not None:
                         blk_mask = _merge_space_view_mask(blk_mask, disk_mask)
                     blk_mask = _orient_flat_mask(blk_mask, orient, eff_shape, npoints)
             else:
-                arr_blocks = tuple(orient.to_canonical(np.asarray(b)) for b in blocks)
+                arr_blocks = tuple(np.asarray(b) for b in blocks)
                 blk_lead = arr_blocks[0].shape[:d_lead_ndim]
                 blk_mask = merged_mask
             res_tuple = _run_nabla_slabs(
@@ -1074,9 +1138,8 @@ def _run_nabla_operator(
                 radius=radius,
                 eff_chunk_size=eff_chunk_size,
                 num_threads=eff_threads,
+                orient=orient,
             )
-            if not orient.is_identity:
-                res_tuple = tuple(orient.from_canonical(r) for r in res_tuple)
             return res_tuple[0] if n_outputs == 1 else np.stack(res_tuple, axis=0)
 
         map_args = (*d_inputs, d_mask) if d_mask is not None else tuple(d_inputs)
@@ -1105,13 +1168,8 @@ def _run_nabla_operator(
         if inv_perm is not None:
             out_raws = tuple(dask_da.transpose(o, inv_perm) for o in out_raws)
     else:
-        eager_in = (
-            moved_raws
-            if orient.is_identity
-            else tuple(orient.to_canonical(r) for r in moved_raws)
-        )
         out_raws = _run_nabla_slabs(
-            eager_in,
+            moved_raws,
             lead_shape=leading_shape,
             eff_shape=eff_shape,
             npoints=npoints,
@@ -1125,9 +1183,8 @@ def _run_nabla_operator(
             radius=radius,
             eff_chunk_size=eff_chunk_size,
             num_threads=num_threads,
+            orient=orient,
         )
-        if not orient.is_identity:
-            out_raws = tuple(orient.from_canonical(o) for o in out_raws)
         if inv_perm is not None:
             out_raws = tuple(np.transpose(o, inv_perm) for o in out_raws)
 
