@@ -592,3 +592,105 @@ def test_442_cgrid_to_cgrid_applies_target_mask(
     assert np.isfinite(u_masked[0, 0]) and np.isfinite(v_masked[0, 0])
     np.testing.assert_allclose(u_masked[0, 0], u_ref[0, 0], rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(v_masked[0, 0], v_ref[0, 0], rtol=1e-12, atol=1e-12)
+
+
+def _assert_no_astype_node(arr_like: object) -> None:
+    d = arr_like.data if hasattr(arr_like, "data") else arr_like
+    assert is_dask_array(d)
+    for key in d.__dask_graph__():  # type: ignore[union-attr]
+        name = key[0] if isinstance(key, tuple) else str(key)
+        assert "astype" not in str(name), (
+            f"unexpected Dask astype node in graph: {name}"
+        )
+
+
+@pytest.mark.parametrize("as_dataarray", [False, True])
+def test_cgrid_dask_float32_e3_no_float64_cast_nodes_and_parity(
+    as_dataarray: bool,
+) -> None:
+    """Lazy Dask float32 e3 inputs stay float32 without astype nodes and match f64 reference."""
+    ny, nx, nz = 8, 12, 4
+    cg = _make_latlon_cgrid(ny, nx, with_island=True)
+    rng = np.random.default_rng(77)
+
+    u_np = rng.normal(0.0, 0.7, size=(nz, ny, nx)).astype(np.float32)
+    v_np = rng.normal(0.0, 0.5, size=(nz, ny, nx)).astype(np.float32)
+    e3u_np = rng.uniform(5.0, 20.0, size=(nz, ny, nx)).astype(np.float32)
+    e3v_np = rng.uniform(5.0, 20.0, size=(nz, ny, nx)).astype(np.float32)
+    e3t_np = rng.uniform(5.0, 20.0, size=(nz, ny, nx)).astype(np.float32)
+
+    u_d = da.from_array(u_np, chunks=(2, ny, nx))
+    v_d = da.from_array(v_np, chunks=(2, ny, nx))
+    e3u_d = da.from_array(e3u_np, chunks=(2, ny, nx))
+    e3v_d = da.from_array(e3v_np, chunks=(2, ny, nx))
+    e3t_d = da.from_array(e3t_np, chunks=(2, ny, nx))
+
+    if as_dataarray:
+        u_in: object = xr.DataArray(u_d, dims=("z", "y", "x"))
+        v_in: object = xr.DataArray(v_d, dims=("z", "y", "x"))
+        e3u_in: object = xr.DataArray(e3u_d, dims=("z", "y", "x"))
+        e3v_in: object = xr.DataArray(e3v_d, dims=("z", "y", "x"))
+        e3t_in: object = xr.DataArray(e3t_d, dims=("z", "y", "x"))
+    else:
+        u_in, v_in, e3u_in, e3v_in, e3t_in = u_d, v_d, e3u_d, e3v_d, e3t_d
+
+    div_ref = fp.cgrid_divergence(
+        u_np,
+        v_np,
+        cg,
+        e3u=e3u_np.astype(np.float64),
+        e3v=e3v_np.astype(np.float64),
+        e3t=e3t_np.astype(np.float64),
+    )
+    div_lazy = fp.cgrid_divergence(u_in, v_in, cg, e3u=e3u_in, e3v=e3v_in, e3t=e3t_in)
+    _assert_no_astype_node(div_lazy)
+    div_got = div_lazy.compute()
+    div_vals = div_got.values if hasattr(div_got, "values") else div_got
+    assert div_vals.dtype == np.float32
+    np.testing.assert_allclose(
+        div_vals, div_ref, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+    ua_ref, va_ref = fp.cgrid_to_agrid(
+        u_np,
+        v_np,
+        cg,
+        e3u=e3u_np.astype(np.float64),
+        e3v=e3v_np.astype(np.float64),
+    )
+    ua_lazy, va_lazy = fp.cgrid_to_agrid(u_in, v_in, cg, e3u=e3u_in, e3v=e3v_in)
+    _assert_no_astype_node(ua_lazy)
+    _assert_no_astype_node(va_lazy)
+    ua_got, va_got = ua_lazy.compute(), va_lazy.compute()
+    ua_vals = ua_got.values if hasattr(ua_got, "values") else ua_got
+    va_vals = va_got.values if hasattr(va_got, "values") else va_got
+    assert ua_vals.dtype == np.float32 and va_vals.dtype == np.float32
+    np.testing.assert_allclose(ua_vals, ua_ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(va_vals, va_ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    ru_ref, rv_ref = regrid_staggered_vector(
+        u_np,
+        v_np,
+        source_grid=cg,
+        target_grid="LL30.0",
+        method="conservative",
+        e3u=e3u_np.astype(np.float64),
+        e3v=e3v_np.astype(np.float64),
+    )
+    ru_lazy, rv_lazy = regrid_staggered_vector(
+        u_in,
+        v_in,
+        source_grid=cg,
+        target_grid="LL30.0",
+        method="conservative",
+        e3u=e3u_in,
+        e3v=e3v_in,
+    )
+    _assert_no_astype_node(ru_lazy)
+    _assert_no_astype_node(rv_lazy)
+    ru_got, rv_got = ru_lazy.compute(), rv_lazy.compute()
+    ru_vals = ru_got.values if hasattr(ru_got, "values") else ru_got
+    rv_vals = rv_got.values if hasattr(rv_got, "values") else rv_got
+    assert ru_vals.dtype == np.float32 and rv_vals.dtype == np.float32
+    np.testing.assert_allclose(ru_vals, ru_ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(rv_vals, rv_ref, rtol=1e-11, atol=1e-12, equal_nan=True)

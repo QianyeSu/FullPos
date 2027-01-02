@@ -1151,3 +1151,182 @@ def test_cgrid_staggered_mom6_and_roms_dimensions_and_from_xarray(
                 xr.DataArray(np.zeros((nz, ny, nx)), dims=("z", "yq", "xh")),
                 cg_mom6,
             )
+
+
+@pytest.mark.parametrize("uv_dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("e3_rank", ["2d", "3d"])
+def test_cgrid_e3_float32_parity_and_mixed_precision(
+    uv_dtype: type[np.floating],
+    e3_rank: str,
+) -> None:
+    """Float32 e3 inputs match float64-widened reference bit-for-bit across all operators."""
+    ny, nx, nz = 8, 12, 5
+    lats = np.linspace(-50.0, 50.0, ny)
+    lons = np.linspace(0.0, 360.0 - 360.0 / nx, nx)
+    la, lo = np.meshgrid(lats, lons, indexing="ij")
+    tmask = np.ones((ny, nx), dtype=bool)
+    tmask[2:4, 4:6] = False
+    cg = ArakawaCGrid(la, lo, tmask=tmask, periodic_x=True)
+
+    rng = np.random.default_rng(2026)
+    u = rng.normal(0.0, 0.8, size=(nz, ny, nx)).astype(uv_dtype)
+    v = rng.normal(0.0, 0.6, size=(nz, ny, nx)).astype(uv_dtype)
+
+    e3_shape = (ny, nx) if e3_rank == "2d" else (nz, ny, nx)
+    e3u_f32 = np.ascontiguousarray(
+        rng.uniform(5.0, 20.0, size=e3_shape), dtype=np.float32
+    )
+    e3v_f32 = np.ascontiguousarray(
+        rng.uniform(5.0, 20.0, size=e3_shape), dtype=np.float32
+    )
+    e3t_f32 = np.ascontiguousarray(
+        rng.uniform(5.0, 20.0, size=e3_shape), dtype=np.float32
+    )
+    e3u_f64 = e3u_f32.astype(np.float64)
+    e3v_f64 = e3v_f32.astype(np.float64)
+    e3t_f64 = e3t_f32.astype(np.float64)
+
+    # All-f32 e3 vs f64-widened reference (both monolithic and slabbed)
+    div_ref = cgrid_divergence(u, v, cg, e3u=e3u_f64, e3v=e3v_f64, e3t=e3t_f64)
+    div_f32 = cgrid_divergence(u, v, cg, e3u=e3u_f32, e3v=e3v_f32, e3t=e3t_f32)
+    div_slab = cgrid_divergence(
+        u, v, cg, e3u=e3u_f32, e3v=e3v_f32, e3t=e3t_f32, chunk_size=2
+    )
+    assert div_f32.dtype == np.dtype(uv_dtype)
+    np.testing.assert_array_equal(div_f32, div_ref)
+    np.testing.assert_allclose(
+        div_slab, div_ref, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+    ua_ref, va_ref = cgrid_to_agrid(u, v, cg, e3u=e3u_f64, e3v=e3v_f64)
+    ua_f32, va_f32 = cgrid_to_agrid(u, v, cg, e3u=e3u_f32, e3v=e3v_f32)
+    ua_slab, va_slab = cgrid_to_agrid(u, v, cg, e3u=e3u_f32, e3v=e3v_f32, chunk_size=2)
+    assert ua_f32.dtype == np.dtype(uv_dtype) and va_f32.dtype == np.dtype(uv_dtype)
+    np.testing.assert_array_equal(ua_f32, ua_ref)
+    np.testing.assert_array_equal(va_f32, va_ref)
+    np.testing.assert_allclose(ua_slab, ua_ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(va_slab, va_ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    ru_ref, rv_ref = regrid_staggered_vector(
+        u,
+        v,
+        source_grid=cg,
+        target_grid="LL30.0",
+        method="conservative",
+        e3u=e3u_f64,
+        e3v=e3v_f64,
+    )
+    ru_f32, rv_f32 = regrid_staggered_vector(
+        u,
+        v,
+        source_grid=cg,
+        target_grid="LL30.0",
+        method="conservative",
+        e3u=e3u_f32,
+        e3v=e3v_f32,
+    )
+    assert ru_f32.dtype == np.dtype(uv_dtype) and rv_f32.dtype == np.dtype(uv_dtype)
+    np.testing.assert_array_equal(ru_f32, ru_ref)
+    np.testing.assert_array_equal(rv_f32, rv_ref)
+
+    # Mixed precision combinations (f32 / f64 / None per scale factor)
+    div_mix_ref = cgrid_divergence(u, v, cg, e3u=e3u_f64, e3v=None, e3t=e3t_f64)
+    div_mix = cgrid_divergence(u, v, cg, e3u=e3u_f32, e3v=None, e3t=e3t_f64)
+    np.testing.assert_array_equal(div_mix, div_mix_ref)
+
+    ua_mix_ref, va_mix_ref = cgrid_to_agrid(u, v, cg, e3u=e3u_f64, e3v=e3v_f64)
+    ua_mix, va_mix = cgrid_to_agrid(u, v, cg, e3u=e3u_f32, e3v=e3v_f64)
+    np.testing.assert_array_equal(ua_mix, ua_mix_ref)
+    np.testing.assert_array_equal(va_mix, va_mix_ref)
+
+    # Non-float numeric fallback (int32) coerces cleanly to float64
+    e3_int = np.full(e3_shape, 12, dtype=np.int32)
+    div_int = cgrid_divergence(u, v, cg, e3u=e3_int, e3v=e3_int, e3t=e3_int)
+    div_int_ref = cgrid_divergence(
+        u,
+        v,
+        cg,
+        e3u=e3_int.astype(np.float64),
+        e3v=e3_int.astype(np.float64),
+        e3t=e3_int.astype(np.float64),
+    )
+    np.testing.assert_allclose(
+        div_int, div_int_ref, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+
+def test_cgrid_e3_float32_zero_copy_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Contiguous float32 e3 arrays enter PyO3 kernels without float64 copy allocation."""
+    import fullpos.ocean_cgrid as oc
+
+    rs = oc._get_native()
+
+    ny, nx, nz = 6, 8, 3
+    lats = np.linspace(-40.0, 40.0, ny)
+    lons = np.linspace(0.0, 360.0 - 360.0 / nx, nx)
+    la, lo = np.meshgrid(lats, lons, indexing="ij")
+    cg = ArakawaCGrid(la, lo, periodic_x=True)
+
+    u = np.ones((nz, ny, nx), dtype=np.float32)
+    v = np.ones((nz, ny, nx), dtype=np.float32)
+    e3u = np.full((nz, ny, nx), 10.0, dtype=np.float32)
+    e3v = np.full((nz, ny, nx), 11.0, dtype=np.float32)
+    e3t = np.full((nz, ny, nx), 12.0, dtype=np.float32)
+
+    seen_div: dict[str, tuple[np.dtype[object], int]] = {}
+    orig_div = rs.cgrid_divergence
+
+    def _spy_div(*args: object, **kwargs: object) -> object:
+        for key in ("e3u", "e3v", "e3t"):
+            arr = kwargs[key]
+            assert isinstance(arr, np.ndarray)
+            seen_div[key] = (arr.dtype, arr.ctypes.data)
+        return orig_div(*args, **kwargs)
+
+    monkeypatch.setattr(rs, "cgrid_divergence", _spy_div)
+    out_div = cgrid_divergence(u, v, cg, e3u=e3u, e3v=e3v, e3t=e3t, chunk_size=None)
+    assert out_div.dtype == np.float32
+    assert seen_div["e3u"] == (np.dtype(np.float32), e3u.ctypes.data)
+    assert seen_div["e3v"] == (np.dtype(np.float32), e3v.ctypes.data)
+    assert seen_div["e3t"] == (np.dtype(np.float32), e3t.ctypes.data)
+
+    seen_ag: dict[str, tuple[np.dtype[object], int]] = {}
+    orig_ag = rs.cgrid_to_agrid
+
+    def _spy_ag(*args: object, **kwargs: object) -> object:
+        for key in ("e3u", "e3v"):
+            arr = kwargs[key]
+            assert isinstance(arr, np.ndarray)
+            seen_ag[key] = (arr.dtype, arr.ctypes.data)
+        return orig_ag(*args, **kwargs)
+
+    monkeypatch.setattr(rs, "cgrid_to_agrid", _spy_ag)
+    ua, va = cgrid_to_agrid(u, v, cg, e3u=e3u, e3v=e3v, chunk_size=None)
+    assert ua.dtype == np.float32 and va.dtype == np.float32
+    assert seen_ag["e3u"] == (np.dtype(np.float32), e3u.ctypes.data)
+    assert seen_ag["e3v"] == (np.dtype(np.float32), e3v.ctypes.data)
+
+    seen_rg: dict[str, tuple[np.dtype[object], int]] = {}
+    orig_rg = rs.regrid_cgrid_vector
+
+    def _spy_rg(*args: object, **kwargs: object) -> object:
+        for key in ("e3u", "e3v"):
+            arr = kwargs[key]
+            assert isinstance(arr, np.ndarray)
+            seen_rg[key] = (arr.dtype, arr.ctypes.data)
+        return orig_rg(*args, **kwargs)
+
+    monkeypatch.setattr(rs, "regrid_cgrid_vector", _spy_rg)
+    ru, rv = regrid_staggered_vector(
+        u,
+        v,
+        source_grid=cg,
+        target_grid="LL30.0",
+        method="conservative",
+        e3u=e3u,
+        e3v=e3v,
+        chunk_size=None,
+    )
+    assert ru.dtype == np.float32 and rv.dtype == np.float32
+    assert seen_rg["e3u"] == (np.dtype(np.float32), e3u.ctypes.data)
+    assert seen_rg["e3v"] == (np.dtype(np.float32), e3v.ctypes.data)
