@@ -12,8 +12,9 @@
 //! - [`StreamingAccumulator`] / [`MergeableAccumulator`]: shared lifecycle traits.
 
 pub(crate) use fullpos_core::streaming::{
-    ensure_not_consumed, eval_gphpre_layer_fast, finalize_scalar, fmax_fast, fmin_fast,
-    layer_overlap, reset_vec_with, take_or_clone_vec, Row4Buf, RowBuf, StackScratchBuf,
+    ensure_not_consumed, ensure_stream_complete, eval_gphpre_layer_fast, finalize_scalar,
+    fmax_fast, fmin_fast, layer_overlap, reset_vec_with, take_or_clone_vec, Row4Buf, RowBuf,
+    StackScratchBuf,
 };
 use fullpos_core::streaming::{par_chunks_mut, par_for_each_vec, should_parallelize};
 pub use fullpos_core::streaming::{
@@ -2534,6 +2535,20 @@ impl ChunkSeamState {
             StreamDirection::TopDown => self.next_k == self.nlev,
             StreamDirection::BottomUp => self.next_k == 0,
         }
+    }
+
+    /// Validate that all vertical levels have been ingested, or that at least one chunk has
+    /// been ingested and all columns are marked done when `allow_early_exit` is `true`.
+    #[inline]
+    pub fn ensure_finalizable(&self, caller: &str, allow_early_exit: bool) -> Result<()> {
+        ensure_stream_complete(
+            caller,
+            self.direction,
+            self.next_k,
+            self.nlev,
+            allow_early_exit,
+            self.is_all_done(),
+        )
     }
 
     /// Total heap memory occupied by `ChunkSeamState` in bytes.
