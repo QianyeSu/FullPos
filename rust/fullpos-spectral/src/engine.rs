@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
 use fullpos_core::streaming::{
-    par_chunks_mut, par_for_each_vec_with_scratch, try_par_chunks_mut_with_scratch,
+    par_chunks_mut, par_map_collect_with_scratch, try_par_chunks_mut_with_scratch,
     try_par_for_each_vec_with_scratch, try_par_map_collect_with_scratch,
 };
 use fullpos_core::{
@@ -342,16 +342,18 @@ pub(crate) fn uv_sym_asym_pair_to_vordiv_m(
     uvtvd_m(geometry, m, u_m, v_m, geometry.trunc + 1, vor_m, div_m);
 }
 
-/// Execute a per-wavenumber kernel `f(&mut scratch, m) -> R` over `0..=trunc` with exact
-/// symmetric pair scheduling `(k, trunc - k)` when `use_par` is true.
+/// Execute a per-wavenumber kernel `f(&mut scratch, m) -> R` over `0..=trunc`, using
+/// sequential order for `!use_par` and symmetric pair scheduling `(k, trunc - k)` when
+/// `use_par` is true.
 ///
 /// Pairing `(k, trunc - k)` balances linearly-skewed triangular work (`n_deg(k) + n_deg(trunc - k)
 /// = trunc + 2` constant for every pair), avoids `LinkedList` collect merges, and visits the
-/// larger wavenumber `k` first so per-task scratch sizes once without reallocating on `trunc - k`.
+/// smaller wavenumber `k` (larger degree span `trunc + 1 - k`) first so per-worker scratch sizes
+/// once without reallocating on `trunc - k`.
 pub(crate) fn map_wavenumbers_balanced<S, R, F>(trunc: usize, use_par: bool, f: F) -> Vec<R>
 where
     S: Default + Send,
-    R: Send + Default,
+    R: Send,
     F: Fn(&mut S, usize) -> R + Sync,
 {
     let len = trunc + 1;
@@ -359,25 +361,24 @@ where
         let mut scratch = S::default();
         return (0..len).map(|m| f(&mut scratch, m)).collect();
     }
-    let mut out: Vec<R> = (0..len).map(|_| R::default()).collect();
-    let half = len / 2;
-    let (lo, rest) = out.split_at_mut(half);
-    let (mid, hi) = rest.split_at_mut(len - 2 * half);
-    let pairs: Vec<(usize, &mut R, &mut R)> = lo
-        .iter_mut()
-        .zip(hi.iter_mut().rev())
-        .enumerate()
-        .map(|(k, (slot_lo, slot_hi))| (k, slot_lo, slot_hi))
-        .collect();
-    par_for_each_vec_with_scratch(pairs, true, S::default, |(k, slot_lo, slot_hi), scratch| {
-        *slot_lo = f(scratch, k);
-        *slot_hi = f(scratch, trunc - k);
+    let n_pairs = len.div_ceil(2);
+    let pairs = par_map_collect_with_scratch(n_pairs, 1, true, S::default, |k, scratch| {
+        let v_lo = f(scratch, k);
+        let partner = trunc - k;
+        let v_hi = (k < partner).then(|| f(scratch, partner));
+        (v_lo, v_hi)
     });
-    if let Some(slot_mid) = mid.first_mut() {
-        let mut scratch = S::default();
-        *slot_mid = f(&mut scratch, half);
+    let mut lo = Vec::with_capacity(len);
+    let mut hi = Vec::with_capacity(len - n_pairs);
+    for (v_lo, v_hi) in pairs {
+        lo.push(v_lo);
+        if let Some(v) = v_hi {
+            hi.push(v);
+        }
     }
-    out
+    hi.reverse();
+    lo.extend(hi);
+    lo
 }
 
 /// Output target descriptor for a fused multi-variable [`SpectralPlan::ftinv_multi_from_m_chunk`] pass.
@@ -5662,5 +5663,35 @@ mod tests {
             plan.vordiv_synthesis_into(&[], &[], usize::MAX, &mut out),
             Err(FullposError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn map_wavenumbers_balanced_covers_all_truncations_and_preserves_pair_order() {
+        for trunc in [0_usize, 1, 2, 14, 15, 63] {
+            let expected: Vec<usize> = (0..=trunc).map(|m| m * m + 3 * m + 1).collect();
+            let seq =
+                map_wavenumbers_balanced::<Vec<usize>, usize, _>(trunc, false, |scratch, m| {
+                    scratch.push(m);
+                    m * m + 3 * m + 1
+                });
+            let par =
+                map_wavenumbers_balanced::<Vec<usize>, usize, _>(trunc, true, |scratch, m| {
+                    scratch.push(m);
+                    m * m + 3 * m + 1
+                });
+            assert_eq!(seq, expected);
+            assert_eq!(par, expected);
+
+            // Verify sequential locality order when `!use_par`.
+            let observed_order = std::sync::Mutex::new(Vec::<usize>::new());
+            let _ = map_wavenumbers_balanced::<usize, usize, _>(trunc, false, |last_m, m| {
+                observed_order.lock().unwrap().push(m);
+                *last_m = m;
+                m
+            });
+            let order = observed_order.into_inner().unwrap();
+            let expected_order: Vec<usize> = (0..=trunc).collect();
+            assert_eq!(order, expected_order);
+        }
     }
 }
