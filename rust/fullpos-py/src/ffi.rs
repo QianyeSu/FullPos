@@ -3741,7 +3741,15 @@ pub(crate) fn borrow_mut_c_array<'py, T: Element>(
     if len != expected_len {
         return Err(len_mismatch_err(name, len, expected_len));
     }
-    if expected_len > 0 && !is_untyped_aligned_strict::<T>(arr.as_untyped()) {
+    let aligned_ok = if expected_len > 0 {
+        is_untyped_aligned_strict::<T>(arr.as_untyped())
+    } else {
+        // SAFETY: `arr` is a valid `PyArrayDyn<T>`; reading `fields.data` checks
+        // pointer non-nullness and alignment before creating any `&mut [T]` slice.
+        let ptr = unsafe { (*arr.as_untyped().as_array_ptr()).fields.data.cast::<u8>() };
+        !ptr.is_null() && (ptr as usize).is_multiple_of(std::mem::align_of::<T>())
+    };
+    if !aligned_ok {
         return Err(crate::argument_err(format!(
             "{name} buffer must be properly aligned for {dtype_name}"
         )));

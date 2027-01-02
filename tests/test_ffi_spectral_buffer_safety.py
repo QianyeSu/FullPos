@@ -180,3 +180,30 @@ def test_synthesis_and_vordiv_into_valid_aligned_disjoint_match_allocating(
     rs.vordiv_synthesis_into(vor, div, _PL, _TRUNC, u_out, v_out)
     assert np.array_equal(u_out, uv_expected[:2])
     assert np.array_equal(v_out, uv_expected[2:])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_zero_length_outputs_enforce_alignment_and_avoid_panic(
+    dtype: type[np.floating],
+) -> None:
+    dt = np.dtype(dtype)
+    raw = bytearray(16)
+    unaligned_empty = np.frombuffer(raw, dtype=dt, count=0, offset=1).reshape(
+        (0, _NPOINTS)
+    )
+    assert unaligned_empty.flags.c_contiguous
+    assert unaligned_empty.flags.writeable
+    assert unaligned_empty.ctypes.data % dt.alignment != 0
+
+    coeffs_empty = np.zeros((0, _NSPEC2), dtype=dtype)
+    with pytest.raises(FullposArgumentError, match="aligned"):
+        rs.synthesis_into(coeffs_empty, _PL, _TRUNC, unaligned_empty)
+
+    aligned_empty = np.zeros((0, _NPOINTS), dtype=dtype)
+    out = rs.synthesis_into(coeffs_empty, _PL, _TRUNC, aligned_empty)
+    assert out.shape == (0, _NPOINTS)
+
+    with pytest.raises(ValueError, match="at least one"):
+        rs.vordiv_synthesis_into(
+            coeffs_empty, coeffs_empty, _PL, _TRUNC, aligned_empty, aligned_empty
+        )

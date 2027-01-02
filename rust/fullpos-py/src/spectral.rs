@@ -513,6 +513,9 @@ fn vordiv_synthesis_into_typed<'py, T: FfiFloat>(
     let plan = get_spectral_plan(py, grid, trunc)?;
 
     detach_scoped(py, || {
+        if nvordiv == 0 {
+            return Ok(());
+        }
         // Bound temporary interleaved (u, v) scratch to <= 72 MiB while keeping batched DGEMM.
         let pair_bytes = 2_usize
             .checked_mul(npoints)
