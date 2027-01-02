@@ -412,7 +412,8 @@ pub fn vdtuv(
 }
 
 /// Convert spectral wind components (`U`, `V`) for wavenumber `m` (with degrees `n = m..=in_max_n`)
-/// to spectral vorticity and divergence (`n = m..=geom.trunc`), matching ECMWF `UVTVD` + `UPDSP`.
+/// to spectral vorticity (when `vor_m` is `Some`) and divergence (`n = m..=geom.trunc`),
+/// matching ECMWF `UVTVD` + `UPDSP`.
 #[inline]
 pub(crate) fn uvtvd_m(
     geom: &SpectralGeometry,
@@ -420,7 +421,7 @@ pub(crate) fn uvtvd_m(
     u_m: &[f64],
     v_m: &[f64],
     in_max_n: usize,
-    vor_m: &mut [f64],
+    vor_m: Option<&mut [f64]>,
     div_m: &mut [f64],
 ) {
     let trunc = geom.trunc;
@@ -439,45 +440,76 @@ pub(crate) fn uvtvd_m(
         }
     };
 
-    for n in m..=trunc {
-        let out_idx = 2 * (n - m);
-        if m == 0 && n == 0 {
-            vor_m[0] = 0.0_f64;
-            vor_m[1] = 0.0_f64;
-            div_m[0] = 0.0_f64;
-            div_m[1] = 0.0_f64;
-            continue;
+    if let Some(vor_m) = vor_m {
+        for n in m..=trunc {
+            let out_idx = 2 * (n - m);
+            if m == 0 && n == 0 {
+                vor_m[0] = 0.0_f64;
+                vor_m[1] = 0.0_f64;
+                div_m[0] = 0.0_f64;
+                div_m[1] = 0.0_f64;
+                continue;
+            }
+            let nf = n as f64;
+            let np1 = (n + 1) as f64;
+            let eps_n = geom.epsnm(m, n);
+            let eps_np1 = geom.epsnm(m, n + 1);
+
+            let (u_nm1_r, u_nm1_i) = if n > m {
+                get_uv(u_m, n - 1)
+            } else {
+                (0.0_f64, 0.0_f64)
+            };
+            let (u_np1_r, u_np1_i) = get_uv(u_m, n + 1);
+            let (v_nm1_r, v_nm1_i) = if n > m {
+                get_uv(v_m, n - 1)
+            } else {
+                (0.0_f64, 0.0_f64)
+            };
+            let (v_np1_r, v_np1_i) = get_uv(v_m, n + 1);
+
+            if m == 0 {
+                vor_m[out_idx] = -nf * eps_np1 * u_np1_r + np1 * eps_n * u_nm1_r;
+                vor_m[out_idx + 1] = 0.0_f64;
+                div_m[out_idx] = nf * eps_np1 * v_np1_r - np1 * eps_n * v_nm1_r;
+                div_m[out_idx + 1] = 0.0_f64;
+            } else {
+                let (u_n_r, u_n_i) = get_uv(u_m, n);
+                let (v_n_r, v_n_i) = get_uv(v_m, n);
+                vor_m[out_idx] = -mf * v_n_i - nf * eps_np1 * u_np1_r + np1 * eps_n * u_nm1_r;
+                vor_m[out_idx + 1] = mf * v_n_r - nf * eps_np1 * u_np1_i + np1 * eps_n * u_nm1_i;
+                div_m[out_idx] = -mf * u_n_i + nf * eps_np1 * v_np1_r - np1 * eps_n * v_nm1_r;
+                div_m[out_idx + 1] = mf * u_n_r + nf * eps_np1 * v_np1_i - np1 * eps_n * v_nm1_i;
+            }
         }
-        let nf = n as f64;
-        let np1 = (n + 1) as f64;
-        let eps_n = geom.epsnm(m, n);
-        let eps_np1 = geom.epsnm(m, n + 1);
+    } else {
+        for n in m..=trunc {
+            let out_idx = 2 * (n - m);
+            if m == 0 && n == 0 {
+                div_m[0] = 0.0_f64;
+                div_m[1] = 0.0_f64;
+                continue;
+            }
+            let nf = n as f64;
+            let np1 = (n + 1) as f64;
+            let eps_n = geom.epsnm(m, n);
+            let eps_np1 = geom.epsnm(m, n + 1);
 
-        let (u_nm1_r, u_nm1_i) = if n > m {
-            get_uv(u_m, n - 1)
-        } else {
-            (0.0_f64, 0.0_f64)
-        };
-        let (u_np1_r, u_np1_i) = get_uv(u_m, n + 1);
-        let (v_nm1_r, v_nm1_i) = if n > m {
-            get_uv(v_m, n - 1)
-        } else {
-            (0.0_f64, 0.0_f64)
-        };
-        let (v_np1_r, v_np1_i) = get_uv(v_m, n + 1);
+            let (v_nm1_r, v_nm1_i) = if n > m {
+                get_uv(v_m, n - 1)
+            } else {
+                (0.0_f64, 0.0_f64)
+            };
+            let (v_np1_r, v_np1_i) = get_uv(v_m, n + 1);
 
-        if m == 0 {
-            vor_m[out_idx] = -nf * eps_np1 * u_np1_r + np1 * eps_n * u_nm1_r;
-            vor_m[out_idx + 1] = 0.0_f64;
-            div_m[out_idx] = nf * eps_np1 * v_np1_r - np1 * eps_n * v_nm1_r;
-            div_m[out_idx + 1] = 0.0_f64;
-        } else {
-            let (u_n_r, u_n_i) = get_uv(u_m, n);
-            let (v_n_r, v_n_i) = get_uv(v_m, n);
-            vor_m[out_idx] = -mf * v_n_i - nf * eps_np1 * u_np1_r + np1 * eps_n * u_nm1_r;
-            vor_m[out_idx + 1] = mf * v_n_r - nf * eps_np1 * u_np1_i + np1 * eps_n * u_nm1_i;
-            div_m[out_idx] = -mf * u_n_i + nf * eps_np1 * v_np1_r - np1 * eps_n * v_nm1_r;
-            div_m[out_idx + 1] = mf * u_n_r + nf * eps_np1 * v_np1_i - np1 * eps_n * v_nm1_i;
+            if m == 0 {
+                div_m[out_idx] = nf * eps_np1 * v_np1_r - np1 * eps_n * v_nm1_r;
+                div_m[out_idx + 1] = 0.0_f64;
+            } else {
+                let (u_n_r, u_n_i) = get_uv(u_m, n);
+                div_m[out_idx] = -mf * u_n_i + nf * eps_np1 * v_np1_r - np1 * eps_n * v_nm1_r;
+                div_m[out_idx + 1] = mf * u_n_r + nf * eps_np1 * v_np1_i - np1 * eps_n * v_nm1_i;
+            }
         }
     }
 }
@@ -543,7 +575,7 @@ pub fn uvtvd(
                 &u_spec[in_off..in_off + in_len],
                 &v_spec[in_off..in_off + in_len],
                 in_max_n,
-                &mut vor[out_off..out_off + out_len],
+                Some(&mut vor[out_off..out_off + out_len]),
                 &mut div[out_off..out_off + out_len],
             );
         }

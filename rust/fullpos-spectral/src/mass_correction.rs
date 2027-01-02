@@ -25,6 +25,7 @@ use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec, Result};
 
 use crate::engine::{global_spectral_cache, should_parallelize, SpectralPlan};
 use crate::helmholtz::{apply_inverse_laplacian_into, apply_laplacian_into, MapFactor};
+use crate::workspace::SpectralWorkspace;
 
 /// Physical constants for CY49R1 `GPMASSCOR` and spherical Poisson / flux-divergence operators.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -399,8 +400,8 @@ impl SpectralPlan {
 
         let chunk = self.choose_field_chunk(nfld, 2).max(1);
         let mut div_gp = vec![T::ZERO; nfld * npoints];
-        let mut vor_spec = vec![T::ZERO; chunk * nspec2];
         let mut div_spec = vec![T::ZERO; chunk * nspec2];
+        let mut ws = SpectralWorkspace::new();
         let inv_s = 1.0_f64 / constants.radius_scale();
 
         let mut f0 = 0_usize;
@@ -409,16 +410,22 @@ impl SpectralPlan {
             let g0 = f0 * npoints;
             let g1 = (f0 + count) * npoints;
             let s_len = count * nspec2;
-            self.uv_to_vordiv_spectral_into(
-                &flux_u[g0..g1],
-                &flux_v[g0..g1],
+            self.uv_to_vordiv_spectral_into_with_workspace(
+                T::as_float_slice(&flux_u[g0..g1]),
+                T::as_float_slice(&flux_v[g0..g1]),
                 count,
                 MapFactor::Uniform,
-                &mut vor_spec[..s_len],
-                &mut div_spec[..s_len],
+                None,
+                T::as_float_slice_mut(&mut div_spec[..s_len]),
+                &mut ws,
             )?;
             scale_in_place(&mut div_spec[..s_len], inv_s);
-            self.synthesis_into(&div_spec[..s_len], count, &mut div_gp[g0..g1])?;
+            self.synthesis_into_with_workspace(
+                T::as_float_slice(&div_spec[..s_len]),
+                count,
+                T::as_float_slice_mut(&mut div_gp[g0..g1]),
+                &mut ws,
+            )?;
             f0 += count;
         }
         Ok(div_gp)

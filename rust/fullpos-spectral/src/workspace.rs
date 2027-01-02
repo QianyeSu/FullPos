@@ -18,7 +18,7 @@ use crate::engine::{
     LeinvScalarScratch, ScratchMat, SpectralPlan, VordivSynthScratch,
 };
 use crate::geometry::vdtuv_m;
-use crate::helmholtz::MapFactor;
+use crate::helmholtz::{MapFactor, UvToVorDivScratch};
 
 /// Pooled per-segment buffers replacing per-call `Vec<Vec<T>>` allocations.
 ///
@@ -176,6 +176,7 @@ pub struct SpectralWorkspace {
     pub(crate) leinv_pool: Vec<LeinvScalarScratch>,
     pub(crate) ledir_pool: Vec<LedirScalarScratch>,
     pub(crate) vordiv_pool: Vec<VordivSynthScratch>,
+    pub(crate) uv_to_vordiv_pool: Vec<UvToVorDivScratch>,
     pub(crate) ftinv_pool: Vec<FtinvTileScratch>,
 }
 
@@ -811,5 +812,242 @@ mod tests {
             out_extreme.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             ref_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn wind_workspace_reuse_zero_reallocation_trailing_chunk_and_optional_vorticity() {
+        use crate::helmholtz::stretched_map_factor_per_lat;
+        use crate::mass_correction::MassCorrectionConstants;
+
+        let grids = [
+            ("F16", GaussianGridSpec::regular(16, 32).unwrap(), 15_usize),
+            ("O16", GaussianGridSpec::octahedral(8).unwrap(), 15_usize),
+        ];
+
+        for (label, grid, trunc) in grids {
+            let plan = SpectralPlan::build(grid, trunc).unwrap();
+            let nlat = plan.geometry.grid.nlat;
+            let npoints = plan.geometry.grid.npoints;
+            let nspec2 = plan.geometry.nspec2;
+            let nfld = 8_usize; // With max_fields_per_chunk = 3 -> chunks of 3, 3, 2 (trailing chunk)
+
+            let u_f64: Vec<f64> = (0..nfld * npoints)
+                .map(|i| ((i as f64) * 0.017).sin() + 0.3 * ((i as f64) * 0.005).cos())
+                .collect();
+            let v_f64: Vec<f64> = (0..nfld * npoints)
+                .map(|i| ((i as f64) * 0.013).cos() - 0.25 * ((i as f64) * 0.009).sin())
+                .collect();
+            let u_f32: Vec<f32> = u_f64.iter().map(|&x| x as f32).collect();
+            let v_f32: Vec<f32> = v_f64.iter().map(|&x| x as f32).collect();
+
+            // Single-field reference for Uniform and PerLat map factors.
+            let gm_lat = stretched_map_factor_per_lat(&plan.quadrature, 2.4).unwrap();
+            for (gm_label, gm) in [
+                ("uniform", MapFactor::Uniform),
+                ("per_lat", MapFactor::PerLat(&gm_lat)),
+            ] {
+                let mut ref_vor = vec![0.0_f64; nfld * nspec2];
+                let mut ref_div = vec![0.0_f64; nfld * nspec2];
+                for f in 0..nfld {
+                    plan.uv_to_vordiv_spectral_into(
+                        &u_f64[f * npoints..(f + 1) * npoints],
+                        &v_f64[f * npoints..(f + 1) * npoints],
+                        1,
+                        gm,
+                        &mut ref_vor[f * nspec2..(f + 1) * nspec2],
+                        &mut ref_div[f * nspec2..(f + 1) * nspec2],
+                    )
+                    .unwrap();
+                }
+
+                // Warm up workspace on one full chunk (cnt = 3), then verify ZERO slab
+                // reallocations across multi-chunk (3, 3, 2) and repeated calls.
+                let mut ws = SpectralWorkspace::new();
+                let mut warm_vor = vec![f64::NAN; 3 * nspec2];
+                let mut warm_div = vec![f64::NAN; 3 * nspec2];
+                with_runtime_config(
+                    |cfg| cfg.max_fields_per_chunk = 3,
+                    || {
+                        plan.uv_to_vordiv_spectral_into_with_workspace(
+                            FloatSliceRef::F64(&u_f64[..3 * npoints]),
+                            FloatSliceRef::F64(&v_f64[..3 * npoints]),
+                            3,
+                            gm,
+                            Some(FloatSliceMut::F64(&mut warm_vor)),
+                            FloatSliceMut::F64(&mut warm_div),
+                            &mut ws,
+                        )
+                        .unwrap();
+
+                        let fourier_ptrs: Vec<(*const Complex64, usize)> = ws
+                            .fourier_by_lat
+                            .segments()
+                            .iter()
+                            .map(|s| (s.as_ptr(), s.capacity()))
+                            .collect();
+                        let spec_ptrs: Vec<(*const f64, usize)> = ws
+                            .spec_by_m
+                            .segments()
+                            .iter()
+                            .map(|s| (s.as_ptr(), s.capacity()))
+                            .collect();
+                        let bytes_before = ws.estimated_bytes();
+                        assert!(bytes_before > 0);
+                        assert_eq!(fourier_ptrs.len(), 2 * nlat);
+                        assert_eq!(spec_ptrs.len(), trunc + 1);
+
+                        let mut out_vor = vec![f64::NAN; nfld * nspec2];
+                        let mut out_div = vec![f64::NAN; nfld * nspec2];
+                        for _repeat in 0..2 {
+                            plan.uv_to_vordiv_spectral_into_with_workspace(
+                                FloatSliceRef::F64(&u_f64),
+                                FloatSliceRef::F64(&v_f64),
+                                nfld,
+                                gm,
+                                Some(FloatSliceMut::F64(&mut out_vor)),
+                                FloatSliceMut::F64(&mut out_div),
+                                &mut ws,
+                            )
+                            .unwrap();
+
+                            let fourier_after: Vec<(*const Complex64, usize)> = ws
+                                .fourier_by_lat
+                                .segments()
+                                .iter()
+                                .map(|s| (s.as_ptr(), s.capacity()))
+                                .collect();
+                            let spec_after: Vec<(*const f64, usize)> = ws
+                                .spec_by_m
+                                .segments()
+                                .iter()
+                                .map(|s| (s.as_ptr(), s.capacity()))
+                                .collect();
+                            assert_eq!(
+                                fourier_after, fourier_ptrs,
+                                "{label}/{gm_label}: fourier_by_lat must not reallocate across chunks or repeated calls"
+                            );
+                            assert_eq!(
+                                spec_after, spec_ptrs,
+                                "{label}/{gm_label}: spec_by_m must not reallocate across chunks or repeated calls"
+                            );
+                            assert_eq!(ws.estimated_bytes(), bytes_before);
+                        }
+
+                        for i in 0..nfld * nspec2 {
+                            assert!(
+                                (out_vor[i] - ref_vor[i]).abs() <= 1e-12 + 1e-11 * ref_vor[i].abs(),
+                                "{label}/{gm_label} vor mismatch at {i}: {} vs {}",
+                                out_vor[i],
+                                ref_vor[i]
+                            );
+                            assert!(
+                                (out_div[i] - ref_div[i]).abs() <= 1e-12 + 1e-11 * ref_div[i].abs(),
+                                "{label}/{gm_label} div mismatch at {i}: {} vs {}",
+                                out_div[i],
+                                ref_div[i]
+                            );
+                        }
+
+                        // Optional vorticity = None: halves spec_by_m slab size and matches div bit-for-bit.
+                        let mut ws_div_only = SpectralWorkspace::new();
+                        let mut out_div_only = vec![f64::NAN; nfld * nspec2];
+                        plan.uv_to_vordiv_spectral_into_with_workspace(
+                            FloatSliceRef::F64(&u_f64),
+                            FloatSliceRef::F64(&v_f64),
+                            nfld,
+                            gm,
+                            None,
+                            FloatSliceMut::F64(&mut out_div_only),
+                            &mut ws_div_only,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            out_div_only.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            out_div.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "{label}/{gm_label}: out_vor=None must match out_vor=Some divergence bit-for-bit"
+                        );
+                        // Last chunk had cnt = 2, so segment m has len == 2 * 2 * (trunc + 1 - m).
+                        for m in 0..=trunc {
+                            let std_len = 2 * (trunc + 1 - m);
+                            assert_eq!(
+                                ws_div_only.spec_by_m.segments()[m].len(),
+                                2 * std_len,
+                                "{label}/{gm_label}: div-only slab must skip vorticity sizing"
+                            );
+                        }
+                        assert!(
+                            ws_div_only.spec_by_m.estimated_bytes()
+                                < ws.spec_by_m.estimated_bytes(),
+                            "{label}/{gm_label}: div-only spec_by_m capacity must be smaller than vor+div"
+                        );
+
+                        // f32 parity for both Some and None vorticity.
+                        let mut out_vor_f32 = vec![0.0_f32; nfld * nspec2];
+                        let mut out_div_f32 = vec![0.0_f32; nfld * nspec2];
+                        let mut out_div_only_f32 = vec![0.0_f32; nfld * nspec2];
+                        plan.uv_to_vordiv_spectral_into_with_workspace(
+                            FloatSliceRef::F32(&u_f32),
+                            FloatSliceRef::F32(&v_f32),
+                            nfld,
+                            gm,
+                            Some(FloatSliceMut::F32(&mut out_vor_f32)),
+                            FloatSliceMut::F32(&mut out_div_f32),
+                            &mut ws,
+                        )
+                        .unwrap();
+                        plan.uv_to_vordiv_spectral_into_with_workspace(
+                            FloatSliceRef::F32(&u_f32),
+                            FloatSliceRef::F32(&v_f32),
+                            nfld,
+                            gm,
+                            None,
+                            FloatSliceMut::F32(&mut out_div_only_f32),
+                            &mut ws_div_only,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            out_div_only_f32
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect::<Vec<_>>(),
+                            out_div_f32
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect::<Vec<_>>(),
+                            "{label}/{gm_label}: f32 out_vor=None must match out_vor=Some bit-for-bit"
+                        );
+                    },
+                );
+            }
+
+            // Multi-chunk spectral_flux_divergence parity against explicit UVTVD + synthesis.
+            with_runtime_config(
+                |cfg| cfg.max_fields_per_chunk = 3,
+                || {
+                    let constants = MassCorrectionConstants::default();
+                    let flux_div = plan
+                        .spectral_flux_divergence(&u_f64, &v_f64, nfld, &constants)
+                        .unwrap();
+                    let mut vor_s = vec![0.0_f64; nfld * nspec2];
+                    let mut div_s = vec![0.0_f64; nfld * nspec2];
+                    plan.uv_to_vordiv_spectral_into(
+                        &u_f64,
+                        &v_f64,
+                        nfld,
+                        MapFactor::Uniform,
+                        &mut vor_s,
+                        &mut div_s,
+                    )
+                    .unwrap();
+                    let mut div_gp_ref = vec![0.0_f64; nfld * npoints];
+                    plan.synthesis_into(&div_s, nfld, &mut div_gp_ref).unwrap();
+                    assert_eq!(
+                        flux_div.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        div_gp_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "{label}: spectral_flux_divergence must match uv_to_vordiv + synthesis bit-for-bit"
+                    );
+                },
+            );
+        }
     }
 }

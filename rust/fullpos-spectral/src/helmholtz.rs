@@ -29,7 +29,10 @@ use fullpos_core::constants::RA;
 use fullpos_core::streaming::{
     par_chunks_mut, par_chunks_mut_2, par_chunks_mut_3, par_map_collect,
 };
-use fullpos_core::{nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec, Result};
+use fullpos_core::{
+    nspec2_for_truncation, FloatSliceMut, FloatSliceRef, FullposError, FullposFloat,
+    GaussianGridSpec, Result,
+};
 use num_complex::Complex64;
 
 use crate::engine::{
@@ -39,6 +42,7 @@ use crate::engine::{
 use crate::filter::is_unit_stretch;
 use crate::gauss::GaussianQuadrature;
 use crate::geometry::vdtuv_m;
+use crate::workspace::{fill_segments_pooled, SpectralWorkspace};
 
 /// Conformal map factor `GM` layout for stretched-geometry wind/potential diagnostics.
 #[derive(Debug, Clone, Copy)]
@@ -619,13 +623,55 @@ pub struct HelmholtzOutputs<'a, T: FullposFloat> {
 }
 
 #[derive(Default)]
-struct UvToVorDivScratch {
+pub(crate) struct UvToVorDivScratch {
     b_sym: ScratchMat,
     b_asym: ScratchMat,
     uv_sym: ScratchMat,
     uv_asym: ScratchMat,
     u_m: Vec<f64>,
     v_m: Vec<f64>,
+}
+
+/// Scatter one spectral output (`vor` at `slot_offset = 0`, or `div` at `slot_offset = cnt` / `0`)
+/// from per-wavenumber pooled `f64` segments into `(cnt, nspec2)` output slice in parallel.
+#[allow(clippy::too_many_arguments)]
+fn scatter_spec_slice(
+    spec_segs: &[Vec<f64>],
+    slot_offset: usize,
+    trunc: usize,
+    nspec2: usize,
+    m_offsets: &[usize],
+    scatter_par: bool,
+    out: FloatSliceMut<'_>,
+) {
+    match out {
+        FloatSliceMut::F32(dst) => {
+            par_chunks_mut(dst, nspec2, scatter_par, |start, out_field| {
+                let lp = start / nspec2;
+                for m in 0..=trunc {
+                    let std_len = 2 * (trunc + 1 - m);
+                    let dst_off = m_offsets[m];
+                    let src_off = (slot_offset + lp) * std_len;
+                    let src = &spec_segs[m][src_off..src_off + std_len];
+                    for (d, &v) in out_field[dst_off..dst_off + std_len].iter_mut().zip(src) {
+                        *d = v as f32;
+                    }
+                }
+            });
+        }
+        FloatSliceMut::F64(dst) => {
+            par_chunks_mut(dst, nspec2, scatter_par, |start, out_field| {
+                let lp = start / nspec2;
+                for m in 0..=trunc {
+                    let std_len = 2 * (trunc + 1 - m);
+                    let dst_off = m_offsets[m];
+                    let src_off = (slot_offset + lp) * std_len;
+                    let src = &spec_segs[m][src_off..src_off + std_len];
+                    out_field[dst_off..dst_off + std_len].copy_from_slice(src);
+                }
+            });
+        }
+    }
 }
 
 #[derive(Default)]
@@ -691,6 +737,277 @@ impl SpectralPlan {
         Ok(out)
     }
 
+    /// Pooled concrete-`f64` direct wind transform (`(u, v) -> (vorticity?, divergence)`) via
+    /// `FTDIR -> LDFOU2 -> LEDIR -> UVTVD`, reusing `ws` across chunks and repeated calls.
+    ///
+    /// When `out_vor` is `None`, vorticity slab sizing, vorticity `UVTVD` arithmetic, and
+    /// vorticity scatter are skipped completely. When `gm` is non-uniform, divides `(u, v)` by
+    /// `gm` on-the-fly (`u_red = u / gm`) matching OpenIFS stretched-sphere reduced-wind
+    /// transforms (`hpos_dyn.F90`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn uv_to_vordiv_spectral_into_with_workspace(
+        &self,
+        u: FloatSliceRef<'_>,
+        v: FloatSliceRef<'_>,
+        nfld: usize,
+        gm: MapFactor<'_>,
+        mut out_vor: Option<FloatSliceMut<'_>>,
+        mut out_div: FloatSliceMut<'_>,
+        ws: &mut SpectralWorkspace,
+    ) -> Result<()> {
+        let npoints = self.geometry.grid.npoints;
+        let nlat = self.geometry.grid.nlat;
+        let trunc = self.geometry.trunc;
+        let nspec2 = self.geometry.nspec2;
+
+        let expected_gp = nfld.checked_mul(npoints).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "wind grid buffer length ({nfld} x {npoints}) overflows usize"
+            ))
+        })?;
+        let expected_spec = nfld.checked_mul(nspec2).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "spectral buffer length ({nfld} x {nspec2}) overflows usize"
+            ))
+        })?;
+
+        if u.len() != expected_gp || v.len() != expected_gp {
+            return Err(FullposError::dim_mismatch(
+                format!("{expected_gp} wind grid points ({nfld} x {npoints})"),
+                format!("u={}, v={}", u.len(), v.len()),
+            ));
+        }
+        if out_div.len() != expected_spec {
+            return Err(FullposError::dim_mismatch(
+                format!("{expected_spec} spectral values ({nfld} x {nspec2})"),
+                format!("div={}", out_div.len()),
+            ));
+        }
+        if let Some(ref vor_buf) = out_vor {
+            if vor_buf.len() != expected_spec {
+                return Err(FullposError::dim_mismatch(
+                    format!("{expected_spec} spectral values ({nfld} x {nspec2})"),
+                    format!("vor={}, div={}", vor_buf.len(), out_div.len()),
+                ));
+            }
+        }
+        if nfld == 0 {
+            return Ok(());
+        }
+
+        let need_vor = out_vor.is_some();
+        let n_outputs = if need_vor { 2_usize } else { 1_usize };
+        let pair_chunk = self.choose_field_chunk(nfld, 2);
+        let mut spec_lens = Vec::with_capacity(trunc + 1);
+
+        let mut p0 = 0_usize;
+        while p0 < nfld {
+            let p1 = (p0 + pair_chunk).min(nfld);
+            let cnt = p1 - p0;
+            let nfld_uv = 2 * cnt;
+
+            self.ftdir_pair_chunk_flat_with_inv_gm(
+                u.subslice(p0 * npoints, p1 * npoints),
+                v.subslice(p0 * npoints, p1 * npoints),
+                cnt,
+                gm,
+                &mut ws.fourier_by_lat,
+                &mut ws.ftdir_pool,
+            )?;
+
+            let use_par = should_parallelize(
+                nfld_uv
+                    .saturating_mul(nspec2)
+                    .saturating_mul(self.legendre.ndgnh),
+            );
+
+            spec_lens.clear();
+            for m in 0..=trunc {
+                let std_len = 2 * (trunc + 1 - m);
+                let len = cnt
+                    .checked_mul(std_len)
+                    .and_then(|v| v.checked_mul(n_outputs))
+                    .ok_or_else(|| {
+                        FullposError::InvalidArgument(
+                            "uv_to_vordiv spectral slab length overflows usize".into(),
+                        )
+                    })?;
+                spec_lens.push(len);
+            }
+
+            let fourier_all = ws.fourier_by_lat.segments();
+            let fourier_u = &fourier_all[..nlat];
+            let fourier_v = &fourier_all[nlat..2 * nlat];
+
+            fill_segments_pooled(
+                &mut ws.spec_by_m,
+                &spec_lens,
+                use_par,
+                &mut ws.uv_to_vordiv_pool,
+                |s, m, spec_m| {
+                    let std_len = 2 * (trunc + 1 - m);
+                    let idglu = self.geometry.ndglu[m];
+                    if idglu == 0 {
+                        spec_m.fill(0.0_f64);
+                        return Ok(());
+                    }
+                    let isl = self.geometry.lat_starts[m];
+                    let n_sym_ext = self.legendre.n_sym_ext(m);
+                    let n_asym_ext = self.legendre.n_asym_ext(m);
+                    let kifc = if m == 0 { nfld_uv } else { 2 * nfld_uv };
+
+                    self.fourier_uv_to_legendre_ext(
+                        fourier_u,
+                        fourier_v,
+                        m,
+                        cnt,
+                        idglu,
+                        isl,
+                        &mut s.b_sym,
+                        &mut s.b_asym,
+                        &mut s.uv_sym,
+                        &mut s.uv_asym,
+                    );
+
+                    let ext_len = 2 * (trunc + 2 - m);
+                    if s.u_m.len() < ext_len {
+                        s.u_m.resize(ext_len, 0.0_f64);
+                    }
+                    if s.v_m.len() < ext_len {
+                        s.v_m.resize(ext_len, 0.0_f64);
+                    }
+                    let u_v_sym = s.uv_sym.as_ref_sub(n_sym_ext, kifc);
+                    let u_v_asym = s.uv_asym.as_ref_sub(n_asym_ext, kifc);
+                    let u_m = &mut s.u_m[..ext_len];
+                    let v_m = &mut s.v_m[..ext_len];
+
+                    if need_vor {
+                        let (vor_all, div_all) = spec_m.split_at_mut(cnt * std_len);
+                        for lp in 0..cnt {
+                            uv_sym_asym_pair_to_vordiv_m(
+                                &self.geometry,
+                                m,
+                                lp,
+                                cnt,
+                                n_sym_ext,
+                                n_asym_ext,
+                                u_v_sym,
+                                u_v_asym,
+                                u_m,
+                                v_m,
+                                Some(&mut vor_all[lp * std_len..(lp + 1) * std_len]),
+                                &mut div_all[lp * std_len..(lp + 1) * std_len],
+                            );
+                        }
+                    } else {
+                        for lp in 0..cnt {
+                            uv_sym_asym_pair_to_vordiv_m(
+                                &self.geometry,
+                                m,
+                                lp,
+                                cnt,
+                                n_sym_ext,
+                                n_asym_ext,
+                                u_v_sym,
+                                u_v_asym,
+                                u_m,
+                                v_m,
+                                None,
+                                &mut spec_m[lp * std_len..(lp + 1) * std_len],
+                            );
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+
+            let spec_segs = ws.spec_by_m.segments();
+            let m_offsets = &self.geometry.m_offsets;
+            let scatter_par = use_par && cnt > 1;
+            let div_chunk = out_div.subslice_mut(p0 * nspec2, p1 * nspec2);
+            let vor_chunk = out_vor
+                .as_mut()
+                .map(|vor| vor.subslice_mut(p0 * nspec2, p1 * nspec2));
+
+            match (vor_chunk, div_chunk) {
+                (Some(FloatSliceMut::F64(dst_v)), FloatSliceMut::F64(dst_d)) => {
+                    par_chunks_mut_2(dst_v, dst_d, nspec2, scatter_par, |start, vor_f, div_f| {
+                        let lp = start / nspec2;
+                        for m in 0..=trunc {
+                            let std_len = 2 * (trunc + 1 - m);
+                            let dst_off = m_offsets[m];
+                            let vor_off = lp * std_len;
+                            let div_off = (cnt + lp) * std_len;
+                            let seg = &spec_segs[m];
+                            vor_f[dst_off..dst_off + std_len]
+                                .copy_from_slice(&seg[vor_off..vor_off + std_len]);
+                            div_f[dst_off..dst_off + std_len]
+                                .copy_from_slice(&seg[div_off..div_off + std_len]);
+                        }
+                    });
+                }
+                (Some(FloatSliceMut::F32(dst_v)), FloatSliceMut::F32(dst_d)) => {
+                    par_chunks_mut_2(dst_v, dst_d, nspec2, scatter_par, |start, vor_f, div_f| {
+                        let lp = start / nspec2;
+                        for m in 0..=trunc {
+                            let std_len = 2 * (trunc + 1 - m);
+                            let dst_off = m_offsets[m];
+                            let vor_off = lp * std_len;
+                            let div_off = (cnt + lp) * std_len;
+                            let seg = &spec_segs[m];
+                            for (d, &v) in vor_f[dst_off..dst_off + std_len]
+                                .iter_mut()
+                                .zip(&seg[vor_off..vor_off + std_len])
+                            {
+                                *d = v as f32;
+                            }
+                            for (d, &v) in div_f[dst_off..dst_off + std_len]
+                                .iter_mut()
+                                .zip(&seg[div_off..div_off + std_len])
+                            {
+                                *d = v as f32;
+                            }
+                        }
+                    });
+                }
+                (Some(vor_out), div_out) => {
+                    scatter_spec_slice(
+                        spec_segs,
+                        0,
+                        trunc,
+                        nspec2,
+                        m_offsets,
+                        scatter_par,
+                        vor_out,
+                    );
+                    scatter_spec_slice(
+                        spec_segs,
+                        cnt,
+                        trunc,
+                        nspec2,
+                        m_offsets,
+                        scatter_par,
+                        div_out,
+                    );
+                }
+                (None, div_out) => {
+                    scatter_spec_slice(
+                        spec_segs,
+                        0,
+                        trunc,
+                        nspec2,
+                        m_offsets,
+                        scatter_par,
+                        div_out,
+                    );
+                }
+            }
+
+            p0 = p1;
+        }
+        Ok(())
+    }
+
     /// Transform grid-point horizontal wind `(u, v)` `(nfld, npoints)` to spectral
     /// `(vorticity, divergence)` `(nfld, nspec2)` via `FTDIR -> LDFOU2 -> LEDIR -> UVTVD`.
     ///
@@ -705,128 +1022,16 @@ impl SpectralPlan {
         out_vor: &mut [T],
         out_div: &mut [T],
     ) -> Result<()> {
-        let npoints = self.geometry.grid.npoints;
-        let trunc = self.geometry.trunc;
-        let nspec2 = self.geometry.nspec2;
-
-        if u.len() != nfld * npoints || v.len() != nfld * npoints {
-            return Err(FullposError::dim_mismatch(
-                format!("{} wind grid points ({nfld} x {npoints})", nfld * npoints),
-                format!("u={}, v={}", u.len(), v.len()),
-            ));
-        }
-        if out_vor.len() != nfld * nspec2 || out_div.len() != nfld * nspec2 {
-            return Err(FullposError::dim_mismatch(
-                format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
-                format!("vor={}, div={}", out_vor.len(), out_div.len()),
-            ));
-        }
-        if nfld == 0 {
-            return Ok(());
-        }
-
-        let pair_chunk = self.choose_field_chunk(nfld, 2);
-        let mut p0 = 0_usize;
-        while p0 < nfld {
-            let p1 = (p0 + pair_chunk).min(nfld);
-            let cnt = p1 - p0;
-            let nfld_uv = 2 * cnt;
-
-            let (fourier_u, fourier_v) = self.ftdir_pair_chunk_with_inv_gm(
-                &u[p0 * npoints..p1 * npoints],
-                &v[p0 * npoints..p1 * npoints],
-                cnt,
-                gm,
-            )?;
-
-            let use_par = should_parallelize(
-                nfld_uv
-                    .saturating_mul(nspec2)
-                    .saturating_mul(self.legendre.ndgnh),
-            );
-
-            let compute_m = |s: &mut UvToVorDivScratch, m: usize| -> (Vec<f64>, Vec<f64>) {
-                let n_deg = trunc + 1 - m;
-                let std_len = 2 * n_deg;
-                let mut vor_all = vec![0.0_f64; cnt * std_len];
-                let mut div_all = vec![0.0_f64; cnt * std_len];
-                let idglu = self.geometry.ndglu[m];
-                if idglu == 0 {
-                    return (vor_all, div_all);
-                }
-                let isl = self.geometry.lat_starts[m];
-                let n_sym_ext = self.legendre.n_sym_ext(m);
-                let n_asym_ext = self.legendre.n_asym_ext(m);
-                let kifc = if m == 0 { nfld_uv } else { 2 * nfld_uv };
-
-                self.fourier_uv_to_legendre_ext(
-                    &fourier_u,
-                    &fourier_v,
-                    m,
-                    cnt,
-                    idglu,
-                    isl,
-                    &mut s.b_sym,
-                    &mut s.b_asym,
-                    &mut s.uv_sym,
-                    &mut s.uv_asym,
-                );
-
-                let ext_len = 2 * (trunc + 2 - m);
-                if s.u_m.len() < ext_len {
-                    s.u_m.resize(ext_len, 0.0_f64);
-                }
-                if s.v_m.len() < ext_len {
-                    s.v_m.resize(ext_len, 0.0_f64);
-                }
-                let u_v_sym = s.uv_sym.as_ref_sub(n_sym_ext, kifc);
-                let u_v_asym = s.uv_asym.as_ref_sub(n_asym_ext, kifc);
-                let u_m = &mut s.u_m[..ext_len];
-                let v_m = &mut s.v_m[..ext_len];
-                for lp in 0..cnt {
-                    uv_sym_asym_pair_to_vordiv_m(
-                        &self.geometry,
-                        m,
-                        lp,
-                        cnt,
-                        n_sym_ext,
-                        n_asym_ext,
-                        u_v_sym,
-                        u_v_asym,
-                        u_m,
-                        v_m,
-                        &mut vor_all[lp * std_len..(lp + 1) * std_len],
-                        &mut div_all[lp * std_len..(lp + 1) * std_len],
-                    );
-                }
-                (vor_all, div_all)
-            };
-
-            let per_m: Vec<(Vec<f64>, Vec<f64>)> =
-                map_wavenumbers_balanced::<UvToVorDivScratch, _, _>(trunc, use_par, compute_m);
-            drop(fourier_u);
-            drop(fourier_v);
-
-            let vor_chunk = &mut out_vor[p0 * nspec2..p1 * nspec2];
-            let div_chunk = &mut out_div[p0 * nspec2..p1 * nspec2];
-            for lp in 0..cnt {
-                let dst_v = &mut vor_chunk[lp * nspec2..(lp + 1) * nspec2];
-                let dst_d = &mut div_chunk[lp * nspec2..(lp + 1) * nspec2];
-                for m in 0..=trunc {
-                    let std_len = 2 * (trunc + 1 - m);
-                    let m_off = self.geometry.m_offsets[m];
-                    let src_v = &per_m[m].0[lp * std_len..(lp + 1) * std_len];
-                    let src_d = &per_m[m].1[lp * std_len..(lp + 1) * std_len];
-                    for i in 0..std_len {
-                        dst_v[m_off + i] = T::from_f64(src_v[i]);
-                        dst_d[m_off + i] = T::from_f64(src_d[i]);
-                    }
-                }
-            }
-
-            p0 = p1;
-        }
-        Ok(())
+        let mut ws = SpectralWorkspace::new();
+        self.uv_to_vordiv_spectral_into_with_workspace(
+            T::as_float_slice(u),
+            T::as_float_slice(v),
+            nfld,
+            gm,
+            Some(T::as_float_slice_mut(out_vor)),
+            T::as_float_slice_mut(out_div),
+            &mut ws,
+        )
     }
 
     /// Single-pass bounded-chunk spectral Helmholtz decomposition & `FPUV2KP` gridpoint
@@ -972,7 +1177,9 @@ impl SpectralPlan {
         }
 
         // Bound Fourier scratch <= 384 MiB accounting for input (2) + active output slots.
+        let nlat = grid.nlat;
         let pair_chunk = self.choose_field_chunk(nfld, (2 + total_out_slots).max(2));
+        let mut ws = SpectralWorkspace::new();
         let mut p0 = 0_usize;
         while p0 < nfld {
             let p1 = (p0 + pair_chunk).min(nfld);
@@ -981,12 +1188,17 @@ impl SpectralPlan {
             let nfld_sc_out = sc_slots * cnt;
             let nfld_uv_out = uv_slots * cnt;
 
-            let (fourier_u, fourier_v) = self.ftdir_pair_chunk_with_inv_gm(
-                &u[p0 * npoints..p1 * npoints],
-                &v[p0 * npoints..p1 * npoints],
+            self.ftdir_pair_chunk_flat_with_inv_gm(
+                T::as_float_slice(&u[p0 * npoints..p1 * npoints]),
+                T::as_float_slice(&v[p0 * npoints..p1 * npoints]),
                 cnt,
                 gm,
+                &mut ws.fourier_by_lat,
+                &mut ws.ftdir_pool,
             )?;
+            let fourier_all = ws.fourier_by_lat.segments();
+            let fourier_u = &fourier_all[..nlat];
+            let fourier_v = &fourier_all[nlat..2 * nlat];
 
             let use_par = should_parallelize(
                 (nfld_uv_in + nfld_sc_out + nfld_uv_out)
@@ -1011,8 +1223,8 @@ impl SpectralPlan {
 
                 // 1. Fold N/S Fourier inputs with racthe * w -> LEDIR (n <= trunc + 1).
                 self.fourier_uv_to_legendre_ext(
-                    &fourier_u,
-                    &fourier_v,
+                    fourier_u,
+                    fourier_v,
                     m,
                     cnt,
                     idglu,
@@ -1093,7 +1305,7 @@ impl SpectralPlan {
                             u_v_asym,
                             u_m,
                             v_m,
-                            vor_m,
+                            Some(vor_m),
                             div_m,
                         );
 
@@ -1297,8 +1509,6 @@ impl SpectralPlan {
 
             let per_m: Vec<(Vec<Complex64>, Vec<Complex64>)> =
                 map_wavenumbers_balanced::<HelmholtzScratch, _, _>(trunc, use_par, compute_m);
-            drop(fourier_u);
-            drop(fourier_v);
 
             let (fourier_sc_by_m, fourier_uv_by_m): (Vec<Vec<Complex64>>, Vec<Vec<Complex64>>) =
                 per_m.into_iter().unzip();
@@ -1476,19 +1686,26 @@ impl SpectralPlan {
         }
 
         // Factor 3 keeps Fourier (u, v) + per-m energy scratch strictly <= TARGET_FOURIER_SCRATCH_BYTES.
+        let nlat = self.geometry.grid.nlat;
         let pair_chunk = self.choose_field_chunk(nfld, 3);
+        let mut ws = SpectralWorkspace::new();
         let mut p0 = 0_usize;
         while p0 < nfld {
             let p1 = (p0 + pair_chunk).min(nfld);
             let cnt = p1 - p0;
             let nfld_uv = 2 * cnt;
 
-            let (fourier_u, fourier_v) = self.ftdir_pair_chunk_with_inv_gm(
-                &u[p0 * npoints..p1 * npoints],
-                &v[p0 * npoints..p1 * npoints],
+            self.ftdir_pair_chunk_flat_with_inv_gm(
+                T::as_float_slice(&u[p0 * npoints..p1 * npoints]),
+                T::as_float_slice(&v[p0 * npoints..p1 * npoints]),
                 cnt,
                 gm,
+                &mut ws.fourier_by_lat,
+                &mut ws.ftdir_pool,
             )?;
+            let fourier_all = ws.fourier_by_lat.segments();
+            let fourier_u = &fourier_all[..nlat];
+            let fourier_v = &fourier_all[nlat..2 * nlat];
 
             let use_par = should_parallelize(
                 nfld_uv
@@ -1510,8 +1727,8 @@ impl SpectralPlan {
                 let kifc = if m == 0 { nfld_uv } else { 2 * nfld_uv };
 
                 self.fourier_uv_to_legendre_ext(
-                    &fourier_u,
-                    &fourier_v,
+                    fourier_u,
+                    fourier_v,
                     m,
                     cnt,
                     idglu,
@@ -1556,7 +1773,7 @@ impl SpectralPlan {
                         u_v_asym,
                         u_m,
                         v_m,
-                        vor_m,
+                        Some(vor_m),
                         div_m_buf,
                     );
 
@@ -1585,8 +1802,6 @@ impl SpectralPlan {
 
             let per_m: Vec<(Vec<f64>, Vec<f64>)> =
                 map_wavenumbers_balanced::<KeSpectrumScratch, _, _>(trunc, use_par, compute_m);
-            drop(fourier_u);
-            drop(fourier_v);
 
             // Deterministic m = 0..=trunc accumulation matching `kinetic_energy_spectrum_spectral` bit-for-bit.
             let tot_chunk = &mut out_total[p0 * stride..p1 * stride];
