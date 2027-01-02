@@ -930,7 +930,7 @@ impl StreamingColumnTracerAccumulator {
         bk: &Bound<'_, PyAny>,
         ps: &Bound<'_, PyAny>,
         constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
+        #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
     ) -> PyResult<Self> {
         let py = cls.py();
         let (ak_b, bk_b, ps_b, _, _) = extract_hybrid_coords(py, ak, bk, ps)?;
@@ -950,11 +950,13 @@ impl StreamingColumnTracerAccumulator {
     #[pyo3(signature = (ncol, nlev, *, constants=None, input_itemsize=8))]
     fn delp(
         cls: &Bound<'_, pyo3::types::PyType>,
-        ncol: usize,
-        nlev: usize,
+        ncol: crate::ffi::StrictUsize,
+        nlev: crate::ffi::StrictUsize,
         constants: Option<&Bound<'_, PyAny>>,
-        input_itemsize: usize,
+        #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] input_itemsize: usize,
     ) -> PyResult<Self> {
+        let ncol = ncol.0;
+        let nlev = nlev.0;
         let tc = resolve_thermo(cls.py(), constants)?;
         let inner = RsStreamingColumnTracerAccumulator::new_delp(ncol, nlev, tc, input_itemsize)
             .map_err(error_to_py)?;
@@ -979,8 +981,9 @@ impl StreamingColumnTracerAccumulator {
     fn estimate_memory_bytes<'py>(
         &self,
         py: Python<'py>,
-        chunk_levels: usize,
+        chunk_levels: crate::ffi::StrictUsize,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let chunk_levels = chunk_levels.0;
         let est = self
             .inner
             .estimate_memory_bytes(chunk_levels)
@@ -992,12 +995,14 @@ impl StreamingColumnTracerAccumulator {
     fn update<'py>(
         &mut self,
         py: Python<'py>,
-        k_start: isize,
-        k_stop: isize,
+        k_start: crate::ffi::StrictIsize,
+        k_stop: crate::ffi::StrictIsize,
         tracer: &Bound<'py, PyAny>,
         delp: Option<&Bound<'py, PyAny>>,
         emit_pwch: bool,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let k_start = k_start.0;
+        let k_stop = k_stop.0;
         if k_start < 0 || k_stop <= k_start {
             return Err(value_err(format!(
                 "invalid chunk bounds [{k_start}, {k_stop})"

@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod apache;
+pub(crate) mod col_buf;
 pub mod column_cumsum;
 pub mod column_integral;
 pub mod conservative_remap;
@@ -166,7 +167,7 @@ pub use sl3d::{
     Sl3dStencil,
 };
 pub use stream_state::{
-    ChunkSeamState, HydrostaticStreamState, MergeableAccumulator, StreamDirection,
+    ChunkSeamState, FloatSliceIn, HydrostaticStreamState, MergeableAccumulator, StreamDirection,
     StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 pub use streaming_budget::{

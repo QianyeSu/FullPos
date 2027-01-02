@@ -262,7 +262,7 @@ fn apache_remap_927<'py>(
     pts1: Option<&Bound<'py, PyAny>>,
     pts2: Option<&Bound<'py, PyAny>>,
     enable_lescale: bool,
-    pdpblc: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] pdpblc: f64,
     use_ctstar: Option<bool>,
     constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Apache927PyReturn<'py>> {

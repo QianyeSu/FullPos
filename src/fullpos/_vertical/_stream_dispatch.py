@@ -568,6 +568,10 @@ def resolve_leading_slab_chunks(
 
     auto: dict[str, int] = {}
     remaining_inner = 1
+    for dim_str in obj.dims:
+        d_name = str(dim_str)
+        if d_name != vdim and d_name in excluded:
+            remaining_inner *= int(obj.sizes[dim_str])
     for dim_str in reversed(leading_dims):
         size = int(obj.sizes[dim_str])
         if size * remaining_inner <= target_cols:
@@ -1060,6 +1064,15 @@ def detect_vertical_dim(
         return str(obj.dims[0])
     raise ValueError(
         f"could not infer vertical dimension from {obj.dims}; pass {dim_kwarg_name}=... explicitly"
+    )
+
+
+def native_float_dtype(obj: Any) -> np.dtype[Any]:
+    """Preserve float32 for zero-copy FFI column widening; promote other dtypes to float64."""
+    return (
+        np.dtype(np.float32)
+        if getattr(obj, "dtype", None) == np.float32
+        else np.dtype(np.float64)
     )
 
 
@@ -2526,6 +2539,7 @@ __all__ = [
     "estimate_vertical_interp_memory",
     "extract_chunk_strided",
     "flatten_hybrid_columns",
+    "native_float_dtype",
     "flatten_surface_columns",
     "is_streaming_dataarray",
     "is_temperature_name",

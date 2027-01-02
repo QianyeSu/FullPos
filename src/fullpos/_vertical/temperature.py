@@ -16,6 +16,7 @@ from ._stream_dispatch import (
     apply_column_pressure_scalar,
     apply_column_pressure_wind_pair,
     dispatch_request_dataset,
+    native_float_dtype,
     resolve_hybrid_target_geometry,
     slice_aligned,
     validate_hybrid_target_request,
@@ -378,7 +379,9 @@ def _temperature_target_pressures(
     _vertical_native = _get_vertical_native()
 
     return _vertical_native.temperature_pressures(
-        _flatten_hybrid_columns(temperature, request.hybrid_dim),
+        _flatten_hybrid_columns(
+            temperature, request.hybrid_dim, dtype=native_float_dtype(temperature)
+        ),
         request.ak,
         request.bk,
         ps_flat if ps_flat is not None else _flatten_surface_columns(ps_block),

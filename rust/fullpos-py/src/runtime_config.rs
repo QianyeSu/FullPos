@@ -78,6 +78,7 @@ const RUNTIME_CONFIG_FIELDS: [&str; 57] = [
 fn apply_update_side_effects(update: &RuntimeConfigUpdate) {
     if update.cache_limits_changed {
         fullpos_core::sync_pool_cache_limit();
+        fullpos_core::sync_healpix_lut_cache_limit();
         fullpos_horizontal::sync_cache_limits();
         fullpos_spectral::sync_cache_limits();
         crate::horizontal::sync_py_fe_cache_limit();

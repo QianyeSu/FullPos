@@ -22,8 +22,11 @@ use fullpos_core::streaming::{
     par_chunks_mut, par_chunks_mut_2, par_chunks_mut_with_scratch, par_for_each_vec_with_scratch,
     try_par_chunks_mut_3, try_par_for_each_vec,
 };
-use fullpos_core::{eval_troplev_stability_hit, troplev_stability_col, FullposFloat};
+use fullpos_core::{
+    eval_troplev_stability_hit, troplev_stability_col, FloatSliceRef, FullposFloat,
+};
 
+use crate::col_buf::{ColBuf, FloatSliceIn};
 use crate::constants::{
     default_custom_thermo, resolve_custom_thermo, CustomThermo, ThermoConstSource,
     ThermodynamicConstants,
@@ -120,6 +123,9 @@ fn validate_pressure_mode_dims(
                     ps.len().to_string(),
                 ));
             }
+            validate_hybrid_coeffs(ak, bk, nlev)?;
+            let ((ps_min, ps_max), _) = tolerant_surface_pressure_bounds(ps, ncol)?;
+            let _ = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
         }
     }
     Ok(())
@@ -133,118 +139,6 @@ fn is_f32_type<T: FullposFloat>() -> bool {
         false
     } else {
         unreachable!("FullposFloat is only implemented for f32 and f64")
-    }
-}
-
-/// Type-erased read-only input slice (`f32` or `f64`) so tiled/Rayon kernels compile once
-/// instead of duplicating LLVM codegen across `T = f32 / f64`.
-#[derive(Clone, Copy)]
-enum FloatSliceIn<'a> {
-    F32(&'a [f32]),
-    F64(&'a [f64]),
-}
-
-impl<'a> FloatSliceIn<'a> {
-    #[inline]
-    fn from_slice<T: FullposFloat>(slice: &'a [T]) -> Self {
-        match T::as_float_slice(slice) {
-            fullpos_core::FloatSliceRef::F32(s) => Self::F32(s),
-            fullpos_core::FloatSliceRef::F64(s) => Self::F64(s),
-        }
-    }
-
-    #[inline(always)]
-    fn len(self) -> usize {
-        match self {
-            Self::F32(s) => s.len(),
-            Self::F64(s) => s.len(),
-        }
-    }
-
-    /// Borrow `self[start..start + len]` as `&[f64]` without copying when `F64`,
-    /// or widen `F32` into worker-reused `scratch` and return `&scratch[..len]`.
-    #[inline(always)]
-    fn read_col_into<'b>(self, start: usize, len: usize, scratch: &'b mut ColBuf) -> &'b [f64]
-    where
-        'a: 'b,
-    {
-        match self {
-            Self::F64(s) => &s[start..start + len],
-            Self::F32(s) => {
-                let dst = scratch.as_mut_slice(len);
-                let src = &s[start..start + len];
-                for (d, &v) in dst.iter_mut().zip(src.iter()) {
-                    *d = f64::from(v);
-                }
-                dst
-            }
-        }
-    }
-}
-
-/// Worker-reused `f64` column buffer (`[f64; 256]` stack for `<= 256` levels, `Empty` when unused).
-#[expect(
-    clippy::large_enum_variant,
-    reason = "inline 256-level stack buffer avoids per-worker heap allocation on standard <=256-level grids"
-)]
-enum ColBuf {
-    Empty,
-    Stack([f64; 256]),
-    Heap(Vec<f64>),
-}
-
-impl ColBuf {
-    #[inline]
-    fn for_slice(slice: FloatSliceIn<'_>, len: usize) -> Self {
-        match slice {
-            FloatSliceIn::F64(_) => Self::Empty,
-            FloatSliceIn::F32(_) if len <= 256 => Self::Stack([0.0; 256]),
-            FloatSliceIn::F32(_) => Self::Heap(vec![0.0; len]),
-        }
-    }
-
-    #[inline]
-    fn for_opt_slice(slice: Option<FloatSliceIn<'_>>, len: usize) -> Self {
-        match slice {
-            Some(s) => Self::for_slice(s, len),
-            None => Self::Empty,
-        }
-    }
-
-    #[inline]
-    fn for_f64(len: usize) -> Self {
-        if len <= 256 {
-            Self::Stack([0.0; 256])
-        } else {
-            Self::Heap(vec![0.0; len])
-        }
-    }
-
-    #[inline]
-    fn for_f64_out(len: usize, is_f32: bool) -> Self {
-        if is_f32 {
-            Self::for_f64(len)
-        } else {
-            Self::Empty
-        }
-    }
-
-    #[inline(always)]
-    fn as_slice(&self, len: usize) -> &[f64] {
-        match self {
-            Self::Empty => &[],
-            Self::Stack(arr) => &arr[..len],
-            Self::Heap(vec) => &vec[..len],
-        }
-    }
-
-    #[inline(always)]
-    fn as_mut_slice(&mut self, len: usize) -> &mut [f64] {
-        match self {
-            Self::Empty => &mut [],
-            Self::Stack(arr) => &mut arr[..len],
-            Self::Heap(vec) => &mut vec[..len],
-        }
     }
 }
 
@@ -2031,7 +1925,40 @@ pub fn diagnose_tropopause_pressure_with_config<T: FullposFloat>(
         FloatSliceIn::from_slice(temperature),
         specific_humidity.map(FloatSliceIn::from_slice),
         pressure,
-        geopotential,
+        geopotential.map(FloatSliceIn::F64),
+        ncol,
+        nlev,
+        pressure_is_1d,
+        mode,
+        config,
+        &thermo,
+        is_f32_type::<T>(),
+    )?;
+    erased.into_typed()
+}
+
+/// Diagnose tropopause on explicit 1D or 2D pressures accepting independent `f32`/`f64`
+/// 3D input slices via [`FloatSliceRef`] and widening columns in thread-local scratch.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_tropopause_pressure_slices<T: FullposFloat>(
+    temperature: FloatSliceRef<'_>,
+    specific_humidity: Option<FloatSliceRef<'_>>,
+    pressure: &[f64],
+    geopotential: Option<FloatSliceRef<'_>>,
+    ncol: usize,
+    nlev: usize,
+    pressure_is_1d: bool,
+    mode: u8,
+    constants: Option<&ThermodynamicConstants>,
+    config: &TropopauseConfig,
+) -> Result<TropopauseResult<T>> {
+    let thermo = resolve_custom_thermo(constants)?;
+    let erased = diagnose_tropopause_pressure_impl(
+        FloatSliceIn::from_ref(temperature),
+        specific_humidity.map(FloatSliceIn::from_ref),
+        pressure,
+        geopotential.map(FloatSliceIn::from_ref),
         ncol,
         nlev,
         pressure_is_1d,
@@ -2047,7 +1974,7 @@ struct TropopausePressureCtx<'a> {
     temperature: FloatSliceIn<'a>,
     specific_humidity: Option<FloatSliceIn<'a>>,
     pressure: &'a [f64],
-    geopotential: Option<&'a [f64]>,
+    geopotential: Option<FloatSliceIn<'a>>,
     nlev: usize,
     pressure_is_1d: bool,
     mode: u8,
@@ -2067,6 +1994,7 @@ fn diagnose_tropopause_pressure_tile(
     let nlev = ctx.nlev;
     let mut t_buf = ColBuf::for_slice(ctx.temperature, nlev);
     let mut q_buf = ColBuf::for_opt_slice(ctx.specific_humidity, nlev);
+    let mut g_buf = ColBuf::for_opt_slice(ctx.geopotential, nlev);
     let mut t_rev = Vec::with_capacity(nlev);
     let mut q_rev = Vec::with_capacity(nlev);
     let mut p_rev = Vec::with_capacity(nlev);
@@ -2100,7 +2028,8 @@ fn diagnose_tropopause_pressure_tile(
         let p_slice = copy_ordered_slice(p_raw, is_desc, &mut p_rev);
 
         let phi_col: &[f64] = if let Some(g) = ctx.geopotential {
-            copy_ordered_slice(&g[base..base + nlev], is_desc, &mut z_rev)
+            let g_raw = g.read_col_into(base, nlev, &mut g_buf);
+            copy_ordered_slice(g_raw, is_desc, &mut z_rev)
         } else if ctx.mode == 2 {
             // Hydrostatic hypsometric reconstruction upward from lowest level
             let phi_mut = phi_buf.as_mut_slice(nlev);
@@ -2146,7 +2075,7 @@ fn diagnose_tropopause_pressure_impl(
     temperature: FloatSliceIn<'_>,
     specific_humidity: Option<FloatSliceIn<'_>>,
     pressure: &[f64],
-    geopotential: Option<&[f64]>,
+    geopotential: Option<FloatSliceIn<'_>>,
     ncol: usize,
     nlev: usize,
     pressure_is_1d: bool,
@@ -7750,10 +7679,51 @@ pub fn diagnose_srh_geopotential_with_bunkers<T: FullposFloat>(
     let erased = diagnose_srh_geopotential_impl(
         FloatSliceIn::from_slice(u),
         FloatSliceIn::from_slice(v),
-        geop_full,
+        FloatSliceIn::F64(geop_full),
         orog,
-        presf,
-        delp_neg,
+        presf.map(FloatSliceIn::F64),
+        delp_neg.map(FloatSliceIn::F64),
+        ncol,
+        nlev,
+        top_height_m,
+        mode,
+        explicit_storm_u,
+        explicit_storm_v,
+        bunkers,
+        &thermo,
+        is_f32_type::<T>(),
+    )?;
+    erased.into_typed()
+}
+
+/// Diagnose SRH from explicit geopotential accepting independent `f32`/`f64` 3D input slices
+/// via [`FloatSliceRef`] and widening columns in thread-local scratch.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_srh_geopotential_slices<T: FullposFloat>(
+    u: FloatSliceRef<'_>,
+    v: FloatSliceRef<'_>,
+    geop_full: FloatSliceRef<'_>,
+    orog: &[f64],
+    presf: Option<FloatSliceRef<'_>>,
+    delp_neg: Option<FloatSliceRef<'_>>,
+    ncol: usize,
+    nlev: usize,
+    top_height_m: f64,
+    mode: StormMotionMode,
+    explicit_storm_u: Option<&[f64]>,
+    explicit_storm_v: Option<&[f64]>,
+    constants: Option<&ThermodynamicConstants>,
+    bunkers: &BunkersConfig,
+) -> Result<SrhResult<T>> {
+    let thermo = resolve_custom_thermo(constants)?;
+    let erased = diagnose_srh_geopotential_impl(
+        FloatSliceIn::from_ref(u),
+        FloatSliceIn::from_ref(v),
+        FloatSliceIn::from_ref(geop_full),
+        orog,
+        presf.map(FloatSliceIn::from_ref),
+        delp_neg.map(FloatSliceIn::from_ref),
         ncol,
         nlev,
         top_height_m,
@@ -7772,10 +7742,10 @@ pub fn diagnose_srh_geopotential_with_bunkers<T: FullposFloat>(
 fn diagnose_srh_geopotential_tile(
     u: FloatSliceIn<'_>,
     v: FloatSliceIn<'_>,
-    geop_full: &[f64],
+    geop_full: FloatSliceIn<'_>,
     orog: &[f64],
-    presf: Option<&[f64]>,
-    delp_neg: Option<&[f64]>,
+    presf: Option<FloatSliceIn<'_>>,
+    delp_neg: Option<FloatSliceIn<'_>>,
     nlev: usize,
     top_height_m: f64,
     mode: StormMotionMode,
@@ -7790,17 +7760,22 @@ fn diagnose_srh_geopotential_tile(
 ) -> Result<()> {
     let mut u_buf = ColBuf::for_slice(u, nlev);
     let mut v_buf = ColBuf::for_slice(v, nlev);
+    let mut g_buf = ColBuf::for_slice(geop_full, nlev);
+    let mut p_buf = ColBuf::for_opt_slice(presf, nlev);
+    let mut dp_buf = ColBuf::for_opt_slice(delp_neg, nlev);
     for local_j in 0..srh_c.len() {
         let j = col_start + local_j;
         let base = j * nlev;
         let u_col = u.read_col_into(base, nlev, &mut u_buf);
         let v_col = v.read_col_into(base, nlev, &mut v_buf);
-        let gf = &geop_full[base..base + nlev];
+        let gf = geop_full.read_col_into(base, nlev, &mut g_buf);
+        let dp_col = delp_neg.map(|d| d.read_col_into(base, nlev, &mut dp_buf));
+        let p_col = presf.map(|p| p.read_col_into(base, nlev, &mut p_buf));
         eval_srh_col_into(
             u_col,
             v_col,
-            delp_neg.map(|d| &d[base..base + nlev]),
-            presf.map(|p| &p[base..base + nlev]),
+            dp_col,
+            p_col,
             orog[j],
             gf,
             top_height_m,
@@ -7823,10 +7798,10 @@ fn diagnose_srh_geopotential_tile(
 fn diagnose_srh_geopotential_impl(
     u: FloatSliceIn<'_>,
     v: FloatSliceIn<'_>,
-    geop_full: &[f64],
+    geop_full: FloatSliceIn<'_>,
     orog: &[f64],
-    presf: Option<&[f64]>,
-    delp_neg: Option<&[f64]>,
+    presf: Option<FloatSliceIn<'_>>,
+    delp_neg: Option<FloatSliceIn<'_>>,
     ncol: usize,
     nlev: usize,
     top_height_m: f64,
@@ -11568,5 +11543,337 @@ mod tier1_parity_tests {
             false,
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_tropopause_and_srh_slices_f32_mixed_reversed_and_nan_parity() {
+        let ncol = 3;
+        let nlev = 6;
+        let p_asc = [
+            5_000.0_f64,
+            15_000.0,
+            25_000.0,
+            50_000.0,
+            75_000.0,
+            100_000.0,
+        ];
+        let mut p_desc = p_asc;
+        p_desc.reverse();
+
+        // Standard troposphere + stratosphere profile; col 2 has NaN.
+        let t_f32: Vec<f32> = vec![
+            220.0,
+            212.0,
+            218.0,
+            250.0,
+            272.0,
+            290.0,
+            222.0,
+            214.0,
+            220.0,
+            252.0,
+            274.0,
+            292.0,
+            220.0,
+            f32::NAN,
+            218.0,
+            250.0,
+            272.0,
+            290.0,
+        ];
+        let q_f32: Vec<f32> = vec![
+            5e-6, 1e-5, 2e-4, 2e-3, 6e-3, 1.2e-2, 5e-6, 1e-5, 2e-4, 2e-3, 6e-3, 1.2e-2, 5e-6, 1e-5,
+            2e-4, 2e-3, 6e-3, 1.2e-2,
+        ];
+        let g_f32: Vec<f32> = vec![
+            200_000.0, 135_000.0, 102_000.0, 54_000.0, 24_000.0, 1_000.0, 202_000.0, 136_000.0,
+            103_000.0, 55_000.0, 25_000.0, 1_500.0, 200_000.0, 135_000.0, 102_000.0, 54_000.0,
+            24_000.0, 1_000.0,
+        ];
+        let t_f64: Vec<f64> = t_f32.iter().map(|&v| f64::from(v)).collect();
+        let q_f64: Vec<f64> = q_f32.iter().map(|&v| f64::from(v)).collect();
+        let g_f64: Vec<f64> = g_f32.iter().map(|&v| f64::from(v)).collect();
+
+        let rev_f32 = |src: &[f32]| -> Vec<f32> {
+            let mut out = Vec::with_capacity(src.len());
+            for j in 0..ncol {
+                out.extend(src[j * nlev..(j + 1) * nlev].iter().rev().copied());
+            }
+            out
+        };
+        let t_f32_d = rev_f32(&t_f32);
+        let q_f32_d = rev_f32(&q_f32);
+        let g_f32_d = rev_f32(&g_f32);
+        let t_f64_d: Vec<f64> = t_f32_d.iter().map(|&v| f64::from(v)).collect();
+        let q_f64_d: Vec<f64> = q_f32_d.iter().map(|&v| f64::from(v)).collect();
+        let g_f64_d: Vec<f64> = g_f32_d.iter().map(|&v| f64::from(v)).collect();
+
+        let assert_close = |a: &[f64], b: &[f64], label: &str| {
+            assert_eq!(a.len(), b.len(), "{label}: len mismatch");
+            for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                if x.is_nan() && y.is_nan() {
+                    continue;
+                }
+                let tol = 1e-12 + 1e-11 * y.abs();
+                assert!((x - y).abs() <= tol, "{label}[{i}]: {x} vs {y}");
+            }
+        };
+
+        let cfg = TropopauseConfig::default();
+        for (label, p1d, t32, q32, g32, t64, q64, g64) in [
+            (
+                "asc",
+                &p_asc[..],
+                &t_f32[..],
+                &q_f32[..],
+                &g_f32[..],
+                &t_f64[..],
+                &q_f64[..],
+                &g_f64[..],
+            ),
+            (
+                "desc",
+                &p_desc[..],
+                &t_f32_d[..],
+                &q_f32_d[..],
+                &g_f32_d[..],
+                &t_f64_d[..],
+                &q_f64_d[..],
+                &g_f64_d[..],
+            ),
+        ] {
+            let ref_r = diagnose_tropopause_pressure_with_config::<f64>(
+                t64,
+                Some(q64),
+                p1d,
+                Some(g64),
+                ncol,
+                nlev,
+                true,
+                2,
+                None,
+                &cfg,
+            )
+            .unwrap();
+            let f32_r = diagnose_tropopause_pressure_slices::<f64>(
+                FloatSliceRef::F32(t32),
+                Some(FloatSliceRef::F32(q32)),
+                p1d,
+                Some(FloatSliceRef::F32(g32)),
+                ncol,
+                nlev,
+                true,
+                2,
+                None,
+                &cfg,
+            )
+            .unwrap();
+            let mix_r = diagnose_tropopause_pressure_slices::<f64>(
+                FloatSliceRef::F64(t64),
+                Some(FloatSliceRef::F32(q32)),
+                p1d,
+                Some(FloatSliceRef::F32(g32)),
+                ncol,
+                nlev,
+                true,
+                2,
+                None,
+                &cfg,
+            )
+            .unwrap();
+            assert_eq!(f32_r.level_index, ref_r.level_index);
+            assert_eq!(mix_r.level_index, ref_r.level_index);
+            assert_close(
+                &f32_r.pressure,
+                &ref_r.pressure,
+                &format!("tropo p f32 {label}"),
+            );
+            assert_close(
+                &f32_r.temperature,
+                &ref_r.temperature,
+                &format!("tropo t f32 {label}"),
+            );
+            assert_close(
+                f32_r.geopotential.as_deref().unwrap(),
+                ref_r.geopotential.as_deref().unwrap(),
+                &format!("tropo g f32 {label}"),
+            );
+            assert_close(
+                &mix_r.pressure,
+                &ref_r.pressure,
+                &format!("tropo p mix {label}"),
+            );
+        }
+
+        // SRH geopotential mode: f32 and mixed f32/f64 across u, v, geop_full, presf, delp_neg
+        let u_f32: Vec<f32> = vec![
+            25.0,
+            22.0,
+            18.0,
+            12.0,
+            6.0,
+            2.0,
+            20.0,
+            18.0,
+            15.0,
+            10.0,
+            5.0,
+            1.0,
+            20.0,
+            f32::NAN,
+            15.0,
+            10.0,
+            5.0,
+            1.0,
+        ];
+        let v_f32: Vec<f32> = vec![
+            2.0, 4.0, 8.0, 12.0, 10.0, 4.0, 1.0, 3.0, 6.0, 10.0, 9.0, 3.0, 1.0, 3.0, 6.0, 10.0,
+            9.0, 3.0,
+        ];
+        let p2d_f32: Vec<f32> = (0..ncol)
+            .flat_map(|_| p_asc.iter().map(|&p| p as f32))
+            .collect();
+        let dp_f32: Vec<f32> = (0..ncol)
+            .flat_map(|_| {
+                [
+                    -10_000.0_f32,
+                    -10_000.0,
+                    -17_500.0,
+                    -25_000.0,
+                    -25_000.0,
+                    -12_500.0,
+                ]
+            })
+            .collect();
+        let u_f64: Vec<f64> = u_f32.iter().map(|&v| f64::from(v)).collect();
+        let v_f64: Vec<f64> = v_f32.iter().map(|&v| f64::from(v)).collect();
+        let p2d_f64: Vec<f64> = p2d_f32.iter().map(|&v| f64::from(v)).collect();
+        let dp_f64: Vec<f64> = dp_f32.iter().map(|&v| f64::from(v)).collect();
+        let orog = [0.0_f64, 500.0, 0.0];
+        let bunkers = BunkersConfig::default();
+
+        let ref_srh = diagnose_srh_geopotential_with_bunkers::<f64>(
+            &u_f64,
+            &v_f64,
+            &g_f64,
+            &orog,
+            Some(&p2d_f64),
+            Some(&dp_f64),
+            ncol,
+            nlev,
+            3_000.0,
+            StormMotionMode::Fpstrmm {
+                top_height_m: 6_000.0,
+            },
+            None,
+            None,
+            None,
+            &bunkers,
+        )
+        .unwrap();
+        let f32_srh = diagnose_srh_geopotential_slices::<f64>(
+            FloatSliceRef::F32(&u_f32),
+            FloatSliceRef::F32(&v_f32),
+            FloatSliceRef::F32(&g_f32),
+            &orog,
+            Some(FloatSliceRef::F32(&p2d_f32)),
+            Some(FloatSliceRef::F32(&dp_f32)),
+            ncol,
+            nlev,
+            3_000.0,
+            StormMotionMode::Fpstrmm {
+                top_height_m: 6_000.0,
+            },
+            None,
+            None,
+            None,
+            &bunkers,
+        )
+        .unwrap();
+        let mix_srh = diagnose_srh_geopotential_slices::<f64>(
+            FloatSliceRef::F32(&u_f32),
+            FloatSliceRef::F64(&v_f64),
+            FloatSliceRef::F32(&g_f32),
+            &orog,
+            Some(FloatSliceRef::F64(&p2d_f64)),
+            Some(FloatSliceRef::F32(&dp_f32)),
+            ncol,
+            nlev,
+            3_000.0,
+            StormMotionMode::Fpstrmm {
+                top_height_m: 6_000.0,
+            },
+            None,
+            None,
+            None,
+            &bunkers,
+        )
+        .unwrap();
+
+        assert_close(&f32_srh.srh, &ref_srh.srh, "srh f32");
+        assert_close(&f32_srh.storm_u, &ref_srh.storm_u, "srh su f32");
+        assert_close(&f32_srh.storm_v, &ref_srh.storm_v, "srh sv f32");
+        assert_close(&mix_srh.srh, &ref_srh.srh, "srh mix");
+        assert_close(&mix_srh.storm_u, &ref_srh.storm_u, "srh su mix");
+        assert_close(&mix_srh.storm_v, &ref_srh.storm_v, "srh sv mix");
+    }
+
+    #[test]
+    fn hybrid_rh_and_w_reject_negative_nonmonotonic_and_accept_reversed() {
+        let ak_ok = [0.0_f64, 5_000.0, 15_000.0, 10_000.0, 0.0];
+        let bk_ok = [0.0_f64, 0.05, 0.25, 0.65, 1.0];
+        let mut ak_rev = ak_ok;
+        let mut bk_rev = bk_ok;
+        ak_rev.reverse();
+        bk_rev.reverse();
+
+        let mut ak_neg = ak_ok;
+        ak_neg[0] = -100.0;
+        let mut ak_nonmono = ak_ok;
+        ak_nonmono[2] = 0.0;
+        ak_nonmono[1] = 25_000.0;
+        let mut ak_nan = ak_ok;
+        ak_nan[0] = f64::NAN;
+
+        let t = [220.0_f64, 240.0, 265.0, 285.0, 225.0, 245.0, 268.0, 288.0];
+        let q = [0.002_f64; 8];
+        let vv = [0.1_f64; 8];
+        let ps = [101_000.0_f64, 98_000.0];
+
+        for (ak_bad, bk_bad) in [(&ak_neg, &bk_ok), (&ak_nonmono, &bk_ok), (&ak_nan, &bk_ok)] {
+            assert!(crate::hydrostatic::gprh_hybrid(
+                &t, &q, 2, 4, ak_bad, bk_bad, &ps, true, false, 0.0, 1.0
+            )
+            .is_err());
+            assert!(convert_vertical_velocity_hybrid(
+                &vv,
+                &t,
+                Some(&q),
+                2,
+                4,
+                ak_bad,
+                bk_bad,
+                &ps,
+                true
+            )
+            .is_err());
+        }
+
+        assert!(crate::hydrostatic::gprh_hybrid(
+            &t, &q, 2, 4, &ak_rev, &bk_rev, &ps, true, false, 0.0, 1.0
+        )
+        .is_ok());
+        assert!(convert_vertical_velocity_hybrid(
+            &vv,
+            &t,
+            Some(&q),
+            2,
+            4,
+            &ak_rev,
+            &bk_rev,
+            &ps,
+            true
+        )
+        .is_ok());
     }
 }

@@ -21,7 +21,7 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::constants::extract_constants;
 use crate::ffi::{
     dispatch_f32_f64, extract_mapping_items, extract_opt_f64, extract_opt_f64_array,
-    extract_opt_u64, into_pyarray1, into_pyarray_dyn, type_name_str, unknown_key_err, FfiFloat,
+    extract_opt_u64, into_pyarray1, into_pyarray_dyn, unknown_key_err, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -387,24 +387,10 @@ pub(crate) struct CamsHygroscopicExtinction {
 }
 
 fn parse_species_fractions(obj: Option<&Bound<'_, PyAny>>) -> PyResult<[f64; NUM_AERO_SPECIES]> {
-    let Some(val) = obj.filter(|v| !v.is_none()) else {
-        return Ok(RustCamsHygroscopicExtinction::default().species_fractions);
-    };
-    let vec: Vec<f64> = val.extract().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "species_fractions must be an 11-element float sequence, got {}",
-            type_name_str(val)
-        ))
-    })?;
-    if vec.len() != NUM_AERO_SPECIES {
-        return Err(PyValueError::new_err(format!(
-            "species_fractions must have {NUM_AERO_SPECIES} elements, got {}",
-            vec.len()
-        )));
-    }
-    let mut out = [0.0_f64; NUM_AERO_SPECIES];
-    out.copy_from_slice(&vec);
-    Ok(out)
+    Ok(
+        extract_opt_f64_array::<NUM_AERO_SPECIES>(obj, "species_fractions")?
+            .unwrap_or(RustCamsHygroscopicExtinction::default().species_fractions),
+    )
 }
 
 #[pymethods]
@@ -495,7 +481,9 @@ impl CamsHygroscopicExtinction {
         }
     }
 
-    fn extinction_coeff(&self, rh: f64, mass_conc: f64) -> f64 {
+    fn extinction_coeff(&self, rh: crate::ffi::StrictF64, mass_conc: crate::ffi::StrictF64) -> f64 {
+        let rh = rh.0;
+        let mass_conc = mass_conc.0;
         self.inner.extinction_coeff(rh, mass_conc)
     }
 

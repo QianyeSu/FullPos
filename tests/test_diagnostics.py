@@ -10,6 +10,8 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
     import tomli as tomllib
 
 import pytest
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 
 import fullpos
 import fullpos.cli as fullpos_cli
@@ -233,8 +235,12 @@ def test_pyproject_declares_cli_script_and_optional_extras() -> None:
     assert scripts["fullpos"] == "fullpos.cli:main"
 
     extras = pyproject["project"]["optional-dependencies"]
+    zarr_v2_dep = "zarr>=2.18,<3; python_version < '3.12'"
+    zarr_v3_dep = "zarr>=3; python_version >= '3.12'"
     assert "gribx>=0.5.0" in extras["grib"]
-    assert "zarr>=3" in extras["zarr"]
+    assert zarr_v2_dep in extras["zarr"]
+    assert zarr_v3_dep in extras["zarr"]
+    assert "zarr>=3" not in extras["zarr"]
     assert "dask[array]" in extras["dask"]
     assert "scipy" in extras["scipy"]
     assert "pint" in extras["units"]
@@ -243,13 +249,57 @@ def test_pyproject_declares_cli_script_and_optional_extras() -> None:
         "netCDF4",
         "h5netcdf",
         "gribx>=0.5.0",
-        "zarr>=3",
+        zarr_v2_dep,
+        zarr_v3_dep,
         "dask[array]",
         "scipy",
         "pint",
         "pint-xarray",
     ):
         assert dep in extras["all"]
+    assert "zarr>=3" not in extras["all"]
+
+
+def test_pyproject_zarr_extra_python_version_markers() -> None:
+    pyproject = tomllib.loads(
+        (_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    extras = pyproject["project"]["optional-dependencies"]
+
+    zarr_reqs_by_extra = {
+        extra_name: [
+            Requirement(dep)
+            for dep in extras[extra_name]
+            if Requirement(dep).name.lower() == "zarr"
+        ]
+        for extra_name in ("zarr", "all")
+    }
+    assert [str(req) for req in zarr_reqs_by_extra["zarr"]] == [
+        str(req) for req in zarr_reqs_by_extra["all"]
+    ]
+
+    expected_by_python = {
+        "3.10": SpecifierSet(">=2.18,<3"),
+        "3.11": SpecifierSet(">=2.18,<3"),
+        "3.12": SpecifierSet(">=3"),
+        "3.14": SpecifierSet(">=3"),
+    }
+    for extra_name, zarr_reqs in zarr_reqs_by_extra.items():
+        assert len(zarr_reqs) == 2, extra_name
+        assert all(req.marker is not None for req in zarr_reqs), extra_name
+        for py_version, expected_specifier in expected_by_python.items():
+            matched = [
+                req
+                for req in zarr_reqs
+                if req.marker is not None
+                and req.marker.evaluate({"python_version": py_version})
+            ]
+            assert len(matched) == 1, (extra_name, py_version, matched)
+            assert matched[0].specifier == expected_specifier, (
+                extra_name,
+                py_version,
+                matched[0],
+            )
 
 
 def test_import_fullpos_preserves_lazy_startup(tmp_path: Path) -> None:

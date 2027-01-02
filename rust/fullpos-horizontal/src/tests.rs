@@ -6411,3 +6411,173 @@ fn test_digest256_cache_key_sensitivity_all_four_caches() {
     });
     assert_ne!(mixed_a.digest256(), mixed_b.digest256());
 }
+
+#[test]
+fn healpix_exact_analytic_polar_cap_overlaps_all_builders() {
+    let _cache_guard = lock_global_cache_shared();
+    use crate::conservative::{
+        healpix_pixel_overlap_area, healpix_ring_j_k_to_fij, HealpixAnalyticPixel,
+    };
+    use crate::conservative_2nd::{Conservative2ndPlan, SlopeLimiter};
+    use crate::cubed_sphere::{
+        build_cubed_sphere_conservative_csr, CubedSphereLayout, CubedSphereOrConservative,
+        CubedSphereSpec,
+    };
+    use crate::weights::apply_csr_batch;
+
+    // 1. Exact self-overlap area of every pixel (especially pole-touching) == pi / (3 * N^2).
+    for ns in [1_usize, 2, 3, 5, 6, 7, 9, 12] {
+        let hp = HealpixGridSpec::new(ns, HealpixOrder::Ring).unwrap();
+        let expected = core::f64::consts::PI / (3.0 * (ns as f64) * (ns as f64));
+        let ns_f = ns as f64;
+        for j in 0..hp.nrings {
+            let nr = hp.ring_nlon(j);
+            for k_lon in 0..nr {
+                let (face, ix, iy) = healpix_ring_j_k_to_fij(hp, j, k_lon);
+                let pix = HealpixAnalyticPixel::from_fij(ns, face, ix, iy);
+                let area = healpix_pixel_overlap_area(ns_f, &pix, ns_f, &pix, 0.0);
+                let rel = (area - expected).abs() / expected;
+                assert!(
+                    rel < 1.0e-14,
+                    "H{ns} ring={j} k={k_lon} self-overlap area={area} expected={expected} rel={rel}"
+                );
+            }
+        }
+    }
+
+    // 2. Unit North & South polar ring conservation (< 1e-14) on conservative & conservative_2nd
+    //    for integer refinements/coarsenings and arbitrary non-integer non-power-of-2 pairs.
+    for &(ns_s, ns_t) in &[(3_usize, 6_usize), (6, 3), (3, 9), (6, 12), (3, 5), (5, 7)] {
+        let s_hp = HealpixGridSpec::new(ns_s, HealpixOrder::Ring).unwrap();
+        let t_hp = HealpixGridSpec::new(ns_t, HealpixOrder::Ring).unwrap();
+        let s_grid = ConservativeGrid::Healpix(s_hp);
+        let t_grid = ConservativeGrid::Healpix(t_hp);
+        let plan1 = ConservativePlan::build(&s_grid, &t_grid).unwrap();
+        let plan2 = Conservative2ndPlan::build(&s_grid, &t_grid).unwrap();
+
+        let a_s = s_hp.pixel_area_sr();
+        let a_t = t_hp.pixel_area_sr();
+
+        for (label, indices) in [
+            ("north_pole_ring", 0..4_usize),
+            ("south_pole_ring", (s_hp.npoints - 4)..s_hp.npoints),
+        ] {
+            let mut src = vec![0.0_f64; s_hp.npoints];
+            for idx in indices {
+                src[idx] = 1.0;
+            }
+            let src_mass = src.iter().sum::<f64>() * a_s;
+
+            let out1 = plan1.apply_batch(&src, 1, None).unwrap();
+            let tgt_mass1 = out1.iter().sum::<f64>() * a_t;
+            let rel1 = (tgt_mass1 - src_mass).abs() / src_mass;
+            assert!(
+                rel1 < 1.0e-14,
+                "conservative H{ns_s}->H{ns_t} {label}: rel_err={rel1}"
+            );
+
+            // H3->H6 North polar ring: exactly 16 nonzero target pixels, all == 1.0, zero leakage!
+            if ns_s == 3 && ns_t == 6 && label == "north_pole_ring" {
+                let nz: Vec<usize> = out1
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &v)| (v > 1.0e-14).then_some(i))
+                    .collect();
+                assert_eq!(
+                    nz.len(),
+                    16,
+                    "H3->H6 north polar ring should map to exactly 16 pixels, got {}",
+                    nz.len()
+                );
+                for &i in &nz {
+                    assert!(
+                        (out1[i] - 1.0).abs() < 1.0e-14,
+                        "H3->H6 child pixel {i} expected 1.0, got {}",
+                        out1[i]
+                    );
+                }
+            }
+
+            for limiter in [SlopeLimiter::None, SlopeLimiter::BarthJespersen] {
+                let out2 = plan2
+                    .apply_batch_with_mode(&src, 1, None, limiter, MissingValueMode::MissingIfAll)
+                    .unwrap();
+                let tgt_mass2 = out2.iter().sum::<f64>() * a_t;
+                let rel2 = (tgt_mass2 - src_mass).abs() / src_mass;
+                assert!(
+                    rel2 < 1.0e-14,
+                    "conservative_2nd ({limiter:?}) H{ns_s}->H{ns_t} {label}: rel_err={rel2}"
+                );
+            }
+        }
+    }
+
+    // 3. Healpix <-> CubedSphere exact polar conservation (< 1e-14) in both directions.
+    for &(ns, cs_n) in &[(3_usize, 4_usize), (6, 8), (5, 6)] {
+        let hp = HealpixGridSpec::new(ns, HealpixOrder::Ring).unwrap();
+        let cs = CubedSphereSpec::new(cs_n, CubedSphereLayout::Equiangular, 1.0).unwrap();
+        let cs_areas = cs.geometry().unwrap().cell_areas_m2;
+        let hp_area = hp.pixel_area_sr();
+
+        // HP -> CS
+        let csr_hp_to_cs = build_cubed_sphere_conservative_csr(
+            &CubedSphereOrConservative::Conservative(ConservativeGrid::Healpix(hp)),
+            &CubedSphereOrConservative::CubedSphere(cs),
+        )
+        .unwrap();
+        let mut src_hp = vec![0.0_f64; hp.npoints];
+        for i in 0..4 {
+            src_hp[i] = 1.0;
+            src_hp[hp.npoints - 1 - i] = 2.0;
+        }
+        let out_cs = apply_csr_batch(
+            &csr_hp_to_cs.row_ptr,
+            &csr_hp_to_cs.col_idx,
+            &csr_hp_to_cs.weights,
+            hp.npoints,
+            &src_hp,
+            1,
+            None,
+            MissingValueMode::MissingIfAll,
+        )
+        .unwrap();
+        let m_src = src_hp.iter().sum::<f64>() * hp_area;
+        let m_tgt: f64 = out_cs
+            .iter()
+            .zip(cs_areas.iter())
+            .map(|(&v, &a)| v * a)
+            .sum();
+        let rel = (m_tgt - m_src).abs() / m_src;
+        assert!(rel < 1.0e-13, "H{ns}->C{cs_n} conservation rel_err={rel}");
+
+        // CS -> HP
+        let csr_cs_to_hp = build_cubed_sphere_conservative_csr(
+            &CubedSphereOrConservative::CubedSphere(cs),
+            &CubedSphereOrConservative::Conservative(ConservativeGrid::Healpix(hp)),
+        )
+        .unwrap();
+        let mut src_cs = vec![0.0_f64; cs.npoints()];
+        for (idx, val) in src_cs.iter_mut().enumerate() {
+            *val = 1.0 + ((idx % 7) as f64) * 0.25;
+        }
+        let out_hp = apply_csr_batch(
+            &csr_cs_to_hp.row_ptr,
+            &csr_cs_to_hp.col_idx,
+            &csr_cs_to_hp.weights,
+            cs.npoints(),
+            &src_cs,
+            1,
+            None,
+            MissingValueMode::MissingIfAll,
+        )
+        .unwrap();
+        let m_src2: f64 = src_cs
+            .iter()
+            .zip(cs_areas.iter())
+            .map(|(&v, &a)| v * a)
+            .sum();
+        let m_tgt2 = out_hp.iter().sum::<f64>() * hp_area;
+        let rel2 = (m_tgt2 - m_src2).abs() / m_src2;
+        assert!(rel2 < 1.0e-13, "C{cs_n}->H{ns} conservation rel_err={rel2}");
+    }
+}

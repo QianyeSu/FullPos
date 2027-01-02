@@ -9,15 +9,15 @@ use fullpos_vertical::vfe::{verderfe_level_major_batch, verints_level_major_batc
 use fullpos_vertical::{
     verderfe_batch, verints_batch, VfeConfig as RustVfeConfig, VfeSlice, VfeSliceMut,
 };
-use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict};
+use pyo3::types::PyDict;
 
 use crate::ffi::{
     borrow_1d, borrow_2d_c, borrow_float_1d, borrow_float_2d_c, borrow_float_2d_c_checked,
-    extract_mapping_items, extract_opt_f64, extract_opt_float_1d, into_pyarray_float_1d,
-    into_pyarray_float_2d, is_f32_ndarray, len_mismatch_err, type_name_str, unknown_key_err,
-    value_err, FloatBuf1D, FloatBuf2D, FloatSlice, OwnedFloatVec,
+    extract_mapping_items, extract_opt_bool, extract_opt_f64, extract_opt_float_1d,
+    extract_opt_nonneg_usize, into_pyarray_float_1d, into_pyarray_float_2d, is_f32_ndarray,
+    len_mismatch_err, unknown_key_err, value_err, FloatBuf1D, FloatBuf2D, FloatSlice,
+    OwnedFloatVec,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -27,49 +27,6 @@ const VFE_CONFIG_FIELDS: &[&str] = &[
     "pinte_row",
     "validate_inputs",
 ];
-
-#[inline(never)]
-fn extract_opt_bool_vfe(obj: Option<&Bound<'_, PyAny>>, field: &str) -> PyResult<Option<bool>> {
-    let Some(val) = obj.filter(|v| !v.is_none()) else {
-        return Ok(None);
-    };
-    if val.is_instance_of::<PyBool>() {
-        return Ok(Some(val.extract::<bool>()?));
-    }
-    Err(PyTypeError::new_err(format!(
-        "{field} must be a bool or None, got {}",
-        type_name_str(val)
-    )))
-}
-
-#[inline(never)]
-fn extract_opt_nonneg_usize_vfe(
-    obj: Option<&Bound<'_, PyAny>>,
-    field: &str,
-) -> PyResult<Option<usize>> {
-    let Some(val) = obj.filter(|v| !v.is_none()) else {
-        return Ok(None);
-    };
-    if val.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(format!(
-            "{field} must be a non-negative integer or None, got bool"
-        )));
-    }
-    let v: i128 = val.extract().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "{field} must be a non-negative integer or None, got {}",
-            type_name_str(val)
-        ))
-    })?;
-    if v < 0 {
-        return Err(PyValueError::new_err(format!(
-            "{field} must be >= 0, got {v}"
-        )));
-    }
-    usize::try_from(v)
-        .map(Some)
-        .map_err(|_| PyValueError::new_err(format!("{field} value {v} exceeds usize::MAX")))
-}
 
 fn set_vfe_config_field(
     inner: &mut RustVfeConfig,
@@ -84,19 +41,19 @@ fn set_vfe_config_field(
             Ok("default_pcorr")
         }
         "apply_pcorr" => {
-            if let Some(parsed) = extract_opt_bool_vfe(val, "apply_pcorr")? {
+            if let Some(parsed) = extract_opt_bool(val, "apply_pcorr")? {
                 inner.apply_pcorr = parsed;
             }
             Ok("apply_pcorr")
         }
         "pinte_row" => {
             if let Some(v) = val {
-                inner.pinte_row = extract_opt_nonneg_usize_vfe(Some(v), "pinte_row")?;
+                inner.pinte_row = extract_opt_nonneg_usize(Some(v), "pinte_row")?;
             }
             Ok("pinte_row")
         }
         "validate_inputs" => {
-            if let Some(parsed) = extract_opt_bool_vfe(val, "validate_inputs")? {
+            if let Some(parsed) = extract_opt_bool(val, "validate_inputs")? {
                 inner.validate_inputs = parsed;
             }
             Ok("validate_inputs")

@@ -52,8 +52,8 @@ from ..grids import (
     regular_longitudes,
 )
 from ..metadata import (
-    append_history,
     clear_grid_grib_attrs,
+    finalize_attrs,
     has_grid_metadata,
     update_target_grid_attrs,
 )
@@ -634,22 +634,31 @@ def _mask_da_attrs(
     keep_attrs: bool,
     known_has_nan: bool | None = None,
 ) -> dict[str, Any]:
-    out = dict(attrs) if keep_attrs else {}
-    if keep_attrs:
-        out["fullpos_frame_width"] = int(frame)
-        out["fullpos_frame_mode"] = "mask"
-        if "GRIB_bitmapPresent" in out or "GRIB_numberOfMissing" in out:
-            if known_has_nan is not None:
-                out["GRIB_bitmapPresent"] = 1 if known_has_nan else 0
-            elif not is_dask_array(out_data):
-                has_nan = (
-                    bool(np.isnan(out_data).any())
-                    if np.issubdtype(out_data.dtype, np.floating)
-                    else False
-                )
-                out["GRIB_bitmapPresent"] = 1 if has_nan else 0
-            out.pop("GRIB_numberOfMissing", None)
-    return append_history(out, f"fullpos frame_filter frame={frame} mode=mask")
+    if not keep_attrs:
+        return finalize_attrs(attrs, keep_attrs=False)
+    updates: dict[str, Any] = {
+        "fullpos_frame_width": int(frame),
+        "fullpos_frame_mode": "mask",
+    }
+    drop_attrs: tuple[str, ...] = ()
+    if "GRIB_bitmapPresent" in attrs or "GRIB_numberOfMissing" in attrs:
+        if known_has_nan is not None:
+            updates["GRIB_bitmapPresent"] = 1 if known_has_nan else 0
+        elif not is_dask_array(out_data):
+            has_nan = (
+                bool(np.isnan(out_data).any())
+                if np.issubdtype(out_data.dtype, np.floating)
+                else False
+            )
+            updates["GRIB_bitmapPresent"] = 1 if has_nan else 0
+        drop_attrs = ("GRIB_numberOfMissing",)
+    return finalize_attrs(
+        attrs,
+        keep_attrs=True,
+        updates=updates,
+        drop_attrs=drop_attrs,
+        history_entry=f"fullpos frame_filter frame={frame} mode=mask",
+    )
 
 
 def _compact_da_attrs(
@@ -660,14 +669,19 @@ def _compact_da_attrs(
     keep_attrs: bool,
     extra: Mapping[str, Any],
 ) -> dict[str, Any]:
-    out = clear_grid_grib_attrs(attrs) if keep_attrs else {}
-    out["GRIB_numberOfPoints"] = int(n_frame)
-    out["fullpos_grid_kind"] = "frame"
-    out["fullpos_frame_width"] = int(frame)
-    out["fullpos_frame_mode"] = "compact"
-    out.update(extra)
-    return append_history(
-        out, f"fullpos frame_filter frame={frame} mode=compact n_frame={n_frame}"
+    base = clear_grid_grib_attrs(attrs) if keep_attrs else None
+    updates: dict[str, Any] = {
+        "GRIB_numberOfPoints": int(n_frame),
+        "fullpos_grid_kind": "frame",
+        "fullpos_frame_width": int(frame),
+        "fullpos_frame_mode": "compact",
+        **extra,
+    }
+    return finalize_attrs(
+        base,
+        keep_attrs=keep_attrs,
+        updates=updates,
+        history_entry=f"fullpos frame_filter frame={frame} mode=compact n_frame={n_frame}",
     )
 
 
@@ -1043,17 +1057,21 @@ def _frame_filter_dataset(
         ds_coords[str(cname)] = coord.variable
 
     if mode == "mask":
-        ds_attrs = dict(ds.attrs) if keep_attrs else {}
-        ds_attrs = append_history(
-            ds_attrs, f"fullpos frame_filter frame={frame} mode=mask"
+        ds_attrs = finalize_attrs(
+            ds.attrs,
+            keep_attrs=keep_attrs,
+            history_entry=f"fullpos frame_filter frame={frame} mode=mask",
         )
         return xr_mod.Dataset(data_vars, coords=ds_coords, attrs=ds_attrs)
 
-    ds_attrs = clear_grid_grib_attrs(ds.attrs) if keep_attrs else {}
-    ds_attrs["fullpos_frame_width"] = int(frame)
-    ds_attrs["fullpos_frame_mode"] = "compact"
-    ds_attrs = append_history(
-        ds_attrs, f"fullpos frame_filter frame={frame} mode=compact"
+    ds_attrs = finalize_attrs(
+        clear_grid_grib_attrs(ds.attrs) if keep_attrs else None,
+        keep_attrs=keep_attrs,
+        updates={
+            "fullpos_frame_width": int(frame),
+            "fullpos_frame_mode": "compact",
+        },
+        history_entry=f"fullpos frame_filter frame={frame} mode=compact",
     )
     return xr_mod.Dataset(data_vars, coords=ds_coords, attrs=ds_attrs)
 
@@ -1579,15 +1597,16 @@ def _frame_expand_dataarray(
         )
         hist_msg = f"fullpos frame_expand frame={f} shape=({ny},{nx})"
 
-    if keep_attrs:
-        attrs = (
+    base = (
+        (
             update_target_grid_attrs(base_attrs, grid_obj)
             if grid_obj is not None
             else clear_grid_grib_attrs(base_attrs)
         )
-    else:
-        attrs = {}
-    attrs = append_history(attrs, hist_msg)
+        if keep_attrs
+        else None
+    )
+    attrs = finalize_attrs(base, keep_attrs=keep_attrs, history_entry=hist_msg)
     return xr.DataArray(
         raw_out,
         dims=(*lead_dims, *out_spatial_dims),

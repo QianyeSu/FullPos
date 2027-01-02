@@ -68,6 +68,8 @@ GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     "pyproject.toml",
     ".cargo/*",
     ".cargo/**",
+    ".github/requirements/*",
+    ".github/requirements/**",
     ".github/workflows/ci.yml",
 )
 
@@ -179,7 +181,7 @@ def _format_rust_test_args(rust_crates: tuple[str, ...]) -> str:
 
 
 def _normalize_path(raw: str) -> str:
-    norm = raw.strip()
+    norm = raw.strip().replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
     return norm.lstrip("/")
@@ -422,6 +424,26 @@ def _pkg_flags(targets: Sequence[str]) -> list[str]:
     return flags
 
 
+def build_mypy_command(py_ver: str, py_exe: str | None = None) -> list[str]:
+    """Build a portable local mypy command without writing incremental cache files."""
+    exe = sys.executable if py_exe is None else py_exe
+    return [
+        exe,
+        "-B",
+        "-m",
+        "mypy",
+        "--config-file",
+        "pyproject.toml",
+        "--python-version",
+        py_ver,
+        "--no-incremental",
+        "--cache-dir",
+        os.devnull,
+        "src/fullpos",
+        "tools",
+    ]
+
+
 def build_local_commands(
     plan: VerificationPlan,
     *,
@@ -459,23 +481,7 @@ def build_local_commands(
             ]
         )
         for py_ver in ("3.10", "3.12"):
-            commands.append(
-                [
-                    py_exe,
-                    "-B",
-                    "-m",
-                    "mypy",
-                    "--config-file",
-                    "pyproject.toml",
-                    "--python-version",
-                    py_ver,
-                    "--no-incremental",
-                    "--cache-dir",
-                    "/dev/null",
-                    "src/fullpos",
-                    "tools",
-                ]
-            )
+            commands.append(build_mypy_command(py_ver, py_exe=py_exe))
         if run_pytest and (REPO_ROOT / "tests" / "test_typing_stubs.py").is_file():
             commands.append(
                 [
@@ -715,7 +721,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Skip local pytest invocation in L1 mode.",
     )
+    parser.add_argument(
+        "--run-mypy",
+        metavar="VERSION",
+        default=None,
+        help="Run mypy for a single Python version target using os.devnull as cache-dir.",
+    )
     args = parser.parse_args(argv)
+
+    if args.run_mypy is not None:
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        cmd = build_mypy_command(args.run_mypy)
+        proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=False)
+        return proc.returncode
 
     if args.ci_plan:
         event_name = os.environ.get("EVENT_NAME", "pull_request")

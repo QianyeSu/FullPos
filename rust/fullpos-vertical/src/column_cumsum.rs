@@ -1791,7 +1791,7 @@ impl StreamingColumnCumsumState {
     }
 
     /// Validate and resolve `[k_start, k_stop)` for the next contiguous chunk.
-    fn resolve_chunk_bounds(
+    pub(crate) fn resolve_chunk_bounds(
         &self,
         chunk_levels: usize,
         k_start: Option<usize>,
@@ -1805,11 +1805,21 @@ impl StreamingColumnCumsumState {
         let (ks, ke) = if self.forward {
             let expected_start = self.steps_done;
             let ks = k_start.unwrap_or(expected_start);
-            let ke = k_stop.unwrap_or(ks + chunk_levels);
-            if ks != expected_start || ke != ks + chunk_levels || ke > self.nlev {
+            let computed_end = ks.checked_add(chunk_levels);
+            let ke = match k_stop {
+                Some(ke) => ke,
+                None => computed_end.ok_or_else(|| {
+                    FullposError::InvalidArgument(format!(
+                        "expected contiguous forward chunk [{expected_start}, {}), got overflowing [{ks}, {ks} + {chunk_levels}) (chunk_levels={chunk_levels}, nlev={})",
+                        expected_start.saturating_add(chunk_levels),
+                        self.nlev
+                    ))
+                })?,
+            };
+            if ks != expected_start || computed_end != Some(ke) || ke > self.nlev {
                 return Err(FullposError::InvalidArgument(format!(
                     "expected contiguous forward chunk [{expected_start}, {}), got [{ks}, {ke}) (chunk_levels={chunk_levels}, nlev={})",
-                    expected_start + chunk_levels,
+                    expected_start.saturating_add(chunk_levels),
                     self.nlev
                 )));
             }
@@ -1820,10 +1830,7 @@ impl StreamingColumnCumsumState {
             })?;
             let ke = k_stop.unwrap_or(expected_stop);
             let ks = k_start.unwrap_or_else(|| ke.saturating_sub(chunk_levels));
-            if ke != expected_stop
-                || ke.saturating_sub(ks) != chunk_levels
-                || ks + chunk_levels != ke
-            {
+            if ke != expected_stop || ks.checked_add(chunk_levels) != Some(ke) {
                 return Err(FullposError::InvalidArgument(format!(
                     "expected contiguous reverse chunk [{}, {expected_stop}), got [{ks}, {ke}) (chunk_levels={chunk_levels}, nlev={})",
                     expected_stop.saturating_sub(chunk_levels),
@@ -2164,6 +2171,50 @@ mod tests {
                         assert!(state.finalize::<f64>().unwrap().is_empty());
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_streaming_cumsum_rejects_overflowing_k_start() {
+        let ak = [0.0, 2000.0, 5000.0, 0.0, 0.0];
+        let bk = [0.0, 0.0, 0.2, 0.6, 1.0];
+        let ps = [100_000.0_f64, 98_500.0_f64];
+        let chunk = [1.0_f64, 2.0, 3.0, 4.0];
+
+        for dir in [CumsumDirection::TopDown, CumsumDirection::BottomUp] {
+            let cfg = ColumnCumsumConfig {
+                direction: dir,
+                level_location: LevelLocation::Full,
+                divide_by_g: true,
+                skipna: false,
+            };
+            let mut state = StreamingColumnCumsumState::new_hybrid(
+                1,
+                4,
+                2,
+                &ak,
+                &bk,
+                &ps,
+                BoundSpec::None,
+                BoundSpec::None,
+                cfg,
+                ThermodynamicConstants::default(),
+            )
+            .unwrap();
+
+            for (ks, ke) in [
+                (Some(usize::MAX), None),
+                (Some(usize::MAX - 1), None),
+                (Some(usize::MAX), Some(2)),
+                (Some(usize::MAX), Some(4)),
+            ] {
+                let err = state.update_chunk(&chunk, 2, ks, ke).unwrap_err();
+                assert!(
+                    matches!(err, FullposError::InvalidArgument(_)),
+                    "expected InvalidArgument for dir={dir:?}, bounds=({ks:?}, {ke:?}), got {err:?}"
+                );
+                assert_eq!(state.steps_done(), 0);
             }
         }
     }

@@ -265,16 +265,19 @@ fn physics_diagnose_cos_sza<'py>(
     py: Python<'py>,
     sin_lat: &Bound<'py, PyAny>,
     lon_rad: &Bound<'py, PyAny>,
-    sin_decl: f64,
-    cos_decl: f64,
-    solar_time_rad: f64,
-    timestep_s: f64,
-    nradfr: usize,
+    sin_decl: crate::ffi::StrictF64,
+    cos_decl: crate::ffi::StrictF64,
+    solar_time_rad: crate::ffi::StrictF64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] timestep_s: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] nradfr: usize,
     radiation_timestep: bool,
     average_sza: bool,
     centred_time_sza: bool,
     solar_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let sin_decl = sin_decl.0;
+    let cos_decl = cos_decl.0;
+    let solar_time_rad = solar_time_rad.0;
     let sc = extract_solar_zenith_constants(py, solar_constants)?;
     let use_f32 = all_f32(py, &[sin_lat, lon_rad], &[]);
     dispatch_f32_f64!(
