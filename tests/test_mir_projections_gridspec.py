@@ -183,6 +183,44 @@ def test_rotated_latlon_nonzero_angle_identity() -> None:
     np.testing.assert_allclose(sa, 0.0, atol=1.0e-12)
 
 
+def test_rotated_latlon_scale_factors_and_map_factor() -> None:
+    rot = rotated_latlon_grid(
+        nx=4,
+        ny=7,
+        dlat=30.0,
+        dlon=20.0,
+        south_pole_lat=-35.0,
+        south_pole_lon=18.0,
+        angle_of_rotation=12.5,
+        rlat_start=-90.0,
+        rlon_start=-30.0,
+    )
+    h, k = rot.scale_factors()
+    mf = rot.map_factor()
+    _, _, _, _, mf_rot = rot.latlon_and_rotation()
+
+    rlats = np.array([-90.0, -60.0, -30.0, 0.0, 30.0, 60.0, 90.0], dtype=np.float64)
+    expected_k_1d = 1.0 / np.maximum(np.cos(np.deg2rad(rlats)), 1.0e-12)
+    expected_k = np.broadcast_to(expected_k_1d[:, None], rot.shape)
+
+    assert np.all(np.isfinite(h))
+    assert np.all(np.isfinite(k))
+    assert np.all(np.isfinite(mf))
+    np.testing.assert_array_equal(h, np.ones(rot.shape, dtype=np.float64))
+    np.testing.assert_allclose(k, expected_k, rtol=1.0e-12, atol=0.0)
+    np.testing.assert_allclose(mf, expected_k, rtol=1.0e-12, atol=0.0)
+    np.testing.assert_array_equal(mf, mf_rot)
+    # Exact unity on the rotated equator (row index 3 -> rlat = 0.0)
+    np.testing.assert_array_equal(k[3, :], np.ones(4, dtype=np.float64))
+    np.testing.assert_array_equal(mf[3, :], np.ones(4, dtype=np.float64))
+    # Specific reference values at 30 deg (2/sqrt(3)) and 60 deg (2.0)
+    np.testing.assert_allclose(k[4, :], 2.0 / np.sqrt(3.0), rtol=1.0e-12)
+    np.testing.assert_allclose(k[5, :], 2.0, rtol=1.0e-12)
+    # Clamped finite values at +-90 deg
+    np.testing.assert_allclose(k[0, :], 1.0e12, rtol=1.0e-12)
+    np.testing.assert_allclose(k[6, :], 1.0e12, rtol=1.0e-12)
+
+
 def test_irregular_latlon_grid_and_regrid_dispatch() -> None:
     lats = np.array([55.0, 52.5, 48.0, 42.0, 35.0])
     lons = np.array([2.0, 4.5, 9.0, 15.5, 24.0])
