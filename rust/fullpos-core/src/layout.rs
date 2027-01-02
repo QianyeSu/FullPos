@@ -796,11 +796,12 @@ fn replicate_leading_chunks<D: Copy + Send + Sync>(
     let task_step = batched_tile_step(total_tasks, elems_per_task, n_threads);
     let parallel = total >= PAR_WORK_THRESHOLD && should_parallelize(total);
 
-    let src_p = SyncConstBytePtr(dst.as_ptr().cast::<u8>());
-    let dst_p = SyncUninitPtr(dst.as_mut_ptr());
+    let (first, rest) = dst.split_at_mut(unit_len);
+    let src_p = SyncConstBytePtr(first.as_ptr().cast::<u8>());
+    let dst_p = SyncUninitPtr(rest.as_mut_ptr());
     par_for_each_range(total_tasks, task_step, parallel, |t_start, t_end| {
         for t in t_start..t_end {
-            let r = (t / chunks_per_copy) + 1;
+            let r = t / chunks_per_copy;
             let ic = t % chunks_per_copy;
             let c0 = ic * chunk_step;
             let len = unit_len.saturating_sub(c0).min(chunk_step);
@@ -808,7 +809,9 @@ fn replicate_leading_chunks<D: Copy + Send + Sync>(
                 continue;
             }
             let d_off = r * unit_len + c0;
-            // SAFETY: `dst[0..unit_len]` is initialized and read-only during replication; `r >= 1` guarantees `d_off..d_off + len` is disjoint from `0..unit_len` and across all tasks.
+            // SAFETY: `first` (`dst[0..unit_len]`) is initialized and read-only during replication,
+            // and `rest` (`dst[unit_len..]`) is a disjoint mutable slice; distinct tasks write to
+            // non-overlapping `d_off..d_off + len` sub-ranges within `rest`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     src_p.cast::<D>().add(c0),
