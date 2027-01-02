@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .errors import FullposArgumentError
 from .grids import (
     EARTH_RADIUS_ECMWF,
     CubedSphereGrid,
@@ -440,16 +441,26 @@ def _move_horizontal_from_end(
 
 def _validate_positive_radius(value: object, name: str = "radius") -> float:
     """Validate that a planet radius is a finite, strictly positive real number (not ``bool``)."""
+    hint = (
+        "Use the default grid/Earth radius or pass a positive finite radius in meters."
+    )
     if isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"{name} must be a positive finite float, got bool {value!r}")
+        raise FullposArgumentError(
+            f"{name} must be a positive finite float, got bool {value!r}",
+            hint=hint,
+        )
     try:
         r = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"{name} must be a positive finite float, got {value!r}"
+        raise FullposArgumentError(
+            f"{name} must be a positive finite float, got {value!r}",
+            hint=hint,
         ) from exc
     if not math.isfinite(r) or r <= 0.0:
-        raise ValueError(f"{name} must be positive and finite, got {value!r}")
+        raise FullposArgumentError(
+            f"{name} must be positive and finite, got {value!r}",
+            hint=hint,
+        )
     return r
 
 
@@ -468,15 +479,9 @@ def _authalic_radius_sq_from_axes(a: float, b: float | None) -> float:
 
 def _authalic_radius_from_axes(a: float, b: float | None) -> float:
     """Return authalic sphere radius [m] from semi-major/minor axes ``(a, b)``."""
-    eff_b = a if b is None else b
-    if eff_b >= a * (1.0 - 1.0e-15):
+    if b is None or b >= a * (1.0 - 1.0e-15):
         return a
-    e2 = 1.0 - (eff_b * eff_b) / (a * a)
-    e = math.sqrt(max(e2, 0.0))
-    if e < 1.0e-8:
-        return a
-    qp = 1.0 + ((1.0 - e2) / e) * math.atanh(e)
-    return math.sqrt(0.5 * a * a * qp)
+    return math.sqrt(_authalic_radius_sq_from_axes(a, b))
 
 
 def _projected_authalic_radius_sq(grid: ProjectedGrid) -> float:
@@ -496,18 +501,19 @@ def _extract_grid_figure_radius(grid: Any) -> float | None:
         return None
     semi_major = getattr(grid, "semi_major_axis", None)
     semi_minor = getattr(grid, "semi_minor_axis", None)
-    if semi_major is not None:
-        a = _validate_positive_radius(semi_major, "grid.semi_major_axis")
-        b = (
-            _validate_positive_radius(semi_minor, "grid.semi_minor_axis")
-            if semi_minor is not None
-            else None
-        )
-        return _authalic_radius_from_axes(a, b)
-    earth_radius = getattr(grid, "earth_radius", None)
-    if earth_radius is not None:
-        return _validate_positive_radius(earth_radius, "grid.earth_radius")
-    return None
+    raw_a = (
+        semi_major if semi_major is not None else getattr(grid, "earth_radius", None)
+    )
+    if raw_a is None:
+        return None
+    a_name = "grid.semi_major_axis" if semi_major is not None else "grid.earth_radius"
+    a = _validate_positive_radius(raw_a, a_name)
+    b = (
+        _validate_positive_radius(semi_minor, "grid.semi_minor_axis")
+        if semi_minor is not None
+        else None
+    )
+    return _authalic_radius_from_axes(a, b)
 
 
 def resolve_grid_radius(

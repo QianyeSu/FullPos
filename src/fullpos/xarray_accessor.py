@@ -9,7 +9,6 @@ differential-operator, vertical, ocean, Arakawa-C, and streaming pipelines.
 from __future__ import annotations
 
 import inspect
-import math
 import numbers
 import warnings
 from collections.abc import Mapping, Sequence
@@ -554,15 +553,7 @@ def _select_dataset_nabla_targets(
 ) -> tuple[list[tuple[str, Any]], bool]:
     """Validate Dataset nabla arguments upfront and select horizontal variables."""
     if radius is not None:
-        if (
-            isinstance(radius, bool)
-            or not math.isfinite(float(radius))
-            or float(radius) <= 0.0
-        ):
-            raise FullposArgumentError(
-                f"radius must be positive and finite, got {radius!r}",
-                hint="Use the default grid/Earth radius or pass a positive finite radius in meters.",
-            )
+        _get_fn("._grid_utils", "_validate_positive_radius")(radius, "radius")
 
     selected = [str(v) for v in (ds.data_vars if variables is None else variables)]
     missing = [name for name in selected if name not in ds.data_vars]

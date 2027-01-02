@@ -9,8 +9,14 @@ import pytest
 import xarray as xr
 
 import fullpos as fp
-from fullpos._grid_utils import resolve_grid_radius
+from fullpos._grid_utils import (
+    _extract_grid_figure_radius,
+    _projected_authalic_radius_sq,
+    _validate_positive_radius,
+    resolve_grid_radius,
+)
 from fullpos._vertical.mass_streamfunction import StreamingMassStreamfunctionAccumulator
+from fullpos.errors import FullposArgumentError
 from fullpos.grids import (
     EARTH_RADIUS_ECMWF,
     ProjectedGrid,
@@ -314,3 +320,32 @@ class TestUnstructuredPlanetRadiusInheritance:
         )
         out_reg = reg(vals)
         np.testing.assert_allclose(out_reg, out_mars, rtol=1.0e-14)
+
+
+def test_projected_semi_minor_without_semi_major_and_error_hierarchy() -> None:
+    ellip = lambert_conformal_grid(
+        ny=4,
+        nx=4,
+        dx=10_000.0,
+        dy=10_000.0,
+        lat1=30.0,
+        lon0=0.0,
+        earth_radius=6_378_137.0,
+        semi_minor_axis=6_356_752.314245,
+    )
+    assert ellip.semi_major_axis is None
+    assert ellip.semi_minor_axis is not None
+    got_r = _extract_grid_figure_radius(ellip)
+    assert got_r is not None
+    assert math.isclose(
+        got_r, math.sqrt(_projected_authalic_radius_sq(ellip)), rel_tol=1.0e-15
+    )
+
+    for bad in (True, np.bool_(True), "bad", 0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(FullposArgumentError):
+            _validate_positive_radius(bad, "radius")
+
+    ds = xr.Dataset({"f": (("y", "x"), np.zeros((4, 4), dtype=np.float64))})
+    for bad in (True, np.bool_(True), "bad", 0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(FullposArgumentError):
+            ds.fp.nabla_gradient(grid=ellip, radius=bad)  # type: ignore[arg-type]
