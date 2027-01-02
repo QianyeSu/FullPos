@@ -532,48 +532,121 @@ def _run_slabbed_fields(
     missing_policy: str | None,
     n_outputs: int,
     kernel_fn: Callable[..., Any],
+    *,
+    in_orient: RegularGridOrient = _IDENTITY_ORIENT,
+    out_orient: RegularGridOrient = _IDENTITY_ORIENT,
+    in_hshape: tuple[int, ...] | None = None,
+    out_hshape: tuple[int, ...] | None = None,
 ) -> tuple[np.ndarray, ...]:
     nfields = math.prod(leading_shape) if leading_shape else 1
-    out_shape = leading_shape + (out_cols,)
+    in_oriented = not in_orient.is_identity and in_hshape is not None
+    out_oriented = not out_orient.is_identity and out_hshape is not None
+    caller_out_hshape = (
+        out_orient.caller_shape(out_hshape) if out_hshape is not None else (out_cols,)
+    )
+    out_shape = (
+        leading_shape + caller_out_hshape
+        if out_oriented
+        else leading_shape + (out_cols,)
+    )
     with scoped_threads(num_threads):
         if nfields == 0:
             return tuple(
                 np.empty(out_shape, dtype=work_dtype) for _ in range(n_outputs)
             )
         if eff_chunk >= nfields or nfields <= 1:
-            flat_ins = tuple(
-                _ensure_contiguous_2d(a, nfields, in_cols, work_dtype) for a in inputs
-            )
+            if in_oriented:
+                assert in_hshape is not None
+                flat_ins_list: list[np.ndarray] = []
+                for a in inputs:
+                    scratch_in = np.empty(
+                        (nfields, *in_hshape) if leading_shape else in_hshape,
+                        dtype=work_dtype,
+                    )
+                    in_orient.extract_slab_into(
+                        a, 0, nfields, lead_shape=leading_shape, out=scratch_in
+                    )
+                    flat_ins_list.append(scratch_in.reshape((nfields, in_cols)))
+                flat_ins = tuple(flat_ins_list)
+            else:
+                flat_ins = tuple(
+                    _ensure_contiguous_2d(a, nfields, in_cols, work_dtype)
+                    for a in inputs
+                )
             if missing_policy is not None:
                 for arr_in in flat_ins:
                     _check_missing(arr_in, missing_policy)
             raw_outs = kernel_fn(*flat_ins)
             outs = raw_outs if n_outputs > 1 else (raw_outs,)
-            return tuple(
-                np.asarray(o, dtype=work_dtype).reshape(out_shape) for o in outs
-            )
+            if not out_oriented:
+                return tuple(
+                    np.asarray(o, dtype=work_dtype).reshape(out_shape) for o in outs
+                )
+            assert out_hshape is not None
+            res_list: list[np.ndarray] = []
+            for o in outs:
+                o_c = np.asarray(o, dtype=work_dtype).reshape(
+                    leading_shape + out_hshape
+                )
+                o_dst = np.empty(out_shape, dtype=work_dtype)
+                out_orient.from_canonical_into(o_c, o_dst)
+                res_list.append(o_dst)
+            return tuple(res_list)
 
-        out_flats = tuple(
-            np.empty((nfields, out_cols), dtype=work_dtype) for _ in range(n_outputs)
+        if out_oriented:
+            out_bufs = tuple(
+                np.empty((nfields, *caller_out_hshape), dtype=work_dtype)
+                for _ in range(n_outputs)
+            )
+        else:
+            out_bufs = tuple(
+                np.empty((nfields, out_cols), dtype=work_dtype)
+                for _ in range(n_outputs)
+            )
+        scratches: list[np.ndarray | None] = (
+            [np.empty((eff_chunk, *in_hshape), dtype=work_dtype) for _ in inputs]
+            if (in_oriented and in_hshape is not None)
+            else [None] * len(inputs)
         )
-        scratches: list[np.ndarray | None] = [None] * len(inputs)
         for start, stop in _chunk_slices(nfields, eff_chunk):
+            cnt = stop - start
             slabs: list[np.ndarray] = []
             for idx, arr in enumerate(inputs):
-                slab, scratches[idx] = _extract_slab(
-                    arr, leading_shape, in_cols, start, stop, work_dtype, scratches[idx]
-                )
+                if in_oriented:
+                    sc = scratches[idx]
+                    assert sc is not None
+                    buf = sc[:cnt]
+                    in_orient.extract_slab_into(
+                        arr, start, stop, lead_shape=leading_shape, out=buf
+                    )
+                    slab = buf.reshape((cnt, in_cols))
+                else:
+                    slab, scratches[idx] = _extract_slab(
+                        arr,
+                        leading_shape,
+                        in_cols,
+                        start,
+                        stop,
+                        work_dtype,
+                        scratches[idx],
+                    )
                 if missing_policy is not None:
                     _check_missing(slab, missing_policy)
                 slabs.append(slab)
             raw_outs = kernel_fn(*slabs)
             outs = raw_outs if n_outputs > 1 else (raw_outs,)
-            cnt = stop - start
-            for out_flat, out_c in zip(out_flats, outs, strict=True):
-                out_flat[start:stop] = np.asarray(out_c, dtype=work_dtype).reshape(
-                    (cnt, out_cols)
-                )
-        return tuple(o.reshape(out_shape) for o in out_flats)
+            for out_buf, out_c in zip(out_bufs, outs, strict=True):
+                if out_oriented:
+                    assert out_hshape is not None
+                    out_orient.from_canonical_into(
+                        np.asarray(out_c, dtype=work_dtype).reshape((cnt, *out_hshape)),
+                        out_buf[start:stop],
+                    )
+                else:
+                    out_buf[start:stop] = np.asarray(out_c, dtype=work_dtype).reshape(
+                        (cnt, out_cols)
+                    )
+        return tuple(o.reshape(out_shape) for o in out_bufs)
 
 
 def _run_slabbed_single(
@@ -586,6 +659,11 @@ def _run_slabbed_single(
     num_threads: int | None,
     missing_policy: str | None,
     kernel_fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    in_orient: RegularGridOrient = _IDENTITY_ORIENT,
+    out_orient: RegularGridOrient = _IDENTITY_ORIENT,
+    in_hshape: tuple[int, ...] | None = None,
+    out_hshape: tuple[int, ...] | None = None,
 ) -> np.ndarray:
     return _run_slabbed_fields(
         (moved,),
@@ -598,6 +676,10 @@ def _run_slabbed_single(
         missing_policy,
         1,
         kernel_fn,
+        in_orient=in_orient,
+        out_orient=out_orient,
+        in_hshape=in_hshape,
+        out_hshape=out_hshape,
     )[0]
 
 
@@ -612,6 +694,11 @@ def _run_slabbed_pair(
     num_threads: int | None,
     missing_policy: str | None,
     kernel_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]],
+    *,
+    in_orient: RegularGridOrient = _IDENTITY_ORIENT,
+    out_orient: RegularGridOrient = _IDENTITY_ORIENT,
+    in_hshape: tuple[int, ...] | None = None,
+    out_hshape: tuple[int, ...] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     uo, vo = _run_slabbed_fields(
         (u_moved, v_moved),
@@ -624,6 +711,10 @@ def _run_slabbed_pair(
         missing_policy,
         2,
         kernel_fn,
+        in_orient=in_orient,
+        out_orient=out_orient,
+        in_hshape=in_hshape,
+        out_hshape=out_hshape,
     )
     return uo, vo
 
@@ -1171,22 +1262,44 @@ def schmidt_rotate_winds(
         )
 
         if u_is_dask or v_is_dask:
+            fn = _load_native_fn("schmidt_rotate_winds")
+            pl = _native_pl(g)
+            caller_u_hshape = u_orient.caller_shape(u_hshape)
 
             def _rot_grid_blk(ub: np.ndarray, vb: np.ndarray) -> np.ndarray:
-                uo_b, vo_b = schmidt_rotate_winds(
-                    u_orient.to_canonical(np.asarray(ub)),
-                    u_orient.to_canonical(np.asarray(vb)),
-                    grid=g,
-                    rstret=c,
-                    lon_p=lp,
-                    lat_p=latp,
-                    inverse=use_inverse,
-                    scale_by_map_factor=bool(scale_by_map_factor),
-                    chunk_size=chunk_size,
-                    num_threads=num_threads,
+                ub_arr = np.asarray(ub)
+                vb_arr = np.asarray(vb)
+                blk_lead = ub_arr.shape[: ub_arr.ndim - len(u_hshape)]
+                uo_b, vo_b = _run_slabbed_pair(
+                    ub_arr,
+                    vb_arr,
+                    blk_lead,
+                    g.size,
+                    g.size,
+                    work_dtype,
+                    eff_chunk,
+                    num_threads,
+                    None,
+                    lambda us, vs: fn(
+                        us,
+                        vs,
+                        pl=pl,
+                        rstret=c,
+                        lon_p=lp,
+                        lat_p=latp,
+                        inverse=use_inverse,
+                        scale_by_map_factor=bool(scale_by_map_factor),
+                    ),
+                    in_orient=u_orient,
+                    out_orient=u_orient,
+                    in_hshape=u_hshape,
+                    out_hshape=u_hshape,
                 )
                 return np.stack(
-                    [u_orient.from_canonical(uo_b), u_orient.from_canonical(vo_b)],
+                    [
+                        uo_b.reshape(blk_lead + caller_u_hshape),
+                        vo_b.reshape(blk_lead + caller_u_hshape),
+                    ],
                     axis=0,
                 )
 
@@ -1194,7 +1307,7 @@ def schmidt_rotate_winds(
                 u_moved,
                 v_moved,
                 src_hndim=len(u_hshape),
-                out_cols=u_hshape,
+                out_cols=caller_u_hshape,
                 out_dtype=work_dtype,
                 eff_chunk=eff_chunk,
                 blk_fn=_rot_grid_blk,
@@ -1208,9 +1321,10 @@ def schmidt_rotate_winds(
         else:
             fn = _load_native_fn("schmidt_rotate_winds")
             pl = _native_pl(g)
+            caller_u_hshape = u_orient.caller_shape(u_hshape)
             uo_end, vo_end = _run_slabbed_pair(
-                u_orient.to_canonical(u_moved),
-                u_orient.to_canonical(v_moved),
+                u_moved,
+                v_moved,
                 u_lead,
                 g.size,
                 g.size,
@@ -1228,9 +1342,13 @@ def schmidt_rotate_winds(
                     inverse=use_inverse,
                     scale_by_map_factor=bool(scale_by_map_factor),
                 ),
+                in_orient=u_orient,
+                out_orient=u_orient,
+                in_hshape=u_hshape,
+                out_hshape=u_hshape,
             )
-            uo = u_orient.from_canonical(uo_end.reshape(u_lead + u_hshape))
-            vo = u_orient.from_canonical(vo_end.reshape(u_lead + u_hshape))
+            uo = uo_end.reshape(u_lead + caller_u_hshape)
+            vo = vo_end.reshape(u_lead + caller_u_hshape)
             uo_restored = uo if u_inv_perm is None else uo.transpose(*u_inv_perm)
             vo_restored = vo if v_inv_perm is None else vo.transpose(*v_inv_perm)
 
@@ -1489,30 +1607,47 @@ def schmidt_spectral_fit(
     )
 
     if is_dask:
+        fn = _load_native_fn("schmidt_spectral_fit")
+        pl = _native_pl(g)
+
+        def _fit_blk(blk: np.ndarray) -> np.ndarray:
+            arr_b = np.asarray(blk)
+            blk_lead = arr_b.shape[: arr_b.ndim - len(hshape)]
+            return _run_slabbed_single(
+                arr_b,
+                blk_lead,
+                g.size,
+                nspec2,
+                work_dtype,
+                eff_chunk,
+                num_threads,
+                missing_policy,
+                lambda slab: fn(
+                    slab,
+                    pl,
+                    trunc,
+                    rstret=c,
+                    lon_p=lp,
+                    lat_p=latp,
+                    map_factor_power=p_pow,
+                ),
+                in_orient=orient,
+                in_hshape=hshape,
+            )
+
         out_nd = _map_blocks_schmidt_single(
             moved,
             src_hndim=len(hshape),
             out_cols=(nspec2,),
             out_dtype=work_dtype,
             eff_chunk=eff_chunk,
-            blk_fn=lambda blk: schmidt_spectral_fit(
-                orient.to_canonical(np.asarray(blk)),
-                grid=g,
-                ntrunc=trunc,
-                rstret=c,
-                lon_p=lp,
-                lat_p=latp,
-                map_factor_power=p_pow,
-                missing_policy=missing_policy,
-                chunk_size=chunk_size,
-                num_threads=num_threads,
-            ),
+            blk_fn=_fit_blk,
         )
     else:
         fn = _load_native_fn("schmidt_spectral_fit")
         pl = _native_pl(g)
         out_nd = _run_slabbed_single(
-            orient.to_canonical(moved),
+            moved,
             leading_shape,
             g.size,
             nspec2,
@@ -1529,6 +1664,8 @@ def schmidt_spectral_fit(
                 lat_p=latp,
                 map_factor_power=p_pow,
             ),
+            in_orient=orient,
+            in_hshape=hshape,
         )
 
     if da is None:
@@ -1802,30 +1939,48 @@ def schmidt_spectral_regrid(
         leading_shape=lead_shape,
     )
 
+    out_orient_regrid = orient if preserve_orient else _IDENTITY_ORIENT
+    out_hshape_regrid = out_orient_regrid.caller_shape(tgt_hshape)
     if is_dask:
+        fn = _load_native_fn("schmidt_spectral_regrid")
+        src_pl = _native_pl(src_g)
+        tgt_pl = _native_pl(tgt_g)
 
         def _regrid_blk(blk: np.ndarray) -> np.ndarray:
-            out_b = schmidt_spectral_regrid(
-                orient.to_canonical(np.asarray(blk)),
-                source_grid=src_g,
-                target_grid=tgt_g,
-                src_rstret=c1,
-                src_lon_p=lp1,
-                src_lat_p=latp1,
-                tgt_rstret=c2,
-                tgt_lon_p=lp2,
-                tgt_lat_p=latp2,
-                ntrunc=trunc,
-                missing_policy=missing_policy,
-                chunk_size=chunk_size,
-                num_threads=num_threads,
+            arr_b = np.asarray(blk)
+            blk_lead = arr_b.shape[: arr_b.ndim - len(src_hshape)]
+            out_b = _run_slabbed_single(
+                arr_b,
+                blk_lead,
+                src_g.size,
+                tgt_g.size,
+                work_dtype,
+                eff_chunk,
+                num_threads,
+                missing_policy,
+                lambda slab: fn(
+                    slab,
+                    src_pl,
+                    tgt_pl,
+                    trunc,
+                    src_rstret=c1,
+                    src_lon_p=lp1,
+                    src_lat_p=latp1,
+                    tgt_rstret=c2,
+                    tgt_lon_p=lp2,
+                    tgt_lat_p=latp2,
+                ),
+                in_orient=orient,
+                out_orient=out_orient_regrid,
+                in_hshape=src_hshape,
+                out_hshape=tgt_hshape,
             )
-            return orient.from_canonical(out_b) if preserve_orient else out_b
+            return out_b.reshape(blk_lead + out_hshape_regrid)
 
         out_nd = _map_blocks_schmidt_single(
             moved,
             src_hndim=len(src_hshape),
-            out_cols=tgt_hshape,
+            out_cols=out_hshape_regrid,
             out_dtype=work_dtype,
             eff_chunk=eff_chunk,
             blk_fn=_regrid_blk,
@@ -1835,7 +1990,7 @@ def schmidt_spectral_regrid(
         src_pl = _native_pl(src_g)
         tgt_pl = _native_pl(tgt_g)
         out_end = _run_slabbed_single(
-            orient.to_canonical(moved),
+            moved,
             lead_shape,
             src_g.size,
             tgt_g.size,
@@ -1855,10 +2010,12 @@ def schmidt_spectral_regrid(
                 tgt_lon_p=lp2,
                 tgt_lat_p=latp2,
             ),
+            in_orient=orient,
+            out_orient=out_orient_regrid,
+            in_hshape=src_hshape,
+            out_hshape=tgt_hshape,
         )
-        out_nd = out_end.reshape(lead_shape + tgt_hshape)
-        if preserve_orient:
-            out_nd = orient.from_canonical(out_nd)
+        out_nd = out_end.reshape(lead_shape + out_hshape_regrid)
 
     if da is None:
         return _move_horizontal_from_end(out_nd, tgt_hshape, orig_axes, len(src_hshape))
@@ -2014,37 +2171,60 @@ def schmidt_spectral_regrid_vector(
         leading_shape=u_lead,
     )
 
+    out_orient_vec = u_orient if preserve_orient else _IDENTITY_ORIENT
+    out_hshape_vec = out_orient_vec.caller_shape(tgt_hshape)
     if u_is_dask or v_is_dask:
+        fn = _load_native_fn("schmidt_spectral_regrid_vector")
+        src_pl = _native_pl(src_g)
+        tgt_pl = _native_pl(tgt_g)
 
         def _vec_blk(ub: np.ndarray, vb: np.ndarray) -> np.ndarray:
-            uo_b, vo_b = schmidt_spectral_regrid_vector(
-                u_orient.to_canonical(np.asarray(ub)),
-                u_orient.to_canonical(np.asarray(vb)),
-                source_grid=src_g,
-                target_grid=tgt_g,
-                src_rstret=c1,
-                src_lon_p=lp1,
-                src_lat_p=latp1,
-                tgt_rstret=c2,
-                tgt_lon_p=lp2,
-                tgt_lat_p=latp2,
-                src_frame=str(src_frame),
-                tgt_frame=str(tgt_frame),
-                ntrunc=trunc,
-                missing_policy=missing_policy,
-                chunk_size=chunk_size,
-                num_threads=num_threads,
+            ub_arr = np.asarray(ub)
+            vb_arr = np.asarray(vb)
+            blk_lead = ub_arr.shape[: ub_arr.ndim - len(u_hshape)]
+            uo_b, vo_b = _run_slabbed_pair(
+                ub_arr,
+                vb_arr,
+                blk_lead,
+                src_g.size,
+                tgt_g.size,
+                work_dtype,
+                eff_chunk,
+                num_threads,
+                missing_policy,
+                lambda us, vs: fn(
+                    us,
+                    vs,
+                    src_pl,
+                    tgt_pl,
+                    trunc,
+                    src_rstret=c1,
+                    src_lon_p=lp1,
+                    src_lat_p=latp1,
+                    tgt_rstret=c2,
+                    tgt_lon_p=lp2,
+                    tgt_lat_p=latp2,
+                    src_frame=str(src_frame),
+                    tgt_frame=str(tgt_frame),
+                ),
+                in_orient=u_orient,
+                out_orient=out_orient_vec,
+                in_hshape=u_hshape,
+                out_hshape=tgt_hshape,
             )
-            if preserve_orient:
-                uo_b = u_orient.from_canonical(uo_b)
-                vo_b = u_orient.from_canonical(vo_b)
-            return np.stack([uo_b, vo_b], axis=0)
+            return np.stack(
+                [
+                    uo_b.reshape(blk_lead + out_hshape_vec),
+                    vo_b.reshape(blk_lead + out_hshape_vec),
+                ],
+                axis=0,
+            )
 
         uo_nd, vo_nd = _map_blocks_schmidt_pair(
             u_moved,
             v_moved,
             src_hndim=len(u_hshape),
-            out_cols=tgt_hshape,
+            out_cols=out_hshape_vec,
             out_dtype=work_dtype,
             eff_chunk=eff_chunk,
             blk_fn=_vec_blk,
@@ -2054,8 +2234,8 @@ def schmidt_spectral_regrid_vector(
         src_pl = _native_pl(src_g)
         tgt_pl = _native_pl(tgt_g)
         uo_end, vo_end = _run_slabbed_pair(
-            u_orient.to_canonical(u_moved),
-            u_orient.to_canonical(v_moved),
+            u_moved,
+            v_moved,
             u_lead,
             src_g.size,
             tgt_g.size,
@@ -2078,12 +2258,13 @@ def schmidt_spectral_regrid_vector(
                 src_frame=str(src_frame),
                 tgt_frame=str(tgt_frame),
             ),
+            in_orient=u_orient,
+            out_orient=out_orient_vec,
+            in_hshape=u_hshape,
+            out_hshape=tgt_hshape,
         )
-        uo_nd = uo_end.reshape(u_lead + tgt_hshape)
-        vo_nd = vo_end.reshape(u_lead + tgt_hshape)
-        if preserve_orient:
-            uo_nd = u_orient.from_canonical(uo_nd)
-            vo_nd = u_orient.from_canonical(vo_nd)
+        uo_nd = uo_end.reshape(u_lead + out_hshape_vec)
+        vo_nd = vo_end.reshape(u_lead + out_hshape_vec)
 
     if u_da is None or v_da is None:
         return (
