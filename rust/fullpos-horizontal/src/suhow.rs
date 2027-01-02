@@ -1155,7 +1155,7 @@ fn suhow2_oob_err(src_idx: usize, mask_len: usize) -> FullposError {
     ))
 }
 
-fn suhow2_fixed<const K: usize>(
+fn suhow2_bilinear4(
     kl0: &[usize],
     weights: &[f64],
     source_mask: &[f64],
@@ -1163,11 +1163,11 @@ fn suhow2_fixed<const K: usize>(
 ) -> Result<()> {
     let mask_len = source_mask.len();
     for ((idx_row, w_row), out_row) in kl0
-        .chunks_exact(K)
-        .zip(weights.chunks_exact(K))
-        .zip(masked_weights.chunks_exact_mut(K))
+        .chunks_exact(4)
+        .zip(weights.chunks_exact(4))
+        .zip(masked_weights.chunks_exact_mut(4))
     {
-        let mut tmp = [0.0_f64; K];
+        let mut tmp = [0.0_f64; 4];
         let mut sum = 0.0_f64;
         let mut abs_sum = 0.0_f64;
         for ((&src_idx, &w), slot) in idx_row.iter().zip(w_row.iter()).zip(tmp.iter_mut()) {
@@ -1209,11 +1209,10 @@ fn suhow2_generic(
             let m = *source_mask
                 .get(src_idx)
                 .ok_or_else(|| suhow2_oob_err(src_idx, mask_len))?;
-            if m > 0.0 {
-                *dst = w;
-                sum += w;
-                abs_sum += w.abs();
-            }
+            let vw = if m > 0.0 { w } else { 0.0 };
+            *dst = vw;
+            sum += vw;
+            abs_sum += vw.abs();
         }
         if is_stable_renorm_wsum(sum, abs_sum) {
             let inv = 1.0 / sum;
@@ -1254,16 +1253,16 @@ pub fn suhow2(base: &Suhow1Weights, source_mask: &[f64]) -> Result<Suhow2Weights
         });
     }
 
-    match kbinl {
-        4 => suhow2_fixed::<4>(&base.kl0, &base.weights, source_mask, &mut masked_weights)?,
-        12 => suhow2_fixed::<12>(&base.kl0, &base.weights, source_mask, &mut masked_weights)?,
-        _ => suhow2_generic(
+    if kbinl == 4 {
+        suhow2_bilinear4(&base.kl0, &base.weights, source_mask, &mut masked_weights)?;
+    } else {
+        suhow2_generic(
             kbinl,
             &base.kl0,
             &base.weights,
             source_mask,
             &mut masked_weights,
-        )?,
+        )?;
     }
 
     Ok(Suhow2Weights {
