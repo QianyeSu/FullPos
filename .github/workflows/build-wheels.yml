@@ -42,10 +42,15 @@ jobs:
     name: Preflight version & tag check
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      docker_x86_64: ${{ steps.docker_changes.outputs.docker_x86_64 }}
+      docker_aarch64: ${{ steps.docker_changes.outputs.docker_aarch64 }}
+      docker_matrix: ${{ steps.docker_changes.outputs.docker_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Verify Cargo.toml version matches release tag
         shell: bash
@@ -77,6 +82,118 @@ jobs:
           else:
               print(f"PREFLIGHT_NON_RELEASE_OK version={cargo_ver}")
           PY
+
+      - name: Detect changed Linux Dockerfiles
+        id: docker_changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json, os, pathlib, subprocess
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          base_ref = os.environ.get("BASE_REF", "")
+
+          x86_64_changed = False
+          aarch64_changed = False
+
+          if event_name == "pull_request" and base_ref:
+              raw = subprocess.check_output(
+                  ["git", "diff", "--name-only", "--no-renames", f"origin/{base_ref}...HEAD"],
+                  text=True,
+              )
+              for line in raw.splitlines():
+                  path = line.strip()
+                  if not path.startswith("docker/"):
+                      continue
+                  if path == "docker/Dockerfile.manylinux2014_x86_64":
+                      x86_64_changed = True
+                  elif path == "docker/Dockerfile.manylinux2014_aarch64":
+                      aarch64_changed = True
+                  else:
+                      x86_64_changed = True
+                      aarch64_changed = True
+
+          matrix = []
+          if x86_64_changed:
+              matrix.append(
+                  {
+                      "arch": "x86_64",
+                      "runner": "ubuntu-24.04",
+                      "dockerfile": "docker/Dockerfile.manylinux2014_x86_64",
+                      "image": "fullpos-manylinux2014-x86_64:local",
+                  }
+              )
+          if aarch64_changed:
+              matrix.append(
+                  {
+                      "arch": "aarch64",
+                      "runner": "ubuntu-24.04-arm",
+                      "dockerfile": "docker/Dockerfile.manylinux2014_aarch64",
+                      "image": "fullpos-manylinux2014-aarch64:local",
+                  }
+              )
+
+          outputs = {
+              "docker_x86_64": "true" if x86_64_changed else "false",
+              "docker_aarch64": "true" if aarch64_changed else "false",
+              "docker_matrix": json.dumps(matrix, separators=(",", ":")),
+          }
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with pathlib.Path(gh_out).open("a", encoding="utf-8") as fh:
+                  for key, value in outputs.items():
+                      fh.write(f"{key}={value}\n")
+          print(
+              f"DOCKER_CHANGES x86_64={outputs['docker_x86_64']} "
+              f"aarch64={outputs['docker_aarch64']} "
+              f"targets={len(matrix)}"
+          )
+          PY
+
+  validate_docker:
+    name: Validate Linux Docker image (manylinux2014 ${{ matrix.arch }})
+    needs: preflight
+    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && (needs.preflight.outputs.docker_x86_64 == 'true' || needs.preflight.outputs.docker_aarch64 == 'true')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.preflight.outputs.docker_matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and verify manylinux2014 ${{ matrix.arch }} image
+        shell: bash
+        env:
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if docker build \
+              -f "$DOCKERFILE" \
+              -t "$IMAGE" \
+              docker; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          docker run --rm "$IMAGE" bash -euxo pipefail -c '
+            rustc --version
+            cargo --version
+            /opt/python/cp312-cp312/bin/python --version
+            /opt/python/cp312-cp312/bin/maturin --version
+          '
 
   build_linux:
     name: Build Linux wheels (manylinux2014 x86_64)
