@@ -28,8 +28,8 @@ use crate::pp_chain::{ppsta_t_fast_with_tc, should_parallelize};
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, finite_positive_surface_pressure_range,
     reset_vec_with, take_or_clone_vec, validate_hybrid_coeffs, validate_hybrid_monotonicity_range,
-    ChunkSeamState, FloatSlice, HydrostaticStreamState, RowBuf, StreamDirection,
-    StreamingAccumulator, StreamingMemoryEstimate,
+    validate_top_pressure_pa, ChunkSeamState, FloatSlice, HydrostaticStreamState, RowBuf,
+    StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::weather::{
     cloud_threshold_hits, effective_ptype_temp, freezing_crossing_accept,
@@ -2432,11 +2432,7 @@ impl StreamingPrecipitationTypeAccumulator {
         let thermo = resolve_custom_thermo(Some(&constants))?;
         let thresholds = options.thresholds.unwrap_or_default();
         thresholds.validate()?;
-        if !options.top_pressure_pa.is_finite() || options.top_pressure_pa < 0.0 {
-            return Err(FullposError::InvalidArgument(
-                "top_pressure_pa must be non-negative and finite".to_string(),
-            ));
-        }
+        validate_top_pressure_pa(options.top_pressure_pa)?;
         if !options.precip_threshold.is_finite() {
             return Err(FullposError::InvalidArgument(
                 "precip_threshold must be finite".to_string(),
@@ -3143,6 +3139,7 @@ impl StreamingCapeCinAccumulator {
         }
         let bounds = CapeBounds::from_runtime_config();
         bounds.validate()?;
+        validate_top_pressure_pa(top_pressure_pa)?;
         let hydro = HydrostaticStreamState::new_hybrid_tolerant(ak, bk, ps, orog, constants)?;
         let ncol = hydro.ncol();
         let nlev = hydro.nlev();
@@ -7699,5 +7696,66 @@ mod tests {
             2,
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_cape_and_ptype_validate_top_pressure_pa() {
+        let tc = ThermodynamicConstants::default();
+        let ak = [0.0, 20_000.0, 10_000.0, 0.0];
+        let bk = [0.0, 0.1, 0.5, 1.0];
+        let ps = [101_325.0];
+        let cape_cfg = CapeConfig {
+            cape_type: 1,
+            ..CapeConfig::default()
+        };
+
+        for bad_top in [f64::NAN, -1.0, -0.001, f64::INFINITY, f64::NEG_INFINITY] {
+            let err_cape = StreamingCapeCinAccumulator::new_hybrid(
+                &ak, &bk, &ps, None, cape_cfg, bad_top, tc, 8,
+            )
+            .expect_err("StreamingCapeCinAccumulator must reject invalid top_pressure_pa");
+            assert!(
+                matches!(&err_cape, FullposError::InvalidArgument(msg) if msg.contains("top_pressure_pa")),
+                "unexpected CAPE error: {err_cape:?}"
+            );
+
+            let err_ptype = StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+                &ak,
+                &bk,
+                &ps,
+                PtypeOptions {
+                    top_pressure_pa: bad_top,
+                    ..PtypeOptions::default()
+                },
+                8,
+            )
+            .expect_err(
+                "StreamingPrecipitationTypeAccumulator must reject invalid top_pressure_pa",
+            );
+            assert!(
+                matches!(&err_ptype, FullposError::InvalidArgument(msg) if msg.contains("top_pressure_pa")),
+                "unexpected ptype error: {err_ptype:?}"
+            );
+        }
+
+        for good_top in [0.0, 10_000.0, 50_000.0] {
+            assert!(StreamingCapeCinAccumulator::new_hybrid(
+                &ak, &bk, &ps, None, cape_cfg, good_top, tc, 8
+            )
+            .is_ok());
+            assert!(
+                StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+                    &ak,
+                    &bk,
+                    &ps,
+                    PtypeOptions {
+                        top_pressure_pa: good_top,
+                        ..PtypeOptions::default()
+                    },
+                    8,
+                )
+                .is_ok()
+            );
+        }
     }
 }

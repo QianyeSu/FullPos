@@ -32,10 +32,9 @@ use crate::pp_chain::{
     ppuv_linear_point, should_parallelize, PpExtrapConfig,
 };
 use crate::stream_state::{
-    ensure_not_consumed, fmax_fast, fmin_fast, prepare_hybrid_geom,
-    prepare_hybrid_geom_tolerant_checked, reset_vec_with, validate_hybrid_coeffs, ChunkSeamState,
-    FloatSlice, HydrostaticStreamState, RowBuf, StreamDirection, StreamingAccumulator,
-    StreamingMemoryEstimate,
+    ensure_not_consumed, fmax_fast, fmin_fast, prepare_hybrid_geom, reset_vec_with,
+    validate_hybrid_coeffs, validate_hybrid_stream_grid, ChunkSeamState, FloatSlice,
+    HydrostaticStreamState, RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 
 #[inline]
@@ -1877,24 +1876,9 @@ impl StreamingVerticalInterpAccumulator {
     ) -> Result<Self> {
         constants.validate()?;
         extrap.validate()?;
-        if ak.len() != bk.len() || ak.len() < 2 {
-            return Err(FullposError::InvalidArgument(
-                "ak/bk must have matching lengths >= 2".to_string(),
-            ));
-        }
-        let nlev = ak.len() - 1;
-        let ncol = ps.len();
-        if ncol == 0 {
-            validate_hybrid_coeffs(ak, bk, nlev)?;
-        } else {
-            let (core, _has_invalid_ps) =
-                prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
-            if core.reversed {
-                return Err(FullposError::InvalidArgument(
-                    "StreamingVerticalInterpAccumulator requires top-to-bottom (increasing pressure) hybrid coefficients (ak, bk)".to_string(),
-                ));
-            }
-        }
+        let grid = validate_hybrid_stream_grid(ak, bk, ps, 2, true, false)?;
+        let nlev = grid.nlev;
+        let ncol = grid.ncol;
         let expected_tgt = if target_is_1d { nout } else { ncol * nout };
         if target_pressures.len() != expected_tgt {
             return Err(FullposError::DimensionMismatch {
@@ -6920,6 +6904,144 @@ mod streaming_remap_parity_tests {
                 assert!(u_c.is_empty());
                 assert!(v_c.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn test_vertical_interp_rejects_nlev_lt_2_and_zero_col_non_monotonic() {
+        let tc = ThermodynamicConstants::default();
+        let targets = [50_000.0_f64, 85_000.0];
+        let all_modes = [
+            VerticalStreamInterpMode::Ppq,
+            VerticalStreamInterpMode::Ppt { extrapolate: true },
+            VerticalStreamInterpMode::Ppuv,
+            VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+        ];
+
+        // nlev == 1 must be rejected across all four modes (parity with monolithic pressure_pp*)
+        let ak_1lev = [0.0_f64, 0.0];
+        let bk_1lev = [0.0_f64, 1.0];
+        let ps_1col = [101_325.0_f64];
+        let orog_1col = [0.0_f64];
+        for mode in all_modes {
+            let orog = matches!(mode, VerticalStreamInterpMode::Ppgeop { .. })
+                .then_some(orog_1col.as_slice());
+            let err = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_1lev,
+                &bk_1lev,
+                &ps_1col,
+                orog,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .expect_err("nlev == 1 must be rejected");
+            assert!(matches!(err, FullposError::InvalidArgument(_)));
+        }
+
+        // Verify parity with monolithic pressure_pp* on nlev == 1
+        let f1 = [280.0_f64];
+        let extrap = PpExtrapConfig::default();
+        assert!(matches!(
+            crate::pp_chain::pressure_ppq(&f1, 1, 1, &ak_1lev, &bk_1lev, &ps_1col, &targets),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            crate::pp_chain::pressure_ppt_with_config(
+                &f1, 1, 1, &ak_1lev, &bk_1lev, &ps_1col, &targets, None, &extrap
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            crate::pp_chain::pressure_ppuv(&f1, &f1, 1, 1, &ak_1lev, &bk_1lev, &ps_1col, &targets),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            crate::pp_chain::pressure_ppgeop_with_config(
+                &f1, None, 1, 1, &orog_1col, &ak_1lev, &bk_1lev, &ps_1col, &targets, true, None,
+                &extrap
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        // Non-monotonic and reversed grids must be rejected even when ncol == 0
+        let ps_empty: [f64; 0] = [];
+        let ak_bad = [0.0_f64, 40_000.0, 20_000.0, 0.0];
+        let bk_bad = [0.0_f64, 0.2, 0.1, 1.0];
+        let ak_rev = [0.0_f64, 10_000.0, 20_000.0, 0.0];
+        let bk_rev = [1.0_f64, 0.5, 0.1, 0.0];
+        for mode in all_modes {
+            let err_bad = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_bad,
+                &bk_bad,
+                &ps_empty,
+                None,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .expect_err("non-monotonic ak/bk must be rejected at ncol == 0");
+            assert!(matches!(err_bad, FullposError::InvalidArgument(_)));
+
+            let err_rev = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_rev,
+                &bk_rev,
+                &ps_empty,
+                None,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .expect_err("reversed ak/bk must be rejected at ncol == 0");
+            assert!(matches!(err_rev, FullposError::InvalidArgument(_)));
+        }
+
+        // Valid boundary: nlev == 2 with both non-empty and ncol == 0 monotonic top-down grids
+        let ak_2lev = [0.0_f64, 20_000.0, 0.0];
+        let bk_2lev = [0.0_f64, 0.3, 1.0];
+        for mode in all_modes {
+            let orog = matches!(mode, VerticalStreamInterpMode::Ppgeop { .. })
+                .then_some(orog_1col.as_slice());
+            assert!(StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_2lev,
+                &bk_2lev,
+                &ps_1col,
+                orog,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .is_ok());
+            assert!(StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+                mode,
+                &ak_2lev,
+                &bk_2lev,
+                &ps_empty,
+                None,
+                &targets,
+                true,
+                targets.len(),
+                tc,
+                PpExtrapConfig::default(),
+                8,
+            )
+            .is_ok());
         }
     }
 }
