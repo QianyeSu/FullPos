@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._column_layout import stitch_target_into
 from .._units import convert_to_si
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
 from ..errors import FullposDimensionError
@@ -527,13 +528,20 @@ def _compute_fpps_target_ps_da(
             constants=constants,
         )
     else:
+        ps_flat = flatten_surface_columns(ps_aligned)
+        if t_da.size == 0:
+            if t_da.sizes[hybrid_dim] < 2:
+                raise ValueError(
+                    f"fpps_terrain_ps requires nlev >= 2, got {t_da.sizes[hybrid_dim]}"
+                )
+            validate_hybrid_ab_tolerant(request_ak, request_bk, ps_flat)
         ps_out = (
             get_native_module()
             .fpps_terrain_ps(
                 flatten_hybrid_columns(t_da, hybrid_dim),
                 request_ak,
                 request_bk,
-                flatten_surface_columns(ps_aligned),
+                ps_flat,
                 flatten_surface_columns(oro1_aligned),
                 flatten_surface_columns(oro2_aligned),
                 q=None
@@ -735,6 +743,13 @@ def _interpolate_model_levels_apache(
         t_block = slice_aligned(t, selection)
         ps_flat = flatten_surface_columns(slice_aligned(ps_da, selection))
         tps_flat = flatten_surface_columns(slice_aligned(tps_da, selection))
+        if t_block.size == 0:
+            if t_block.sizes[hybrid_dim] < 2:
+                raise ValueError(
+                    f"APACHE model-level interpolation requires nlev >= 2, got {t_block.sizes[hybrid_dim]}"
+                )
+            validate_hybrid_ab_tolerant(request.source_ak, request.source_bk, ps_flat)
+            validate_hybrid_ab_tolerant(request.target_ak, request.target_bk, tps_flat)
         oro1_flat = (
             None
             if oro1_da is None
@@ -804,9 +819,8 @@ def _interpolate_model_levels_apache(
         else:
             target = output_selection(selection, t, hybrid_dim=hybrid_dim, nlevels=nout)
             for name, native_arr in pairs:
-                output_values[name][target] = unflatten_output_columns(
-                    native_arr, t_block, hybrid_dim, nout
-                )
+                unflat = unflatten_output_columns(native_arr, t_block, hybrid_dim, nout)
+                stitch_target_into(output_values[name], unflat, target)
 
     return {
         name: _wrap_model_level_output(

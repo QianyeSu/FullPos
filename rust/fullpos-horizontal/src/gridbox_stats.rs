@@ -23,8 +23,8 @@
 
 use std::sync::{Arc, OnceLock};
 
+use fullpos_core::streaming::{par_chunks_mut, par_chunks_mut_with_scratch};
 use fullpos_core::{runtime_config, FullposError, Result, PAR_WORK_THRESHOLD};
-use rayon::prelude::*;
 
 use crate::conservative::{global_conservative_cache, ConservativeGrid, ConservativePlan};
 use crate::nonlinear::MissingValueMode;
@@ -408,59 +408,56 @@ impl GridBoxStatsPlan {
         if nfields > 1 && should_parallelize(total_work) {
             let par_inner = nfields < n_threads && field_work >= PAR_WORK_THRESHOLD;
             if par_inner {
-                out.par_chunks_exact_mut(n_tgt)
-                    .zip(values.par_chunks_exact(n_src))
-                    .enumerate()
-                    .for_each(|(f, (out_f, src_f))| {
+                par_chunks_mut(&mut out, n_tgt, true, |start, out_f| {
+                    let f = start / n_tgt;
+                    let src_f = &values[f * n_src..(f + 1) * n_src];
+                    let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
+                    apply_field_into(
+                        row_ptr,
+                        col_idx,
+                        weights,
+                        n_tgt,
+                        src_f,
+                        mask_f,
+                        out_f,
+                        stat_kind,
+                        q,
+                        options,
+                        missing_mode,
+                        true,
+                    );
+                });
+            } else {
+                par_chunks_mut_with_scratch(
+                    &mut out,
+                    n_tgt,
+                    true,
+                    || StatScratch::for_stat(stat_kind, options.weighted_quantile),
+                    |start, out_f, scratch| {
+                        let f = start / n_tgt;
+                        let src_f = &values[f * n_src..(f + 1) * n_src];
                         let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
-                        apply_field_into(
+                        let (eff_mode, all_valid) =
+                            resolve_field_validity_for_stat(src_f, mask_f, missing_mode, stat_kind);
+                        eval_stats_range_with_mode(
                             row_ptr,
                             col_idx,
                             weights,
-                            n_tgt,
+                            false,
                             src_f,
                             mask_f,
                             out_f,
+                            0,
                             stat_kind,
                             q,
-                            options,
-                            missing_mode,
-                            true,
+                            options.disambiguate_max,
+                            options.weighted_quantile,
+                            eff_mode,
+                            all_valid,
+                            scratch,
                         );
-                    });
-            } else {
-                out.par_chunks_exact_mut(n_tgt)
-                    .zip(values.par_chunks_exact(n_src))
-                    .enumerate()
-                    .for_each_init(
-                        || StatScratch::for_stat(stat_kind, options.weighted_quantile),
-                        |scratch, (f, (out_f, src_f))| {
-                            let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, n_src);
-                            let (eff_mode, all_valid) = resolve_field_validity_for_stat(
-                                src_f,
-                                mask_f,
-                                missing_mode,
-                                stat_kind,
-                            );
-                            eval_stats_range_with_mode(
-                                row_ptr,
-                                col_idx,
-                                weights,
-                                false,
-                                src_f,
-                                mask_f,
-                                out_f,
-                                0,
-                                stat_kind,
-                                q,
-                                options.disambiguate_max,
-                                options.weighted_quantile,
-                                eff_mode,
-                                all_valid,
-                                scratch,
-                            );
-                        },
-                    );
+                    },
+                );
             }
         } else if nfields > 1 {
             let mut scratch = StatScratch::for_stat(stat_kind, options.weighted_quantile);
@@ -534,9 +531,12 @@ fn apply_field_into<T: ZeroAllocFloat>(
         let tile = (n_tgt / (fullpos_core::active_rayon_threads() * 4).max(1))
             .clamp(min_tile.min(max_tile), max_tile);
         if n_tgt > tile {
-            out.par_chunks_mut(tile).enumerate().for_each_init(
+            par_chunks_mut_with_scratch(
+                out,
+                tile,
+                true,
                 || StatScratch::for_stat(stat, options.weighted_quantile),
-                |scratch, (ti, chunk)| {
+                |start, chunk, scratch| {
                     eval_stats_range_with_mode(
                         row_ptr,
                         col_idx,
@@ -545,7 +545,7 @@ fn apply_field_into<T: ZeroAllocFloat>(
                         src,
                         src_mask,
                         chunk,
-                        ti * tile,
+                        start,
                         stat,
                         q,
                         options.disambiguate_max,

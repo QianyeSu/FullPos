@@ -42,11 +42,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use fullpos_core::streaming::{
+    balanced_chunk_size, par_chunks_mut, par_chunks_mut_2, par_chunks_mut_3, par_for_each_vec,
+};
 use fullpos_core::{
     fij_corner_to_z_lon, runtime_config, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder,
     Result,
 };
-use rayon::prelude::*;
 
 use crate::digest::Digest256;
 use crate::fe::{FeConnectivity, FeMesh};
@@ -79,7 +81,7 @@ const REGULAR_STRIP_ROWS: usize = 16;
 #[inline]
 fn adaptive_tile(n_items: usize) -> usize {
     let max_tile = runtime_config::nabla_tile_size();
-    (n_items / (fullpos_core::active_rayon_threads() * 4).max(1)).clamp(512.min(max_tile), max_tile)
+    balanced_chunk_size(n_items, 512, max_tile)
 }
 
 /// Shared 1-output parallel chunk driver (instantiated once per `T`, keeping binary size lean).
@@ -89,15 +91,9 @@ fn run_chunks_1<T: FullposFloat>(
     parallel: bool,
     f: &(dyn Fn(usize, &mut [T]) + Sync),
 ) {
-    if parallel {
-        out.par_chunks_mut(chunk_len)
-            .enumerate()
-            .for_each(|(c_idx, chunk)| f(c_idx, chunk));
-    } else {
-        for (c_idx, chunk) in out.chunks_mut(chunk_len).enumerate() {
-            f(c_idx, chunk);
-        }
-    }
+    par_chunks_mut(out, chunk_len, parallel, |start, chunk| {
+        f(start / chunk_len, chunk);
+    });
 }
 
 type DualSliceFn<'a, T> = dyn Fn(usize, &mut [T], &mut [T]) + Sync + 'a;
@@ -110,21 +106,9 @@ fn run_chunks_2<T: FullposFloat>(
     parallel: bool,
     f: &DualSliceFn<'_, T>,
 ) {
-    if parallel {
-        out_x
-            .par_chunks_mut(chunk_len)
-            .zip(out_y.par_chunks_mut(chunk_len))
-            .enumerate()
-            .for_each(|(c_idx, (cx, cy))| f(c_idx, cx, cy));
-    } else {
-        for (c_idx, (cx, cy)) in out_x
-            .chunks_mut(chunk_len)
-            .zip(out_y.chunks_mut(chunk_len))
-            .enumerate()
-        {
-            f(c_idx, cx, cy);
-        }
-    }
+    par_chunks_mut_2(out_x, out_y, chunk_len, parallel, |start, cx, cy| {
+        f(start / chunk_len, cx, cy);
+    });
 }
 
 /// Zero-allocation in-place 1-output parallel ring driver for `ReducedRingsPlan`.
@@ -151,13 +135,7 @@ fn run_rings_1<T: FullposFloat>(
             rem = tail;
         }
     }
-    if parallel {
-        slices.into_par_iter().for_each(|(r, dst)| f(r, dst));
-    } else {
-        for (r, dst) in slices {
-            f(r, dst);
-        }
-    }
+    par_for_each_vec(slices, parallel, |(r, dst)| f(r, dst));
 }
 
 /// Zero-allocation in-place 2-output parallel ring driver for `ReducedRingsPlan`.
@@ -191,13 +169,7 @@ fn run_rings_2<T: FullposFloat>(
             rem_y = ty;
         }
     }
-    if parallel {
-        slices.into_par_iter().for_each(|(r, dx, dy)| f(r, dx, dy));
-    } else {
-        for (r, dx, dy) in slices {
-            f(r, dx, dy);
-        }
-    }
+    par_for_each_vec(slices, parallel, |(r, dx, dy)| f(r, dx, dy));
 }
 
 #[inline]
@@ -764,55 +736,248 @@ fn add_or_push_scalar(row: &mut Vec<(u32, f64)>, col: u32, val: f64) {
     row.push((col, val));
 }
 
+/// Inline-capacity sparse row that avoids per-row heap allocations for typical mesh degrees
+/// (`<= CAP`) and spills to a heap `Vec` only for high-valence vertices.
+#[derive(Clone)]
+struct SmallRow<T: Copy, const CAP: usize> {
+    inline: [(u32, T); CAP],
+    inline_len: u8,
+    spill: Vec<(u32, T)>,
+}
+
+impl<T: Copy, const CAP: usize> SmallRow<T, CAP> {
+    #[inline]
+    fn new(zero: T) -> Self {
+        Self {
+            inline: [(0, zero); CAP],
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        if self.spill.is_empty() {
+            self.inline_len as usize
+        } else {
+            self.spill.len()
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(u32, T)] {
+        if self.spill.is_empty() {
+            &self.inline[..self.inline_len as usize]
+        } else {
+            &self.spill
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [(u32, T)] {
+        if self.spill.is_empty() {
+            &mut self.inline[..self.inline_len as usize]
+        } else {
+            &mut self.spill
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.inline_len = 0;
+        self.spill.clear();
+    }
+
+    #[inline]
+    fn push(&mut self, col: u32, val: T) {
+        if !self.spill.is_empty() {
+            self.spill.push((col, val));
+        } else if (self.inline_len as usize) < CAP {
+            self.inline[self.inline_len as usize] = (col, val);
+            self.inline_len += 1;
+        } else {
+            self.spill.reserve(CAP * 2);
+            self.spill.extend_from_slice(&self.inline[..CAP]);
+            self.spill.push((col, val));
+            self.inline_len = 0;
+        }
+    }
+
+    #[inline]
+    fn truncate(&mut self, new_len: usize) {
+        if self.spill.is_empty() {
+            self.inline_len = new_len.min(self.inline_len as usize) as u8;
+        } else {
+            self.spill.truncate(new_len);
+        }
+    }
+}
+
 #[inline]
-fn add_or_push_pair(row: &mut Vec<(u32, [f64; 2])>, col: u32, val: [f64; 2]) {
+fn add_or_push_small_scalar<const CAP: usize>(row: &mut SmallRow<f64, CAP>, col: u32, val: f64) {
+    if val == 0.0 {
+        return;
+    }
+    for entry in row.as_mut_slice() {
+        if entry.0 == col {
+            entry.1 += val;
+            return;
+        }
+    }
+    row.push(col, val);
+}
+
+#[inline]
+fn add_or_push_small_pair<const CAP: usize>(
+    row: &mut SmallRow<[f64; 2], CAP>,
+    col: u32,
+    val: [f64; 2],
+) {
     if val[0] == 0.0 && val[1] == 0.0 {
         return;
     }
-    for entry in row.iter_mut() {
+    for entry in row.as_mut_slice() {
         if entry.0 == col {
             entry.1[0] += val[0];
             entry.1[1] += val[1];
             return;
         }
     }
-    row.push((col, val));
+    row.push(col, val);
 }
 
-fn build_csr_scalar_from_rows(mut rows: Vec<Vec<(u32, f64)>>, drop_diag: bool) -> CsrScalar {
-    let nrows = rows.len();
-    let mut total_nnz = 0_usize;
-    for (row_idx, row) in rows.iter_mut().enumerate() {
+#[inline]
+fn sort_csr_slices_in_place<V: Copy>(cols: &mut [u32], vals: &mut [V]) {
+    let len = cols.len();
+    for i in 1..len {
+        let kc = cols[i];
+        let kw = vals[i];
+        let mut j = i;
+        while j > 0 && cols[j - 1] > kc {
+            cols[j] = cols[j - 1];
+            vals[j] = vals[j - 1];
+            j -= 1;
+        }
+        cols[j] = kc;
+        vals[j] = kw;
+    }
+}
+
+#[inline]
+fn sort_scalar_slices_in_place(cols: &mut [u32], vals: &mut [f64]) {
+    sort_csr_slices_in_place(cols, vals);
+}
+
+#[inline]
+fn sort_pair_slices_in_place(cols: &mut [u32], vals: &mut [[f64; 2]]) {
+    sort_csr_slices_in_place(cols, vals);
+}
+
+#[inline]
+fn coalesce_csr_slice<V: Copy>(
+    row_idx: usize,
+    row: &mut [(u32, V)],
+    drop_diag: bool,
+    add: fn(V, V) -> V,
+    is_nonzero: fn(V) -> bool,
+) -> usize {
+    let len = row.len();
+    if len <= 32 {
+        for i in 1..len {
+            let key = row[i];
+            let mut j = i;
+            while j > 0 && row[j - 1].0 > key.0 {
+                row[j] = row[j - 1];
+                j -= 1;
+            }
+            row[j] = key;
+        }
+    } else {
         row.sort_unstable_by_key(|&(c, _)| c);
-        let mut write = 0_usize;
-        let mut idx = 0_usize;
-        while idx < row.len() {
-            let col = row[idx].0;
-            let mut sum = row[idx].1;
+    }
+    let mut write = 0_usize;
+    let mut idx = 0_usize;
+    while idx < len {
+        let col = row[idx].0;
+        let mut sum = row[idx].1;
+        idx += 1;
+        while idx < len && row[idx].0 == col {
+            sum = add(sum, row[idx].1);
             idx += 1;
-            while idx < row.len() && row[idx].0 == col {
-                sum += row[idx].1;
-                idx += 1;
-            }
-            if sum != 0.0 && (!drop_diag || col as usize != row_idx) {
-                row[write] = (col, sum);
-                write += 1;
-            }
         }
-        row.truncate(write);
-        total_nnz += write;
+        if is_nonzero(sum) && (!drop_diag || col as usize != row_idx) {
+            row[write] = (col, sum);
+            write += 1;
+        }
     }
+    write
+}
+
+#[inline]
+fn coalesce_scalar_slice(row_idx: usize, row: &mut [(u32, f64)], drop_diag: bool) -> usize {
+    coalesce_csr_slice(row_idx, row, drop_diag, |a, b| a + b, |v| v != 0.0)
+}
+
+#[inline]
+fn coalesce_pair_slice(row_idx: usize, row: &mut [(u32, [f64; 2])], drop_diag: bool) -> usize {
+    coalesce_csr_slice(
+        row_idx,
+        row,
+        drop_diag,
+        |a, b| [a[0] + b[0], a[1] + b[1]],
+        |v| v[0] != 0.0 || v[1] != 0.0,
+    )
+}
+
+/// Finalize a pre-populated fixed-stride flat slab into compact CSR buffers via prefix sum
+/// and in-place compaction (zero double-buffering and O(1) heap allocations).
+fn finalize_fixed_stride_csr_raw<V: Copy>(
+    row_lens: &[u32],
+    mut col_idx: Vec<u32>,
+    mut w: Vec<V>,
+    stride: usize,
+) -> (Vec<u32>, Vec<u32>, Vec<V>) {
+    let nrows = row_lens.len();
     let mut row_ptr = Vec::with_capacity(nrows + 1);
-    let mut col_idx = Vec::with_capacity(total_nnz);
-    let mut w = Vec::with_capacity(total_nnz);
-    row_ptr.push(0);
-    for row in &rows {
-        for &(c, val) in row {
-            col_idx.push(c);
-            w.push(val);
-        }
-        row_ptr.push(col_idx.len() as u32);
+    row_ptr.push(0_u32);
+    let mut total_nnz = 0_usize;
+    for &len in row_lens {
+        total_nnz += len as usize;
+        row_ptr.push(total_nnz as u32);
     }
+    if total_nnz < nrows * stride {
+        let mut dst = 0_usize;
+        let mut first_gap = 0_usize;
+        while first_gap < nrows && row_lens[first_gap] as usize == stride {
+            dst += stride;
+            first_gap += 1;
+        }
+        for (r, &len_u32) in row_lens.iter().enumerate().skip(first_gap) {
+            let len = len_u32 as usize;
+            if len > 0 {
+                let src = r * stride;
+                col_idx.copy_within(src..src + len, dst);
+                w.copy_within(src..src + len, dst);
+                dst += len;
+            }
+        }
+    }
+    col_idx.truncate(total_nnz);
+    w.truncate(total_nnz);
+    if col_idx.capacity() > total_nnz + (total_nnz / 8).max(4096) {
+        col_idx.shrink_to_fit();
+        w.shrink_to_fit();
+    }
+    (row_ptr, col_idx, w)
+}
+
+fn finalize_fixed_stride_csr_scalar(
+    row_lens: &[u32],
+    col_idx: Vec<u32>,
+    w: Vec<f64>,
+    stride: usize,
+) -> CsrScalar {
+    let (row_ptr, col_idx, w) = finalize_fixed_stride_csr_raw(row_lens, col_idx, w, stride);
     CsrScalar {
         row_ptr,
         col_idx,
@@ -820,42 +985,13 @@ fn build_csr_scalar_from_rows(mut rows: Vec<Vec<(u32, f64)>>, drop_diag: bool) -
     }
 }
 
-fn build_csr_pair_from_rows(mut rows: Vec<Vec<(u32, [f64; 2])>>, drop_diag: bool) -> CsrPair {
-    let nrows = rows.len();
-    let mut total_nnz = 0_usize;
-    for (row_idx, row) in rows.iter_mut().enumerate() {
-        row.sort_unstable_by_key(|&(c, _)| c);
-        let mut write = 0_usize;
-        let mut idx = 0_usize;
-        while idx < row.len() {
-            let col = row[idx].0;
-            let mut s0 = row[idx].1[0];
-            let mut s1 = row[idx].1[1];
-            idx += 1;
-            while idx < row.len() && row[idx].0 == col {
-                s0 += row[idx].1[0];
-                s1 += row[idx].1[1];
-                idx += 1;
-            }
-            if (s0 != 0.0 || s1 != 0.0) && (!drop_diag || col as usize != row_idx) {
-                row[write] = (col, [s0, s1]);
-                write += 1;
-            }
-        }
-        row.truncate(write);
-        total_nnz += write;
-    }
-    let mut row_ptr = Vec::with_capacity(nrows + 1);
-    let mut col_idx = Vec::with_capacity(total_nnz);
-    let mut w = Vec::with_capacity(total_nnz);
-    row_ptr.push(0);
-    for row in &rows {
-        for &(c, val) in row {
-            col_idx.push(c);
-            w.push(val);
-        }
-        row_ptr.push(col_idx.len() as u32);
-    }
+fn finalize_fixed_stride_csr_pair(
+    row_lens: &[u32],
+    col_idx: Vec<u32>,
+    w: Vec<[f64; 2]>,
+    stride: usize,
+) -> CsrPair {
+    let (row_ptr, col_idx, w) = finalize_fixed_stride_csr_raw(row_lens, col_idx, w, stride);
     CsrPair {
         row_ptr,
         col_idx,
@@ -863,20 +999,169 @@ fn build_csr_pair_from_rows(mut rows: Vec<Vec<(u32, [f64; 2])>>, drop_diag: bool
     }
 }
 
-/// Permute row & column indices of a `CsrPair` using `perm[old] = new`.
-fn permute_csr_pair(csr: &CsrPair, perm: &[u32]) -> CsrPair {
-    let n = perm.len();
-    let mut rows: Vec<Vec<(u32, [f64; 2])>> = vec![Vec::new(); n];
-    for (old_r, &new_r_u32) in perm.iter().enumerate() {
-        let s = csr.row_ptr[old_r] as usize;
-        let e = csr.row_ptr[old_r + 1] as usize;
-        let dst = &mut rows[new_r_u32 as usize];
-        dst.reserve(e - s);
-        for p in s..e {
-            dst.push((perm[csr.col_idx[p] as usize], csr.w[p]));
+type CsrChunkTask<'a, V> = (usize, usize, &'a mut [u32], &'a mut [V]);
+
+fn split_csr_row_tasks<'a, V>(
+    row_ptr: &[u32],
+    col_idx: &'a mut [u32],
+    w: &'a mut [V],
+    nrows: usize,
+    tile: usize,
+) -> Vec<CsrChunkTask<'a, V>> {
+    let mut col_rest = col_idx;
+    let mut w_rest = w;
+    let mut tasks = Vec::with_capacity(nrows.div_ceil(tile));
+    let mut r_start = 0_usize;
+    while r_start < nrows {
+        let r_end = (r_start + tile).min(nrows);
+        let chunk_nnz = (row_ptr[r_end] - row_ptr[r_start]) as usize;
+        let (c_head, c_tail) = col_rest.split_at_mut(chunk_nnz);
+        let (w_head, w_tail) = w_rest.split_at_mut(chunk_nnz);
+        col_rest = c_tail;
+        w_rest = w_tail;
+        tasks.push((r_start, r_end, c_head, w_head));
+        r_start = r_end;
+    }
+    tasks
+}
+
+fn build_csr_from_small_rows_raw<V: Copy + Send + Sync, const CAP: usize>(
+    mut rows: Vec<SmallRow<V, CAP>>,
+    zero: V,
+    coalesce: fn(usize, &mut [(u32, V)], bool) -> usize,
+    drop_diag: bool,
+) -> (Vec<u32>, Vec<u32>, Vec<V>) {
+    let nrows = rows.len();
+    let parallel = should_parallelize(nrows);
+    let tile = adaptive_tile(nrows);
+    par_chunks_mut(&mut rows, tile, parallel, |r_start, chunk| {
+        for (offset, row) in chunk.iter_mut().enumerate() {
+            let new_len = coalesce(r_start + offset, row.as_mut_slice(), drop_diag);
+            row.truncate(new_len);
+        }
+    });
+    let mut row_ptr = Vec::with_capacity(nrows + 1);
+    row_ptr.push(0_u32);
+    let mut total_nnz = 0_usize;
+    for row in &rows {
+        total_nnz += row.len();
+        row_ptr.push(total_nnz as u32);
+    }
+    let mut col_idx = vec![0_u32; total_nnz];
+    let mut w = vec![zero; total_nnz];
+    if parallel && total_nnz > 0 {
+        let tasks = split_csr_row_tasks(&row_ptr, &mut col_idx, &mut w, nrows, tile);
+        par_for_each_vec(tasks, true, |(r_start, r_end, c_slice, w_slice)| {
+            let mut pos = 0_usize;
+            for row in &rows[r_start..r_end] {
+                for &(c, val) in row.as_slice() {
+                    c_slice[pos] = c;
+                    w_slice[pos] = val;
+                    pos += 1;
+                }
+            }
+        });
+    } else {
+        let mut pos = 0_usize;
+        for row in &rows {
+            for &(c, val) in row.as_slice() {
+                col_idx[pos] = c;
+                w[pos] = val;
+                pos += 1;
+            }
         }
     }
-    build_csr_pair_from_rows(rows, false)
+    (row_ptr, col_idx, w)
+}
+
+fn build_csr_scalar_from_small_rows<const CAP: usize>(
+    rows: Vec<SmallRow<f64, CAP>>,
+    drop_diag: bool,
+) -> CsrScalar {
+    let (row_ptr, col_idx, w) =
+        build_csr_from_small_rows_raw(rows, 0.0_f64, coalesce_scalar_slice, drop_diag);
+    CsrScalar {
+        row_ptr,
+        col_idx,
+        w,
+    }
+}
+
+fn build_csr_pair_from_small_rows<const CAP: usize>(
+    rows: Vec<SmallRow<[f64; 2], CAP>>,
+    drop_diag: bool,
+) -> CsrPair {
+    let (row_ptr, col_idx, w) =
+        build_csr_from_small_rows_raw(rows, [0.0_f64; 2], coalesce_pair_slice, drop_diag);
+    CsrPair {
+        row_ptr,
+        col_idx,
+        w,
+    }
+}
+
+/// Permute row & column indices of a `CsrPair` directly in flat CSR buffers using `perm[old] = new`
+/// with zero per-row heap allocations.
+fn permute_csr_pair(csr: &CsrPair, perm: &[u32]) -> CsrPair {
+    let n = perm.len();
+    let nnz = csr.col_idx.len();
+    let mut inv_perm = vec![0_u32; n];
+    let mut new_row_ptr = vec![0_u32; n + 1];
+    for (old_r, &new_r_u32) in perm.iter().enumerate() {
+        let new_r = new_r_u32 as usize;
+        inv_perm[new_r] = old_r as u32;
+        new_row_ptr[new_r + 1] = csr.row_ptr[old_r + 1] - csr.row_ptr[old_r];
+    }
+    for r in 0..n {
+        new_row_ptr[r + 1] += new_row_ptr[r];
+    }
+    let mut new_col_idx = vec![0_u32; nnz];
+    let mut new_w = vec![[0.0_f64; 2]; nnz];
+
+    let remap_chunk = |r_start: usize, r_end: usize, c_dst: &mut [u32], w_dst: &mut [[f64; 2]]| {
+        let base = new_row_ptr[r_start] as usize;
+        let mut sort_buf: Vec<(u32, [f64; 2])> = Vec::new();
+        for new_r in r_start..r_end {
+            let old_r = inv_perm[new_r] as usize;
+            let old_s = csr.row_ptr[old_r] as usize;
+            let old_e = csr.row_ptr[old_r + 1] as usize;
+            let len = old_e - old_s;
+            let dst_s = (new_row_ptr[new_r] as usize) - base;
+            let row_c = &mut c_dst[dst_s..dst_s + len];
+            let row_w = &mut w_dst[dst_s..dst_s + len];
+            for k in 0..len {
+                row_c[k] = perm[csr.col_idx[old_s + k] as usize];
+                row_w[k] = csr.w[old_s + k];
+            }
+            if len <= 32 {
+                sort_pair_slices_in_place(row_c, row_w);
+            } else {
+                sort_buf.clear();
+                sort_buf.extend((0..len).map(|k| (row_c[k], row_w[k])));
+                sort_buf.sort_unstable_by_key(|&(c, _)| c);
+                for (k, &(c, wv)) in sort_buf.iter().enumerate() {
+                    row_c[k] = c;
+                    row_w[k] = wv;
+                }
+            }
+        }
+    };
+
+    if should_parallelize(n) && nnz > 0 {
+        let tile = adaptive_tile(n);
+        let tasks = split_csr_row_tasks(&new_row_ptr, &mut new_col_idx, &mut new_w, n, tile);
+        par_for_each_vec(tasks, true, |(r_start, r_end, c_slice, w_slice)| {
+            remap_chunk(r_start, r_end, c_slice, w_slice);
+        });
+    } else if nnz > 0 {
+        remap_chunk(0, n, &mut new_col_idx, &mut new_w);
+    }
+
+    CsrPair {
+        row_ptr: new_row_ptr,
+        col_idx: new_col_idx,
+        w: new_w,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -957,6 +1242,176 @@ struct LocalWlsWeights {
     div_self: [f64; 2],
 }
 
+struct WlsWorkSlices<'a> {
+    basis: &'a mut [[f64; 5]],
+    weights: &'a mut [f64],
+    grad: &'a mut [[f64; 2]],
+    lap: Option<&'a mut [f64]>,
+    div: Option<&'a mut [[f64; 2]]>,
+}
+
+fn collect_geodesic_wls_neighbors(
+    p_i: [f64; 3],
+    e_lon_i: [f64; 3],
+    e_lat_i: [f64; 3],
+    candidates: &[(u32, f64, f64)],
+    nbrs: &mut [u32],
+    xy: &mut [(f64, f64, f64)],
+    nbr_latlon: &mut [(f64, f64)],
+) -> (usize, f64) {
+    let mut m = 0_usize;
+    let mut h_sum = 0.0_f64;
+    for &(j, lat_j, lon_j) in candidates.iter().take(nbrs.len()) {
+        let p_j = latlon_to_unit_xyz(lat_j, lon_j);
+        if let Some((x, y)) = geodesic_normal_xy(p_i, e_lon_i, e_lat_i, p_j) {
+            let r = (x * x + y * y).sqrt();
+            if r > 1.0e-12 && r.is_finite() {
+                nbrs[m] = j;
+                xy[m] = (x, y, r);
+                nbr_latlon[m] = (lat_j, lon_j);
+                h_sum += r;
+                m += 1;
+            }
+        }
+    }
+    (m, (h_sum / (m.max(1) as f64)).max(1.0e-12))
+}
+
+fn solve_geodesic_wls_in_place(
+    p_i: [f64; 3],
+    e_lon_i: [f64; 3],
+    e_lat_i: [f64; 3],
+    xy: &[(f64, f64, f64)],
+    nbr_latlon: &[(f64, f64)],
+    h: f64,
+    work: &mut WlsWorkSlices<'_>,
+) -> (bool, [f64; 2]) {
+    let m = xy.len();
+    let inv_h = 1.0 / h;
+    let inv_h2 = inv_h * inv_h;
+    let mut has_lap = false;
+    let mut solved_quad = false;
+
+    if m >= 6 {
+        let mut ata = [[0.0_f64; 5]; 5];
+        for (k, &(x, y, r)) in xy.iter().enumerate() {
+            let xs = x * inv_h;
+            let ys = y * inv_h;
+            let b = [xs, ys, 0.5 * xs * xs, xs * ys, 0.5 * ys * ys];
+            let rs = r * inv_h;
+            let w = 1.0 / (rs * rs + 0.05);
+            work.basis[k] = b;
+            work.weights[k] = w;
+            for r_idx in 0..5 {
+                let wb = w * b[r_idx];
+                for c_idx in 0..5 {
+                    ata[r_idx][c_idx] += wb * b[c_idx];
+                }
+            }
+        }
+        if let Some(inv_a) = invert_small_matrix::<5>(ata) {
+            let mut ok = true;
+            for k in 0..m {
+                let b = work.basis[k];
+                let w = work.weights[k];
+                let mut gx = 0.0;
+                let mut gy = 0.0;
+                let mut lp = 0.0;
+                for q in 0..5 {
+                    let wbq = w * b[q];
+                    gx += inv_a[0][q] * wbq;
+                    gy += inv_a[1][q] * wbq;
+                    if work.lap.is_some() {
+                        lp += (inv_a[2][q] + inv_a[4][q]) * wbq;
+                    }
+                }
+                let gx_u = gx * inv_h;
+                let gy_u = gy * inv_h;
+                if !gx_u.is_finite() || !gy_u.is_finite() {
+                    ok = false;
+                    break;
+                }
+                work.grad[k] = [gx_u, gy_u];
+                if let Some(lap_s) = work.lap.as_deref_mut() {
+                    let lp_u = lp * inv_h2;
+                    if !lp_u.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    lap_s[k] = lp_u;
+                }
+            }
+            // Guard against wild extrapolation weights on near-collinear coastal stencils
+            let max_g = work.grad[..m]
+                .iter()
+                .map(|g| g[0].abs().max(g[1].abs()))
+                .fold(0.0_f64, f64::max);
+            if ok && max_g <= 50.0 * inv_h {
+                solved_quad = true;
+                has_lap = work.lap.is_some();
+            }
+        }
+    }
+
+    if !solved_quad {
+        // 2x2 linear WLS fallback
+        let mut a00 = 0.0;
+        let mut a01 = 0.0;
+        let mut a11 = 0.0;
+        for (k, &(x, y, r)) in xy.iter().enumerate() {
+            let xs = x * inv_h;
+            let ys = y * inv_h;
+            let rs = r * inv_h;
+            let w = 1.0 / (rs * rs + 0.05);
+            work.weights[k] = w;
+            a00 += w * xs * xs;
+            a01 += w * xs * ys;
+            a11 += w * ys * ys;
+        }
+        let det = a00 * a11 - a01 * a01;
+        if det > 1.0e-10 * (a00 + a11).powi(2).max(1.0e-20) {
+            let inv_det = 1.0 / det;
+            let i00 = a11 * inv_det;
+            let i01 = -a01 * inv_det;
+            let i11 = a00 * inv_det;
+            for k in 0..m {
+                let xs = xy[k].0 * inv_h;
+                let ys = xy[k].1 * inv_h;
+                let w = work.weights[k];
+                work.grad[k] = [
+                    (i00 * xs + i01 * ys) * w * inv_h,
+                    (i01 * xs + i11 * ys) * w * inv_h,
+                ];
+            }
+        } else {
+            // Rank-1 collinear coastal fallback: project along dominant neighbor direction
+            let (x0, y0, r0) = xy[0];
+            let inv_r2 = 1.0 / (r0 * r0);
+            work.grad[..m].fill([0.0, 0.0]);
+            work.grad[0] = [x0 * inv_r2, y0 * inv_r2];
+        }
+    }
+
+    let mut div_self = [0.0_f64; 2];
+    if let Some(div_s) = work.div.as_deref_mut() {
+        for (k, &(lat_j, lon_j)) in nbr_latlon.iter().enumerate() {
+            let (e_lon_j, e_lat_j, p_j) = geo_basis(lat_j, lon_j);
+            let e_lon_tr = parallel_transport(e_lon_j, p_j, p_i);
+            let e_lat_tr = parallel_transport(e_lat_j, p_j, p_i);
+            let c_uu = dot3(e_lon_tr, e_lon_i);
+            let c_uv = dot3(e_lat_tr, e_lon_i);
+            let c_vu = dot3(e_lon_tr, e_lat_i);
+            let c_vv = dot3(e_lat_tr, e_lat_i);
+            let [gx, gy] = work.grad[k];
+            div_s[k] = [gx * c_uu + gy * c_vu, gx * c_uv + gy * c_vv];
+            div_self[0] -= gx;
+            div_self[1] -= gy;
+        }
+    }
+
+    (has_lap, div_self)
+}
+
 /// Compute geodesic normal-coordinate WLS differential weights around `center_idx` using
 /// neighbor indices `candidates` (excluding `center_idx`).
 ///
@@ -971,170 +1426,136 @@ fn compute_geodesic_wls_weights(
     need_div: bool,
     need_lap: bool,
 ) -> Option<LocalWlsWeights> {
-    let (e_lon_i, e_lat_i, p_i) = geo_basis(center_lat, center_lon);
-    let mut nbrs = Vec::with_capacity(candidates.len());
-    let mut xy = Vec::with_capacity(candidates.len());
-    let mut nbr_latlon = Vec::with_capacity(candidates.len());
-    let mut h_sum = 0.0_f64;
-
-    for &(j, lat_j, lon_j) in candidates {
-        let p_j = latlon_to_unit_xyz(lat_j, lon_j);
-        if let Some((x, y)) = geodesic_normal_xy(p_i, e_lon_i, e_lat_i, p_j) {
-            let r = (x * x + y * y).sqrt();
-            if r > 1.0e-12 && r.is_finite() {
-                nbrs.push(j);
-                xy.push((x, y, r));
-                nbr_latlon.push((lat_j, lon_j));
-                h_sum += r;
-            }
-        }
+    let cap = candidates.len();
+    if cap == 0 {
+        return None;
     }
-
-    let m = nbrs.len();
+    let (e_lon_i, e_lat_i, p_i) = geo_basis(center_lat, center_lon);
+    let mut nbrs = vec![0_u32; cap];
+    let mut xy = vec![(0.0_f64, 0.0_f64, 0.0_f64); cap];
+    let mut nbr_latlon = vec![(0.0_f64, 0.0_f64); cap];
+    let (m, h) = collect_geodesic_wls_neighbors(
+        p_i,
+        e_lon_i,
+        e_lat_i,
+        candidates,
+        &mut nbrs,
+        &mut xy,
+        &mut nbr_latlon,
+    );
     if m == 0 {
         return None;
     }
-    let h = (h_sum / (m as f64)).max(1.0e-12);
-    let inv_h = 1.0 / h;
-    let inv_h2 = inv_h * inv_h;
+    nbrs.truncate(m);
+    xy.truncate(m);
+    nbr_latlon.truncate(m);
 
+    let mut basis = if m >= 6 {
+        vec![[0.0_f64; 5]; m]
+    } else {
+        Vec::new()
+    };
+    let mut weights = vec![0.0_f64; m];
     let mut grad = vec![[0.0_f64; 2]; m];
-    let mut lap: Option<Vec<f64>> = None;
+    let mut lap_vec = if need_lap && m >= 6 {
+        vec![0.0_f64; m]
+    } else {
+        Vec::new()
+    };
+    let mut div = if need_div {
+        vec![[0.0_f64; 2]; m]
+    } else {
+        Vec::new()
+    };
 
-    let mut solved_quad = false;
-    if m >= 6 {
-        let mut ata = [[0.0_f64; 5]; 5];
-        let mut basis = Vec::with_capacity(m);
-        let mut weights = Vec::with_capacity(m);
-        for &(x, y, r) in &xy {
-            let xs = x * inv_h;
-            let ys = y * inv_h;
-            let b = [xs, ys, 0.5 * xs * xs, xs * ys, 0.5 * ys * ys];
-            let rs = r * inv_h;
-            let w = 1.0 / (rs * rs + 0.05);
-            basis.push(b);
-            weights.push(w);
-            for r_idx in 0..5 {
-                let wb = w * b[r_idx];
-                for c_idx in 0..5 {
-                    ata[r_idx][c_idx] += wb * b[c_idx];
-                }
-            }
-        }
-        if let Some(inv_a) = invert_small_matrix::<5>(ata) {
-            let mut lap_vec = if need_lap {
-                vec![0.0_f64; m]
-            } else {
-                Vec::new()
-            };
-            let mut ok = true;
-            for k in 0..m {
-                let b = basis[k];
-                let w = weights[k];
-                let mut gx = 0.0;
-                let mut gy = 0.0;
-                let mut lp = 0.0;
-                for q in 0..5 {
-                    let wbq = w * b[q];
-                    gx += inv_a[0][q] * wbq;
-                    gy += inv_a[1][q] * wbq;
-                    if need_lap {
-                        lp += (inv_a[2][q] + inv_a[4][q]) * wbq;
-                    }
-                }
-                let gx_u = gx * inv_h;
-                let gy_u = gy * inv_h;
-                if !gx_u.is_finite() || !gy_u.is_finite() {
-                    ok = false;
-                    break;
-                }
-                grad[k] = [gx_u, gy_u];
-                if need_lap {
-                    let lp_u = lp * inv_h2;
-                    if !lp_u.is_finite() {
-                        ok = false;
-                        break;
-                    }
-                    lap_vec[k] = lp_u;
-                }
-            }
-            // Guard against wild extrapolation weights on near-collinear coastal stencils
-            let max_g = grad
-                .iter()
-                .map(|g| g[0].abs().max(g[1].abs()))
-                .fold(0.0_f64, f64::max);
-            if ok && max_g <= 50.0 * inv_h {
-                solved_quad = true;
-                if need_lap {
-                    lap = Some(lap_vec);
-                }
-            }
-        }
-    }
-
-    if !solved_quad {
-        // 2x2 linear WLS fallback
-        let mut a00 = 0.0;
-        let mut a01 = 0.0;
-        let mut a11 = 0.0;
-        let mut weights = Vec::with_capacity(m);
-        for &(x, y, r) in &xy {
-            let xs = x * inv_h;
-            let ys = y * inv_h;
-            let rs = r * inv_h;
-            let w = 1.0 / (rs * rs + 0.05);
-            weights.push(w);
-            a00 += w * xs * xs;
-            a01 += w * xs * ys;
-            a11 += w * ys * ys;
-        }
-        let det = a00 * a11 - a01 * a01;
-        if det > 1.0e-10 * (a00 + a11).powi(2).max(1.0e-20) {
-            let inv_det = 1.0 / det;
-            let i00 = a11 * inv_det;
-            let i01 = -a01 * inv_det;
-            let i11 = a00 * inv_det;
-            for k in 0..m {
-                let xs = xy[k].0 * inv_h;
-                let ys = xy[k].1 * inv_h;
-                let w = weights[k];
-                grad[k] = [
-                    (i00 * xs + i01 * ys) * w * inv_h,
-                    (i01 * xs + i11 * ys) * w * inv_h,
-                ];
-            }
-        } else {
-            // Rank-1 collinear coastal fallback: project along dominant neighbor direction
-            let (x0, y0, r0) = xy[0];
-            let inv_r2 = 1.0 / (r0 * r0);
-            grad.fill([0.0, 0.0]);
-            grad[0] = [x0 * inv_r2, y0 * inv_r2];
-        }
-    }
-
-    let mut div = Vec::new();
-    let mut div_self = [0.0_f64; 2];
-    if need_div {
-        div.resize(m, [0.0, 0.0]);
-        for k in 0..m {
-            let (lat_j, lon_j) = nbr_latlon[k];
-            let (e_lon_j, e_lat_j, p_j) = geo_basis(lat_j, lon_j);
-            let e_lon_tr = parallel_transport(e_lon_j, p_j, p_i);
-            let e_lat_tr = parallel_transport(e_lat_j, p_j, p_i);
-            let c_uu = dot3(e_lon_tr, e_lon_i);
-            let c_uv = dot3(e_lat_tr, e_lon_i);
-            let c_vu = dot3(e_lon_tr, e_lat_i);
-            let c_vv = dot3(e_lat_tr, e_lat_i);
-            let [gx, gy] = grad[k];
-            div[k] = [gx * c_uu + gy * c_vu, gx * c_uv + gy * c_vv];
-            div_self[0] -= gx;
-            div_self[1] -= gy;
-        }
-    }
+    let mut work = WlsWorkSlices {
+        basis: &mut basis,
+        weights: &mut weights,
+        grad: &mut grad,
+        lap: (need_lap && m >= 6).then_some(&mut lap_vec[..]),
+        div: need_div.then_some(&mut div[..]),
+    };
+    let (has_lap, div_self) =
+        solve_geodesic_wls_in_place(p_i, e_lon_i, e_lat_i, &xy, &nbr_latlon, h, &mut work);
 
     Some(LocalWlsWeights {
         nbrs,
         grad,
+        lap: has_lap.then_some(lap_vec),
+        div,
+        div_self,
+    })
+}
+
+/// Maximum neighbor stencil size supported by [`FixedWlsWeights`] on the stack.
+const MAX_WLS_NBRS: usize = 16;
+
+/// Stack-allocated geodesic normal-coordinate WLS stencil fit around a node (`<= 16` neighbors),
+/// avoiding per-node heap allocations during plan construction.
+struct FixedWlsWeights {
+    len: usize,
+    nbrs: [u32; MAX_WLS_NBRS],
+    grad: [[f64; 2]; MAX_WLS_NBRS],
+    has_lap: bool,
+    lap: [f64; MAX_WLS_NBRS],
+    div: [[f64; 2]; MAX_WLS_NBRS],
+    div_self: [f64; 2],
+}
+
+/// Stack-only equivalent of [`compute_geodesic_wls_weights`] for candidate lists of length
+/// `<= MAX_WLS_NBRS`.
+fn compute_geodesic_wls_weights_fixed(
+    center_lat: f64,
+    center_lon: f64,
+    candidates: &[(u32, f64, f64)],
+    need_div: bool,
+    need_lap: bool,
+) -> Option<FixedWlsWeights> {
+    let (e_lon_i, e_lat_i, p_i) = geo_basis(center_lat, center_lon);
+    let mut nbrs = [0_u32; MAX_WLS_NBRS];
+    let mut xy = [(0.0_f64, 0.0_f64, 0.0_f64); MAX_WLS_NBRS];
+    let mut nbr_latlon = [(0.0_f64, 0.0_f64); MAX_WLS_NBRS];
+    let (m, h) = collect_geodesic_wls_neighbors(
+        p_i,
+        e_lon_i,
+        e_lat_i,
+        candidates,
+        &mut nbrs,
+        &mut xy,
+        &mut nbr_latlon,
+    );
+    if m == 0 {
+        return None;
+    }
+
+    let mut basis = [[0.0_f64; 5]; MAX_WLS_NBRS];
+    let mut weights = [0.0_f64; MAX_WLS_NBRS];
+    let mut grad = [[0.0_f64; 2]; MAX_WLS_NBRS];
+    let mut lap = [0.0_f64; MAX_WLS_NBRS];
+    let mut div = [[0.0_f64; 2]; MAX_WLS_NBRS];
+
+    let mut work = WlsWorkSlices {
+        basis: &mut basis[..m],
+        weights: &mut weights[..m],
+        grad: &mut grad[..m],
+        lap: (need_lap && m >= 6).then_some(&mut lap[..m]),
+        div: need_div.then_some(&mut div[..m]),
+    };
+    let (has_lap, div_self) = solve_geodesic_wls_in_place(
+        p_i,
+        e_lon_i,
+        e_lat_i,
+        &xy[..m],
+        &nbr_latlon[..m],
+        h,
+        &mut work,
+    );
+
+    Some(FixedWlsWeights {
+        len: m,
+        nbrs,
+        grad,
+        has_lap,
         lap,
         div,
         div_self,
@@ -4298,6 +4719,9 @@ fn linear_reproducing_corner_weights(c_xyz: [f64; 3], pix_xyz: &[[f64; 3]]) -> [
 impl MeshCsrPlan {
     /// Build exact geodesic-diamond FVM plan for HEALPix (`H<N>` Ring or `HN<N>` Nested).
     fn build_healpix(spec: HealpixGridSpec) -> Result<Self> {
+        const HP_DIV_STRIDE: usize = 9;
+        const HP_GRAD_STRIDE: usize = 8;
+
         let np = spec.npoints;
         if np > u32::MAX as usize {
             return Err(FullposError::InvalidGrid(
@@ -4305,6 +4729,7 @@ impl MeshCsrPlan {
             ));
         }
         let ns = spec.nside;
+        let parallel = should_parallelize(np);
 
         // Build all geometry in Ring order first, then permute to Nested if requested.
         let mut ring_lats = vec![0.0_f64; np];
@@ -4312,21 +4737,56 @@ impl MeshCsrPlan {
         let mut ring_xyz = vec![[0.0_f64; 3]; np];
         let mut basis_lon = vec![[0.0_f64; 3]; np];
         let mut basis_lat = vec![[0.0_f64; 3]; np];
-        for p in 0..np {
-            let (_, _, lat, lon) = spec.ring_pix_coords(p);
-            ring_lats[p] = lat;
-            ring_lons[p] = lon;
-            let (el, ep, rh) = geo_basis(lat, lon);
-            ring_xyz[p] = rh;
-            basis_lon[p] = el;
-            basis_lat[p] = ep;
+
+        let fill_geom_chunk = |start: usize,
+                               lats_s: &mut [f64],
+                               lons_s: &mut [f64],
+                               xyz_s: &mut [[f64; 3]],
+                               blon_s: &mut [[f64; 3]],
+                               blat_s: &mut [[f64; 3]]| {
+            for idx in 0..lats_s.len() {
+                let (_, _, lat, lon) = spec.ring_pix_coords(start + idx);
+                lats_s[idx] = lat;
+                lons_s[idx] = lon;
+                let (el, ep, rh) = geo_basis(lat, lon);
+                xyz_s[idx] = rh;
+                blon_s[idx] = el;
+                blat_s[idx] = ep;
+            }
+        };
+        if parallel {
+            let tile = adaptive_tile(np);
+            let jobs: Vec<_> = ring_lats
+                .chunks_mut(tile)
+                .zip(ring_lons.chunks_mut(tile))
+                .zip(ring_xyz.chunks_mut(tile))
+                .zip(basis_lon.chunks_mut(tile))
+                .zip(basis_lat.chunks_mut(tile))
+                .enumerate()
+                .map(|(c_idx, ((((la, lo), xyz), blon), blat))| {
+                    (c_idx * tile, la, lo, xyz, blon, blat)
+                })
+                .collect();
+            par_for_each_vec(jobs, true, |(start, la, lo, xyz, blon, blat)| {
+                fill_geom_chunk(start, la, lo, xyz, blon, blat);
+            });
+        } else {
+            fill_geom_chunk(
+                0,
+                &mut ring_lats,
+                &mut ring_lons,
+                &mut ring_xyz,
+                &mut basis_lon,
+                &mut basis_lat,
+            );
         }
 
         // Exact integer corner table: map `(jr, jp_mod)` -> `corner_id`
+        // Inline `([u32; 4], u8)` avoids allocating `np + 2` per-corner `Vec<u32>`s.
         let n_corners_est = np + 2;
-        let mut corner_map: HashMap<(u32, u32), u32> = HashMap::with_capacity(n_corners_est * 2);
+        let mut corner_map: HashMap<(u32, u32), u32> = HashMap::with_capacity(n_corners_est);
         let mut corner_xyz: Vec<[f64; 3]> = Vec::with_capacity(n_corners_est);
-        let mut corner_pix: Vec<Vec<u32>> = Vec::with_capacity(n_corners_est);
+        let mut corner_pix: Vec<([u32; 4], u8)> = Vec::with_capacity(n_corners_est);
         // Per pixel: 4 corners `[N, W, S, E]`
         let mut pix_corners: Vec<[u32; 4]> = vec![[0; 4]; np];
 
@@ -4348,120 +4808,272 @@ impl MeshCsrPlan {
                     let (z, lam) = fij_corner_to_z_lon(ns, face, cx, cy);
                     let lat = z.clamp(-1.0, 1.0).asin();
                     corner_xyz.push(latlon_to_unit_xyz(lat, lam));
-                    corner_pix.push(Vec::with_capacity(4));
+                    corner_pix.push(([0_u32; 4], 0_u8));
                     corner_map.insert(key, id);
                     id
                 };
                 cids[slot] = cid;
-                corner_pix[cid as usize].push(p as u32);
+                let (plist, plen) = &mut corner_pix[cid as usize];
+                let slot_idx = *plen as usize;
+                if slot_idx < 4 {
+                    plist[slot_idx] = p as u32;
+                    *plen += 1;
+                }
             }
             *pc_slot = cids;
         }
+        drop(corner_map);
 
         let n_corners = corner_xyz.len();
         let mut corner_weights: Vec<[f64; 4]> = vec![[0.0; 4]; n_corners];
-        for cid in 0..n_corners {
-            let plist = &corner_pix[cid];
-            let pxyz: Vec<[f64; 3]> = plist.iter().map(|&p| ring_xyz[p as usize]).collect();
-            corner_weights[cid] = linear_reproducing_corner_weights(corner_xyz[cid], &pxyz);
-        }
+        let compute_corner_w = |cid: usize| -> [f64; 4] {
+            let (plist, plen) = corner_pix[cid];
+            let k = plen as usize;
+            let mut pxyz = [[0.0_f64; 3]; 4];
+            for r in 0..k {
+                pxyz[r] = ring_xyz[plist[r] as usize];
+            }
+            linear_reproducing_corner_weights(corner_xyz[cid], &pxyz[..k])
+        };
+        par_chunks_mut(
+            &mut corner_weights,
+            adaptive_tile(n_corners),
+            should_parallelize(n_corners),
+            |start, chunk| {
+                for (offset, w_slot) in chunk.iter_mut().enumerate() {
+                    *w_slot = compute_corner_w(start + offset);
+                }
+            },
+        );
 
         // Exact geodesic quad area per pixel
         let mut area_unit = vec![0.0_f64; np];
-        for p in 0..np {
+        let compute_area = |p: usize| -> f64 {
             let [cn, cw, cs, ce] = pix_corners[p];
             let pn = corner_xyz[cn as usize];
             let pw = corner_xyz[cw as usize];
             let ps = corner_xyz[cs as usize];
             let pe = corner_xyz[ce as usize];
-            area_unit[p] = sph_tri_area(pn, pw, ps) + sph_tri_area(pn, ps, pe);
-        }
+            sph_tri_area(pn, pw, ps) + sph_tri_area(pn, ps, pe)
+        };
+        par_chunks_mut(
+            &mut area_unit,
+            adaptive_tile(np),
+            parallel,
+            |start, chunk| {
+                for (offset, a) in chunk.iter_mut().enumerate() {
+                    *a = compute_area(start + offset);
+                }
+            },
+        );
 
-        // Collect unique undirected pixel edges `(min(c1, c2), max(c1, c2)) -> (q, c1, c2)`
-        // where `c1 -> c2` is CCW around `q` (so right-hand normal points from `q` to `p`)
-        // to assemble exact conservative diamond-edge FVM divergence/curl.
-        let mut edge_owner: HashMap<(u32, u32), (u32, u32, u32)> = HashMap::with_capacity(np * 3);
-        let mut div_rows: Vec<Vec<(u32, [f64; 2])>> = vec![Vec::with_capacity(12); np];
+        // Assemble exact conservative diamond-edge FVM divergence/curl in parallel directly into
+        // a fixed-stride flat slab (zero `edge_owner` HashMap, zero per-row heap Vecs).
+        // Each pixel shares each of its 4 edges with a unique neighbor found via `corner_pix`
+        // intersection; canonical `(min_pix, max_pix)` and `(min(c1, c2), max(c1, c2))` edge
+        // orientation guarantees identical edge normals on both sides so shared-edge fluxes
+        // cancel to machine precision.
+        let mut div_lens = vec![0_u32; np];
+        let mut div_col = vec![0_u32; np * HP_DIV_STRIDE];
+        let mut div_w = vec![[0.0_f64; 2]; np * HP_DIV_STRIDE];
 
-        for p in 0..np {
-            let corners = pix_corners[p];
-            for e in 0..4 {
-                let c1 = corners[e];
-                let c2 = corners[(e + 1) % 4];
-                let key = if c1 < c2 { (c1, c2) } else { (c2, c1) };
-                if let Some((q_u32, oc1, oc2)) = edge_owner.remove(&key) {
-                    let q = q_u32 as usize;
-                    let pc1 = corner_xyz[oc1 as usize];
-                    let pc2 = corner_xyz[oc2 as usize];
-                    let mut s_vec = geodesic_arc_normal_right(pc1, pc2);
-                    if dot3(s_vec, sub3(ring_xyz[p], ring_xyz[q])) < 0.0 {
-                        s_vec = scale3(s_vec, -1.0);
-                    }
+        let fill_div_chunk = |start: usize,
+                              lens_s: &mut [u32],
+                              col_s: &mut [u32],
+                              w_s: &mut [[f64; 2]]| {
+            for (local, len_slot) in lens_s.iter_mut().enumerate() {
+                let p = start + local;
+                let p_u32 = p as u32;
+                let corners = pix_corners[p];
+                let inv_ap = 1.0 / area_unit[p];
+                let mut row = [(0_u32, [0.0_f64; 2]); HP_DIV_STRIDE];
+                let mut rlen = 0_usize;
 
-                    let inv_aq = 1.0 / area_unit[q];
-                    let inv_ap = 1.0 / area_unit[p];
-
-                    // Assemble edge value `V_e = 0.5 * (V(c1) + V(c2))`
-                    let mut edge_terms: [(u32, f64); 8] = [(0, 0.0); 8];
-                    let mut n_terms = 0_usize;
-                    for &cid in &[oc1, oc2] {
-                        let plist = &corner_pix[cid as usize];
-                        let wts = corner_weights[cid as usize];
-                        for (slot, &pix_r) in plist.iter().enumerate() {
-                            edge_terms[n_terms] = (pix_r, 0.5 * wts[slot]);
-                            n_terms += 1;
+                for e in 0..4 {
+                    let c1 = corners[e];
+                    let c2 = corners[(e + 1) % 4];
+                    let (p1, l1) = corner_pix[c1 as usize];
+                    let (p2, l2) = corner_pix[c2 as usize];
+                    let mut nbr = None;
+                    for &cand in &p1[..l1 as usize] {
+                        if cand != p_u32 && p2[..l2 as usize].contains(&cand) {
+                            nbr = Some(cand);
+                            break;
                         }
                     }
-
-                    // Divergence contributions: `+V_e · S_e / A_q` to `q`, `-V_e · S_e / A_p` to `p`
-                    for &(pix_r, wt) in &edge_terms[..n_terms] {
-                        let r_idx = pix_r as usize;
-                        let flux_u = wt * dot3(basis_lon[r_idx], s_vec);
-                        let flux_v = wt * dot3(basis_lat[r_idx], s_vec);
-                        div_rows[q].push((pix_r, [flux_u * inv_aq, flux_v * inv_aq]));
-                        div_rows[p].push((pix_r, [-flux_u * inv_ap, -flux_v * inv_ap]));
+                    let Some(q_u32) = nbr else {
+                        continue;
+                    };
+                    let (min_pix, max_pix, sign) = if p_u32 < q_u32 {
+                        (p_u32, q_u32, 1.0_f64)
+                    } else {
+                        (q_u32, p_u32, -1.0_f64)
+                    };
+                    let (ca, cb) = if c1 < c2 { (c1, c2) } else { (c2, c1) };
+                    let mut s_vec =
+                        geodesic_arc_normal_right(corner_xyz[ca as usize], corner_xyz[cb as usize]);
+                    if dot3(
+                        s_vec,
+                        sub3(ring_xyz[max_pix as usize], ring_xyz[min_pix as usize]),
+                    ) < 0.0
+                    {
+                        s_vec = scale3(s_vec, -1.0);
                     }
-                } else {
-                    edge_owner.insert(key, (p as u32, c1, c2));
+                    let scale = sign * inv_ap;
+
+                    for &cid in &[ca, cb] {
+                        let (plist, plen) = corner_pix[cid as usize];
+                        let wts = corner_weights[cid as usize];
+                        for slot in 0..(plen as usize) {
+                            let pix_r = plist[slot];
+                            let r_idx = pix_r as usize;
+                            let wt = 0.5 * wts[slot];
+                            let fu = wt * dot3(basis_lon[r_idx], s_vec) * scale;
+                            let fv = wt * dot3(basis_lat[r_idx], s_vec) * scale;
+                            if fu == 0.0 && fv == 0.0 {
+                                continue;
+                            }
+                            let mut found = false;
+                            for entry in &mut row[..rlen] {
+                                if entry.0 == pix_r {
+                                    entry.1[0] += fu;
+                                    entry.1[1] += fv;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if !found && rlen < HP_DIV_STRIDE {
+                                row[rlen] = (pix_r, [fu, fv]);
+                                rlen += 1;
+                            }
+                        }
+                    }
                 }
+
+                let out_len = coalesce_pair_slice(p, &mut row[..rlen], false);
+                let base = local * HP_DIV_STRIDE;
+                for (k, &(c, wv)) in row[..out_len].iter().enumerate() {
+                    col_s[base + k] = c;
+                    w_s[base + k] = wv;
+                }
+                *len_slot = out_len as u32;
             }
+        };
+
+        if parallel {
+            let tile = adaptive_tile(np);
+            let jobs: Vec<_> = div_lens
+                .chunks_mut(tile)
+                .zip(div_col.chunks_mut(tile * HP_DIV_STRIDE))
+                .zip(div_w.chunks_mut(tile * HP_DIV_STRIDE))
+                .enumerate()
+                .map(|(c_idx, ((ls, cs), ws))| (c_idx * tile, ls, cs, ws))
+                .collect();
+            par_for_each_vec(jobs, true, |(start, ls, cs, ws)| {
+                fill_div_chunk(start, ls, cs, ws);
+            });
+        } else {
+            fill_div_chunk(0, &mut div_lens, &mut div_col, &mut div_w);
         }
+
+        let mut div = finalize_fixed_stride_csr_pair(&div_lens, div_col, div_w, HP_DIV_STRIDE);
+        drop(div_lens);
+        drop(corner_xyz);
+        drop(corner_weights);
+        drop(ring_xyz);
+        drop(basis_lon);
+        drop(basis_lat);
+
+        // For Nested order, compute `perm` once and permute `div` before allocating `grad`
+        // to keep peak memory bounded.
+        let nested_perm: Option<Vec<u32>> = if spec.order == HealpixOrder::Nested {
+            let mut perm = vec![0_u32; np];
+            par_chunks_mut(&mut perm, adaptive_tile(np), parallel, |start, chunk| {
+                for (offset, slot) in chunk.iter_mut().enumerate() {
+                    *slot = spec.ring_to_nest(start + offset) as u32;
+                }
+            });
+            div = permute_csr_pair(&div, &perm);
+            Some(perm)
+        } else {
+            None
+        };
 
         // Quadratic 5-basis geodesic WLS gradient over each pixel's 7-8 corner-sharing Moore
         // neighbors: exact O(h^2) everywhere including |z| = 2/3 transition seam & polar caps.
-        let build_pix_grad = |p: usize| -> Vec<(u32, [f64; 2])> {
-            let mut nbr_ids = [0_u32; 8];
-            let mut n_nbrs = 0_usize;
-            for &cid in &pix_corners[p] {
-                for &q in &corner_pix[cid as usize] {
-                    if q as usize != p && !nbr_ids[..n_nbrs].contains(&q) && n_nbrs < 8 {
-                        nbr_ids[n_nbrs] = q;
-                        n_nbrs += 1;
-                    }
-                }
-            }
-            let mut cands = Vec::with_capacity(n_nbrs);
-            for &q in &nbr_ids[..n_nbrs] {
-                cands.push((q, ring_lats[q as usize], ring_lons[q as usize]));
-            }
-            let mut row = Vec::with_capacity(n_nbrs);
-            if let Some(wls) =
-                compute_geodesic_wls_weights(ring_lats[p], ring_lons[p], &cands, false, false)
-            {
-                for (&nb, &gw) in wls.nbrs.iter().zip(wls.grad.iter()) {
-                    row.push((nb, gw));
-                }
-            }
-            row
-        };
-        let grad_rows: Vec<Vec<(u32, [f64; 2])>> = if should_parallelize(np) {
-            (0..np).into_par_iter().map(build_pix_grad).collect()
-        } else {
-            (0..np).map(build_pix_grad).collect()
-        };
+        let mut grad_lens = vec![0_u32; np];
+        let mut grad_col = vec![0_u32; np * HP_GRAD_STRIDE];
+        let mut grad_w = vec![[0.0_f64; 2]; np * HP_GRAD_STRIDE];
 
-        let mut grad = build_csr_pair_from_rows(grad_rows, true);
-        let mut div = build_csr_pair_from_rows(div_rows, false);
+        let fill_grad_chunk =
+            |start: usize, lens_s: &mut [u32], col_s: &mut [u32], w_s: &mut [[f64; 2]]| {
+                for (local, len_slot) in lens_s.iter_mut().enumerate() {
+                    let p = start + local;
+                    let mut nbr_ids = [0_u32; HP_GRAD_STRIDE];
+                    let mut n_nbrs = 0_usize;
+                    for &cid in &pix_corners[p] {
+                        let (plist, plen) = corner_pix[cid as usize];
+                        for &q in &plist[..plen as usize] {
+                            if q as usize != p
+                                && !nbr_ids[..n_nbrs].contains(&q)
+                                && n_nbrs < HP_GRAD_STRIDE
+                            {
+                                nbr_ids[n_nbrs] = q;
+                                n_nbrs += 1;
+                            }
+                        }
+                    }
+                    let mut cands = [(0_u32, 0.0_f64, 0.0_f64); HP_GRAD_STRIDE];
+                    for (k, &q) in nbr_ids[..n_nbrs].iter().enumerate() {
+                        cands[k] = (q, ring_lats[q as usize], ring_lons[q as usize]);
+                    }
+                    let mut out_len = 0_usize;
+                    let base = local * HP_GRAD_STRIDE;
+                    if let Some(wls) = compute_geodesic_wls_weights_fixed(
+                        ring_lats[p],
+                        ring_lons[p],
+                        &cands[..n_nbrs],
+                        false,
+                        false,
+                    ) {
+                        for k in 0..wls.len {
+                            let nb = wls.nbrs[k];
+                            let gw = wls.grad[k];
+                            if (gw[0] != 0.0 || gw[1] != 0.0) && nb as usize != p {
+                                col_s[base + out_len] = nb;
+                                w_s[base + out_len] = gw;
+                                out_len += 1;
+                            }
+                        }
+                        sort_pair_slices_in_place(
+                            &mut col_s[base..base + out_len],
+                            &mut w_s[base..base + out_len],
+                        );
+                    }
+                    *len_slot = out_len as u32;
+                }
+            };
+
+        if parallel {
+            let tile = adaptive_tile(np);
+            let jobs: Vec<_> = grad_lens
+                .chunks_mut(tile)
+                .zip(grad_col.chunks_mut(tile * HP_GRAD_STRIDE))
+                .zip(grad_w.chunks_mut(tile * HP_GRAD_STRIDE))
+                .enumerate()
+                .map(|(c_idx, ((ls, cs), ws))| (c_idx * tile, ls, cs, ws))
+                .collect();
+            par_for_each_vec(jobs, true, |(start, ls, cs, ws)| {
+                fill_grad_chunk(start, ls, cs, ws);
+            });
+        } else {
+            fill_grad_chunk(0, &mut grad_lens, &mut grad_col, &mut grad_w);
+        }
+
+        let mut grad = finalize_fixed_stride_csr_pair(&grad_lens, grad_col, grad_w, HP_GRAD_STRIDE);
+        drop(grad_lens);
+        drop(pix_corners);
+        drop(corner_pix);
 
         // Ring 0 (first 4 pixels) and last ring (last 4 pixels) are the polar cap rings
         let mut polar_nodes: Vec<u32> = Vec::with_capacity(8);
@@ -4474,10 +5086,8 @@ impl MeshCsrPlan {
             }
         }
 
-        if spec.order == HealpixOrder::Nested {
-            let perm: Vec<u32> = (0..np).map(|r| spec.ring_to_nest(r) as u32).collect();
+        if let Some(perm) = nested_perm {
             grad = permute_csr_pair(&grad, &perm);
-            div = permute_csr_pair(&div, &perm);
             let mut nest_lats = vec![0.0_f64; np];
             let mut nest_lons = vec![0.0_f64; np];
             let mut nest_areas = vec![0.0_f64; np];
@@ -4531,15 +5141,27 @@ impl MeshCsrPlan {
             ));
         }
 
+        let parallel = should_parallelize(np);
         let mut node_xyz = vec![[0.0_f64; 3]; np];
         let mut basis_lon = vec![[0.0_f64; 3]; np];
         let mut basis_lat = vec![[0.0_f64; 3]; np];
-        for i in 0..np {
-            let (el, ep, rh) = geo_basis(mesh.lats_rad[i], mesh.lons_rad[i]);
-            node_xyz[i] = rh;
-            basis_lon[i] = el;
-            basis_lat[i] = ep;
-        }
+        let tile = adaptive_tile(np);
+        par_chunks_mut_3(
+            &mut node_xyz,
+            &mut basis_lon,
+            &mut basis_lat,
+            tile,
+            parallel,
+            |start, xyz_s, blon_s, blat_s| {
+                for k in 0..xyz_s.len() {
+                    let i = start + k;
+                    let (el, ep, rh) = geo_basis(mesh.lats_rad[i], mesh.lons_rad[i]);
+                    xyz_s[k] = rh;
+                    blon_s[k] = el;
+                    blat_s[k] = ep;
+                }
+            },
+        );
 
         // Normalize cells: deduplicate collapsed vertices, orient CCW from outside sphere
         let n_cells = mesh.connectivity.n_cells();
@@ -4645,13 +5267,17 @@ impl MeshCsrPlan {
         }
         let has_open_boundary = is_boundary_node.iter().any(|&b| b);
 
-        // Pass 1: Dual areas and raw 3D flux accumulations (dedup-on-push keeps rows <= ~9 entries)
+        // Pass 1: Dual areas and raw 3D flux accumulations (inline SmallRow avoids per-row heap
+        // allocations for typical degree <= 9 vertices)
+        const FE_INLINE_CAP: usize = 9;
         let mut area_unit = vec![0.0_f64; np];
-        let mut grad_rows: Vec<Vec<(u32, [f64; 2])>> = vec![Vec::with_capacity(9); np];
-        let mut div_rows: Vec<Vec<(u32, [f64; 2])>> = vec![Vec::with_capacity(9); np];
+        let mut grad_rows: Vec<SmallRow<[f64; 2], FE_INLINE_CAP>> =
+            vec![SmallRow::new([0.0; 2]); np];
+        let mut div_rows: Vec<SmallRow<[f64; 2], FE_INLINE_CAP>> =
+            vec![SmallRow::new([0.0; 2]); np];
         let use_cvfem_lap = try_compact_cvfem_lap;
-        let mut lap_rows: Vec<Vec<(u32, f64)>> = if use_cvfem_lap {
-            vec![Vec::with_capacity(9); np]
+        let mut lap_rows: Vec<SmallRow<f64, FE_INLINE_CAP>> = if use_cvfem_lap {
+            vec![SmallRow::new(0.0); np]
         } else {
             Vec::new()
         };
@@ -4739,14 +5365,14 @@ impl MeshCsrPlan {
                 let sb_y = -dot3(s_vec, basis_lat[vb]) * inv_ab;
 
                 let ga = &mut grad_rows[va];
-                add_or_push_pair(ga, v[a], [-sa_x, -sa_y]);
+                add_or_push_small_pair(ga, v[a], [-sa_x, -sa_y]);
                 for r in 0..k {
-                    add_or_push_pair(ga, v[r], [sa_x * wts[r], sa_y * wts[r]]);
+                    add_or_push_small_pair(ga, v[r], [sa_x * wts[r], sa_y * wts[r]]);
                 }
                 let gb = &mut grad_rows[vb];
-                add_or_push_pair(gb, v[b], [-sb_x, -sb_y]);
+                add_or_push_small_pair(gb, v[b], [-sb_x, -sb_y]);
                 for r in 0..k {
-                    add_or_push_pair(gb, v[r], [sb_x * wts[r], sb_y * wts[r]]);
+                    add_or_push_small_pair(gb, v[r], [sb_x * wts[r], sb_y * wts[r]]);
                 }
 
                 // Divergence: `+V_q · S / A_a` to `a`, `-V_q · S / A_b` to `b`
@@ -4754,8 +5380,8 @@ impl MeshCsrPlan {
                     let vr = v[r] as usize;
                     let fu = wts[r] * dot3(basis_lon[vr], s_vec);
                     let fv = wts[r] * dot3(basis_lat[vr], s_vec);
-                    add_or_push_pair(&mut div_rows[va], v[r], [fu * inv_aa, fv * inv_aa]);
-                    add_or_push_pair(&mut div_rows[vb], v[r], [-fu * inv_ab, -fv * inv_ab]);
+                    add_or_push_small_pair(&mut div_rows[va], v[r], [fu * inv_aa, fv * inv_aa]);
+                    add_or_push_small_pair(&mut div_rows[vb], v[r], [-fu * inv_ab, -fv * inv_ab]);
                 }
 
                 // Boundary half-edges when `(v[a], v[b])` is an open domain boundary edge
@@ -4771,10 +5397,10 @@ impl MeshCsrPlan {
                     let sba_y = dot3(s_ba, basis_lat[va]) * inv_aa;
                     // Midpoint value `0.75 * f_a + 0.25 * f_b` -> `(f_mid - f_a) = 0.25 * (f_b - f_a)`
                     let ga = &mut grad_rows[va];
-                    add_or_push_pair(ga, v[a], [-0.25 * sba_x, -0.25 * sba_y]);
-                    add_or_push_pair(ga, v[b], [0.25 * sba_x, 0.25 * sba_y]);
+                    add_or_push_small_pair(ga, v[a], [-0.25 * sba_x, -0.25 * sba_y]);
+                    add_or_push_small_pair(ga, v[b], [0.25 * sba_x, 0.25 * sba_y]);
                     let da = &mut div_rows[va];
-                    add_or_push_pair(
+                    add_or_push_small_pair(
                         da,
                         v[a],
                         [
@@ -4782,7 +5408,7 @@ impl MeshCsrPlan {
                             0.75 * dot3(basis_lat[va], s_ba) * inv_aa,
                         ],
                     );
-                    add_or_push_pair(
+                    add_or_push_small_pair(
                         da,
                         v[b],
                         [
@@ -4796,10 +5422,10 @@ impl MeshCsrPlan {
                     let sbb_x = dot3(s_bb, basis_lon[vb]) * inv_ab;
                     let sbb_y = dot3(s_bb, basis_lat[vb]) * inv_ab;
                     let gb = &mut grad_rows[vb];
-                    add_or_push_pair(gb, v[b], [-0.25 * sbb_x, -0.25 * sbb_y]);
-                    add_or_push_pair(gb, v[a], [0.25 * sbb_x, 0.25 * sbb_y]);
+                    add_or_push_small_pair(gb, v[b], [-0.25 * sbb_x, -0.25 * sbb_y]);
+                    add_or_push_small_pair(gb, v[a], [0.25 * sbb_x, 0.25 * sbb_y]);
                     let db = &mut div_rows[vb];
-                    add_or_push_pair(
+                    add_or_push_small_pair(
                         db,
                         v[a],
                         [
@@ -4807,7 +5433,7 @@ impl MeshCsrPlan {
                             0.25 * dot3(basis_lat[va], s_bb) * inv_ab,
                         ],
                     );
-                    add_or_push_pair(
+                    add_or_push_small_pair(
                         db,
                         v[b],
                         [
@@ -4876,8 +5502,16 @@ impl MeshCsrPlan {
                                 };
                                 for r in 0..3 {
                                     let flux_r = gx_tri[r] * se1 + gy_tri[r] * se2;
-                                    add_or_push_scalar(&mut lap_rows[va], v[r], flux_r * inv_aa);
-                                    add_or_push_scalar(&mut lap_rows[vb], v[r], -flux_r * inv_ab);
+                                    add_or_push_small_scalar(
+                                        &mut lap_rows[va],
+                                        v[r],
+                                        flux_r * inv_aa,
+                                    );
+                                    add_or_push_small_scalar(
+                                        &mut lap_rows[vb],
+                                        v[r],
+                                        -flux_r * inv_ab,
+                                    );
                                 }
                             }
                         }
@@ -4929,8 +5563,8 @@ impl MeshCsrPlan {
                                 let gx_r = (j11 * dndxi[r] - j10 * dndeta[r]) * inv_det;
                                 let gy_r = (-j01 * dndxi[r] + j00 * dndeta[r]) * inv_det;
                                 let flux_r = gx_r * se1 + gy_r * se2;
-                                add_or_push_scalar(&mut lap_rows[va], v[r], flux_r * inv_aa);
-                                add_or_push_scalar(&mut lap_rows[vb], v[r], -flux_r * inv_ab);
+                                add_or_push_small_scalar(&mut lap_rows[va], v[r], flux_r * inv_aa);
+                                add_or_push_small_scalar(&mut lap_rows[vb], v[r], -flux_r * inv_ab);
                             }
                         }
                     }
@@ -4948,41 +5582,65 @@ impl MeshCsrPlan {
         let lap_opt = if use_cvfem_lap {
             if has_open_boundary {
                 let kd = SphereKdTree::build(&mesh.lats_rad, &mesh.lons_rad)?;
-                let mut scratch = KdScratch::new();
                 let k_query = np.min(16);
-                let mut knn_buf: Vec<(u32, f64)> = Vec::with_capacity(k_query);
-                for (i, &is_bnd) in is_boundary_node.iter().enumerate() {
-                    if !is_bnd {
-                        continue;
-                    }
-                    kd.k_nearest(node_xyz[i], k_query, &mut scratch, &mut knn_buf);
-                    let cands: Vec<(u32, f64, f64)> = knn_buf
-                        .iter()
-                        .copied()
-                        .filter(|&(j, _)| j as usize != i)
-                        .map(|(j, _)| (j, mesh.lats_rad[j as usize], mesh.lons_rad[j as usize]))
-                        .collect();
-                    if let Some(wls) = compute_geodesic_wls_weights(
-                        mesh.lats_rad[i],
-                        mesh.lons_rad[i],
-                        &cands,
-                        false,
-                        true,
-                    ) {
-                        if let Some(lw) = wls.lap {
-                            let row = &mut lap_rows[i];
-                            row.clear();
-                            let mut self_w = 0.0_f64;
-                            for (&nb, &w_nb) in wls.nbrs.iter().zip(lw.iter()) {
-                                row.push((nb, w_nb));
-                                self_w -= w_nb;
-                            }
-                            row.push((i as u32, self_w));
+                let fill_bnd_chunk =
+                    |start: usize, bnd_s: &[bool], rows_s: &mut [SmallRow<f64, FE_INLINE_CAP>]| {
+                        if !bnd_s.iter().any(|&b| b) {
+                            return;
                         }
-                    }
-                }
+                        let mut scratch = KdScratch::new();
+                        let mut knn_buf: Vec<(u32, f64)> = Vec::with_capacity(k_query);
+                        let mut cands = [(0_u32, 0.0_f64, 0.0_f64); MAX_WLS_NBRS];
+                        for (local, (&is_bnd, row)) in
+                            bnd_s.iter().zip(rows_s.iter_mut()).enumerate()
+                        {
+                            if !is_bnd {
+                                continue;
+                            }
+                            let i = start + local;
+                            kd.k_nearest(node_xyz[i], k_query, &mut scratch, &mut knn_buf);
+                            let mut n_cands = 0_usize;
+                            for &(j, _) in &knn_buf {
+                                if j as usize != i && n_cands < MAX_WLS_NBRS {
+                                    cands[n_cands] =
+                                        (j, mesh.lats_rad[j as usize], mesh.lons_rad[j as usize]);
+                                    n_cands += 1;
+                                }
+                            }
+                            if let Some(wls) = compute_geodesic_wls_weights_fixed(
+                                mesh.lats_rad[i],
+                                mesh.lons_rad[i],
+                                &cands[..n_cands],
+                                false,
+                                true,
+                            ) {
+                                if wls.has_lap {
+                                    row.clear();
+                                    let mut self_w = 0.0_f64;
+                                    for k in 0..wls.len {
+                                        let w_nb = wls.lap[k];
+                                        row.push(wls.nbrs[k], w_nb);
+                                        self_w -= w_nb;
+                                    }
+                                    row.push(i as u32, self_w);
+                                }
+                            }
+                        }
+                    };
+                par_chunks_mut(
+                    &mut lap_rows,
+                    adaptive_tile(np),
+                    parallel,
+                    |start, rows_s| {
+                        fill_bnd_chunk(
+                            start,
+                            &is_boundary_node[start..start + rows_s.len()],
+                            rows_s,
+                        );
+                    },
+                );
             }
-            Some(build_csr_scalar_from_rows(lap_rows, true))
+            Some(build_csr_scalar_from_small_rows(lap_rows, true))
         } else {
             None
         };
@@ -4999,14 +5657,18 @@ impl MeshCsrPlan {
             node_lons: mesh.lons_rad.clone(),
             area_unit,
             polar_nodes,
-            grad: build_csr_pair_from_rows(grad_rows, true),
-            div: build_csr_pair_from_rows(div_rows, false),
+            grad: build_csr_pair_from_small_rows(grad_rows, true),
+            div: build_csr_pair_from_small_rows(div_rows, false),
             lap: lap_opt,
         })
     }
 
     /// Build geodesic normal-coordinate quadratic WLS plan for a connectivity-free point cloud.
     fn build_point_cloud(lats_rad: &[f64], lons_rad: &[f64]) -> Result<Self> {
+        const PC_GRAD_STRIDE: usize = 15;
+        const PC_DIV_STRIDE: usize = 16;
+        const PC_LAP_STRIDE: usize = 15;
+
         let np = lats_rad.len();
         if lons_rad.len() != np {
             return Err(FullposError::dim_mismatch(
@@ -5026,96 +5688,193 @@ impl MeshCsrPlan {
         }
         let kd = SphereKdTree::build(lats_rad, lons_rad)?;
         let k_query = np.min(16);
+        let parallel = should_parallelize(np);
 
-        let build_node = |i: usize, scratch: &mut KdScratch, knn_buf: &mut Vec<(u32, f64)>| {
-            let p_i = latlon_to_unit_xyz(lats_rad[i], lons_rad[i]);
-            kd.k_nearest(p_i, k_query, scratch, knn_buf);
-            let mut cands = Vec::with_capacity(k_query);
-            let mut nearest_r = 0.0_f64;
-            for &(j, d2) in knn_buf.iter() {
-                if j as usize == i || d2 <= COINCIDENT_D2 {
-                    continue;
-                }
-                if nearest_r == 0.0 {
-                    nearest_r = chord2_to_arc_rad(d2);
-                }
-                cands.push((j, lats_rad[j as usize], lons_rad[j as usize]));
-            }
-            let est_area = if nearest_r > 0.0 {
-                0.25 * PI * nearest_r * nearest_r
-            } else {
-                4.0 * PI / (np as f64)
-            };
+        let mut area_unit = vec![0.0_f64; np];
+        let mut grad_lens = vec![0_u32; np];
+        let mut grad_col = vec![0_u32; np * PC_GRAD_STRIDE];
+        let mut grad_w = vec![[0.0_f64; 2]; np * PC_GRAD_STRIDE];
+        let mut div_lens = vec![0_u32; np];
+        let mut div_col = vec![0_u32; np * PC_DIV_STRIDE];
+        let mut div_w = vec![[0.0_f64; 2]; np * PC_DIV_STRIDE];
+        let mut lap_lens = vec![0_u32; np];
+        let mut lap_col = vec![0_u32; np * PC_LAP_STRIDE];
+        let mut lap_w = vec![0.0_f64; np * PC_LAP_STRIDE];
+        let has_all_lap = std::sync::atomic::AtomicBool::new(true);
 
-            let mut g_row = Vec::with_capacity(cands.len() + 1);
-            let mut d_row = Vec::with_capacity(cands.len() + 1);
-            let mut l_row = Vec::with_capacity(cands.len() + 1);
-
-            if let Some(wls) =
-                compute_geodesic_wls_weights(lats_rad[i], lons_rad[i], &cands, true, true)
-            {
-                let mut sgx = 0.0;
-                let mut sgy = 0.0;
-                for (&nb, &[gx, gy]) in wls.nbrs.iter().zip(wls.grad.iter()) {
-                    g_row.push((nb, [gx, gy]));
-                    sgx -= gx;
-                    sgy -= gy;
-                }
-                g_row.push((i as u32, [sgx, sgy]));
-
-                d_row.push((i as u32, wls.div_self));
-                for (&nb, &dw) in wls.nbrs.iter().zip(wls.div.iter()) {
-                    d_row.push((nb, dw));
-                }
-
-                if let Some(lw) = wls.lap {
-                    let mut sl = 0.0;
-                    for (&nb, &w_nb) in wls.nbrs.iter().zip(lw.iter()) {
-                        l_row.push((nb, w_nb));
-                        sl -= w_nb;
-                    }
-                    l_row.push((i as u32, sl));
-                }
-            }
-            (est_area, g_row, d_row, l_row)
-        };
-
-        type NodeStencils = (
-            f64,
-            Vec<(u32, [f64; 2])>,
-            Vec<(u32, [f64; 2])>,
-            Vec<(u32, f64)>,
-        );
-        let results: Vec<NodeStencils> = if should_parallelize(np) {
-            (0..np)
-                .into_par_iter()
-                .map_init(
-                    || (KdScratch::new(), Vec::with_capacity(k_query)),
-                    |(scratch, knn_buf), i| build_node(i, scratch, knn_buf),
-                )
-                .collect()
-        } else {
+        #[allow(clippy::too_many_arguments)]
+        let fill_pc_chunk = |start: usize,
+                             area_s: &mut [f64],
+                             g_lens: &mut [u32],
+                             g_col: &mut [u32],
+                             g_w: &mut [[f64; 2]],
+                             d_lens: &mut [u32],
+                             d_col: &mut [u32],
+                             d_w: &mut [[f64; 2]],
+                             l_lens: &mut [u32],
+                             l_col: &mut [u32],
+                             l_w: &mut [f64]| {
             let mut scratch = KdScratch::new();
-            let mut knn_buf = Vec::with_capacity(k_query);
-            (0..np)
-                .map(|i| build_node(i, &mut scratch, &mut knn_buf))
-                .collect()
+            let mut knn_buf: Vec<(u32, f64)> = Vec::with_capacity(k_query);
+            let mut cands = [(0_u32, 0.0_f64, 0.0_f64); PC_GRAD_STRIDE];
+            let mut chunk_has_all_lap = true;
+
+            for local in 0..area_s.len() {
+                let i = start + local;
+                let p_i = latlon_to_unit_xyz(lats_rad[i], lons_rad[i]);
+                kd.k_nearest(p_i, k_query, &mut scratch, &mut knn_buf);
+
+                let mut n_cands = 0_usize;
+                let mut nearest_r = 0.0_f64;
+                for &(j, d2) in &knn_buf {
+                    if j as usize == i || d2 <= COINCIDENT_D2 {
+                        continue;
+                    }
+                    if nearest_r == 0.0 {
+                        nearest_r = chord2_to_arc_rad(d2);
+                    }
+                    if n_cands < PC_GRAD_STRIDE {
+                        cands[n_cands] = (j, lats_rad[j as usize], lons_rad[j as usize]);
+                        n_cands += 1;
+                    }
+                }
+                area_s[local] = if nearest_r > 0.0 {
+                    0.25 * PI * nearest_r * nearest_r
+                } else {
+                    4.0 * PI / (np as f64)
+                };
+
+                let mut g_len = 0_usize;
+                let mut d_len = 0_usize;
+                let mut l_len = 0_usize;
+
+                if let Some(wls) = compute_geodesic_wls_weights_fixed(
+                    lats_rad[i],
+                    lons_rad[i],
+                    &cands[..n_cands],
+                    true,
+                    true,
+                ) {
+                    let g_base = local * PC_GRAD_STRIDE;
+                    for k in 0..wls.len {
+                        let nb = wls.nbrs[k];
+                        let gw = wls.grad[k];
+                        if (gw[0] != 0.0 || gw[1] != 0.0) && nb as usize != i {
+                            g_col[g_base + g_len] = nb;
+                            g_w[g_base + g_len] = gw;
+                            g_len += 1;
+                        }
+                    }
+                    sort_pair_slices_in_place(
+                        &mut g_col[g_base..g_base + g_len],
+                        &mut g_w[g_base..g_base + g_len],
+                    );
+
+                    let d_base = local * PC_DIV_STRIDE;
+                    if wls.div_self[0] != 0.0 || wls.div_self[1] != 0.0 {
+                        d_col[d_base + d_len] = i as u32;
+                        d_w[d_base + d_len] = wls.div_self;
+                        d_len += 1;
+                    }
+                    for k in 0..wls.len {
+                        let dw = wls.div[k];
+                        if dw[0] != 0.0 || dw[1] != 0.0 {
+                            d_col[d_base + d_len] = wls.nbrs[k];
+                            d_w[d_base + d_len] = dw;
+                            d_len += 1;
+                        }
+                    }
+                    sort_pair_slices_in_place(
+                        &mut d_col[d_base..d_base + d_len],
+                        &mut d_w[d_base..d_base + d_len],
+                    );
+
+                    if wls.has_lap {
+                        let l_base = local * PC_LAP_STRIDE;
+                        for k in 0..wls.len {
+                            let nb = wls.nbrs[k];
+                            let w_nb = wls.lap[k];
+                            if w_nb != 0.0 && nb as usize != i {
+                                l_col[l_base + l_len] = nb;
+                                l_w[l_base + l_len] = w_nb;
+                                l_len += 1;
+                            }
+                        }
+                        sort_scalar_slices_in_place(
+                            &mut l_col[l_base..l_base + l_len],
+                            &mut l_w[l_base..l_base + l_len],
+                        );
+                    } else {
+                        chunk_has_all_lap = false;
+                    }
+                } else {
+                    chunk_has_all_lap = false;
+                }
+
+                g_lens[local] = g_len as u32;
+                d_lens[local] = d_len as u32;
+                l_lens[local] = l_len as u32;
+            }
+            if !chunk_has_all_lap {
+                has_all_lap.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
         };
 
-        let mut area_unit = Vec::with_capacity(np);
-        let mut grad_rows = Vec::with_capacity(np);
-        let mut div_rows = Vec::with_capacity(np);
-        let mut lap_rows = Vec::with_capacity(np);
-        let mut has_all_lap = true;
-        for (a, g, d, l) in results {
-            area_unit.push(a);
-            grad_rows.push(g);
-            div_rows.push(d);
-            if l.is_empty() {
-                has_all_lap = false;
-            }
-            lap_rows.push(l);
+        if parallel {
+            let tile = adaptive_tile(np);
+            let jobs: Vec<_> = area_unit
+                .chunks_mut(tile)
+                .zip(grad_lens.chunks_mut(tile))
+                .zip(grad_col.chunks_mut(tile * PC_GRAD_STRIDE))
+                .zip(grad_w.chunks_mut(tile * PC_GRAD_STRIDE))
+                .zip(div_lens.chunks_mut(tile))
+                .zip(div_col.chunks_mut(tile * PC_DIV_STRIDE))
+                .zip(div_w.chunks_mut(tile * PC_DIV_STRIDE))
+                .zip(lap_lens.chunks_mut(tile))
+                .zip(lap_col.chunks_mut(tile * PC_LAP_STRIDE))
+                .zip(lap_w.chunks_mut(tile * PC_LAP_STRIDE))
+                .enumerate()
+                .map(
+                    |(c_idx, (((((((((a, gl), gc), gw), dl), dc), dw), ll), lc), lw))| {
+                        (c_idx * tile, a, gl, gc, gw, dl, dc, dw, ll, lc, lw)
+                    },
+                )
+                .collect();
+            par_for_each_vec(
+                jobs,
+                true,
+                |(start, a, gl, gc, gw, dl, dc, dw, ll, lc, lw)| {
+                    fill_pc_chunk(start, a, gl, gc, gw, dl, dc, dw, ll, lc, lw);
+                },
+            );
+        } else {
+            fill_pc_chunk(
+                0,
+                &mut area_unit,
+                &mut grad_lens,
+                &mut grad_col,
+                &mut grad_w,
+                &mut div_lens,
+                &mut div_col,
+                &mut div_w,
+                &mut lap_lens,
+                &mut lap_col,
+                &mut lap_w,
+            );
         }
+
+        let grad = finalize_fixed_stride_csr_pair(&grad_lens, grad_col, grad_w, PC_GRAD_STRIDE);
+        let div = finalize_fixed_stride_csr_pair(&div_lens, div_col, div_w, PC_DIV_STRIDE);
+        let lap = if has_all_lap.load(std::sync::atomic::Ordering::Relaxed) {
+            Some(finalize_fixed_stride_csr_scalar(
+                &lap_lens,
+                lap_col,
+                lap_w,
+                PC_LAP_STRIDE,
+            ))
+        } else {
+            None
+        };
 
         let pole_tol_rad = runtime_config::nabla_pole_tol_rad();
         let polar_nodes: Vec<u32> = lats_rad
@@ -5130,9 +5889,9 @@ impl MeshCsrPlan {
             node_lons: lons_rad.to_vec(),
             area_unit,
             polar_nodes,
-            grad: build_csr_pair_from_rows(grad_rows, true),
-            div: build_csr_pair_from_rows(div_rows, false),
-            lap: has_all_lap.then(|| build_csr_scalar_from_rows(lap_rows, true)),
+            grad,
+            div,
+            lap,
         })
     }
 
@@ -6554,5 +7313,296 @@ mod tests {
         }
         assert!(north_errs[3] < 2.0e-3, "north_errs={north_errs:?}");
         assert!(south_errs[3] < 5.0e-3, "south_errs={south_errs:?}");
+    }
+
+    fn assert_csr_invariants<V: Copy>(
+        row_ptr: &[u32],
+        col_idx: &[u32],
+        w: &[V],
+        nrows: usize,
+        no_diag: bool,
+        is_nonzero: fn(V) -> bool,
+    ) {
+        assert_eq!(row_ptr.len(), nrows + 1);
+        assert_eq!(row_ptr[0], 0);
+        assert_eq!(row_ptr[nrows] as usize, col_idx.len());
+        assert_eq!(col_idx.len(), w.len());
+        for r in 0..nrows {
+            let s = row_ptr[r] as usize;
+            let e = row_ptr[r + 1] as usize;
+            assert!(s <= e);
+            for p in s..e {
+                let c = col_idx[p];
+                assert!((c as usize) < nrows);
+                if no_diag {
+                    assert_ne!(c as usize, r, "unexpected diagonal entry at row {r}");
+                }
+                assert!(is_nonzero(w[p]), "unexpected exact-zero entry at row {r}");
+                if p > s {
+                    assert!(
+                        col_idx[p - 1] < c,
+                        "row {r} columns not strictly sorted: {} >= {}",
+                        col_idx[p - 1],
+                        c
+                    );
+                }
+            }
+        }
+    }
+
+    fn assert_csr_pair_invariants(csr: &CsrPair, nrows: usize, no_diag: bool) {
+        assert_csr_invariants(&csr.row_ptr, &csr.col_idx, &csr.w, nrows, no_diag, |v| {
+            v[0] != 0.0 || v[1] != 0.0
+        });
+    }
+
+    fn assert_csr_scalar_invariants(csr: &CsrScalar, nrows: usize, no_diag: bool) {
+        assert_csr_invariants(&csr.row_ptr, &csr.col_idx, &csr.w, nrows, no_diag, |v| {
+            v != 0.0
+        });
+    }
+
+    #[test]
+    fn test_permute_csr_pair_matches_reference_sequential_and_parallel() {
+        for &n in &[64_usize, 10_000_usize] {
+            let mut row_ptr = Vec::with_capacity(n + 1);
+            let mut col_idx = Vec::with_capacity(n * 4);
+            let mut w = Vec::with_capacity(n * 4);
+            row_ptr.push(0_u32);
+            for r in 0..n {
+                let mut cols = [
+                    ((r + n - 1) % n) as u32,
+                    r as u32,
+                    ((r + 1) % n) as u32,
+                    ((r + 7) % n) as u32,
+                ];
+                cols.sort_unstable();
+                let mut prev = u32::MAX;
+                for &c in &cols {
+                    if c != prev {
+                        col_idx.push(c);
+                        w.push([(r as f64) * 0.01 + (c as f64) * 0.001, -((c as f64) + 1.0)]);
+                        prev = c;
+                    }
+                }
+                row_ptr.push(col_idx.len() as u32);
+            }
+            let csr = CsrPair {
+                row_ptr,
+                col_idx,
+                w,
+            };
+            // Deterministic bijection: perm[old] = (old * 37 + 13) % n (gcd(37, n) == 1)
+            let perm: Vec<u32> = (0..n).map(|r| ((r * 37 + 13) % n) as u32).collect();
+
+            let got = permute_csr_pair(&csr, &perm);
+            assert_csr_pair_invariants(&got, n, false);
+
+            // Reference permutation via explicit per-row sorting
+            let mut ref_rows: Vec<Vec<(u32, [f64; 2])>> = vec![Vec::new(); n];
+            for (old_r, &new_r_u32) in perm.iter().enumerate() {
+                let s = csr.row_ptr[old_r] as usize;
+                let e = csr.row_ptr[old_r + 1] as usize;
+                let dst = &mut ref_rows[new_r_u32 as usize];
+                for p in s..e {
+                    dst.push((perm[csr.col_idx[p] as usize], csr.w[p]));
+                }
+                dst.sort_unstable_by_key(|&(c, _)| c);
+            }
+            for (r, ref_row) in ref_rows.iter().enumerate() {
+                let s = got.row_ptr[r] as usize;
+                let e = got.row_ptr[r + 1] as usize;
+                assert_eq!(e - s, ref_row.len());
+                for (k, &(rc, rw)) in ref_row.iter().enumerate() {
+                    assert_eq!(got.col_idx[s + k], rc);
+                    assert_eq!(got.w[s + k], rw);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_healpix_ring_and_nested_csr_parity_and_conservation() {
+        let opts = NablaOptions {
+            radius: 1.0,
+            poles_missing_values: false,
+        };
+        for &nside in &[8_usize, 32_usize] {
+            let spec_ring = HealpixGridSpec::new(nside, HealpixOrder::Ring).unwrap();
+            let spec_nest = HealpixGridSpec::new(nside, HealpixOrder::Nested).unwrap();
+            let plan_ring = NablaPlan::build(&NablaGrid::Healpix(spec_ring)).unwrap();
+            let plan_nest = NablaPlan::build(&NablaGrid::Healpix(spec_nest)).unwrap();
+
+            let np = spec_ring.npoints;
+            if let NablaPlanKind::Mesh(m) = &plan_ring.kind {
+                assert_csr_pair_invariants(&m.grad, np, true);
+                assert_csr_pair_invariants(&m.div, np, false);
+            } else {
+                panic!("expected Mesh backend for HEALPix Ring");
+            }
+            if let NablaPlanKind::Mesh(m) = &plan_nest.kind {
+                assert_csr_pair_invariants(&m.grad, np, true);
+                assert_csr_pair_invariants(&m.div, np, false);
+            } else {
+                panic!("expected Mesh backend for HEALPix Nested");
+            }
+
+            let mut lats_r = Vec::with_capacity(np);
+            let mut lons_r = Vec::with_capacity(np);
+            for p in 0..np {
+                let (_, _, la, lo) = spec_ring.ring_pix_coords(p);
+                lats_r.push(la);
+                lons_r.push(lo);
+            }
+            let (f_r, gx_ref_r, gy_ref_r, _) = y21_field(&lats_r, &lons_r);
+
+            let mut f_n = vec![0.0_f64; np];
+            let mut u_n = vec![0.0_f64; np];
+            let mut v_n = vec![0.0_f64; np];
+            for r in 0..np {
+                let ni = spec_ring.ring_to_nest(r);
+                f_n[ni] = f_r[r];
+                u_n[ni] = gx_ref_r[r];
+                v_n[ni] = gy_ref_r[r];
+            }
+
+            let (gx_r, gy_r) = plan_ring.gradient_single(&f_r, None, opts).unwrap();
+            let (gx_n, gy_n) = plan_nest.gradient_single(&f_n, None, opts).unwrap();
+            let div_r = plan_ring
+                .divergence_single(&gx_ref_r, &gy_ref_r, None, opts)
+                .unwrap();
+            let div_n = plan_nest.divergence_single(&u_n, &v_n, None, opts).unwrap();
+            let curl_r = plan_ring
+                .curl_single(&gx_ref_r, &gy_ref_r, None, opts)
+                .unwrap();
+            let curl_n = plan_nest.curl_single(&u_n, &v_n, None, opts).unwrap();
+            let lap_r = plan_ring.laplacian_single(&f_r, None, opts).unwrap();
+            let lap_n = plan_nest.laplacian_single(&f_n, None, opts).unwrap();
+
+            for r in 0..np {
+                let ni = spec_ring.ring_to_nest(r);
+                for (name, a, b) in [
+                    ("gx", gx_r[r], gx_n[ni]),
+                    ("gy", gy_r[r], gy_n[ni]),
+                    ("div", div_r[r], div_n[ni]),
+                    ("curl", curl_r[r], curl_n[ni]),
+                    ("lap", lap_r[r], lap_n[ni]),
+                ] {
+                    assert!(
+                        (a - b).abs() <= 1.0e-12 + 1.0e-11 * a.abs(),
+                        "nside={nside} {name} ring[{r}]={a} != nest[{ni}]={b}"
+                    );
+                }
+            }
+
+            // Global conservation for Nested order to machine precision
+            let areas_n = plan_nest.cell_areas_unit();
+            let int_div: f64 = areas_n.iter().zip(div_n.iter()).map(|(a, v)| a * v).sum();
+            let int_curl: f64 = areas_n.iter().zip(curl_n.iter()).map(|(a, v)| a * v).sum();
+            let int_lap: f64 = areas_n.iter().zip(lap_n.iter()).map(|(a, v)| a * v).sum();
+            assert!(int_div.abs() < 1.0e-12, "nest int_div={int_div}");
+            assert!(int_curl.abs() < 1.0e-12, "nest int_curl={int_curl}");
+            assert!(int_lap.abs() < 1.0e-12, "nest int_lap={int_lap}");
+        }
+    }
+
+    #[test]
+    fn test_fe_mesh_and_point_cloud_csr_invariants_and_operators() {
+        let opts = NablaOptions {
+            radius: 1.0,
+            poles_missing_values: false,
+        };
+
+        // 1. Open periodic quad FeMesh (exercises both sequential and parallel sizes)
+        for &(nlat, nlon) in &[(12_usize, 24_usize), (64_usize, 128_usize)] {
+            let np = nlat * nlon;
+            let mut lats = Vec::with_capacity(np);
+            let mut lons = Vec::with_capacity(np);
+            for r in 0..nlat {
+                let lat = (75.0 - 150.0 * (r as f64) / ((nlat - 1) as f64)).to_radians();
+                for c in 0..nlon {
+                    let lon = (360.0 * (c as f64) / (nlon as f64)).to_radians();
+                    lats.push(lat);
+                    lons.push(lon);
+                }
+            }
+            let mut quads = Vec::with_capacity((nlat - 1) * nlon);
+            for r in 0..(nlat - 1) {
+                for c in 0..nlon {
+                    let cn = (c + 1) % nlon;
+                    quads.push([
+                        (r * nlon + c) as u32,
+                        ((r + 1) * nlon + c) as u32,
+                        ((r + 1) * nlon + cn) as u32,
+                        (r * nlon + cn) as u32,
+                    ]);
+                }
+            }
+            let mesh = FeMesh {
+                lats_rad: lats.clone(),
+                lons_rad: lons.clone(),
+                connectivity: FeConnectivity::Quads(quads),
+            };
+            let plan = NablaPlan::build(&NablaGrid::UnstructuredMesh(mesh)).unwrap();
+            if let NablaPlanKind::Mesh(m) = &plan.kind {
+                assert_csr_pair_invariants(&m.grad, np, true);
+                assert_csr_pair_invariants(&m.div, np, false);
+                if let Some(lap) = &m.lap {
+                    assert_csr_scalar_invariants(lap, np, true);
+                }
+            } else {
+                panic!("expected Mesh backend for FeMesh");
+            }
+            let (f, gx_ref, gy_ref, _) = y21_field(&lats, &lons);
+            let (gx, gy) = plan.gradient_single(&f, None, opts).unwrap();
+            let div = plan
+                .divergence_single(&gx_ref, &gy_ref, None, opts)
+                .unwrap();
+            let lap = plan.laplacian_single(&f, None, opts).unwrap();
+            assert!(gx.iter().all(|v| v.is_finite()));
+            assert!(gy.iter().all(|v| v.is_finite()));
+            assert!(div.iter().all(|v| v.is_finite()));
+            assert!(lap.iter().all(|v| v.is_finite()));
+        }
+
+        // 2. Connectivity-free Fibonacci point cloud (sequential and parallel sizes)
+        let golden = PI * (3.0 - 5.0_f64.sqrt());
+        for &(np, tol) in &[(512_usize, 5.0e-2_f64), (8_192_usize, 1.0e-2_f64)] {
+            let mut lats = Vec::with_capacity(np);
+            let mut lons = Vec::with_capacity(np);
+            for i in 0..np {
+                let y = 1.0 - 2.0 * (i as f64 + 0.5) / (np as f64);
+                lats.push(y.asin());
+                lons.push(((i as f64) * golden).rem_euclid(TWO_PI));
+            }
+            let plan = NablaPlan::build(&NablaGrid::UnstructuredPoints {
+                lats_rad: lats.clone(),
+                lons_rad: lons.clone(),
+            })
+            .unwrap();
+            if let NablaPlanKind::Mesh(m) = &plan.kind {
+                assert_csr_pair_invariants(&m.grad, np, true);
+                assert_csr_pair_invariants(&m.div, np, false);
+                let lap = m.lap.as_ref().expect("point cloud should have compact lap");
+                assert_csr_scalar_invariants(lap, np, true);
+            } else {
+                panic!("expected Mesh backend for UnstructuredPoints");
+            }
+            let (f, gx_ref, gy_ref, lap_ref) = y21_field(&lats, &lons);
+            let (gx, gy) = plan.gradient_single(&f, None, opts).unwrap();
+            let div = plan
+                .divergence_single(&gx_ref, &gy_ref, None, opts)
+                .unwrap();
+            let lap = plan.laplacian_single(&f, None, opts).unwrap();
+            let areas = plan.cell_areas_unit();
+            let egx = rel_l2(&gx, &gx_ref, &areas);
+            let egy = rel_l2(&gy, &gy_ref, &areas);
+            let ediv = rel_l2(&div, &lap_ref, &areas);
+            let elap = rel_l2(&lap, &lap_ref, &areas);
+            assert!(egx < tol, "np={np} egx={egx} >= {tol}");
+            assert!(egy < tol, "np={np} egy={egy} >= {tol}");
+            assert!(ediv < tol, "np={np} ediv={ediv} >= {tol}");
+            assert!(elap < tol, "np={np} elap={elap} >= {tol}");
+        }
     }
 }

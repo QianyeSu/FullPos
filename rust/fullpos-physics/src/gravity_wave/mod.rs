@@ -17,7 +17,7 @@ mod spectral_tests;
 mod tests;
 
 use fullpos_core::constants::RHOUR;
-use fullpos_core::thermo_constants::ThermoConstSource;
+use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource};
 use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::execution::{validate_top_down_field, VerticalOrder};
@@ -469,32 +469,56 @@ pub fn use_default_gravity_wave(constants: Option<&GravityWaveConstants>) -> boo
     }
 }
 
+/// Precomputed [`CustomGravityWave`] matching OpenIFS CY49R1 defaults bit-for-bit.
+#[inline]
+pub const fn default_custom_gravity_wave() -> CustomGravityWave {
+    CustomGravityWave(ResolvedGravityWaveConstants {
+        c: DEFAULT_GWD_CONSTANTS,
+        zkdrag: DEFAULT_GWD_CONSTANTS.gkdrag,
+        gfluxlaunl: [
+            DEFAULT_GWD_CONSTANTS.gfluxlaun,
+            DEFAULT_GWD_CONSTANTS.gfluxlaun2,
+            DEFAULT_GWD_CONSTANTS.gfluxlaun3,
+        ],
+        gmstar_l: [
+            DEFAULT_GWD_CONSTANTS.gmstar_l1,
+            DEFAULT_GWD_CONSTANTS.gmstar_l2,
+            DEFAULT_GWD_CONSTANTS.gmstar_l3,
+        ],
+        ggaussb: [
+            DEFAULT_GWD_CONSTANTS.ggaussb1,
+            DEFAULT_GWD_CONSTANTS.ggaussb2,
+            DEFAULT_GWD_CONSTANTS.ggaussb3,
+        ],
+        zlaunchp: [
+            DEFAULT_GWD_CONSTANTS.zlaunchp1,
+            DEFAULT_GWD_CONSTANTS.zlaunchp2,
+            DEFAULT_GWD_CONSTANTS.zlaunchp3,
+        ],
+    })
+}
+
 /// Resolve optional [`GravityWaveConstants`] into a validated [`CustomGravityWave`].
 #[inline]
 pub fn resolve_custom_gravity_wave(
     constants: Option<&GravityWaveConstants>,
 ) -> Result<CustomGravityWave> {
+    if use_default_gravity_wave(constants) {
+        return Ok(default_custom_gravity_wave());
+    }
     let c = constants.copied().unwrap_or_default();
     Ok(CustomGravityWave(ResolvedGravityWaveConstants::new(c)?))
 }
 
-/// Monomorphized zero-overhead dispatch over `(DefaultThermo, DefaultGravityWave)` vs
-/// `(CustomThermo, CustomGravityWave)`.
+/// Resolve optional thermodynamic and gravity-wave constants into concrete
+/// `(&CustomThermo, &CustomGravityWave)` bundles.
 macro_rules! dispatch_gwd {
     ($thermo:expr, $gwd:expr, |$tc:ident, $gc:ident| $body:expr) => {{
-        if fullpos_core::thermo_constants::use_default_thermo($thermo)
-            && crate::gravity_wave::use_default_gravity_wave($gwd)
-        {
-            let $tc = fullpos_core::thermo_constants::DefaultThermo;
-            let $gc = crate::gravity_wave::DefaultGravityWave;
-            $body
-        } else {
-            let tc_val = fullpos_core::thermo_constants::resolve_custom_thermo($thermo)?;
-            let gc_val = crate::gravity_wave::resolve_custom_gravity_wave($gwd)?;
-            let $tc = tc_val;
-            let $gc = gc_val;
-            $body
-        }
+        let tc_val = fullpos_core::thermo_constants::resolve_custom_thermo($thermo)?;
+        let gc_val = crate::gravity_wave::resolve_custom_gravity_wave($gwd)?;
+        let $tc = &tc_val;
+        let $gc = &gc_val;
+        $body
     }};
 }
 pub(crate) use dispatch_gwd;
@@ -539,9 +563,9 @@ impl GwdLevels {
 }
 
 #[inline]
-fn gwd_levels_from_fns<G: GravityWaveConstSource>(
+fn gwd_levels_from_fns(
     nlev: usize,
-    gc: G,
+    gc: &CustomGravityWave,
     mut get_pref: impl FnMut(usize) -> f64,
     mut get_zpm1r: impl FnMut(usize) -> f64,
 ) -> GwdLevels {
@@ -658,12 +682,12 @@ pub fn compute_gwd_levels_from_pressure(
 }
 
 #[inline]
-pub(crate) fn gwd_levels_from_strided<T: FullposFloat, G: GravityWaveConstSource>(
+pub(crate) fn gwd_levels_from_strided<T: FullposFloat>(
     p: &[T],
     nlev: usize,
     ncol: usize,
     j: usize,
-    gc: G,
+    gc: &CustomGravityWave,
 ) -> GwdLevels {
     gwd_levels_from_fns(
         nlev,
@@ -674,7 +698,7 @@ pub(crate) fn gwd_levels_from_strided<T: FullposFloat, G: GravityWaveConstSource
 }
 
 #[inline]
-pub(crate) fn gwd_levels_from_col<G: GravityWaveConstSource>(p: &[f64], gc: G) -> GwdLevels {
+pub(crate) fn gwd_levels_from_col(p: &[f64], gc: &CustomGravityWave) -> GwdLevels {
     gwd_levels_from_fns(p.len(), gc, |k| p[k], |k| p[k])
 }
 
@@ -779,11 +803,7 @@ pub(crate) fn dry_brunt_vaisala_sq_from_dgeom(
 /// `bvf_h[1..nlev]` [s-1] from full-level geopotential and temperature (`GWDRAG_WMS` / `GWDRAG_WMSS`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fill_half_level_rho_and_n_from_geom<
-    C: ThermoConstSource,
-    G: GravityWaveConstSource,
-    T: FullposFloat,
->(
+pub(crate) fn fill_half_level_rho_and_n_from_geom<T: FullposFloat>(
     p_h: &[T],
     t: &[T],
     geom: &[T],
@@ -791,8 +811,8 @@ pub(crate) fn fill_half_level_rho_and_n_from_geom<
     nlev: usize,
     ncol: usize,
     j: usize,
-    tc: C,
-    gc: G,
+    tc: &CustomThermo,
+    gc: &CustomGravityWave,
     rho_h: &mut [f64],
     bvf_h: &mut [f64],
 ) {

@@ -22,12 +22,11 @@ use fullpos_core::error::{FullposError, Result};
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::precision::FullposFloat;
 use fullpos_core::streaming::STREAM_TILE_COLS;
+use fullpos_core::streaming::{par_for_each_vec, par_for_each_vec_with_scratch};
 use fullpos_core::thermo_constants::{
-    resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
-    ThermodynamicConstants,
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{clamp_max_nan, clamp_nan, split_col_tiles, ColTileMut};
-use rayon::prelude::*;
 
 use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
 
@@ -1351,13 +1350,29 @@ fn use_default_aerosol(constants: Option<&AerosolConstants>) -> bool {
     }
 }
 
+#[inline]
+fn default_custom_aerosol() -> Result<CustomAerosol> {
+    static DEFAULT: std::sync::OnceLock<CustomAerosol> = std::sync::OnceLock::new();
+    if let Some(&cached) = DEFAULT.get() {
+        return Ok(cached);
+    }
+    let resolved = CustomAerosol(ResolvedAerosolConstants::from_constants(
+        AerosolConstants::default(),
+    )?);
+    let _ = DEFAULT.set(resolved);
+    Ok(resolved)
+}
+
 fn resolve_custom_aerosol(constants: Option<&AerosolConstants>) -> Result<CustomAerosol> {
+    if use_default_aerosol(constants) {
+        return default_custom_aerosol();
+    }
     let c = constants.copied().unwrap_or_default();
     Ok(CustomAerosol(ResolvedAerosolConstants::from_constants(c)?))
 }
 
 trait AerosolDispatch {
-    fn run<C: ThermoConstSource, A: AerosolConstSource>(self, tc: C, ac: A) -> Result<()>;
+    fn run(self, tc: &CustomThermo, ac: &CustomAerosol) -> Result<()>;
 }
 
 fn dispatch_aerosol<K: AerosolDispatch>(
@@ -1365,13 +1380,9 @@ fn dispatch_aerosol<K: AerosolDispatch>(
     aerosol_constants: Option<&AerosolConstants>,
     kernel: K,
 ) -> Result<()> {
-    if use_default_thermo(constants) && use_default_aerosol(aerosol_constants) {
-        kernel.run(DefaultThermo, DefaultAerosol)
-    } else {
-        let tc = resolve_custom_thermo(constants)?;
-        let ac = resolve_custom_aerosol(aerosol_constants)?;
-        kernel.run(tc, ac)
-    }
+    let tc = resolve_custom_thermo(constants)?;
+    let ac = resolve_custom_aerosol(aerosol_constants)?;
+    kernel.run(&tc, &ac)
 }
 
 // ---------------------------------------------------------------------------
@@ -1603,11 +1614,7 @@ fn run_3bin_tiles<T: FullposFloat, F: Fn(usize) -> [f64; 3] + Sync>(
             tile.set_local(2, lj, T::from_f64(flx[2]));
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    par_for_each_vec(tiles, par, run_tile);
     Ok(())
 }
 
@@ -1653,7 +1660,7 @@ pub(crate) fn rh_table_index(rh_frac: f64) -> usize {
 }
 
 #[inline(always)]
-fn resolve_ss_mass_factor<A: AerosolConstSource>(ss_rh80_flag: bool, ac: A) -> f64 {
+fn resolve_ss_mass_factor(ss_rh80_flag: bool, ac: &CustomAerosol) -> f64 {
     if ss_rh80_flag {
         ac.rss_rh80_massfac()
     } else if ac.rss_rh80_massfac() == DEFAULT_RSS_RH80_MASSFAC {
@@ -2518,7 +2525,7 @@ fn accum_550_term(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_optics_550_cell<C: ThermoConstSource, A: AerosolConstSource>(
+fn eval_optics_550_cell(
     p: f64,
     dp: f64,
     t: f64,
@@ -2526,9 +2533,9 @@ fn eval_optics_550_cell<C: ThermoConstSource, A: AerosolConstSource>(
     mmr: [f64; NUM_AERO_SPECIES],
     ss_fac: f64,
     inv_g: f64,
-    tc: C,
+    tc: &CustomThermo,
     mc_opt: Option<&MoistThermoConstants>,
-    ac: A,
+    ac: &CustomAerosol,
 ) -> (f64, f64, f64, f64) {
     if !p.is_finite()
         || !dp.is_finite()
@@ -2541,7 +2548,7 @@ fn eval_optics_550_cell<C: ThermoConstSource, A: AerosolConstSource>(
     {
         return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
     }
-    let qsat = satur_qsat_with_moist_opt(t, p, tc, mc_opt);
+    let qsat = satur_qsat_with_moist_opt(t, p, *tc, mc_opt);
     if !qsat.is_finite() || qsat <= 0.0 {
         return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
     }
@@ -2698,7 +2705,7 @@ struct Optics550Kernel<'a, T> {
 }
 
 impl<T: FullposFloat> AerosolDispatch for Optics550Kernel<'_, T> {
-    fn run<C: ThermoConstSource, A: AerosolConstSource>(self, tc: C, ac: A) -> Result<()> {
+    fn run(self, tc: &CustomThermo, ac: &CustomAerosol) -> Result<()> {
         struct Optics550Tile<'a, T> {
             extinction_m1: ColTileMut<'a, T>,
             aod_550: ColTileMut<'a, T>,
@@ -2775,11 +2782,7 @@ impl<T: FullposFloat> AerosolDispatch for Optics550Kernel<'_, T> {
                 *dst = T::from_f64(col_aod[lj]);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        par_for_each_vec(tiles, par, run_tile);
         Ok(())
     }
 }
@@ -2922,7 +2925,7 @@ fn rayleigh_532_sigma_checked(wl_m: f64, rlidelt: f64, rlins: f64) -> Result<f64
 }
 
 #[inline]
-fn rayleigh_532_sigma_cm2<A: AerosolConstSource>(ac: A) -> f64 {
+fn rayleigh_532_sigma_cm2(ac: &CustomAerosol) -> f64 {
     rayleigh_532_sigma_checked(ac.lidar_wl_532_m(), ac.lidar_rlidelt(), ac.lidar_rlins())
         .unwrap_or(f64::NAN)
 }
@@ -2960,7 +2963,7 @@ fn eval_lidar_attenuated(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_lidar_532_cell<A: AerosolConstSource>(
+fn eval_lidar_532_cell(
     p: f64,
     dp: f64,
     dz: f64,
@@ -2971,7 +2974,7 @@ fn eval_lidar_532_cell<A: AerosolConstSource>(
     inv_g: f64,
     ray_dp_fac: f64,
     mol_bsc_fac: f64,
-    ac: A,
+    ac: &CustomAerosol,
 ) -> (f64, f64, f64) {
     if !p.is_finite()
         || !dp.is_finite()
@@ -3090,7 +3093,7 @@ struct Lidar532Kernel<'a, T> {
 }
 
 impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
-    fn run<C: ThermoConstSource, A: AerosolConstSource>(self, tc: C, ac: A) -> Result<()> {
+    fn run(self, tc: &CustomThermo, ac: &CustomAerosol) -> Result<()> {
         struct Lidar532Tile<'a, T> {
             backscatter_mol: ColTileMut<'a, T>,
             backscatter_aer: ColTileMut<'a, T>,
@@ -3226,16 +3229,12 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
                 }
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || scratch_pool.checkout(|| Lidar532TileScratch::new(nlev)),
-                |sc, tile| run_tile(sc, tile),
-            );
-        } else {
-            let mut sc = Lidar532TileScratch::new(nlev);
-            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || Lidar532TileScratch::new(nlev),
+            |tile, sc| run_tile(sc, tile),
+        );
         Ok(())
     }
 }

@@ -17,13 +17,15 @@
 //!   into `HybridTopPrefix` once per batch instead of recomputing per column.
 
 use fullpos_core::constants::{RATM, RHYDR0};
-use fullpos_core::streaming::eval_thin_alph_over_eps;
+use fullpos_core::streaming::{
+    eval_thin_alph_over_eps, par_chunks_mut_3, par_for_each_vec, try_par_chunks_mut,
+    try_par_chunks_mut_2, try_par_for_each_vec,
+};
 use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::constants::{
-    resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
+    default_custom_thermo, resolve_custom_thermo, CustomThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
 pub(crate) use crate::pp_chain::should_parallelize;
@@ -826,17 +828,24 @@ pub fn gphpre_with_laprxpk(
     let mut rtgr = vec![0.0_f64; total_f];
 
     if should_parallelize(total_f) {
-        presh
-            .par_chunks_mut(nlev_h)
-            .zip(presf.par_chunks_mut(nlev))
-            .zip(delp.par_chunks_mut(nlev))
-            .zip(rdelp.par_chunks_mut(nlev))
-            .zip(lnpr.par_chunks_mut(nlev))
-            .zip(alph.par_chunks_mut(nlev))
-            .zip(rtgr.par_chunks_mut(nlev))
-            .zip(ps.par_iter())
-            .try_for_each(
-                |(((((((ph, pf), dp), rdp), lp), al), rt), &p_s)| -> Result<()> {
+        const TILE_COLS: usize = 64;
+        let jobs: Vec<_> = presh
+            .chunks_mut(TILE_COLS * nlev_h)
+            .zip(presf.chunks_mut(TILE_COLS * nlev))
+            .zip(delp.chunks_mut(TILE_COLS * nlev))
+            .zip(rdelp.chunks_mut(TILE_COLS * nlev))
+            .zip(lnpr.chunks_mut(TILE_COLS * nlev))
+            .zip(alph.chunks_mut(TILE_COLS * nlev))
+            .zip(rtgr.chunks_mut(TILE_COLS * nlev))
+            .zip(ps.chunks(TILE_COLS))
+            .collect();
+        try_par_for_each_vec(
+            jobs,
+            true,
+            |(((((((ph_t, pf_t), dp_t), rdp_t), lp_t), al_t), rt_t), ps_t)| -> Result<()> {
+                for (lj, &p_s) in ps_t.iter().enumerate() {
+                    let fh = lj * nlev_h..(lj + 1) * nlev_h;
+                    let ff = lj * nlev..(lj + 1) * nlev;
                     gphpre_col_with_prefix(
                         ak,
                         bk,
@@ -847,16 +856,18 @@ pub fn gphpre_with_laprxpk(
                         top_pressure,
                         laprxpk,
                         &prefix,
-                        ph,
-                        pf,
-                        dp,
-                        rdp,
-                        lp,
-                        al,
-                        rt,
-                    )
-                },
-            )?;
+                        &mut ph_t[fh],
+                        &mut pf_t[ff.clone()],
+                        &mut dp_t[ff.clone()],
+                        &mut rdp_t[ff.clone()],
+                        &mut lp_t[ff.clone()],
+                        &mut al_t[ff.clone()],
+                        &mut rt_t[ff],
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
     } else {
         for (j, &ps_j) in ps.iter().enumerate() {
             let fh = j * nlev_h..(j + 1) * nlev_h;
@@ -954,17 +965,31 @@ pub fn gpgeo(
     let mut phi_full = vec![0.0_f64; total];
 
     if should_parallelize(total) {
-        phi_half
-            .par_chunks_mut(nlev_h)
-            .zip(phi_full.par_chunks_mut(nlev))
-            .zip(temperature.par_chunks(nlev))
-            .zip(r_moist.par_chunks(nlev))
-            .zip(pressures.lnpr.par_chunks(nlev))
-            .zip(pressures.alph.par_chunks(nlev))
-            .zip(orography_geopotential.par_iter())
-            .for_each(|((((((ph, pf), t), r), lp), al), &orog)| {
-                gpgeo_col(t, r, lp, al, orog, ph, pf);
-            });
+        const TILE_COLS: usize = 64;
+        let jobs: Vec<_> = phi_half
+            .chunks_mut(TILE_COLS * nlev_h)
+            .zip(phi_full.chunks_mut(TILE_COLS * nlev))
+            .enumerate()
+            .collect();
+        par_for_each_vec(jobs, true, |(ti, (ph_t, pf_t))| {
+            let col_start = ti * TILE_COLS;
+            let tw = pf_t.len() / nlev;
+            for lj in 0..tw {
+                let j = col_start + lj;
+                let ff = j * nlev..(j + 1) * nlev;
+                let lfh = lj * nlev_h..(lj + 1) * nlev_h;
+                let lff = lj * nlev..(lj + 1) * nlev;
+                gpgeo_col(
+                    &temperature[ff.clone()],
+                    &r_moist[ff.clone()],
+                    &pressures.lnpr[ff.clone()],
+                    &pressures.alph[ff],
+                    orography_geopotential[j],
+                    &mut ph_t[lfh],
+                    &mut pf_t[lff],
+                );
+            }
+        });
     } else {
         for (j, &orog) in orography_geopotential.iter().enumerate() {
             let fh = j * nlev_h..(j + 1) * nlev_h;
@@ -990,7 +1015,7 @@ pub fn gpgeo(
 }
 
 #[inline]
-pub(crate) fn gprcp_point_with<C: ThermoConstSource>(q: f64, tc: C) -> (f64, f64, f64) {
+pub(crate) fn gprcp_point_with(q: f64, tc: CustomThermo) -> (f64, f64, f64) {
     tc.gprcp_point(q)
 }
 
@@ -1022,15 +1047,14 @@ fn gprcp_impl(q: &[f64], ncol: usize, nlev: usize, tc: CustomThermo) -> Result<M
         }
     };
 
-    if should_parallelize(total) {
-        r.par_chunks_mut(4096)
-            .zip(cp.par_chunks_mut(4096))
-            .zip(kappa.par_chunks_mut(4096))
-            .zip(q.par_chunks(4096))
-            .for_each(|(((r_s, cp_s), k_s), q_s)| run_chunk(q_s, r_s, cp_s, k_s));
-    } else {
-        run_chunk(q, &mut r, &mut cp, &mut kappa);
-    }
+    par_chunks_mut_3(
+        &mut r,
+        &mut cp,
+        &mut kappa,
+        4096,
+        should_parallelize(total),
+        |start, r_s, cp_s, k_s| run_chunk(&q[start..start + r_s.len()], r_s, cp_s, k_s),
+    );
 
     Ok(MoistThermoProfile { r, cp, kappa })
 }
@@ -1187,24 +1211,12 @@ fn gptet_impl(
     let rkappa = tc.rkappa();
     let mut theta = vec![0.0_f64; total];
 
-    if should_parallelize(total) {
-        theta
-            .par_chunks_mut(4096)
-            .enumerate()
-            .try_for_each(|(idx, chunk)| {
-                run_gptet_chunk(
-                    temperature,
-                    presf,
-                    kappa,
-                    idx * 4096,
-                    chunk,
-                    zusratm,
-                    rkappa,
-                )
-            })?;
-    } else {
-        run_gptet_chunk(temperature, presf, kappa, 0, &mut theta, zusratm, rkappa)?;
-    }
+    try_par_chunks_mut(
+        &mut theta,
+        4096,
+        should_parallelize(total),
+        |start, chunk| run_gptet_chunk(temperature, presf, kappa, start, chunk, zusratm, rkappa),
+    )?;
 
     Ok(theta)
 }
@@ -1467,13 +1479,15 @@ fn for_each_gppvo_chunk_mut(
             FloatOutBuf::F32(th_v),
             Some(FloatOutBuf::F32(tl_v)),
             Some(FloatOutBuf::F32(tm_v)),
-        ) => pv_v
-            .par_chunks_mut(chunk_elems)
-            .zip(th_v.par_chunks_mut(chunk_elems))
-            .zip(tl_v.par_chunks_mut(chunk_elems))
-            .zip(tm_v.par_chunks_mut(chunk_elems))
-            .enumerate()
-            .try_for_each(|(idx, (((pv_c, th_c), tl_c), tm_c))| {
+        ) => {
+            let jobs: Vec<_> = pv_v
+                .chunks_mut(chunk_elems)
+                .zip(th_v.chunks_mut(chunk_elems))
+                .zip(tl_v.chunks_mut(chunk_elems))
+                .zip(tm_v.chunks_mut(chunk_elems))
+                .enumerate()
+                .collect();
+            try_par_for_each_vec(jobs, true, |(idx, (((pv_c, th_c), tl_c), tm_c))| {
                 f(
                     idx,
                     FloatOutSlice::F32(pv_c),
@@ -1481,32 +1495,33 @@ fn for_each_gppvo_chunk_mut(
                     Some(FloatOutSlice::F32(tl_c)),
                     Some(FloatOutSlice::F32(tm_c)),
                 )
-            }),
-        (FloatOutBuf::F32(pv_v), FloatOutBuf::F32(th_v), None, None) => pv_v
-            .par_chunks_mut(chunk_elems)
-            .zip(th_v.par_chunks_mut(chunk_elems))
-            .enumerate()
-            .try_for_each(|(idx, (pv_c, th_c))| {
+            })
+        }
+        (FloatOutBuf::F32(pv_v), FloatOutBuf::F32(th_v), None, None) => {
+            try_par_chunks_mut_2(pv_v, th_v, chunk_elems, true, |start, pv_c, th_c| {
                 f(
-                    idx,
+                    start / chunk_elems,
                     FloatOutSlice::F32(pv_c),
                     FloatOutSlice::F32(th_c),
                     None,
                     None,
                 )
-            }),
+            })
+        }
         (
             FloatOutBuf::F64(pv_v),
             FloatOutBuf::F64(th_v),
             Some(FloatOutBuf::F64(tl_v)),
             Some(FloatOutBuf::F64(tm_v)),
-        ) => pv_v
-            .par_chunks_mut(chunk_elems)
-            .zip(th_v.par_chunks_mut(chunk_elems))
-            .zip(tl_v.par_chunks_mut(chunk_elems))
-            .zip(tm_v.par_chunks_mut(chunk_elems))
-            .enumerate()
-            .try_for_each(|(idx, (((pv_c, th_c), tl_c), tm_c))| {
+        ) => {
+            let jobs: Vec<_> = pv_v
+                .chunks_mut(chunk_elems)
+                .zip(th_v.chunks_mut(chunk_elems))
+                .zip(tl_v.chunks_mut(chunk_elems))
+                .zip(tm_v.chunks_mut(chunk_elems))
+                .enumerate()
+                .collect();
+            try_par_for_each_vec(jobs, true, |(idx, (((pv_c, th_c), tl_c), tm_c))| {
                 f(
                     idx,
                     FloatOutSlice::F64(pv_c),
@@ -1514,20 +1529,19 @@ fn for_each_gppvo_chunk_mut(
                     Some(FloatOutSlice::F64(tl_c)),
                     Some(FloatOutSlice::F64(tm_c)),
                 )
-            }),
-        (FloatOutBuf::F64(pv_v), FloatOutBuf::F64(th_v), None, None) => pv_v
-            .par_chunks_mut(chunk_elems)
-            .zip(th_v.par_chunks_mut(chunk_elems))
-            .enumerate()
-            .try_for_each(|(idx, (pv_c, th_c))| {
+            })
+        }
+        (FloatOutBuf::F64(pv_v), FloatOutBuf::F64(th_v), None, None) => {
+            try_par_chunks_mut_2(pv_v, th_v, chunk_elems, true, |start, pv_c, th_c| {
                 f(
-                    idx,
+                    start / chunk_elems,
                     FloatOutSlice::F64(pv_c),
                     FloatOutSlice::F64(th_c),
                     None,
                     None,
                 )
-            }),
+            })
+        }
         _ => unreachable!("mismatched GppvoOutBufs variants"),
     }
 }
@@ -1912,7 +1926,7 @@ pub use fullpos_core::thermo::{
 /// Single-point OpenIFS CY49R1 `GPRH` relative humidity (fractional) and saturation vapor pressure \[Pa\].
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gprh_point_with<C: ThermoConstSource>(
+pub(crate) fn gprh_point_with(
     temperature: f64,
     specific_humidity: f64,
     pressure: f64,
@@ -1920,7 +1934,7 @@ pub(crate) fn gprh_point_with<C: ThermoConstSource>(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
-    tc: C,
+    tc: &CustomThermo,
 ) -> (f64, f64) {
     let es = saturation_vapor_pressure_tetens(
         temperature,
@@ -1960,7 +1974,7 @@ pub(crate) fn gprh_point(
         clip,
         rh_min,
         rh_max,
-        DefaultThermo,
+        &default_custom_thermo(),
     )
 }
 
@@ -2114,7 +2128,7 @@ pub fn gprh_hybrid_with_constants<T: FullposFloat>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn run_gprh_tile<C: ThermoConstSource>(
+fn run_gprh_tile(
     temperature: FloatSlice<'_>,
     specific_humidity: FloatSlice<'_>,
     p_mode: GprhPressure<'_>,
@@ -2123,7 +2137,7 @@ fn run_gprh_tile<C: ThermoConstSource>(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
-    tc: C,
+    tc: &CustomThermo,
     col_start: usize,
     mut out_chunk: FloatOutSlice<'_>,
 ) -> Result<()> {
@@ -2257,20 +2271,30 @@ fn gprh_unified_impl(
                 ));
             }
         }
-        GprhPressure::Hybrid { ps, .. } => {
+        GprhPressure::Hybrid { ak, bk, ps } => {
             if ps.len() != ncol {
                 return Err(FullposError::dim_mismatch(
                     format!("ps length {ncol}"),
                     ps.len().to_string(),
                 ));
             }
+            let mut ps_min = f64::INFINITY;
+            let mut ps_max = f64::NEG_INFINITY;
             for (j, &p_s) in ps.iter().enumerate() {
                 if !p_s.is_finite() || p_s <= 0.0 {
                     return Err(FullposError::InvalidArgument(format!(
                         "gprh_hybrid: surface pressure must be positive and finite at col {j}, got {p_s}"
                     )));
                 }
+                if p_s < ps_min {
+                    ps_min = p_s;
+                }
+                if p_s > ps_max {
+                    ps_max = p_s;
+                }
             }
+            validate_hybrid_coeffs(ak, bk, nlev)?;
+            let _ = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
         }
     }
     if clip && (!rh_min.is_finite() || !rh_max.is_finite() || rh_min > rh_max) {
@@ -2282,40 +2306,22 @@ fn gprh_unified_impl(
     let mut out = FloatOutBuf::zeros(total, temperature.is_f32());
     let par = should_parallelize(total);
     let rh_tile = fullpos_core::runtime_config::rh_tile_cols();
-    if use_default_thermo(constants) {
-        out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
-            run_gprh_tile(
-                temperature,
-                specific_humidity,
-                p_mode,
-                nlev,
-                water_only,
-                clip,
-                rh_min,
-                rh_max,
-                DefaultThermo,
-                tile_idx * rh_tile,
-                chunk,
-            )
-        })?;
-    } else {
-        let tc = resolve_custom_thermo(constants)?;
-        out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
-            run_gprh_tile(
-                temperature,
-                specific_humidity,
-                p_mode,
-                nlev,
-                water_only,
-                clip,
-                rh_min,
-                rh_max,
-                tc,
-                tile_idx * rh_tile,
-                chunk,
-            )
-        })?;
-    }
+    let tc = resolve_custom_thermo(constants)?;
+    out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
+        run_gprh_tile(
+            temperature,
+            specific_humidity,
+            p_mode,
+            nlev,
+            water_only,
+            clip,
+            rh_min,
+            rh_max,
+            &tc,
+            tile_idx * rh_tile,
+            chunk,
+        )
+    })?;
 
     Ok(out)
 }

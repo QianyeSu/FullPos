@@ -5,12 +5,11 @@
 //! - `vdffblend.F90`: blending-height wind speed with optional ocean surface currents
 //!   (`diagnose_blending_wind_*`)
 
+use fullpos_core::streaming::{par_chunks_mut, par_chunks_mut_2};
 use fullpos_core::thermo_constants::{
-    resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
-    ThermodynamicConstants,
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len, verify_nlev_min};
 use crate::execution::{validate_top_down_field, VerticalOrder};
@@ -56,37 +55,22 @@ impl SurfaceBlendingConstants {
     }
 }
 
-trait BlendingConstSource: Copy + Sync {
-    fn rplrg(self) -> f64;
-}
-
-#[derive(Debug, Clone, Copy)]
-struct DefaultBlending;
-
-impl BlendingConstSource for DefaultBlending {
-    #[inline(always)]
-    fn rplrg(self) -> f64 {
-        DEFAULT_RPLRG
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct CustomBlending {
     rplrg: f64,
 }
 
-impl BlendingConstSource for CustomBlending {
+impl CustomBlending {
     #[inline(always)]
-    fn rplrg(self) -> f64 {
+    fn rplrg(&self) -> f64 {
         self.rplrg
     }
 }
 
 #[inline]
-fn use_default_blending(blending_constants: Option<&SurfaceBlendingConstants>) -> bool {
-    match blending_constants {
-        Some(c) => c.is_default(),
-        None => true,
+fn default_custom_blending() -> CustomBlending {
+    CustomBlending {
+        rplrg: DEFAULT_RPLRG,
     }
 }
 
@@ -94,22 +78,22 @@ fn use_default_blending(blending_constants: Option<&SurfaceBlendingConstants>) -
 fn resolve_custom_blending(
     blending_constants: Option<&SurfaceBlendingConstants>,
 ) -> Result<CustomBlending> {
-    let c = blending_constants.copied().unwrap_or_default();
-    c.validate()?;
-    Ok(CustomBlending { rplrg: c.rplrg })
+    match blending_constants {
+        Some(c) if !c.is_default() => {
+            c.validate()?;
+            Ok(CustomBlending { rplrg: c.rplrg })
+        }
+        _ => Ok(default_custom_blending()),
+    }
 }
 
 macro_rules! dispatch_blending {
     ($constants:expr, $blending_constants:expr, |$tc:ident, $bc:ident| $body:expr) => {{
-        if use_default_thermo($constants) && use_default_blending($blending_constants) {
-            let $tc = DefaultThermo;
-            let $bc = DefaultBlending;
-            $body
-        } else {
-            let $tc = resolve_custom_thermo($constants)?;
-            let $bc = resolve_custom_blending($blending_constants)?;
-            $body
-        }
+        let tc_val = resolve_custom_thermo($constants)?;
+        let bc_val = resolve_custom_blending($blending_constants)?;
+        let $tc = &tc_val;
+        let $bc = &bc_val;
+        $body
     }};
 }
 
@@ -184,7 +168,7 @@ fn interp_wind_at_geopotential<T: FullposFloat>(
 }
 
 #[inline]
-fn vdfvint_col<T: FullposFloat, C: ThermoConstSource, B: BlendingConstSource>(
+fn vdfvint_col<T: FullposFloat>(
     u: &[T],
     v: &[T],
     geop: &[T],
@@ -192,8 +176,8 @@ fn vdfvint_col<T: FullposFloat, C: ThermoConstSource, B: BlendingConstSource>(
     nlev: usize,
     ncol: usize,
     j: usize,
-    tc: C,
-    bc: B,
+    tc: &CustomThermo,
+    bc: &CustomBlending,
 ) -> (f64, f64) {
     if !height_m.is_finite() || !column_is_finite(u, v, geop, nlev, ncol, j) {
         return (f64::NAN, f64::NAN);
@@ -203,7 +187,7 @@ fn vdfvint_col<T: FullposFloat, C: ThermoConstSource, B: BlendingConstSource>(
 }
 
 #[inline]
-fn vdffblend_col<T: FullposFloat, C: ThermoConstSource>(
+fn vdffblend_col<T: FullposFloat>(
     u: &[T],
     v: &[T],
     geop: &[T],
@@ -213,7 +197,7 @@ fn vdffblend_col<T: FullposFloat, C: ThermoConstSource>(
     nlev: usize,
     ncol: usize,
     j: usize,
-    tc: C,
+    tc: &CustomThermo,
 ) -> f64 {
     if !pblend.is_finite()
         || !u_curr.is_finite()
@@ -374,19 +358,9 @@ pub fn diagnose_height_wind_batch_with_constants<T: FullposFloat>(
                 vz_tile[lj] = T::from_f64(vz);
             }
         };
-        if par {
-            out.u_z
-                .par_chunks_mut(tile_cols)
-                .zip(out.v_z.par_chunks_mut(tile_cols))
-                .enumerate()
-                .for_each(run_tile);
-        } else {
-            out.u_z
-                .chunks_mut(tile_cols)
-                .zip(out.v_z.chunks_mut(tile_cols))
-                .enumerate()
-                .for_each(run_tile);
-        }
+        par_chunks_mut_2(&mut out.u_z, &mut out.v_z, tile_cols, par, |start, u, v| {
+            run_tile((start / tile_cols, (u, v)))
+        });
         Ok(out)
     })
 }
@@ -546,11 +520,9 @@ pub fn diagnose_blending_wind_batch_with_constants<T: FullposFloat>(
                 *dst = T::from_f64(fblend);
             }
         };
-        if par {
-            out.par_chunks_mut(tile_cols).enumerate().for_each(run_tile);
-        } else {
-            out.chunks_mut(tile_cols).enumerate().for_each(run_tile);
-        }
+        par_chunks_mut(&mut out, tile_cols, par, |start, chunk| {
+            run_tile((start / tile_cols, chunk));
+        });
         Ok(out)
     })
 }

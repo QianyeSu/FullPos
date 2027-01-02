@@ -11,9 +11,9 @@ use fullpos_core::constants::{
     RZSTPO, RZSTR2, RZSTRA, RZTROP,
 };
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
-use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
+use fullpos_core::streaming::par_for_each_vec_with_scratch;
+use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::convection::adaptive_tile_plan;
 use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
@@ -22,7 +22,7 @@ use super::{
     column_has_finite_levels, column_has_finite_scalars, dispatch_gwd,
     dry_brunt_vaisala_sq_from_dgeom, fill_half_level_rho_and_n_from_geom, gwd_levels_from_strided,
     half_level_rho, interpolate_half_level_wind_temp, verify_all_lens, verify_len, verify_nlev_min,
-    GravityWaveConstSource, GravityWaveConstants, GwdLevels,
+    CustomGravityWave, GravityWaveConstSource, GravityWaveConstants, GwdLevels,
 };
 
 /// Number of horizontal azimuth directions (`IAZIDIM = 4`: East, North, West, South).
@@ -136,7 +136,7 @@ struct IcaoTable {
 }
 
 impl IcaoTable {
-    fn new<C: ThermoConstSource>(tc: C) -> Self {
+    fn new(tc: &CustomThermo) -> Self {
         let g = tc.g();
         let zrog = tc.rd() / g;
         let mut zp = [0.0_f64; 9];
@@ -186,20 +186,24 @@ struct SpectralGridTables<const INCDIM: usize> {
     zdci: [f64; INCDIM],
     zcosang: [f64; IAZIDIM],
     zsinang: [f64; IAZIDIM],
-    zaz_fct: f64,
+    zaz_cos: [f64; IAZIDIM],
+    zaz_sin: [f64; IAZIDIM],
     zcimin: f64,
+    inv_rd: f64,
+    cpd: f64,
+    g2_over_cpd: f64,
+    zrgpts: f64,
+    zdxb_minus_zdxa: f64,
+    two_ggaussa2: f64,
+    two_ra_eff: f64,
     icao: IcaoTable,
 }
 
 #[inline]
-fn build_spectral_tables<
-    const INCDIM: usize,
-    const IS_SIMPLIFIED: bool,
-    C: ThermoConstSource,
-    G: GravityWaveConstSource,
->(
-    tc: C,
-    gc: G,
+fn build_spectral_tables<const INCDIM: usize, const IS_SIMPLIFIED: bool>(
+    tc: &CustomThermo,
+    gc: &CustomGravityWave,
+    ptstep: f64,
 ) -> SpectralGridTables<INCDIM> {
     let zcimin = if IS_SIMPLIFIED {
         gc.zcimin_simplified()
@@ -239,14 +243,32 @@ fn build_spectral_tables<
         zsinang[iazi] = ang1.sin();
         znorm += zcosang[iazi].abs();
     }
+    let zaz_fct = 2.0 / znorm;
+    let mut zaz_cos = [0.0_f64; IAZIDIM];
+    let mut zaz_sin = [0.0_f64; IAZIDIM];
+    for iazi in 0..IAZIDIM {
+        zaz_cos[iazi] = zaz_fct * zcosang[iazi];
+        zaz_sin[iazi] = zaz_fct * zsinang[iazi];
+    }
 
+    let cpd = tc.cp_dry();
+    let g = tc.g();
+    let ggaussa = gc.ggaussa();
     SpectralGridTables {
         zci,
         zdci,
         zcosang,
         zsinang,
-        zaz_fct: 2.0 / znorm,
+        zaz_cos,
+        zaz_sin,
         zcimin,
+        inv_rd: 1.0 / tc.rd(),
+        cpd,
+        g2_over_cpd: (g * g) / cpd,
+        zrgpts: 1.0 / (g * ptstep),
+        zdxb_minus_zdxa: gc.zdxb() - gc.zdxa(),
+        two_ggaussa2: 2.0 * ggaussa * ggaussa,
+        two_ra_eff: 2.0 * (RA * gc.rplrg()),
         icao: IcaoTable::new(tc),
     }
 }
@@ -265,29 +287,40 @@ fn build_launch_spectrum<const INCDIM: usize>(
     match nslope {
         1 => {
             let zbvfl4 = zbvfl * zbvfl * zbvfl * zbvfl;
-            for inc in 0..INCDIM {
-                let zcin = zci[inc];
-                let x = zms * zcin;
-                let zcin4 = x * x * x * x;
-                zflux_launch[inc] = if lgsatl {
-                    zfct_l * zbvfl4 * (zcin / zcin4).min(zcin / zbvfl4)
-                } else {
-                    zfct_l * zbvfl4 * zcin / (zbvfl4 + zcin4)
-                };
+            if lgsatl {
+                for inc in 0..INCDIM {
+                    let zcin = zci[inc];
+                    let x = zms * zcin;
+                    let zcin4 = x * x * x * x;
+                    zflux_launch[inc] = zfct_l * zbvfl4 * (zcin / zcin4).min(zcin / zbvfl4);
+                }
+            } else {
+                for inc in 0..INCDIM {
+                    let zcin = zci[inc];
+                    let x = zms * zcin;
+                    let zcin4 = x * x * x * x;
+                    zflux_launch[inc] = zfct_l * zbvfl4 * zcin / (zbvfl4 + zcin4);
+                }
             }
         }
         2 => {
             let zbvfl4 = zbvfl * zbvfl * zbvfl * zbvfl;
             let zcpeak = zbvfl / zms;
-            for inc in 0..INCDIM {
-                let zcin = zci[inc];
-                let x = zms * zcin;
-                let zcin4 = x * x * x * x;
-                zflux_launch[inc] = if lgsatl {
-                    zfct_l * zbvfl4 * (zcpeak / zcin4).min(zcin / zbvfl4)
-                } else {
-                    zfct_l * zbvfl4 * zcin * zcpeak / (zbvfl4 * zcpeak + zcin4 * zcin)
-                };
+            if lgsatl {
+                for inc in 0..INCDIM {
+                    let zcin = zci[inc];
+                    let x = zms * zcin;
+                    let zcin4 = x * x * x * x;
+                    zflux_launch[inc] = zfct_l * zbvfl4 * (zcpeak / zcin4).min(zcin / zbvfl4);
+                }
+            } else {
+                for inc in 0..INCDIM {
+                    let zcin = zci[inc];
+                    let x = zms * zcin;
+                    let zcin4 = x * x * x * x;
+                    zflux_launch[inc] =
+                        zfct_l * zbvfl4 * zcin * zcpeak / (zbvfl4 * zcpeak + zcin4 * zcin);
+                }
             }
         }
         -1 => {
@@ -318,13 +351,7 @@ fn build_launch_spectrum<const INCDIM: usize>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_wms_launch_level<
-    const INCDIM: usize,
-    const IS_SIMPLIFIED: bool,
-    C: ThermoConstSource,
-    G: GravityWaveConstSource,
-    T: FullposFloat,
->(
+fn run_wms_launch_level<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: FullposFloat>(
     u: &[T],
     v: &[T],
     p: &[T],
@@ -344,9 +371,7 @@ fn run_wms_launch_level<
     nslope: i32,
     lgsatl: bool,
     lgindl: bool,
-    ptstep: f64,
-    tc: C,
-    gc: G,
+    gc: &CustomGravityWave,
     tables: &SpectralGridTables<INCDIM>,
     sc: &mut SpectralTileScratch,
 ) {
@@ -378,16 +403,14 @@ fn run_wms_launch_level<
         };
         let dgeom_std = stphi_cur - stphi_prev;
         let t_std_half = 0.5 * (sttem_prev + sttem_cur);
-        let rho_std = half_level_rho(stpreh_iface, t_std_half, 1.0 / tc.rd());
-        let cpd = tc.cp_dry();
-        let g2_over_cpd = (tc.g() * tc.g()) / cpd;
+        let rho_std = half_level_rho(stpreh_iface, t_std_half, tables.inv_rd);
         let bvf_std = dry_brunt_vaisala_sq_from_dgeom(
             sttem_prev,
             sttem_cur,
             t_std_half,
             dgeom_std,
-            cpd,
-            g2_over_cpd,
+            tables.cpd,
+            tables.g2_over_cpd,
             gc.gssec(),
         )
         .sqrt();
@@ -404,11 +427,10 @@ fn run_wms_launch_level<
         &tables.zdci,
     );
 
-    let ra_eff = RA * gc.rplrg();
     let zdxa = gc.zdxa();
-    let zdxb = gc.zdxb();
-    let zdx = (2.0 * ra_eff * (RPI * gaw_j).sqrt()).max(100.0);
-    let zdxs = 1.0 - (1.0_f64).min((((1.0 / zdx).max(zdxa) - zdxa) / (zdxb - zdxa)).atan());
+    let zdx = (tables.two_ra_eff * (RPI * gaw_j).sqrt()).max(100.0);
+    let zdxs =
+        1.0 - (1.0_f64).min((((1.0 / zdx).max(zdxa) - zdxa) / tables.zdxb_minus_zdxa).atan());
     let mut zfluxlaun = zfluxglob * zdxs;
 
     if gc.lozpr() {
@@ -417,13 +439,11 @@ fn run_wms_launch_level<
             zfluxlaun *= 1.0 + (0.5_f64).min(gc.gcoeff() * precip_j);
         } else if ngauss == 2 {
             let lat_deg = lat_j * ZRADTODEG;
-            let ggaussa = gc.ggaussa();
-            let zgauss = zgaussb * fast_exp_f64(-lat_deg * lat_deg / (2.0 * ggaussa * ggaussa));
+            let zgauss = zgaussb * fast_exp_f64(-lat_deg * lat_deg / tables.two_ggaussa2);
             zfluxlaun *= 1.0 + zgauss;
         } else if !IS_SIMPLIFIED && ngauss == 4 {
             let lat_deg = lat_j * ZRADTODEG + 50.0;
-            let ggaussa = gc.ggaussa();
-            let zgauss = zgaussb * fast_exp_f64(-lat_deg * lat_deg / (2.0 * ggaussa * ggaussa));
+            let zgauss = zgaussb * fast_exp_f64(-lat_deg * lat_deg / tables.two_ggaussa2);
             zfluxlaun *= 1.0 + zgauss;
         }
     }
@@ -440,7 +460,7 @@ fn run_wms_launch_level<
         zflux_launch[inc] *= zfnorm;
     }
 
-    let zrgpts = 1.0 / (tc.g() * ptstep);
+    let zrgpts = tables.zrgpts;
     let gptwo_is_3 = !IS_SIMPLIFIED && gptwo == 3.0;
     let gcstar = gc.gcstar();
 
@@ -485,10 +505,10 @@ fn run_wms_launch_level<
             let zui_k = sc.zui[k];
             let zfct_k = sc.zfct[k];
             let mut zpu_k = sc.zpu[k];
-            for inc in 0..INCDIM {
-                let zcin = tables.zci[inc];
-                let act = zact[inc];
-                if gptwo_is_3 {
+            if gptwo_is_3 {
+                for inc in 0..INCDIM {
+                    let zcin = tables.zci[inc];
+                    let act = zact[inc];
                     let ze1 = zcin - zui_k;
                     let ze2 = gcstar * zfct_k * ze1;
                     let zfluxsq = ze2 * ze2 * ze1 / zcin;
@@ -496,15 +516,21 @@ fn run_wms_launch_level<
                     if zdep > 0.0 {
                         zflux[inc] = zfluxsq.sqrt();
                     }
-                } else {
+                    zpu_k += act * zflux[inc] * tables.zdci[inc];
+                }
+            } else {
+                let gcstar_zfct_k = gcstar * zfct_k;
+                for inc in 0..INCDIM {
+                    let zcin = tables.zci[inc];
+                    let act = zact[inc];
                     let diff = zcin - zui_k;
-                    let zfluxs = gcstar * zfct_k * (diff * diff) / zcin;
+                    let zfluxs = gcstar_zfct_k * (diff * diff) / zcin;
                     let zdep = act * (zflux[inc] - zfluxs);
                     if zdep > 0.0 {
                         zflux[inc] = zfluxs;
                     }
+                    zpu_k += act * zflux[inc] * tables.zdci[inc];
                 }
-                zpu_k += act * zflux[inc] * tables.zdci[inc];
             }
             sc.zpu[k] = zpu_k;
         }
@@ -523,8 +549,8 @@ fn run_wms_launch_level<
             sc.zpu[k] -= zcngl;
         }
 
-        let w_u = tables.zaz_fct * cos_a;
-        let w_v = tables.zaz_fct * sin_a;
+        let w_u = tables.zaz_cos[iazi];
+        let w_v = tables.zaz_sin[iazi];
         for k in (1..=k_launch).rev() {
             sc.flux_u[k] += sc.zpu[k] * w_u;
             sc.flux_v[k] += sc.zpu[k] * w_v;
@@ -535,13 +561,7 @@ fn run_wms_launch_level<
 /// Column-level CY49R1 spectral non-orographic GWD kernel (`GWDRAG_WMS` / `GWDRAG_WMSS`)
 /// parameterized by spectral bin count `INCDIM` (`32` vs `20`) and `IS_SIMPLIFIED`.
 #[allow(clippy::too_many_arguments)]
-fn run_wms_column<
-    const INCDIM: usize,
-    const IS_SIMPLIFIED: bool,
-    C: ThermoConstSource,
-    G: GravityWaveConstSource,
-    T: FullposFloat,
->(
+fn run_wms_column<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: FullposFloat>(
     t: &[T],
     u: &[T],
     v: &[T],
@@ -557,9 +577,8 @@ fn run_wms_column<
     j: usize,
     levels: GwdLevels,
     klaunch_opt: Option<usize>,
-    ptstep: f64,
-    tc: C,
-    gc: G,
+    tc: &CustomThermo,
+    gc: &CustomGravityWave,
     tables: &SpectralGridTables<INCDIM>,
     sc: &mut SpectralTileScratch,
 ) -> Option<usize> {
@@ -617,7 +636,7 @@ fn run_wms_column<
     if IS_SIMPLIFIED {
         let k_launch = levels.nlaunch.min(nlev - 1);
         max_klaunch = k_launch;
-        run_wms_launch_level::<INCDIM, IS_SIMPLIFIED, C, G, T>(
+        run_wms_launch_level::<INCDIM, IS_SIMPLIFIED, T>(
             u,
             v,
             p,
@@ -637,8 +656,6 @@ fn run_wms_column<
             1,
             false,
             false,
-            ptstep,
-            tc,
             gc,
             tables,
             sc,
@@ -651,7 +668,7 @@ fn run_wms_column<
         for kl_idx in launch_range {
             let k_launch = levels.nlaunchl[kl_idx].min(nlev - 1);
             max_klaunch = max_klaunch.max(k_launch);
-            run_wms_launch_level::<INCDIM, IS_SIMPLIFIED, C, G, T>(
+            run_wms_launch_level::<INCDIM, IS_SIMPLIFIED, T>(
                 u,
                 v,
                 p,
@@ -671,8 +688,6 @@ fn run_wms_column<
                 gc.nslope(),
                 gc.lgsatl(),
                 gc.lgindl(),
-                ptstep,
-                tc,
                 gc,
                 tables,
                 sc,
@@ -806,7 +821,7 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
 
     dispatch_gwd!(constants, gwd_constants, |tc, gc| {
         let dt = ptstep.unwrap_or_else(|| gc.gtphygwwms());
-        let tables = build_spectral_tables::<INCDIM, IS_SIMPLIFIED, _, _>(tc, gc);
+        let tables = build_spectral_tables::<INCDIM, IS_SIMPLIFIED>(tc, gc, dt);
         let levels_opt = levels.map(|lv| lv.clamp_for_nlev(nlev));
         let g = tc.g();
 
@@ -817,9 +832,9 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
                 let j = j0 + lj;
                 let lv =
                     levels_opt.unwrap_or_else(|| gwd_levels_from_strided(p, nlev, ncol, j, gc));
-                let Some(max_kl) = run_wms_column::<INCDIM, IS_SIMPLIFIED, _, _, T>(
+                let Some(max_kl) = run_wms_column::<INCDIM, IS_SIMPLIFIED, T>(
                     t, u, v, p, p_h, geom, lat, gaw, precip, std_atm, nlev, ncol, j, lv, klaunch,
-                    dt, tc, gc, &tables, sc,
+                    tc, gc, &tables, sc,
                 ) else {
                     let nan = T::from_f64(f64::NAN);
                     tile.tenu.fill_col(lj, nan);
@@ -847,16 +862,12 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
                 }
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || scratch_pool.checkout(|| SpectralTileScratch::new(nlev)),
-                |sc, tile| run_tile(sc, tile),
-            );
-        } else {
-            let mut sc = SpectralTileScratch::new(nlev);
-            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || SpectralTileScratch::new(nlev),
+            |tile, sc| run_tile(sc, tile),
+        );
         Ok(out)
     })
 }

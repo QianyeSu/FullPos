@@ -6,7 +6,7 @@ import xarray as xr
 
 import fullpos as fp
 from fullpos._xarray_compat import is_dask_array, is_dask_xarray
-from fullpos.grids import parse_grid
+from fullpos.grids import GaussianGrid, parse_grid
 from fullpos.surface import masked_regrid_data_array, masked_regrid_values
 
 
@@ -564,3 +564,541 @@ def test_masked_regrid_dask_target_mask_strictly_lazy() -> None:
     np.testing.assert_allclose(
         lazy_red.compute(), eager_red, rtol=1e-12, atol=1e-12, equal_nan=True
     )
+
+
+def test_nabla_gradient_dask_src_mask_strictly_lazy() -> None:
+    pytest.importorskip("dask.array")
+    import dask
+
+    rng = np.random.default_rng(106)
+    grid = parse_grid("LL15.0")
+    assert isinstance(grid, fp.RegularLatLonGrid)
+    vals = rng.normal(280.0, 5.0, size=(4, grid.nlat, grid.nlon))
+    mask_2d = np.ones((grid.nlat, grid.nlon), dtype=bool)
+    mask_2d[0, :] = False
+    mask_3d = np.broadcast_to(mask_2d, vals.shape).copy()
+    mask_3d[1, -1, :] = False
+
+    eager_gx, eager_gy = fp.nabla_gradient(vals, grid=grid, src_mask=mask_2d)
+    eager_gx3, eager_gy3 = fp.nabla_gradient(vals, grid=grid, src_mask=mask_3d)
+
+    # 1. Raw Dask values + raw Dask 2D spatial src_mask
+    counter = _ComputeCounter()
+    with counter:
+        d_vals = counter.make_dask_array(vals, chunks=(2, grid.nlat // 2, grid.nlon))
+        d_mask = counter.make_dask_array(mask_2d, chunks=(grid.nlat // 2, grid.nlon))
+        lgx, lgy = fp.nabla_gradient(d_vals, grid=grid, src_mask=d_mask)
+        assert is_dask_array(lgx) and is_dask_array(lgy)
+        assert counter.scheduler_starts == 0
+        assert counter.producer_calls == 0
+        rgx, rgy = dask.compute(lgx, lgy)
+        assert counter.scheduler_starts == 1
+        assert counter.producer_calls == 2
+
+    np.testing.assert_allclose(rgx, eager_gx, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(rgy, eager_gy, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # 2. Raw Dask values + raw Dask 3D per-field src_mask
+    counter3 = _ComputeCounter()
+    with counter3:
+        d_vals3 = counter3.make_dask_array(vals, chunks=(2, grid.nlat, grid.nlon))
+        d_mask3 = counter3.make_dask_array(
+            mask_3d, chunks=(2, grid.nlat // 2, grid.nlon)
+        )
+        lgx3, lgy3 = fp.nabla_gradient(d_vals3, grid=grid, src_mask=d_mask3)
+        assert is_dask_array(lgx3) and is_dask_array(lgy3)
+        assert counter3.scheduler_starts == 0
+        assert counter3.producer_calls == 0
+        rgx3, rgy3 = dask.compute(lgx3, lgy3)
+        assert counter3.scheduler_starts == 1
+        assert counter3.producer_calls == 2
+
+    np.testing.assert_allclose(rgx3, eager_gx3, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(rgy3, eager_gy3, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # 3. Dask DataArray + transposed Dask DataArray src_mask
+    da_eager = xr.DataArray(
+        vals,
+        dims=("time", "latitude", "longitude"),
+        coords={
+            "time": np.arange(4),
+            "latitude": np.asarray(grid.latitudes),
+            "longitude": np.asarray(grid.longitudes),
+        },
+    )
+    eager_da_gx, eager_da_gy = fp.nabla_gradient(
+        da_eager,
+        grid=grid,
+        src_mask=xr.DataArray(mask_2d, dims=("latitude", "longitude")),
+    )
+    counter_da = _ComputeCounter()
+    with counter_da:
+        d_da = xr.DataArray(
+            counter_da.make_dask_array(vals, chunks=(2, grid.nlat, grid.nlon)),
+            dims=("time", "latitude", "longitude"),
+            coords=da_eager.coords,
+        )
+        d_mask_da = xr.DataArray(
+            counter_da.make_dask_array(mask_2d.T, chunks=(grid.nlon, grid.nlat // 2)),
+            dims=("longitude", "latitude"),
+        )
+        l_da_gx, l_da_gy = fp.nabla_gradient(d_da, grid=grid, src_mask=d_mask_da)
+        assert is_dask_xarray(l_da_gx) and is_dask_xarray(l_da_gy)
+        assert counter_da.scheduler_starts == 0
+        assert counter_da.producer_calls == 0
+        r_da_gx, r_da_gy = dask.compute(l_da_gx, l_da_gy)
+        assert counter_da.scheduler_starts == 1
+        assert counter_da.producer_calls == 2
+
+    np.testing.assert_allclose(
+        r_da_gx.values, eager_da_gx.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        r_da_gy.values, eager_da_gy.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # 4. Eager NumPy values + Dask src_mask stays lazy
+    counter_em = _ComputeCounter()
+    with counter_em:
+        d_mask_only = counter_em.make_dask_array(
+            mask_2d, chunks=(grid.nlat // 2, grid.nlon)
+        )
+        lgx_em, lgy_em = fp.nabla_gradient(vals, grid=grid, src_mask=d_mask_only)
+        assert is_dask_array(lgx_em) and is_dask_array(lgy_em)
+        assert counter_em.scheduler_starts == 0
+        assert counter_em.producer_calls == 0
+        rgx_em, rgy_em = dask.compute(lgx_em, lgy_em)
+        assert counter_em.scheduler_starts == 1
+        assert counter_em.producer_calls == 1
+
+    np.testing.assert_allclose(rgx_em, eager_gx, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(rgy_em, eager_gy, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # 5. Invalid float mask raises TypeError at graph build; non-binary int mask raises ValueError at compute
+    counter_err = _ComputeCounter()
+    with counter_err:
+        d_v = counter_err.make_dask_array(vals, chunks=(2, grid.nlat, grid.nlon))
+        bad_float_mask = counter_err.make_dask_array(
+            np.ones((grid.nlat, grid.nlon), dtype=np.float64),
+            chunks=(grid.nlat // 2, grid.nlon),
+        )
+        with pytest.raises(TypeError, match="boolean or binary"):
+            fp.nabla_gradient(d_v, grid=grid, src_mask=bad_float_mask)
+        assert counter_err.scheduler_starts == 0
+        assert counter_err.producer_calls == 0
+
+        bad_int_mask = counter_err.make_dask_array(
+            np.full((grid.nlat, grid.nlon), 2, dtype=np.int32),
+            chunks=(grid.nlat // 2, grid.nlon),
+        )
+        lgx_bad, _ = fp.nabla_gradient(d_v, grid=grid, src_mask=bad_int_mask)
+        assert counter_err.scheduler_starts == 0
+        assert counter_err.producer_calls == 0
+        with pytest.raises(ValueError, match="binary"):
+            lgx_bad.compute()
+
+
+def test_horizontal_interpolate_dask_target_mask_strictly_lazy() -> None:
+    pytest.importorskip("dask.array")
+    rng = np.random.default_rng(107)
+    src_grid = parse_grid("LL15.0")
+    tgt_grid = parse_grid("LL30.0")
+    assert isinstance(src_grid, fp.RegularLatLonGrid)
+    assert isinstance(tgt_grid, fp.RegularLatLonGrid)
+    vals = rng.normal(285.0, 4.0, size=(4, src_grid.nlat, src_grid.nlon))
+    tgt_mask = np.ones((tgt_grid.nlat, tgt_grid.nlon), dtype=bool)
+    tgt_mask[-1, :] = False
+
+    eager_raw = fp.horizontal_interpolate(
+        vals,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        method="bilinear",
+        target_mask=tgt_mask,
+    )
+
+    # 1. Raw Dask array + raw Dask target_mask
+    counter = _ComputeCounter()
+    with counter:
+        d_vals = counter.make_dask_array(vals, chunks=(2, src_grid.nlat, src_grid.nlon))
+        d_tm = counter.make_dask_array(
+            tgt_mask, chunks=(tgt_grid.nlat // 2, tgt_grid.nlon)
+        )
+        lazy_raw = fp.horizontal_interpolate(
+            d_vals,
+            source_grid=src_grid,
+            target_grid=tgt_grid,
+            method="bilinear",
+            target_mask=d_tm,
+        )
+        assert is_dask_array(lazy_raw)
+        assert counter.scheduler_starts == 0
+        assert counter.producer_calls == 0
+        res_raw = lazy_raw.compute()
+        assert counter.scheduler_starts == 1
+        assert counter.producer_calls == 2
+
+    np.testing.assert_allclose(
+        res_raw, eager_raw, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # 2. Dask DataArray + transposed Dask DataArray target_mask
+    da_eager = xr.DataArray(
+        vals,
+        dims=("time", "latitude", "longitude"),
+        coords={
+            "time": np.arange(4),
+            "latitude": np.asarray(src_grid.latitudes),
+            "longitude": np.asarray(src_grid.longitudes),
+        },
+    )
+    eager_da = fp.horizontal_interpolate(
+        da_eager,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        method="bilinear",
+        target_mask=xr.DataArray(tgt_mask, dims=("latitude", "longitude")),
+    )
+    counter_da = _ComputeCounter()
+    with counter_da:
+        d_da = xr.DataArray(
+            counter_da.make_dask_array(vals, chunks=(2, src_grid.nlat, src_grid.nlon)),
+            dims=("time", "latitude", "longitude"),
+            coords=da_eager.coords,
+        )
+        d_tm_da = xr.DataArray(
+            counter_da.make_dask_array(
+                tgt_mask.T, chunks=(tgt_grid.nlon, tgt_grid.nlat // 2)
+            ),
+            dims=("longitude", "latitude"),
+        )
+        lazy_da = fp.horizontal_interpolate(
+            d_da,
+            source_grid=src_grid,
+            target_grid=tgt_grid,
+            method="bilinear",
+            target_mask=d_tm_da,
+        )
+        assert is_dask_xarray(lazy_da)
+        assert counter_da.scheduler_starts == 0
+        assert counter_da.producer_calls == 0
+        res_da = lazy_da.compute()
+        assert counter_da.scheduler_starts == 1
+        assert counter_da.producer_calls == 2
+
+    np.testing.assert_allclose(
+        res_da.values, eager_da.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # 3. Eager field + Dask target_mask stays lazy
+    counter_em = _ComputeCounter()
+    with counter_em:
+        d_tm_only = counter_em.make_dask_array(
+            tgt_mask, chunks=(tgt_grid.nlat // 2, tgt_grid.nlon)
+        )
+        lazy_em = fp.horizontal_interpolate(
+            vals,
+            source_grid=src_grid,
+            target_grid=tgt_grid,
+            method="bilinear",
+            target_mask=d_tm_only,
+        )
+        assert is_dask_array(lazy_em)
+        assert counter_em.scheduler_starts == 0
+        assert counter_em.producer_calls == 0
+        res_em = lazy_em.compute()
+        assert counter_em.scheduler_starts == 1
+        assert counter_em.producer_calls == 1
+
+    np.testing.assert_allclose(
+        res_em, eager_raw, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+
+    # 4. Invalid float target_mask raises TypeError at graph build; non-binary int raises ValueError at compute
+    counter_err = _ComputeCounter()
+    with counter_err:
+        d_v = counter_err.make_dask_array(
+            vals, chunks=(2, src_grid.nlat, src_grid.nlon)
+        )
+        bad_float_tm = counter_err.make_dask_array(
+            np.ones((tgt_grid.nlat, tgt_grid.nlon), dtype=np.float64),
+            chunks=(tgt_grid.nlat // 2, tgt_grid.nlon),
+        )
+        with pytest.raises(TypeError, match="boolean or binary"):
+            fp.horizontal_interpolate(
+                d_v,
+                source_grid=src_grid,
+                target_grid=tgt_grid,
+                method="bilinear",
+                target_mask=bad_float_tm,
+            )
+        assert counter_err.scheduler_starts == 0
+        assert counter_err.producer_calls == 0
+
+        bad_int_tm = counter_err.make_dask_array(
+            np.full((tgt_grid.nlat, tgt_grid.nlon), 3, dtype=np.int32),
+            chunks=(tgt_grid.nlat // 2, tgt_grid.nlon),
+        )
+        lazy_bad = fp.horizontal_interpolate(
+            d_v,
+            source_grid=src_grid,
+            target_grid=tgt_grid,
+            method="bilinear",
+            target_mask=bad_int_tm,
+        )
+        assert counter_err.scheduler_starts == 0
+        assert counter_err.producer_calls == 0
+        with pytest.raises(ValueError, match="binary"):
+            lazy_bad.compute()
+
+
+def test_caas_filter_dask_weights_and_bounds_strictly_lazy() -> None:
+    pytest.importorskip("dask.array")
+    rng = np.random.default_rng(108)
+    grid = parse_grid("LL30.0")
+    assert isinstance(grid, fp.RegularLatLonGrid)
+    vals = rng.normal(10.0, 2.0, size=(4, grid.nlat, grid.nlon))
+    weights = np.abs(rng.normal(1.0, 0.2, size=(grid.nlat, grid.nlon))) + 0.1
+    lo = np.full((grid.nlat, grid.nlon), 8.0, dtype=np.float64)
+    hi = np.full((grid.nlat, grid.nlon), 12.0, dtype=np.float64)
+
+    eager_raw = fp.caas_filter(vals, weights=weights, lo=lo, hi=hi, bounds="none")
+
+    # 1. Raw Dask array + raw Dask weights/lo/hi (without grid=, exercising shape inference)
+    counter = _ComputeCounter()
+    with counter:
+        d_vals = counter.make_dask_array(vals, chunks=(2, grid.nlat, grid.nlon))
+        d_w = counter.make_dask_array(weights, chunks=(grid.nlat // 2, grid.nlon))
+        d_lo = counter.make_dask_array(lo, chunks=(grid.nlat // 2, grid.nlon))
+        d_hi = counter.make_dask_array(hi, chunks=(grid.nlat // 2, grid.nlon))
+        lazy_raw = fp.caas_filter(d_vals, weights=d_w, lo=d_lo, hi=d_hi, bounds="none")
+        assert is_dask_array(lazy_raw)
+        assert counter.scheduler_starts == 0
+        assert counter.producer_calls == 0
+        res_raw = lazy_raw.compute()
+        assert counter.scheduler_starts == 1
+        assert counter.producer_calls == 4
+
+    np.testing.assert_allclose(res_raw, eager_raw, rtol=1e-12, atol=1e-12)
+
+    # 2. Dask DataArray + transposed Dask DataArray weights/lo/hi
+    da_eager = xr.DataArray(
+        vals,
+        dims=("time", "latitude", "longitude"),
+        coords={
+            "time": np.arange(4),
+            "latitude": np.asarray(grid.latitudes),
+            "longitude": np.asarray(grid.longitudes),
+        },
+    )
+    eager_da = fp.caas_filter(
+        da_eager,
+        weights=xr.DataArray(weights, dims=("latitude", "longitude")),
+        lo=xr.DataArray(lo, dims=("latitude", "longitude")),
+        hi=xr.DataArray(hi, dims=("latitude", "longitude")),
+        bounds="none",
+    )
+    counter_da = _ComputeCounter()
+    with counter_da:
+        d_da = xr.DataArray(
+            counter_da.make_dask_array(vals, chunks=(2, grid.nlat, grid.nlon)),
+            dims=("time", "latitude", "longitude"),
+            coords=da_eager.coords,
+        )
+        d_w_da = xr.DataArray(
+            counter_da.make_dask_array(weights.T, chunks=(grid.nlon, grid.nlat // 2)),
+            dims=("longitude", "latitude"),
+        )
+        d_lo_da = xr.DataArray(
+            counter_da.make_dask_array(lo, chunks=(grid.nlat // 2, grid.nlon)),
+            dims=("latitude", "longitude"),
+        )
+        d_hi_da = xr.DataArray(
+            counter_da.make_dask_array(hi, chunks=(grid.nlat // 2, grid.nlon)),
+            dims=("latitude", "longitude"),
+        )
+        lazy_da = fp.caas_filter(
+            d_da, weights=d_w_da, lo=d_lo_da, hi=d_hi_da, bounds="none"
+        )
+        assert is_dask_xarray(lazy_da)
+        assert counter_da.scheduler_starts == 0
+        assert counter_da.producer_calls == 0
+        res_da = lazy_da.compute()
+        assert counter_da.scheduler_starts == 1
+        assert counter_da.producer_calls == 4
+
+    np.testing.assert_allclose(res_da.values, eager_da.values, rtol=1e-12, atol=1e-12)
+
+    # 3. Eager field + Dask weights stays lazy
+    counter_em = _ComputeCounter()
+    with counter_em:
+        d_w_only = counter_em.make_dask_array(
+            weights, chunks=(grid.nlat // 2, grid.nlon)
+        )
+        lazy_em = fp.caas_filter(vals, weights=d_w_only, lo=lo, hi=hi, bounds="none")
+        assert is_dask_array(lazy_em)
+        assert counter_em.scheduler_starts == 0
+        assert counter_em.producer_calls == 0
+        res_em = lazy_em.compute()
+        assert counter_em.scheduler_starts == 1
+        assert counter_em.producer_calls == 1
+
+    np.testing.assert_allclose(res_em, eager_raw, rtol=1e-12, atol=1e-12)
+
+
+def test_diagnose_gpmasscor_dask_scalar_targets_strictly_lazy() -> None:
+    pytest.importorskip("dask.array")
+    import dask
+
+    rng = np.random.default_rng(109)
+    grid = parse_grid("F8")
+    assert isinstance(grid, GaussianGrid)
+    nlat, nlon = grid.nlat, grid.work_nlon
+    lnsp = np.log(100000.0 + rng.normal(0.0, 400.0, size=(4, nlat, nlon)))
+    mass_target_1d = np.array(
+        [100100.0, 100200.0, 100300.0, 100400.0], dtype=np.float64
+    )
+    mass_current_1d = np.array(
+        [100000.0, 100050.0, 100100.0, 100150.0], dtype=np.float64
+    )
+
+    eager_raw = fp.diagnose_gpmasscor(
+        lnsp,
+        grid=grid,
+        mass_target=mass_target_1d,
+        mass_current=mass_current_1d,
+        mode="proportional",
+    )
+
+    # 1. Raw Dask lnsp + raw Dask mass_target & mass_current
+    counter = _ComputeCounter()
+    with counter:
+        d_lnsp = counter.make_dask_array(lnsp, chunks=(2, nlat, nlon))
+        d_mt = counter.make_dask_array(mass_target_1d, chunks=(2,))
+        d_mc = counter.make_dask_array(mass_current_1d, chunks=(2,))
+        lazy_raw = fp.diagnose_gpmasscor(
+            d_lnsp,
+            grid=grid,
+            mass_target=d_mt,
+            mass_current=d_mc,
+            mode="proportional",
+        )
+        assert is_dask_array(lazy_raw["ps_corrected"])
+        assert is_dask_array(lazy_raw["dm"])
+        assert counter.scheduler_starts == 0
+        assert counter.producer_calls == 0
+        ps_res, dm_res = dask.compute(lazy_raw["ps_corrected"], lazy_raw["dm"])
+        assert counter.scheduler_starts == 1
+        assert counter.producer_calls == 3
+
+    np.testing.assert_allclose(
+        ps_res, eager_raw["ps_corrected"], rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(dm_res, eager_raw["dm"], rtol=1e-12, atol=1e-12)
+
+    # 2. Eager NumPy lnsp + Dask scalar targets (has_lazy detects scalar_inputs!)
+    counter_em = _ComputeCounter()
+    with counter_em:
+        d_mt_em = counter_em.make_dask_array(mass_target_1d, chunks=(2,))
+        d_mc_em = counter_em.make_dask_array(mass_current_1d, chunks=(2,))
+        lazy_em = fp.diagnose_gpmasscor(
+            lnsp,
+            grid=grid,
+            mass_target=d_mt_em,
+            mass_current=d_mc_em,
+            mode="proportional",
+        )
+        assert is_dask_array(lazy_em["ps_corrected"])
+        assert is_dask_array(lazy_em["dm"])
+        assert counter_em.scheduler_starts == 0
+        assert counter_em.producer_calls == 0
+        ps_em, dm_em = dask.compute(lazy_em["ps_corrected"], lazy_em["dm"])
+        assert counter_em.scheduler_starts == 1
+        assert counter_em.producer_calls == 2
+
+    np.testing.assert_allclose(ps_em, eager_raw["ps_corrected"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dm_em, eager_raw["dm"], rtol=1e-12, atol=1e-12)
+
+    # 3. Dask DataArray lnsp + Dask DataArray mass_target & mass_current
+    da_lnsp = xr.DataArray(
+        lnsp,
+        dims=("time", "latitude", "longitude"),
+        coords={
+            "time": np.arange(4),
+            "latitude": np.linspace(90.0, -90.0, nlat),
+            "longitude": np.linspace(0.0, 360.0, nlon, endpoint=False),
+        },
+    )
+    eager_da = fp.diagnose_gpmasscor(
+        da_lnsp,
+        grid=grid,
+        mass_target=xr.DataArray(mass_target_1d, dims=("time",)),
+        mass_current=xr.DataArray(mass_current_1d, dims=("time",)),
+        mode="proportional",
+    )
+    counter_da = _ComputeCounter()
+    with counter_da:
+        d_da_lnsp = xr.DataArray(
+            counter_da.make_dask_array(lnsp, chunks=(2, nlat, nlon)),
+            dims=("time", "latitude", "longitude"),
+            coords=da_lnsp.coords,
+        )
+        d_da_mt = xr.DataArray(
+            counter_da.make_dask_array(mass_target_1d, chunks=(2,)),
+            dims=("time",),
+        )
+        d_da_mc = xr.DataArray(
+            counter_da.make_dask_array(mass_current_1d, chunks=(2,)),
+            dims=("time",),
+        )
+        lazy_da = fp.diagnose_gpmasscor(
+            d_da_lnsp,
+            grid=grid,
+            mass_target=d_da_mt,
+            mass_current=d_da_mc,
+            mode="proportional",
+        )
+        assert is_dask_xarray(lazy_da["ps_corrected"])
+        assert is_dask_xarray(lazy_da["dm"])
+        assert counter_da.scheduler_starts == 0
+        assert counter_da.producer_calls == 0
+        ps_da, dm_da = dask.compute(lazy_da["ps_corrected"], lazy_da["dm"])
+        assert counter_da.scheduler_starts == 1
+        assert counter_da.producer_calls == 3
+
+    np.testing.assert_allclose(
+        ps_da.values, eager_da["ps_corrected"].values, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        dm_da.values, eager_da["dm"].values, rtol=1e-12, atol=1e-12
+    )
+
+    # 4. Single-field 2D eager lnsp + 0D scalar Dask mass_target & mass_current
+    eager_2d = fp.diagnose_gpmasscor(
+        lnsp[0],
+        grid=grid,
+        mass_target=100100.0,
+        mass_current=100000.0,
+        mode="proportional",
+    )
+    counter_0d = _ComputeCounter()
+    with counter_0d:
+        d_mt_0d = counter_0d.make_dask_array(np.array(100100.0), chunks=None)
+        d_mc_0d = counter_0d.make_dask_array(np.array(100000.0), chunks=None)
+        lazy_0d = fp.diagnose_gpmasscor(
+            lnsp[0],
+            grid=grid,
+            mass_target=d_mt_0d,
+            mass_current=d_mc_0d,
+            mode="proportional",
+        )
+        assert is_dask_array(lazy_0d["ps_corrected"])
+        assert is_dask_array(lazy_0d["dm"])
+        assert counter_0d.scheduler_starts == 0
+        assert counter_0d.producer_calls == 0
+        ps_0d, dm_0d = dask.compute(lazy_0d["ps_corrected"], lazy_0d["dm"])
+        assert counter_0d.scheduler_starts == 1
+        assert counter_0d.producer_calls == 2
+
+    np.testing.assert_allclose(ps_0d, eager_2d["ps_corrected"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dm_0d, eager_2d["dm"], rtol=1e-12, atol=1e-12)

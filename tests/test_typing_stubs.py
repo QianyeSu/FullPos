@@ -21,23 +21,36 @@ def _package_dir() -> Path:
     return Path(fullpos.__file__).resolve().parent
 
 
-def _parse_stub_exports(stub_path: Path) -> tuple[set[str], dict[str, set[str]]]:
+_TRACKED_CUSTOM_DUNDERS: frozenset[str] = frozenset(
+    {"__repr__", "__eq__", "__reduce__"}
+)
+
+
+def _parse_stub_exports(
+    stub_path: Path,
+) -> tuple[set[str], dict[str, set[str]], dict[str, set[str]]]:
     tree = ast.parse(stub_path.read_text(encoding="utf-8"), filename=str(stub_path))
     top_level: set[str] = set()
     classes: dict[str, set[str]] = {}
+    class_dunders: dict[str, set[str]] = {}
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             top_level.add(node.name)
         elif isinstance(node, ast.ClassDef):
             top_level.add(node.name)
             members: set[str] = set()
+            dunders: set[str] = set()
             for item in node.body:
-                if isinstance(item, ast.FunctionDef) and not item.name.startswith("_"):
-                    members.add(item.name)
+                if isinstance(item, ast.FunctionDef):
+                    if not item.name.startswith("_"):
+                        members.add(item.name)
+                    elif item.name in _TRACKED_CUSTOM_DUNDERS:
+                        dunders.add(item.name)
             classes[node.name] = members
+            class_dunders[node.name] = dunders
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             top_level.add(node.target.id)
-    return top_level, classes
+    return top_level, classes, class_dunders
 
 
 def test_py_typed_marker_and_stub_present() -> None:
@@ -54,7 +67,7 @@ def test_native_extension_stub_parity() -> None:
 
     pkg_dir = _package_dir()
     stub_path = pkg_dir / "_fullpos_rs.pyi"
-    stub_top, stub_classes = _parse_stub_exports(stub_path)
+    stub_top, stub_classes, stub_class_dunders = _parse_stub_exports(stub_path)
 
     runtime_top = {name for name in dir(rs) if not name.startswith("_")}
     missing_from_stub = sorted(runtime_top - stub_top)
@@ -74,6 +87,19 @@ def test_native_extension_stub_parity() -> None:
         )
         assert not phantom_members, (
             f"Class {cls_name} stale stub members: {phantom_members}"
+        )
+
+        runtime_dunders = {
+            name for name in cls_obj.__dict__ if name in _TRACKED_CUSTOM_DUNDERS
+        }
+        stub_dunders = stub_class_dunders[cls_name]
+        missing_dunders = sorted(runtime_dunders - stub_dunders)
+        phantom_dunders = sorted(stub_dunders - runtime_dunders)
+        assert not missing_dunders, (
+            f"Class {cls_name} custom dunders missing from stub: {missing_dunders}"
+        )
+        assert not phantom_dunders, (
+            f"Class {cls_name} stale custom dunder stubs: {phantom_dunders}"
         )
 
 
@@ -230,41 +256,44 @@ def test_pep562_hubs_declare_explicit_type_checking_reexports() -> None:
         )
 
 
+def _env_flag_enabled(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def test_require_mypy_env_fails_when_mypy_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.setenv("FULLPOS_REQUIRE_MYPY", "1")
+    with pytest.raises(pytest.fail.Exception, match="FULLPOS_REQUIRE_MYPY"):
+        test_mypy_passes_when_installed(tmp_path)
+
+
 def test_mypy_passes_when_installed(tmp_path: Path) -> None:
     mypy_exe = shutil.which("mypy")
     if mypy_exe is None:
+        if _env_flag_enabled("FULLPOS_REQUIRE_MYPY"):
+            pytest.fail(
+                "mypy executable not found while FULLPOS_REQUIRE_MYPY is enabled"
+            )
         pytest.skip("mypy executable not installed in runtime test environment")
     repo_root = Path(__file__).resolve().parents[1]
     pyproject = repo_root / "pyproject.toml"
     src_pkg = repo_root / "src" / "fullpos"
     if not pyproject.is_file() or not src_pkg.is_dir():
         pytest.skip("Repository source tree not available next to tests")
-    for py_ver in ("3.10", "3.12"):
-        proc = subprocess.run(
-            [
-                mypy_exe,
-                "--config-file",
-                str(pyproject),
-                "--python-version",
-                py_ver,
-                "--no-incremental",
-                "--cache-dir",
-                os.devnull,
-                str(src_pkg),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, (
-            f"mypy --python-version {py_ver} failed:\n{proc.stdout}{proc.stderr}"
-        )
 
     consumer = tmp_path / "consumer_typing_check.py"
     consumer.write_text(
         "from __future__ import annotations\n"
+        "import sys\n"
         "from pathlib import Path\n"
-        "from typing import Any, assert_type\n"
+        "from typing import Any\n"
+        "if sys.version_info >= (3, 11):\n"
+        "    from typing import assert_type\n"
+        "else:\n"
+        "    from typing_extensions import assert_type\n"
         "import numpy as np\n"
         "import xarray as xr\n"
         "from numpy.typing import NDArray\n"
@@ -323,21 +352,36 @@ def test_mypy_passes_when_installed(tmp_path: Path) -> None:
         "    assert_type(stream_regrid(ds, target_grid='O4'), xr.Dataset)\n",
         encoding="utf-8",
     )
-    proc_consumer = subprocess.run(
-        [
-            mypy_exe,
-            "--config-file",
-            str(pyproject),
-            "--python-version",
-            "3.12",
-            "--no-incremental",
-            "--cache-dir",
-            os.devnull,
-            str(consumer),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env={**os.environ, "MYPYPATH": str(repo_root / "src")},
-    )
-    assert proc_consumer.returncode == 0, proc_consumer.stdout + proc_consumer.stderr
+    target_ver = os.environ.get("FULLPOS_MYPY_PYTHON_VERSION", "").strip()
+    py_versions = (target_ver,) if target_ver else ("3.10", "3.12")
+    cache_root = os.environ.get("FULLPOS_MYPY_CACHE_DIR", "").strip()
+    mypy_env = {**os.environ, "MYPYPATH": str(repo_root / "src")}
+    for py_ver in py_versions:
+        if cache_root:
+            if target_ver:
+                cache_dir = Path(cache_root)
+            else:
+                ver_cache = Path(cache_root) / f"py{py_ver.replace('.', '')}"
+                cache_dir = ver_cache if ver_cache.is_dir() else Path(cache_root)
+            cache_args = ["--cache-dir", str(cache_dir)]
+        else:
+            cache_args = ["--no-incremental", "--cache-dir", os.devnull]
+        proc = subprocess.run(
+            [
+                mypy_exe,
+                "--config-file",
+                str(pyproject),
+                "--python-version",
+                py_ver,
+                *cache_args,
+                str(src_pkg),
+                str(consumer),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=mypy_env,
+        )
+        assert proc.returncode == 0, (
+            f"mypy --python-version {py_ver} failed:\n{proc.stdout}{proc.stderr}"
+        )

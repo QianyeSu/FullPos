@@ -14,8 +14,8 @@
 use core::f64::consts::{FRAC_PI_2, PI};
 
 use fullpos_core::constants::RA;
+use fullpos_core::streaming::try_par_map_collect;
 use fullpos_core::{FullposError, Result};
-use rayon::prelude::*;
 
 /// Gauss-Legendre quadrature data for `nlat` Gaussian latitude rings (north to south).
 #[derive(Debug, Clone)]
@@ -189,19 +189,8 @@ pub fn sugaw(nlat: usize) -> Result<GaussianQuadrature> {
         })
         .collect();
 
-    let refined: Result<Vec<(f64, f64)>> =
-        if ins2 >= 256 && fullpos_core::active_rayon_threads() > 1 {
-            initial_colats
-                .par_iter()
-                .map(|&z0| gawl(&pfn, z0, nlat))
-                .collect()
-        } else {
-            initial_colats
-                .iter()
-                .map(|&z0| gawl(&pfn, z0, nlat))
-                .collect()
-        };
-    let refined = refined?;
+    let par = ins2 >= 256 && fullpos_core::active_rayon_threads() > 1;
+    let refined = try_par_map_collect(ins2, 1, par, |j| gawl(&pfn, initial_colats[j], nlat))?;
 
     let mut mu = vec![0.0_f64; nlat];
     let mut weights = vec![0.0_f64; nlat];

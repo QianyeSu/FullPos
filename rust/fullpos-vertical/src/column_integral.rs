@@ -18,8 +18,8 @@
 
 use std::any::{Any, TypeId};
 
+use fullpos_core::streaming::{par_for_each_vec_with_scratch, try_par_for_each_vec_with_scratch};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::fast_math::fast_ln_f64x4;
@@ -960,11 +960,9 @@ fn run_scalar_1d_tiles<C: Sync>(
             .into_iter()
             .enumerate()
             .collect();
-        tiles
-            .into_par_iter()
-            .try_for_each_init(init_sc, |sc, (t, mut chunk)| {
-                run_tile(ctx, sc, t * vertical_tile, &mut chunk)
-            })
+        try_par_for_each_vec_with_scratch(tiles, true, init_sc, |(t, mut chunk), sc| {
+            run_tile(ctx, sc, t * vertical_tile, &mut chunk)
+        })
     } else {
         let mut sc = init_sc();
         run_tile(ctx, &mut sc, 0, &mut out.as_mut())
@@ -991,11 +989,9 @@ fn run_scalar_strided_tiles<C: Sync>(
                 tiles.push((o, t_idx * strided_tile, seg));
             }
         }
-        tiles
-            .into_par_iter()
-            .try_for_each_init(init_sc, |sc, (o, col_start, mut seg)| {
-                run_tile(ctx, sc, o, col_start, &mut seg)
-            })
+        try_par_for_each_vec_with_scratch(tiles, true, init_sc, |(o, col_start, mut seg), sc| {
+            run_tile(ctx, sc, o, col_start, &mut seg)
+        })
     } else {
         let mut sc = init_sc();
         for (o, out_o) in out.as_mut().into_rows(n_inner).into_iter().enumerate() {
@@ -1036,9 +1032,11 @@ fn run_ivt_1d_tiles<C: Sync>(
             .enumerate()
             .map(|(t, ((cu, cv), cm))| (t * vertical_tile, cu, cv, cm))
             .collect();
-        tiles.into_par_iter().try_for_each_init(
+        try_par_for_each_vec_with_scratch(
+            tiles,
+            true,
             init_sc,
-            |sc, (col_start, mut cu, mut cv, mut cm)| {
+            |(col_start, mut cu, mut cv, mut cm), sc| {
                 run_tile(ctx, sc, col_start, &mut cu, &mut cv, &mut cm)
             },
         )
@@ -1098,9 +1096,11 @@ fn run_ivt_strided_tiles<C: Sync>(
                 tiles.push((o, t_idx * strided_tile, su, sv, sm));
             }
         }
-        tiles.into_par_iter().try_for_each_init(
+        try_par_for_each_vec_with_scratch(
+            tiles,
+            true,
             init_sc,
-            |sc, (o, col_start, mut su, mut sv, mut sm)| {
+            |(o, col_start, mut su, mut sv, mut sm), sc| {
                 run_tile(ctx, sc, o, col_start, &mut su, &mut sv, &mut sm)
             },
         )
@@ -3155,7 +3155,7 @@ fn next_opt_col_chunk<'a>(
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn run_energy_1d_tiles<C: Sync, S>(
+fn run_energy_1d_tiles<C: Sync, S: Send>(
     out_dse: &mut ColOutBuf,
     out_mse: &mut Option<ColOutBuf>,
     out_ke: &mut Option<ColOutBuf>,
@@ -3192,11 +3192,14 @@ fn run_energy_1d_tiles<C: Sync, S>(
             let ck = next_opt_col_chunk(&mut k_chunks, "ke")?;
             tiles.push((t * vertical_tile, cd, cm, ck));
         }
-        tiles
-            .into_par_iter()
-            .for_each_init(init_sc, |sc, (col_start, mut cd, mut cm, mut ck)| {
+        par_for_each_vec_with_scratch(
+            tiles,
+            true,
+            init_sc,
+            |(col_start, mut cd, mut cm, mut ck), sc| {
                 run_tile(ctx, sc, col_start, &mut cd, &mut cm, &mut ck);
-            });
+            },
+        );
     } else {
         let mut sc = init_sc();
         let mut cm = out_mse.as_mut().map(ColOutBuf::as_mut);
@@ -3207,7 +3210,7 @@ fn run_energy_1d_tiles<C: Sync, S>(
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn run_energy_strided_tiles<C: Sync, S>(
+fn run_energy_strided_tiles<C: Sync, S: Send>(
     out_dse: &mut ColOutBuf,
     out_mse: &mut Option<ColOutBuf>,
     out_ke: &mut Option<ColOutBuf>,
@@ -3256,9 +3259,11 @@ fn run_energy_strided_tiles<C: Sync, S>(
                 tiles.push((o, t_idx * strided_tile, ds, ms, ks));
             }
         }
-        tiles.into_par_iter().try_for_each_init(
+        try_par_for_each_vec_with_scratch(
+            tiles,
+            true,
             init_sc,
-            |sc, (o, col_start, mut ds, mut ms, mut ks)| {
+            |(o, col_start, mut ds, mut ms, mut ks), sc| {
                 run_tile(ctx, sc, o, col_start, &mut ds, &mut ms, &mut ks)
             },
         )

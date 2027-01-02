@@ -15,6 +15,10 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._grid_utils import (
+    _resolve_regular_grid_orient,
+    _validate_regular_coord_alignment,
+)
 from .._resource_budget import scoped_threads
 from .._xarray_compat import (
     import_xarray,
@@ -234,6 +238,9 @@ def _compute_divergence_from_uv_da(
 ) -> xr.DataArray:
     horiz_shape = _grid_horiz_shape(grid_obj)
     hdims = _find_horiz_dims_da(u_da, vdim, horiz_shape, grid=grid_obj)
+    _validate_regular_coord_alignment(
+        u_da, v_da, hdims, ref_label="u", other_label="v", grid=grid_obj
+    )
     if isinstance(grid_obj, GaussianGrid):
         lead_dims = tuple(str(d) for d in u_da.dims if str(d) not in hdims)
         ordered_dims = (*lead_dims, *hdims)
@@ -247,16 +254,21 @@ def _compute_divergence_from_uv_da(
             if tuple(str(d) for d in v_da.dims) == ordered_dims
             else v_da.transpose(*ordered_dims)
         )
+        orient = _resolve_regular_grid_orient(u_ord, hdims, grid_obj)
         h_axes = tuple(range(len(lead_dims), len(ordered_dims)))
         axis_arg: int | tuple[int, ...] = h_axes[0] if len(h_axes) == 1 else h_axes
+        u_in = orient.to_canonical(np.asarray(u_ord.values))
+        v_in = orient.to_canonical(np.asarray(v_ord.values))
         _vor, div_spec = spectral_vordiv(
-            np.asarray(u_ord.values),
-            np.asarray(v_ord.values),
+            u_in,
+            v_in,
             grid=grid_obj,
             ntrunc=ntrunc,
             axis=axis_arg,
         )
-        div_vals = spectral_synthesis(div_spec, grid=grid_obj, ntrunc=ntrunc, axis=-1)
+        div_vals = orient.from_canonical(
+            spectral_synthesis(div_spec, grid=grid_obj, ntrunc=ntrunc, axis=-1)
+        )
         coords = {
             str(k): (c.dims, c.values, dict(c.attrs))
             for k, c in u_ord.coords.items()
@@ -672,6 +684,37 @@ def _vertical_velocity_impl(
             u = _align_matching_da(u, ref_da, vdim, "u", xr_mod)
             v = _align_matching_da(v, ref_da, vdim, "v", xr_mod)
 
+        noncanonical_regular = False
+        if grid_obj is not None:
+            ref_hdims = _find_horiz_dims_da(
+                ref_da, vdim, _grid_horiz_shape(grid_obj), grid=grid_obj
+            )
+            if is_dataarray(u) and is_dataarray(v):
+                _validate_regular_coord_alignment(
+                    u, v, ref_hdims, ref_label="u", other_label="v", grid=grid_obj
+                )
+            if is_dataarray(ps):
+                _validate_regular_coord_alignment(
+                    ref_da,
+                    ps,
+                    ref_hdims,
+                    ref_label="input",
+                    other_label="surface_pressure",
+                    grid=grid_obj,
+                )
+            if is_dataarray(temperature):
+                _validate_regular_coord_alignment(
+                    ref_da,
+                    temperature,
+                    ref_hdims,
+                    ref_label="input",
+                    other_label="temperature",
+                    grid=grid_obj,
+                )
+            noncanonical_regular = not _resolve_regular_grid_orient(
+                ref_da, ref_hdims, grid_obj
+            ).is_identity
+
         n_3d_fields = (
             (2 if div is None else 1)
             + int(u_grad_lnps is not None)
@@ -713,6 +756,7 @@ def _vertical_velocity_impl(
 
         can_stream = (
             should_stream
+            and not noncanonical_regular
             and (coord_mode == "hybrid" or p_1d)
             and _single_pass_stream_supported(
                 output=eff_out,
@@ -751,6 +795,7 @@ def _vertical_velocity_impl(
                 vdim=vdim,
                 n_3d_fields=n_3d_fields,
                 include_output_3d=True,
+                auto_stream=auto_stream,
             )
 
         if div is None and not can_stream:

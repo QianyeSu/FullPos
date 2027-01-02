@@ -27,6 +27,7 @@ else:
     yaml = _yaml
 
 sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 _TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
@@ -130,6 +131,64 @@ WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS = frozenset(
     }
 )
 WORKFLOW_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", ">", ">>"})
+WHEEL_RELEASE_PUBLISH_JOBS: tuple[str, ...] = (
+    "attest-release",
+    "publish-github-release",
+    "publish-pypi",
+)
+WHEEL_VERIFY_RELEASE_CMD_RE = re.compile(
+    r"\btools/verify_wheels\.py\b[^\n]*--release\b"
+)
+WORKFLOW_PIP_INSTALL_VALUE_FLAGS = frozenset(
+    {
+        "-r",
+        "--requirement",
+        "-c",
+        "--constraint",
+        "-e",
+        "--editable",
+        "-t",
+        "--target",
+        "-i",
+        "--index-url",
+        "--extra-index-url",
+        "-f",
+        "--find-links",
+        "--cache-dir",
+        "--prefix",
+        "--root",
+        "--platform",
+        "--python-version",
+        "--implementation",
+        "--abi",
+        "--only-binary",
+        "--no-binary",
+        "-C",
+        "--config-settings",
+        "--global-option",
+        "--install-option",
+        "--trusted-host",
+        "--cert",
+        "--client-cert",
+        "--proxy",
+        "--retries",
+        "--timeout",
+        "--report",
+        "--log",
+        "--progress-bar",
+        "--upgrade-strategy",
+        "--keyring-provider",
+        "--use-feature",
+        "--use-deprecated",
+        "--exclude",
+    }
+)
+WORKFLOW_PIP_BIN_RE = re.compile(
+    r"^(?:.*[/\\])?pip(?:3(?:\.\d+)?)?(?:\.exe)?$", re.IGNORECASE
+)
+WORKFLOW_PIP_EXACT_PIN_RE = re.compile(
+    r"^[A-Za-z0-9._-]+(?:\[[A-Za-z0-9._,-]+\])?==[^=*\s]+$"
+)
 DOCKER_FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s#]+)(?:\s+[Aa][Ss]\s+([^\s#]+))?",
     re.IGNORECASE,
@@ -1456,6 +1515,116 @@ def _extract_gh_release_download_tag(command: str) -> str | None:
     return None
 
 
+def _check_workflow_pip_install(
+    command: str, label: str, lineno: int, errors: list[str]
+) -> None:
+    """Flag floating `pip install --upgrade pip` and unpinned `pip install` packages."""
+    lowered = command.lower()
+    if "pip" not in lowered or "install" not in lowered:
+        return
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+
+    subcommands: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in WORKFLOW_SHELL_SEPARATORS:
+            if current:
+                subcommands.append(current)
+                current = []
+            continue
+        if tok.endswith(";") and len(tok) > 1:
+            current.append(tok[:-1])
+            subcommands.append(current)
+            current = []
+            continue
+        current.append(tok)
+    if current:
+        subcommands.append(current)
+
+    for sub in subcommands:
+        install_idx: int | None = None
+        for idx in range(len(sub) - 1):
+            if sub[idx + 1] != "install":
+                continue
+            if WORKFLOW_PIP_BIN_RE.match(sub[idx]) or (
+                idx >= 1 and sub[idx - 1] == "-m" and sub[idx].lower() == "pip"
+            ):
+                install_idx = idx + 1
+                break
+        if install_idx is None:
+            continue
+
+        has_constraint = False
+        has_upgrade = False
+        packages: list[str] = []
+        pos = install_idx + 1
+        while pos < len(sub):
+            tok = sub[pos]
+            if tok == "--":
+                packages.extend(sub[pos + 1 :])
+                break
+            if tok in {"-U", "--upgrade"}:
+                has_upgrade = True
+                pos += 1
+                continue
+            if tok in {"-c", "--constraint"}:
+                has_constraint = True
+                pos += 2
+                continue
+            if tok.startswith("--constraint=") or (
+                tok.startswith("-c") and len(tok) > 2
+            ):
+                has_constraint = True
+                pos += 1
+                continue
+            if tok in WORKFLOW_PIP_INSTALL_VALUE_FLAGS:
+                pos += 2
+                continue
+            if tok.startswith("-"):
+                pos += 1
+                continue
+            packages.append(tok)
+            pos += 1
+
+        flagged_pip_upgrade = False
+        unpinned: list[str] = []
+        for pkg in packages:
+            pkg_name = re.split(r"[<>=!~;\[]", pkg, maxsplit=1)[0].strip().lower()
+            if (
+                has_upgrade
+                and pkg_name == "pip"
+                and not WORKFLOW_PIP_EXACT_PIN_RE.match(pkg)
+            ):
+                if not flagged_pip_upgrade:
+                    errors.append(
+                        f"floating pip upgrade in workflow: {label}:{lineno}: "
+                        f"{command.strip()} (remove --upgrade pip and pin dependencies in .github/requirements/)"
+                    )
+                    flagged_pip_upgrade = True
+                continue
+            if (
+                pkg.startswith("$")
+                or pkg.startswith((".", "/", "~"))
+                or "/" in pkg
+                or "\\" in pkg
+                or pkg.lower().endswith((".whl", ".tar.gz", ".zip"))
+            ):
+                continue
+            if has_constraint:
+                continue
+            if not WORKFLOW_PIP_EXACT_PIN_RE.match(pkg):
+                unpinned.append(pkg)
+        if unpinned:
+            errors.append(
+                f"unpinned pip install in workflow: {label}:{lineno}: "
+                f"{', '.join(unpinned)} in {command.strip()} "
+                "(pin with == or use -r/-c .github/requirements/...)"
+            )
+
+
 def _check_workflow_uses_ref(
     ref: str, label: str, lineno: int, errors: list[str]
 ) -> None:
@@ -1498,6 +1667,7 @@ def _check_workflow_run_script(
                 run_has_sha256sum = True
             if WORKFLOW_GH_RELEASE_DOWNLOAD_RE.search(combined):
                 run_gh_downloads.append((logical_start, combined))
+            _check_workflow_pip_install(combined, label, logical_start, errors)
         logical_start = None
         logical_parts = []
 
@@ -1648,6 +1818,7 @@ def _check_workflow_supply_chain_fallback(source: str, label: str) -> list[str]:
                     run_has_sha256sum = True
                 if WORKFLOW_GH_RELEASE_DOWNLOAD_RE.search(combined):
                     run_gh_downloads.append((logical_start, combined))
+                _check_workflow_pip_install(combined, label, logical_start, errors)
         logical_start = None
         logical_parts = []
 
@@ -1801,6 +1972,340 @@ def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
     return errors
 
 
+PRE_COMMIT_ENV_RE = re.compile(r"(?:^|\s)env\s+")
+PRE_COMMIT_PYTHON3_RE = re.compile(r"\bpython3(?:\.\d+)?\b")
+PRE_COMMIT_REPO_RE = re.compile(r"^\s*-\s*repo:\s*(.+?)\s*$")
+PRE_COMMIT_ENTRY_RE = re.compile(r"^\s*entry:\s*(.+?)\s*$")
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return re.sub(r"\s+#.*$", "", value).strip()
+
+
+def _check_pre_commit_entry_portability(
+    entry: str, label: str, lineno: int, errors: list[str]
+) -> None:
+    if PRE_COMMIT_ENV_RE.search(entry):
+        errors.append(
+            f"non-portable Unix 'env' in local pre-commit hook: {label}:{lineno}: "
+            f"{entry} (set environment variables inside the Python entrypoint)"
+        )
+    if PRE_COMMIT_PYTHON3_RE.search(entry):
+        errors.append(
+            f"non-portable 'python3' in local pre-commit hook: {label}:{lineno}: "
+            f"{entry} (use 'python' for Windows compatibility)"
+        )
+    if "/dev/null" in entry:
+        errors.append(
+            f"non-portable '/dev/null' in local pre-commit hook: {label}:{lineno}: "
+            f"{entry} (resolve os.devnull inside Python)"
+        )
+
+
+def _check_pre_commit_portability_yaml(source: str, label: str) -> list[str] | None:
+    if yaml is None:
+        return None
+    try:
+        doc = yaml.compose(source, Loader=yaml.SafeLoader)
+    except Exception:
+        return None
+    if doc is None:
+        return []
+    if not isinstance(doc, yaml.MappingNode):
+        return None
+
+    def _mapping_get(node: Any, key_name: str) -> Any | None:
+        if not isinstance(node, yaml.MappingNode):
+            return None
+        for k_node, v_node in node.value:
+            if isinstance(k_node, yaml.ScalarNode) and k_node.value == key_name:
+                return v_node
+        return None
+
+    errors: list[str] = []
+    repos_node = _mapping_get(doc, "repos")
+    if not isinstance(repos_node, yaml.SequenceNode):
+        return errors
+    for repo_node in repos_node.value:
+        if not isinstance(repo_node, yaml.MappingNode):
+            continue
+        repo_val = _mapping_get(repo_node, "repo")
+        if (
+            not isinstance(repo_val, yaml.ScalarNode)
+            or repo_val.value.strip() != "local"
+        ):
+            continue
+        hooks_node = _mapping_get(repo_node, "hooks")
+        if not isinstance(hooks_node, yaml.SequenceNode):
+            continue
+        for hook_node in hooks_node.value:
+            entry_node = _mapping_get(hook_node, "entry")
+            if isinstance(entry_node, yaml.ScalarNode) and entry_node.value:
+                _check_pre_commit_entry_portability(
+                    entry_node.value.strip(),
+                    label,
+                    entry_node.start_mark.line + 1,
+                    errors,
+                )
+    return errors
+
+
+def _check_pre_commit_portability_fallback(source: str, label: str) -> list[str]:
+    errors: list[str] = []
+    in_local_repo = False
+    for lineno, line in enumerate(source.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        repo_match = PRE_COMMIT_REPO_RE.match(line)
+        if repo_match:
+            in_local_repo = _strip_yaml_scalar(repo_match.group(1)) == "local"
+            continue
+        if not in_local_repo:
+            continue
+        entry_match = PRE_COMMIT_ENTRY_RE.match(line)
+        if entry_match:
+            entry_val = _strip_yaml_scalar(entry_match.group(1))
+            _check_pre_commit_entry_portability(entry_val, label, lineno, errors)
+    return errors
+
+
+def check_pre_commit_portability_source(
+    source: str, label: str = ".pre-commit-config.yaml"
+) -> list[str]:
+    """Check local hooks in .pre-commit-config.yaml for POSIX-only env, python3, or /dev/null."""
+    yaml_errors = _check_pre_commit_portability_yaml(source, label)
+    if yaml_errors is not None:
+        return yaml_errors
+    return _check_pre_commit_portability_fallback(source, label)
+
+
+def check_fast_verify_portability_source(
+    source: str, label: str = "tools/fast_verify.py"
+) -> list[str]:
+    """Check tools/fast_verify.py for hardcoded '/dev/null' string literals."""
+    errors: list[str] = []
+    try:
+        tree = ast.parse(source, filename=label)
+    except SyntaxError:
+        return errors
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if "/dev/null" in node.value:
+                errors.append(
+                    f"non-portable '/dev/null' literal in {label}:{node.lineno}: "
+                    "use os.devnull for cross-platform portability"
+                )
+    return errors
+
+
+def scan_local_tooling_portability(root: pathlib.Path) -> list[str]:
+    """Fail if local pre-commit hooks or tools/fast_verify.py embed POSIX-only commands/paths."""
+    errors: list[str] = []
+    pre_commit = root / ".pre-commit-config.yaml"
+    if pre_commit.is_file():
+        errors.extend(
+            check_pre_commit_portability_source(
+                pre_commit.read_text(encoding="utf-8"),
+                pre_commit.relative_to(root).as_posix(),
+            )
+        )
+    fast_verify_path = root / "tools" / "fast_verify.py"
+    if fast_verify_path.is_file():
+        errors.extend(
+            check_fast_verify_portability_source(
+                fast_verify_path.read_text(encoding="utf-8"),
+                fast_verify_path.relative_to(root).as_posix(),
+            )
+        )
+    return errors
+
+
+def _extract_workflow_jobs_yaml(
+    source: str,
+) -> dict[str, tuple[str | None, list[str]]] | None:
+    """Extract job-level `if` and step `run` scripts via PyYAML, or None if unavailable."""
+    if yaml is None:
+        return None
+    try:
+        data = yaml.safe_load(source)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_jobs = data.get("jobs")
+    if not isinstance(raw_jobs, dict):
+        return {}
+
+    result: dict[str, tuple[str | None, list[str]]] = {}
+    for job_name, job_cfg in raw_jobs.items():
+        if not isinstance(job_cfg, dict):
+            continue
+        raw_if = job_cfg.get("if")
+        job_if = str(raw_if).strip() if raw_if is not None else None
+        runs: list[str] = []
+        raw_steps = job_cfg.get("steps")
+        if isinstance(raw_steps, list):
+            for step in raw_steps:
+                if isinstance(step, dict) and isinstance(step.get("run"), str):
+                    runs.append(step["run"])
+        result[str(job_name)] = (job_if, runs)
+    return result
+
+
+def _extract_workflow_jobs_fallback(
+    source: str,
+) -> dict[str, tuple[str | None, list[str]]]:
+    """Indentation-based fallback extractor for job-level `if` and step `run` scripts."""
+    jobs: dict[str, tuple[str | None, list[str]]] = {}
+    in_jobs = False
+    job_indent: int | None = None
+    current_job: str | None = None
+    job_prop_indent: int | None = None
+    in_steps = False
+    steps_indent: int | None = None
+    run_indent: int | None = None
+    run_lines: list[str] = []
+
+    def _flush_run() -> None:
+        nonlocal run_indent, run_lines
+        if run_indent is not None and current_job is not None:
+            jobs[current_job][1].append("\n".join(run_lines))
+        run_indent = None
+        run_lines = []
+
+    for line in source.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+
+        if run_indent is not None:
+            if not stripped:
+                run_lines.append("")
+                continue
+            if indent > run_indent:
+                run_lines.append(line)
+                continue
+            _flush_run()
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if not in_jobs:
+            if indent == 0 and re.match(r"^jobs:\s*(?:#.*)?$", stripped):
+                in_jobs = True
+            continue
+
+        if indent == 0:
+            break
+
+        if job_indent is None:
+            job_indent = indent
+
+        if indent == job_indent:
+            job_match = re.match(r"^([A-Za-z0-9_-]+):\s*(?:#.*)?$", stripped)
+            if job_match:
+                current_job = job_match.group(1)
+                jobs[current_job] = (None, [])
+                job_prop_indent = None
+                in_steps = False
+                steps_indent = None
+            continue
+
+        if current_job is None or indent < job_indent:
+            continue
+
+        if job_prop_indent is None:
+            job_prop_indent = indent
+
+        if indent == job_prop_indent:
+            in_steps = False
+            steps_indent = None
+            if stripped.startswith("if:"):
+                raw_if = re.sub(r"\s+#.*$", "", stripped[3:]).strip()
+                _, existing_runs = jobs[current_job]
+                jobs[current_job] = (raw_if, existing_runs)
+            elif re.match(r"^steps:\s*(?:#.*)?$", stripped):
+                in_steps = True
+                steps_indent = indent
+            continue
+
+        if in_steps and steps_indent is not None and indent > steps_indent:
+            run_match = WORKFLOW_RUN_KEY_RE.match(line)
+            if run_match:
+                inline = run_match.group(2).strip()
+                if WORKFLOW_BLOCK_SCALAR_RE.match(inline):
+                    run_indent = indent
+                    run_lines = []
+                else:
+                    jobs[current_job][1].append(inline)
+
+    _flush_run()
+    return jobs
+
+
+def _run_scripts_invoke_release_verify(runs: list[str]) -> bool:
+    """Return True if any non-comment line in `runs` invokes `tools/verify_wheels.py --release`."""
+    for script in runs:
+        for raw_line in script.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            code_line = re.sub(r"\s+#.*$", "", raw_line)
+            if WHEEL_VERIFY_RELEASE_CMD_RE.search(code_line):
+                return True
+    return False
+
+
+def check_wheel_workflow_verification_source(source: str, label: str) -> list[str]:
+    """Verify build-wheels.yml runs verify-wheels on non-tag builds and guards publish jobs to tags."""
+    jobs = _extract_workflow_jobs_yaml(source)
+    if jobs is None:
+        jobs = _extract_workflow_jobs_fallback(source)
+
+    errors: list[str] = []
+    if "verify-wheels" not in jobs:
+        errors.append(f"missing verify-wheels job in {label}")
+    else:
+        verify_if, verify_runs = jobs["verify-wheels"]
+        if verify_if is not None and "refs/tags/v" in verify_if:
+            errors.append(
+                f"verify-wheels job in {label} must not restrict execution to "
+                f"refs/tags/v: {verify_if}"
+            )
+        if not _run_scripts_invoke_release_verify(verify_runs):
+            errors.append(
+                f"verify-wheels job in {label} must invoke "
+                "tools/verify_wheels.py --release"
+            )
+
+    for job_name in WHEEL_RELEASE_PUBLISH_JOBS:
+        if job_name not in jobs:
+            errors.append(f"missing release/publish job {job_name!r} in {label}")
+            continue
+        job_if, _ = jobs[job_name]
+        if not job_if or "refs/tags/v" not in job_if:
+            errors.append(
+                f"release/publish job {job_name!r} in {label} must guard execution "
+                f"on refs/tags/v (got if={job_if!r})"
+            )
+
+    return errors
+
+
+def scan_wheel_workflow_verification(root: pathlib.Path) -> list[str]:
+    """Fail if build-wheels.yml restricts verify-wheels to tags, drops --release, or unguards publish jobs."""
+    workflow_path = root / ".github" / "workflows" / "build-wheels.yml"
+    if not workflow_path.is_file():
+        return []
+    rel = workflow_path.relative_to(root).as_posix()
+    return check_wheel_workflow_verification_source(
+        workflow_path.read_text(encoding="utf-8"), rel
+    )
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1814,7 +2319,9 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_roadmap_stage_filenames(root))
     errors.extend(scan_golden_fixtures(root))
     errors.extend(scan_workflow_supply_chain(root))
+    errors.extend(scan_wheel_workflow_verification(root))
     errors.extend(scan_dockerfile_supply_chain(root))
+    errors.extend(scan_local_tooling_portability(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
         errors.extend(scan_new_undocumented_exports(root, base_ref))
@@ -1834,6 +2341,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Run multiprocess rolling-hash copy-paste duplication check on src/ and rust/.",
     )
     parser.add_argument(
+        "--cpd-only",
+        action="store_true",
+        help="Run only the copy-paste duplication check without re-running static guardrails.",
+    )
+    parser.add_argument(
         "--cpd-threshold", type=float, default=0.3, help="Max allowed duplication %%."
     )
     parser.add_argument(
@@ -1850,11 +2362,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     root = pathlib.Path(__file__).resolve().parent.parent
-    errors = run_all(root, base_ref=args.base_ref)
-    if args.base_ref:
-        for advisory in collect_oversized_file_advisories(root, args.base_ref):
-            print(f"ADVISORY: {advisory}")
-    if args.cpd:
+    errors: list[str] = []
+    if not args.cpd_only:
+        errors.extend(run_all(root, base_ref=args.base_ref))
+        if args.base_ref:
+            for advisory in collect_oversized_file_advisories(root, args.base_ref):
+                print(f"ADVISORY: {advisory}")
+    if args.cpd or args.cpd_only:
         _, cpd_errors = run_cpd(
             root,
             min_lines=args.cpd_min_lines,
@@ -1868,7 +2382,12 @@ def main(argv: list[str] | None = None) -> int:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    suffix = f" (diff base={args.base_ref})" if args.base_ref else ""
+    if args.cpd_only:
+        suffix = " (cpd-only)"
+    elif args.base_ref:
+        suffix = f" (diff base={args.base_ref})"
+    else:
+        suffix = ""
     print(f"CI_GUARDRAILS_OK{suffix}")
     return 0
 

@@ -466,7 +466,7 @@ def test_planner_personal_pc_cosizing_and_fullpos_num_workers(
     acc = fp.StreamingBudgetAccumulator.hybrid(d["ak"], d["bk"], d["ps"])
     est = acc.estimate_memory_bytes(1)
 
-    # Personal PC (8, 16, 32 GiB): clamped to num_workers=1 and vertical_chunk_levels in 1..4
+    # Personal PC (8, 16, 32 GiB): clamped to num_workers=1 and vertical_chunk_levels sized from budget
     monkeypatch.setenv("FULLPOS_NUM_WORKERS", "8")
     for ram_gib in (8, 16, 32):
         laptop = {
@@ -484,8 +484,13 @@ def test_planner_personal_pc_cosizing_and_fullpos_num_workers(
         )
         assert plan.num_workers == 1
         assert plan.low_ram_clamped is True
-        assert plan.vertical_chunk_levels is not None
-        assert 1 <= plan.vertical_chunk_levels <= 4
+        assert plan.vertical_chunk_levels == 137
+        working_set = (
+            2 * est.state_bytes
+            + est.tile_scratch_bytes
+            + plan.vertical_chunk_levels * est.per_level_input_bytes
+        )
+        assert working_set <= plan.per_worker_budget_bytes
 
     # High-RAM HPC honors FULLPOS_NUM_WORKERS when max_workers is omitted
     hpc = {
@@ -2677,3 +2682,85 @@ def test_streaming_column_integral_empty_finalize_and_post_consume_guards() -> N
         vvel.finalize()
     vvel.reset()
     assert vvel.finalize().shape == (ncol,)
+
+
+@pytest.mark.parametrize(
+    ("ncol", "nout"),
+    [(0, 1), (2, 0), (0, 0)],
+)
+@pytest.mark.parametrize(
+    ("input_itemsize", "dtype"),
+    [(4, np.float32), (8, np.float64)],
+)
+def test_streaming_vertical_interp_ppuv_zero_size_returns_tuple(
+    ncol: int, nout: int, input_itemsize: int, dtype: type[np.floating[Any]]
+) -> None:
+    """Ppuv finalize must always return a 2-tuple of (ncol, nout) arrays even when empty."""
+    ak = np.array([0.0, 20_000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.5, 1.0], dtype=np.float64)
+    nlev = ak.size - 1
+    ps = np.full(ncol, 100_000.0, dtype=np.float64)
+    target_p = np.full(nout, 50_000.0, dtype=np.float64)
+    u_chunk = np.zeros((ncol, nlev), dtype=dtype)
+    v_chunk = np.zeros((ncol, nlev), dtype=dtype)
+
+    acc = fp.StreamingVerticalInterpAccumulator.hybrid(
+        "ppuv",
+        ak,
+        bk,
+        ps,
+        target_p,
+        input_itemsize=input_itemsize,
+    )
+    acc.update(0, nlev, u_chunk, v_chunk)
+
+    expected = np.empty((ncol, nout), dtype=dtype)
+
+    out_nc = acc.finalize(consume=False)
+    assert isinstance(out_nc, tuple) and len(out_nc) == 2
+    u_nc, v_nc = out_nc
+    assert u_nc.shape == (ncol, nout) and v_nc.shape == (ncol, nout)
+    assert u_nc.dtype == dtype and v_nc.dtype == dtype
+    np.testing.assert_array_equal(u_nc, expected)
+    np.testing.assert_array_equal(v_nc, expected)
+
+    out_c = acc.finalize(consume=True)
+    assert isinstance(out_c, tuple) and len(out_c) == 2
+    u_c, v_c = out_c
+    assert u_c.shape == (ncol, nout) and v_c.shape == (ncol, nout)
+    assert u_c.dtype == dtype and v_c.dtype == dtype
+    np.testing.assert_array_equal(u_c, expected)
+    np.testing.assert_array_equal(v_c, expected)
+
+    with pytest.raises(RuntimeError, match="consumed"):
+        acc.finalize()
+
+    # Reset and re-run on zero-size Ppuv accumulator
+    acc.reset()
+    acc.update(0, nlev, u_chunk, v_chunk)
+    out_reset = acc.finalize(consume=True)
+    assert isinstance(out_reset, tuple) and len(out_reset) == 2
+    u_r, v_r = out_reset
+    assert u_r.shape == (ncol, nout) and v_r.shape == (ncol, nout)
+    assert u_r.dtype == dtype and v_r.dtype == dtype
+    np.testing.assert_array_equal(u_r, expected)
+    np.testing.assert_array_equal(v_r, expected)
+
+    # Single-output modes still return a single ndarray
+    acc_q = fp.StreamingVerticalInterpAccumulator.hybrid(
+        "ppq",
+        ak,
+        bk,
+        ps,
+        target_p,
+        input_itemsize=input_itemsize,
+    )
+    acc_q.update(0, nlev, u_chunk)
+    q_nc = acc_q.finalize(consume=False)
+    assert isinstance(q_nc, np.ndarray)
+    assert q_nc.shape == (ncol, nout) and q_nc.dtype == dtype
+    np.testing.assert_array_equal(q_nc, expected)
+    q_c = acc_q.finalize(consume=True)
+    assert isinstance(q_c, np.ndarray)
+    assert q_c.shape == (ncol, nout) and q_c.dtype == dtype
+    np.testing.assert_array_equal(q_c, expected)

@@ -147,9 +147,11 @@ fn coo_1based_to_csr<'py>(
     row_1based: &Bound<'py, PyAny>,
     col_1based: &Bound<'py, PyAny>,
     weights: &Bound<'py, PyAny>,
-    n_tgt: usize,
-    n_src: usize,
+    n_tgt: crate::ffi::StrictUsize,
+    n_src: crate::ffi::StrictUsize,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let n_tgt = n_tgt.0;
+    let n_src = n_src.0;
     let row_b = borrow_index_1d(py, row_1based, "row_1based")?;
     let col_b = borrow_index_1d(py, col_1based, "col_1based")?;
     dispatch_f32_f64!(
@@ -183,9 +185,10 @@ fn csr_to_coo_1based<'py>(
     py: Python<'py>,
     row_ptr: &Bound<'py, PyAny>,
     col_idx: &Bound<'py, PyAny>,
-    n_src: usize,
+    n_src: crate::ffi::StrictUsize,
     index_dtype: &str,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let n_src = n_src.0;
     let rp_b = borrow_1d::<u64>(py, row_ptr, "row_ptr", "uint64")?;
     let ci_b = borrow_1d::<u32>(py, col_idx, "col_idx", "uint32")?;
     let rp = rp_b.as_slice();

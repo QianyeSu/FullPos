@@ -9,8 +9,8 @@
 
 use core::f64::consts::{FRAC_PI_2, PI};
 
+use fullpos_core::streaming::par_chunks_mut_2;
 use fullpos_core::{runtime_config, FullposError, GaussianGridSpec, Result};
-use rayon::prelude::*;
 
 use crate::plan::should_parallelize;
 
@@ -1094,49 +1094,47 @@ pub fn suhow1_for_grid(
 
     let use_par = should_parallelize(n_targets);
     if kbinl == 4 {
-        if use_par {
-            kl0.par_chunks_mut(4)
-                .zip(weights.par_chunks_mut(4))
-                .enumerate()
-                .for_each(|(j, (idx_out, w_out))| {
+        par_chunks_mut_2(
+            &mut kl0,
+            &mut weights,
+            4 * 256,
+            use_par,
+            |start, idx_chunk, w_chunk| {
+                let n_pts = idx_chunk.len() / 4;
+                let j0 = start / 4;
+                for local in 0..n_pts {
+                    let j = j0 + local;
                     let (idx, w) =
                         compute_bilinear_point(&ext, target_lats[j], target_lons[j], p4jp);
+                    let base = local * 4;
                     for k in 0..4 {
-                        idx_out[k] = idx[k] as usize;
-                        w_out[k] = w[k];
+                        idx_chunk[base + k] = idx[k] as usize;
+                        w_chunk[base + k] = w[k];
                     }
-                });
-        } else {
-            for j in 0..n_targets {
-                let (idx, w) = compute_bilinear_point(&ext, target_lats[j], target_lons[j], p4jp);
-                let base = j * 4;
-                for k in 0..4 {
-                    kl0[base + k] = idx[k] as usize;
-                    weights[base + k] = w[k];
                 }
-            }
-        }
-    } else if use_par {
-        kl0.par_chunks_mut(12)
-            .zip(weights.par_chunks_mut(12))
-            .enumerate()
-            .for_each(|(j, (idx_out, w_out))| {
-                let (idx, w) =
-                    compute_quadratic12_point(&ext, target_lats[j], target_lons[j], p4jp);
-                for k in 0..12 {
-                    idx_out[k] = idx[k] as usize;
-                    w_out[k] = w[k];
-                }
-            });
+            },
+        );
     } else {
-        for j in 0..n_targets {
-            let (idx, w) = compute_quadratic12_point(&ext, target_lats[j], target_lons[j], p4jp);
-            let base = j * 12;
-            for k in 0..12 {
-                kl0[base + k] = idx[k] as usize;
-                weights[base + k] = w[k];
-            }
-        }
+        par_chunks_mut_2(
+            &mut kl0,
+            &mut weights,
+            12 * 256,
+            use_par,
+            |start, idx_chunk, w_chunk| {
+                let n_pts = idx_chunk.len() / 12;
+                let j0 = start / 12;
+                for local in 0..n_pts {
+                    let j = j0 + local;
+                    let (idx, w) =
+                        compute_quadratic12_point(&ext, target_lats[j], target_lons[j], p4jp);
+                    let base = local * 12;
+                    for k in 0..12 {
+                        idx_chunk[base + k] = idx[k] as usize;
+                        w_chunk[base + k] = w[k];
+                    }
+                }
+            },
+        );
     }
 
     Ok(Suhow1Weights {
@@ -1453,21 +1451,24 @@ pub fn suhox1_for_grid(
         }
     };
 
-    if should_parallelize(n_targets) {
-        ks0.par_chunks_mut(stencil_len)
-            .zip(near_order.par_chunks_mut(stencil_len))
-            .enumerate()
-            .for_each(|(j, (ks_out, near_out))| fill_point(j, ks_out, near_out));
-    } else {
-        for j in 0..n_targets {
-            let base = j * stencil_len;
-            fill_point(
-                j,
-                &mut ks0[base..base + stencil_len],
-                &mut near_order[base..base + stencil_len],
-            );
-        }
-    }
+    par_chunks_mut_2(
+        &mut ks0,
+        &mut near_order,
+        stencil_len * 64,
+        should_parallelize(n_targets),
+        |start, ks_chunk, near_chunk| {
+            let n_pts = ks_chunk.len() / stencil_len;
+            let j0 = start / stencil_len;
+            for local in 0..n_pts {
+                let base = local * stencil_len;
+                fill_point(
+                    j0 + local,
+                    &mut ks_chunk[base..base + stencil_len],
+                    &mut near_chunk[base..base + stencil_len],
+                );
+            }
+        },
+    );
 
     Ok(Suhox1Halo {
         n_targets,

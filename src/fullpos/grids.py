@@ -500,7 +500,15 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
     if isinstance(spec, RegularLatLonGrid):
         return spec
     if isinstance(spec, str):
-        return _parse_regular_latlon_str(spec)
+        stripped = spec.strip()
+        if stripped.startswith("{"):
+            parsed = from_grid_spec(stripped)
+            if not isinstance(parsed, RegularLatLonGrid) or parsed.kind != "regular_ll":
+                raise ValueError(
+                    f"expected regular_ll grid specification, got {type(parsed).__name__}"
+                )
+            return parsed
+        return _parse_regular_latlon_str(stripped)
     if isinstance(spec, Mapping):
         if "family" in spec:
             parsed_gribx = _from_gribx_grid_spec(spec)
@@ -536,6 +544,8 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
                 name=spec.get("name"),
             )
         grid_inc = spec.get("grid")
+        if isinstance(grid_inc, str):
+            return parse_regular_latlon_grid(grid_inc)
         if isinstance(grid_inc, (list, tuple)):
             if len(grid_inc) == 2:
                 lon_step_inc, lat_step_inc = grid_inc[0], grid_inc[1]
@@ -2743,8 +2753,29 @@ def parse_healpix_grid(spec: str | HealpixGrid | Mapping) -> HealpixGrid:
     if isinstance(spec, HealpixGrid):
         return spec
     if isinstance(spec, str):
-        return _parse_healpix_str(spec)
+        stripped = spec.strip()
+        if stripped.startswith("{"):
+            parsed = from_grid_spec(stripped)
+            if not isinstance(parsed, HealpixGrid):
+                raise ValueError(
+                    f"expected HEALPix grid specification, got {type(parsed).__name__}"
+                )
+            return parsed
+        return _parse_healpix_str(stripped)
     if isinstance(spec, Mapping):
+        grid_shorthand = spec.get("grid")
+        if isinstance(grid_shorthand, str):
+            parsed_hp = parse_healpix_grid(grid_shorthand)
+            order_override = _string_attr(
+                spec,
+                "order",
+                "orderingConvention",
+                "GRIB_orderingConvention",
+                "ordering",
+            )
+            if order_override is not None:
+                return HealpixGrid(nside=parsed_hp.nside, order=order_override)
+            return parsed_hp
         nside = _int_attr(spec, "nside", "Nside", "GRIB_Nside", "GRIB_nside")
         if nside is None:
             raise ValueError("HEALPix mapping specification requires 'nside'")
@@ -3622,8 +3653,13 @@ def lfric_cubed_sphere_grid(
         xyz = np.concatenate(eblocks, axis=0)
         xyz = xyz / np.linalg.norm(xyz, axis=1, keepdims=True)
 
-    lats = np.rad2deg(np.arctan2(xyz[:, 2], np.hypot(xyz[:, 0], xyz[:, 1])))
-    lons = np.mod(np.rad2deg(np.arctan2(xyz[:, 1], xyz[:, 0])), 360.0)
+    # Copy strided Cartesian columns into contiguous 1D buffers so SIMD hypot/arctan2
+    # kernels remain bitwise deterministic across heap alignments.
+    x = np.ascontiguousarray(xyz[:, 0], dtype=np.float64)
+    y = np.ascontiguousarray(xyz[:, 1], dtype=np.float64)
+    z = np.ascontiguousarray(xyz[:, 2], dtype=np.float64)
+    lats = np.rad2deg(np.arctan2(z, np.hypot(x, y)))
+    lons = np.mod(np.rad2deg(np.arctan2(y, x)), 360.0)
     lons[np.isclose(lons, 360.0, rtol=0.0, atol=1.0e-12)] = 0.0
     eff_name = name or f"CS-LFR-{n_int}-{arr}"
     return UnstructuredGrid(
@@ -3723,11 +3759,27 @@ def named_grid(
     return _parse_grid_str(raw)
 
 
+_MAX_FIGURE_SPEC_DEPTH = 16
+
+
 def _parse_figure_spec(
     raw: Any,
     *,
     default_radius: float = EARTH_RADIUS_ECMWF,
 ) -> tuple[float, float | None, float | None]:
+    seen_ids: set[int] = set()
+    depth = 0
+    while isinstance(raw, Mapping) and "name" in raw and len(raw) == 1:
+        obj_id = id(raw)
+        if obj_id in seen_ids:
+            raise ValueError("cyclic figure specification detected")
+        if depth >= _MAX_FIGURE_SPEC_DEPTH:
+            raise ValueError(
+                f"figure specification nesting exceeds maximum depth ({_MAX_FIGURE_SPEC_DEPTH})"
+            )
+        seen_ids.add(obj_id)
+        depth += 1
+        raw = raw["name"]
     if raw is None or (isinstance(raw, Mapping) and not raw):
         return float(default_radius), None, None
     if isinstance(raw, str):
@@ -3746,8 +3798,6 @@ def _parse_figure_spec(
                 raw, "radius_m", "radius", "r", "earth_radius", default=default_radius
             )
             return r, None, None
-        if "name" in raw and len(raw) == 1:
-            return _parse_figure_spec(raw["name"], default_radius=default_radius)
         a_val = _get_opt_float(raw, "a", "semi_major_axis", "major_axis_m")
         b_val = _get_opt_float(raw, "b", "semi_minor_axis", "minor_axis_m")
         r_val = _get_opt_float(raw, "r", "radius", "radius_m", "earth_radius")
@@ -3799,6 +3849,13 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
     scan = spec.get("scanning") or {}
     i_neg = bool(scan.get("i_scans_negatively", False))
     j_pos = bool(scan.get("j_scans_positively", False))
+    j_consec = bool(scan.get("j_points_are_consecutive", False))
+    alt_row = bool(scan.get("alternative_row_scanning", False))
+    if j_consec or alt_row:
+        raise ValueError(
+            "unsupported gribx scanning mode: "
+            f"j_points_are_consecutive={j_consec}, alternative_row_scanning={alt_row}"
+        )
     earth_r, semi_a, semi_b = _parse_figure_spec(spec.get("earth"))
 
     if family == "regular_ll":
@@ -3927,9 +3984,19 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 f"regional regular_gg spec (number_of_points={npts} != {8 * n_val * n_val}) "
                 "cannot be represented as global F-grid"
             )
+        if i_neg or j_pos:
+            raise ValueError(
+                "unsupported gribx scanning mode for global regular_gg: "
+                f"i_scans_negatively={i_neg}, j_scans_positively={j_pos}"
+            )
         return _parse_grid_str(f"F{n_val}")
 
     if family == "reduced_gg":
+        if i_neg or j_pos:
+            raise ValueError(
+                "unsupported gribx scanning mode for global reduced_gg: "
+                f"i_scans_negatively={i_neg}, j_scans_positively={j_pos}"
+            )
         n_val = _get_int(spec, "N", "n")
         pl = spec.get("pl")
         if pl is not None:
@@ -4018,20 +4085,22 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 raise ValueError("gribx space_view spec requires positive dx and dy")
             dx_rad = earth_ang / grib_dx
             dy_rad = (eff_b / eff_a) * earth_ang / grib_dy
+            dx = -dx_rad if i_neg else dx_rad
+            dy = dy_rad if j_pos else -dy_rad
             xp_raw = _get_float(spec, "xp", default=0.5 * (ni - 1))
             yp_raw = _get_float(spec, "yp", default=0.5 * (nj - 1))
             xo = _get_float(spec, "xo", default=0.0)
             yo = _get_float(spec, "yo", default=0.0)
-            xp_eff = (xp_raw - xo) if not i_neg else ((ni - 1) - (xp_raw - xo))
-            yp_eff = (yp_raw - yo) if j_pos else ((nj - 1) - (yp_raw - yo))
+            x0 = -(xp_raw - xo) * dx
+            y0 = -(yp_raw - yo) * dy
             return ProjectedGrid(
                 projection="space_view",
                 nx=ni,
                 ny=nj,
-                dx=dx_rad,
-                dy=-dy_rad,
-                x0=-xp_eff * dx_rad,
-                y0=((nj - 1) - yp_eff) * dy_rad,
+                dx=dx,
+                dy=dy,
+                x0=x0,
+                y0=y0,
                 lat0=_get_float(spec, "lap", default=0.0),
                 lon0=_get_float(spec, "lop", default=0.0),
                 earth_radius=earth_r,
@@ -4115,18 +4184,16 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 "angle_of_rotation": _get_float(spec, "angle_of_rotation", default=0.0),
                 "earth_radius": earth_r,
             }
-            x_first, y_first = _resolve_projected_origin_from_first_latlon(
+            x0, y0 = _resolve_projected_origin_from_first_latlon(
                 projection=proj_name,
                 nx=ni,
                 ny=nj,
-                dx=dx_m,
-                dy=dy_m,
+                dx=dx,
+                dy=dy,
                 lat_first=lat_first,
                 lon_first=lon_first,
                 **kw,
             )
-            x0 = x_first + (ni - 1) * dx_m if i_neg else x_first
-            y0 = y_first + (nj - 1) * dy_m if not j_pos else y_first
             return ProjectedGrid(
                 projection=proj_name, nx=ni, ny=nj, dx=dx, dy=dy, x0=x0, y0=y0, **kw
             )
@@ -4140,18 +4207,16 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 ),
                 "earth_radius": earth_r,
             }
-            x_first, y_first = _resolve_projected_origin_from_first_latlon(
+            x0, y0 = _resolve_projected_origin_from_first_latlon(
                 projection="mercator",
                 nx=ni,
                 ny=nj,
-                dx=dx_m,
-                dy=dy_m,
+                dx=dx,
+                dy=dy,
                 lat_first=lat_first,
                 lon_first=lon_first,
                 **kw,
             )
-            x0 = x_first + (ni - 1) * dx_m if i_neg else x_first
-            y0 = y_first + (nj - 1) * dy_m if not j_pos else y_first
             return ProjectedGrid(
                 projection="mercator", nx=ni, ny=nj, dx=dx, dy=dy, x0=x0, y0=y0, **kw
             )
@@ -4168,18 +4233,16 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 ),
                 "earth_radius": earth_r,
             }
-            x_first, y_first = _resolve_projected_origin_from_first_latlon(
+            x0, y0 = _resolve_projected_origin_from_first_latlon(
                 projection="polar_stereographic",
                 nx=ni,
                 ny=nj,
-                dx=dx_m,
-                dy=dy_m,
+                dx=dx,
+                dy=dy,
                 lat_first=lat_first,
                 lon_first=lon_first,
                 **kw,
             )
-            x0 = x_first + (ni - 1) * dx_m if i_neg else x_first
-            y0 = y_first + (nj - 1) * dy_m if not j_pos else y_first
             return ProjectedGrid(
                 projection="polar_stereographic",
                 nx=ni,
@@ -4414,7 +4477,14 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
                 "unstructured grid_spec requires 'latitudes' and 'longitudes'"
             )
         return unstructured_grid(
-            lats, lons, name=str(spec.get("name") or "unstructured")
+            lats,
+            lons,
+            cell_areas=spec.get("cell_areas"),
+            triangles=spec.get("triangles"),
+            quads=spec.get("quads"),
+            cell_offsets=spec.get("cell_offsets"),
+            cell_vertices=spec.get("cell_vertices"),
+            name=str(spec.get("name") or "unstructured"),
         )
     if raw_type in {"curvilinear", "curvilinear_grid"}:
         lats = _first_non_none(spec, "latitudes", "latitude", "lats", "lats_2d")
@@ -4805,12 +4875,23 @@ def to_grid_spec(grid: Any) -> dict[str, Any]:
                 and np.array_equal(grid.lons, canon.lons)
             ):
                 return {"grid": grid.name}
-        return {
+        spec_ug: dict[str, Any] = {
             "type": "unstructured",
             "latitudes": [float(v) for v in grid.lats],
             "longitudes": [float(v) for v in grid.lons],
             "name": grid.name,
         }
+        if grid.cell_areas is not None:
+            spec_ug["cell_areas"] = grid.cell_areas.tolist()
+        if grid.triangles is not None:
+            spec_ug["triangles"] = grid.triangles.tolist()
+        if grid.quads is not None:
+            spec_ug["quads"] = grid.quads.tolist()
+        if grid.cell_offsets is not None:
+            spec_ug["cell_offsets"] = grid.cell_offsets.tolist()
+        if grid.cell_vertices is not None:
+            spec_ug["cell_vertices"] = grid.cell_vertices.tolist()
+        return spec_ug
     raise TypeError(f"unsupported grid type for to_grid_spec: {type(grid).__name__}")
 
 

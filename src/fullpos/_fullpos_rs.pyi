@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, overload
+from typing import Any, Literal, final, overload
 
 import numpy as np
 from numpy.typing import NDArray
 
+@final
 class ThermodynamicConstants:
     def __new__(
         cls,
@@ -102,9 +103,10 @@ class ThermodynamicConstants:
         bolton_lcl_denom: float | None = None,
     ) -> ThermodynamicConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+@final
 class Sl3dPlan:
     @property
     def n_pts(self) -> int: ...
@@ -456,17 +458,17 @@ def caas_filter_batch(
 def cubed_sphere_geometry(
     n: int,
     layout: str = "equiangular",
-    earth_radius: float = 6371229.0,
+    earth_radius: float = ...,
 ) -> dict[str, Any]: ...
 def cubed_sphere_cell_areas_sr(
     n: int,
     layout: str = "equiangular",
-    earth_radius: float = 6371229.0,
+    earth_radius: float = ...,
 ) -> NDArray[np.float64]: ...
 def cubed_sphere_dual_connectivity(
     n: int,
     layout: str = "equiangular",
-    earth_radius: float = 6371229.0,
+    earth_radius: float = ...,
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
 def csr_extract_cubed_sphere_conservative(
     source_spec: Mapping[str, Any],
@@ -695,7 +697,7 @@ def correct_surface_orography(
     ts: Any | None = None,
     q2m: Any | None = None,
     rh2m: Any | None = None,
-    lapse_rate: float = -0.0065,
+    lapse_rate: float = ...,
     orography_is_geopotential: bool = True,
     water_only: bool = False,
     clip_humidity: bool = True,
@@ -760,7 +762,7 @@ def diagnose_sim_ref_max(
     orography_is_geopotential: bool = True,
     clip_non_negative: bool = True,
     min_val: float = 0.0,
-    axis: int = -1,
+    axis: int = ...,
 ) -> NDArray[Any]: ...
 def diagnose_simulated_reflectivity(
     temperature: Any,
@@ -805,14 +807,14 @@ def projected_grid_latlon_and_rotation(
     lon0: float = 0.0,
     lat_ts: float = 0.0,
     north_pole: bool = True,
-    south_pole_lat: float = -90.0,
+    south_pole_lat: float = ...,
     south_pole_lon: float = 0.0,
     angle_of_rotation: float = 0.0,
     rlat_start: float = 0.0,
     rlon_start: float = 0.0,
     dlat: float = 0.0,
     dlon: float = 0.0,
-    earth_radius: float = 6371229.0,
+    earth_radius: float = ...,
     altitude: float = 35785831.0,
     sweep_axis: str = "y",
     semi_major_axis: float | None = None,
@@ -835,14 +837,14 @@ def projected_grid_forward(
     lon0: float = 0.0,
     lat_ts: float = 0.0,
     north_pole: bool = True,
-    south_pole_lat: float = -90.0,
+    south_pole_lat: float = ...,
     south_pole_lon: float = 0.0,
     angle_of_rotation: float = 0.0,
     rlat_start: float = 0.0,
     rlon_start: float = 0.0,
     dlat: float = 0.0,
     dlon: float = 0.0,
-    earth_radius: float = 6371229.0,
+    earth_radius: float = ...,
     altitude: float = 35785831.0,
     sweep_axis: str = "y",
     semi_major_axis: float | None = None,
@@ -865,14 +867,14 @@ def projected_grid_inverse(
     lon0: float = 0.0,
     lat_ts: float = 0.0,
     north_pole: bool = True,
-    south_pole_lat: float = -90.0,
+    south_pole_lat: float = ...,
     south_pole_lon: float = 0.0,
     angle_of_rotation: float = 0.0,
     rlat_start: float = 0.0,
     rlon_start: float = 0.0,
     dlat: float = 0.0,
     dlon: float = 0.0,
-    earth_radius: float = 6371229.0,
+    earth_radius: float = ...,
     altitude: float = 35785831.0,
     sweep_axis: str = "y",
     semi_major_axis: float | None = None,
@@ -893,14 +895,14 @@ def projected_grid_scale_factors(
     lon0: float = 0.0,
     lat_ts: float = 0.0,
     north_pole: bool = True,
-    south_pole_lat: float = -90.0,
+    south_pole_lat: float = ...,
     south_pole_lon: float = 0.0,
     angle_of_rotation: float = 0.0,
     rlat_start: float = 0.0,
     rlon_start: float = 0.0,
     dlat: float = 0.0,
     dlon: float = 0.0,
-    earth_radius: float = 6371229.0,
+    earth_radius: float = ...,
     altitude: float = 35785831.0,
     sweep_axis: str = "y",
     semi_major_axis: float | None = None,
@@ -1052,7 +1054,7 @@ def knn_interpolate_batch(
     delta_m: float | None = None,
     src_lsm: Any | None = None,
     tgt_lsm: Any | None = None,
-    lsm_adjustment: float = 0.2,
+    lsm_adjustment: float = ...,
     src_mask: Any | None = None,
     missing_mode: str = "missing_if_heaviest",
     cressman_fallback_nearest: bool = True,
@@ -1098,7 +1100,7 @@ def voronoi_stats_batch(
     tgt_lats_rad: Any,
     tgt_lons_rad: Any,
     *,
-    stat: str = "mean",
+    stat: str = ...,
     src_areas: Any | None = None,
     src_weights: Any | None = None,
     src_lsm: Any | None = None,
@@ -1236,7 +1238,7 @@ def csr_extract_knn(
     delta_m: float | None = None,
     src_lsm: Any | None = None,
     tgt_lsm: Any | None = None,
-    lsm_adjustment: float = 0.2,
+    lsm_adjustment: float = ...,
     cressman_fallback_nearest: bool = True,
     stable_ties: bool = True,
     distance_tolerance_m: float | None = None,
@@ -1346,7 +1348,7 @@ def backend_info() -> dict[str, Any]: ...
 def cached_memory_bytes() -> dict[str, int]: ...
 def clear_caches(include_thread_pools: bool = False) -> None: ...
 def get_runtime_config() -> dict[str, int | float]: ...
-def set_runtime_config(updates: dict[str, Any], /) -> dict[str, int | float]: ...
+def set_runtime_config(updates: dict[str, Any]) -> dict[str, int | float]: ...
 def reset_runtime_config() -> dict[str, int | float]: ...
 
 # --- nabla.rs ---
@@ -1356,7 +1358,7 @@ def nabla_gradient_batch(
     *,
     src_mask: Any | None = None,
     poles_missing_values: bool = False,
-    radius: float = 6371229.0,
+    radius: float = ...,
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
 def nabla_divergence_batch(
     u: Any,
@@ -1365,7 +1367,7 @@ def nabla_divergence_batch(
     *,
     src_mask: Any | None = None,
     poles_missing_values: bool = False,
-    radius: float = 6371229.0,
+    radius: float = ...,
 ) -> NDArray[Any]: ...
 def nabla_curl_batch(
     u: Any,
@@ -1374,7 +1376,7 @@ def nabla_curl_batch(
     *,
     src_mask: Any | None = None,
     poles_missing_values: bool = False,
-    radius: float = 6371229.0,
+    radius: float = ...,
 ) -> NDArray[Any]: ...
 def nabla_laplacian_batch(
     values: Any,
@@ -1382,7 +1384,7 @@ def nabla_laplacian_batch(
     *,
     src_mask: Any | None = None,
     poles_missing_values: bool = False,
-    radius: float = 6371229.0,
+    radius: float = ...,
 ) -> NDArray[Any]: ...
 
 # --- ocean.rs ---
@@ -1398,7 +1400,7 @@ def ocean_vertical_interp_depth(
     values: Any,
     src_z: Any,
     dst_z: Any,
-    axis: int = -1,
+    axis: int = ...,
     method: str = "linear",
     extrapolate: str = "nan",
     bottom_depth: Any | None = None,
@@ -1408,7 +1410,7 @@ def ocean_conservative_remap_depth(
     values: Any,
     src_edges: Any,
     dst_edges: Any,
-    axis: int = -1,
+    axis: int = ...,
     bottom_depth: Any | None = None,
     positive_down: bool | None = None,
 ) -> NDArray[Any]: ...
@@ -1417,7 +1419,7 @@ def ocean_vertical_interp_sigma(
     src_z: Any,
     s_levels: Any,
     bathymetry: Any,
-    axis: int = -1,
+    axis: int = ...,
     method: str = "linear",
     extrapolate: str = "nan",
     ssh: Any | None = None,
@@ -1430,7 +1432,7 @@ def ocean_vertical_interp_isopycnal(
     values: Any,
     density: Any,
     target_sigma: Any,
-    axis: int = -1,
+    axis: int = ...,
     method: str = "linear",
     inversion_mode: str = "first_crossing",
     extrapolate: str = "nan",
@@ -1600,6 +1602,7 @@ def regrid_cgrid_vector(
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
 
 # --- physics.rs ---
+@final
 class MoistThermoConstants:
     def __new__(
         cls,
@@ -1656,9 +1659,10 @@ class MoistThermoConstants:
         rlpal2: float | None = None,
     ) -> MoistThermoConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+@final
 class SurfaceLayerConstants:
     def __new__(
         cls,
@@ -1855,7 +1859,7 @@ class SurfaceLayerConstants:
         ocean_alpha_offset_k: float | None = None,
     ) -> SurfaceLayerConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
 def physics_capabilities() -> dict[str, Any]: ...
@@ -1863,7 +1867,7 @@ def physics_satur(
     pressure: Any,
     temperature: Any,
     *,
-    flag: str | int = "cloud",
+    flag: str | int | None = None,
     linear_mixed: bool = False,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
@@ -1873,7 +1877,7 @@ def physics_cuadjtq(
     temperature: Any,
     specific_humidity: Any,
     *,
-    mode: str | int = "moist_masked",
+    mode: str | int | None = None,
     linear_mixed: bool = False,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
@@ -1899,7 +1903,7 @@ def physics_qsupersatclip(
     temperature: Any,
     specific_humidity: Any,
     *,
-    flag: str | int = "cloud",
+    flag: str | int | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     moist_constants: MoistThermoConstants | Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
@@ -1939,7 +1943,7 @@ def physics_monin_obukhov_from_profile(
     u_curr: Any | None = None,
     v_curr: Any | None = None,
     init_zdl: Any | None = None,
-    kitt: int = 3,
+    kitt: int | None = None,
     pbl_height_m: float | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
@@ -2001,6 +2005,7 @@ def physics_ocean_skin_temperature(
 ) -> dict[str, NDArray[Any]]: ...
 
 # --- physics_pbl.rs ---
+@final
 class PblConstants:
     def __new__(
         cls,
@@ -2176,14 +2181,72 @@ class PblConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float | tuple[float, ...]]: ...
     def overrides(self) -> dict[str, float | tuple[float, ...]]: ...
-    def replace(self, **kwargs: float | Sequence[float] | None) -> PblConstants: ...
+    def replace(
+        self,
+        *,
+        ri_crit: float | None = None,
+        default_blh_m: float | None = None,
+        sv_eps: float | None = None,
+        repdu2: float | None = None,
+        pbl_ri_cap: float | None = None,
+        rplrg: float | None = None,
+        eis_sc_threshold_k: float | None = None,
+        eis_espy_coeff: float | None = None,
+        eis_q_min: float | None = None,
+        eis_e0_pa: float | None = None,
+        eis_p_ref_pa: float | None = None,
+        eis_p_upper_pa: float | None = None,
+        eis_p_mid_pa: float | None = None,
+        inversion_search_max_z_m: float | None = None,
+        tofd_alpha: float | None = None,
+        tofd_beta: float | None = None,
+        tofd_cmd: float | None = None,
+        tofd_corr: float | None = None,
+        tofd_k1: float | None = None,
+        tofd_ih: float | None = None,
+        tofd_kflt: float | None = None,
+        tofd_n1: float | None = None,
+        tofd_n2: float | None = None,
+        tofd_ic: float | None = None,
+        tofd_iz_m: float | None = None,
+        tofd_in: float | None = None,
+        tofd_zmax_m: float | None = None,
+        tofd_zfact2: float | None = None,
+        duct_c1: float | None = None,
+        duct_c2: float | None = None,
+        duct_earth_curvature: float | None = None,
+        duct_zmax_m: float | None = None,
+        duct_missing_value: float | None = None,
+        edr_c1: float | None = None,
+        edr_c2: float | None = None,
+        edr_c_eps: float | None = None,
+        diag_turb_diss_exp: float | None = None,
+        diag_turb_cgwd_exp: float | None = None,
+        edr_cat_scale: float | None = None,
+        edr_ellrod_scale: float | None = None,
+        edr_ev_ellrod: float | None = None,
+        edr_sd_ellrod: float | None = None,
+        edr_ev_f3d: float | None = None,
+        edr_sd_f3d: float | None = None,
+        edr_ev_mwt: float | None = None,
+        edr_sd_mwt: float | None = None,
+        edr_ev_gwd: float | None = None,
+        edr_sd_gwd: float | None = None,
+        edr_ev_turb: float | None = None,
+        edr_sd_turb: float | None = None,
+        edr_orog_max_m: float | None = None,
+        edr_orog_std_min_m: float | None = None,
+        edr_zea: Sequence[float] | None = None,
+        edr_zb: Sequence[float] | None = None,
+    ) -> PblConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float | tuple[float, ...]]]]: ...
 
+@final
 class StreamingPblHeightAccumulator:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         nlev: int,
         ncol: int,
         *,
@@ -2194,7 +2257,7 @@ class StreamingPblHeightAccumulator:
         | Mapping[str, float | Sequence[float]]
         | None = None,
         dtype: Any | None = None,
-    ) -> None: ...
+    ) -> StreamingPblHeightAccumulator: ...
     @property
     def direction(self) -> str: ...
     @property
@@ -2208,9 +2271,10 @@ class StreamingPblHeightAccumulator:
     ) -> bool: ...
     def finalize(self, consume: bool = False) -> dict[str, NDArray[Any]]: ...
 
+@final
 class StreamingInversionAccumulator:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         nlev: int,
         ncol: int,
         *,
@@ -2223,7 +2287,7 @@ class StreamingInversionAccumulator:
         | Mapping[str, float | Sequence[float]]
         | None = None,
         dtype: Any | None = None,
-    ) -> None: ...
+    ) -> StreamingInversionAccumulator: ...
     @property
     def direction(self) -> str: ...
     @property
@@ -2237,9 +2301,10 @@ class StreamingInversionAccumulator:
     ) -> bool: ...
     def finalize(self, consume: bool = False) -> dict[str, NDArray[Any]]: ...
 
+@final
 class StreamingDuctingAccumulator:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         nlev: int,
         ncol: int,
         *,
@@ -2248,7 +2313,7 @@ class StreamingDuctingAccumulator:
         | Mapping[str, float | Sequence[float]]
         | None = None,
         dtype: Any | None = None,
-    ) -> None: ...
+    ) -> StreamingDuctingAccumulator: ...
     @property
     def direction(self) -> str: ...
     @property
@@ -2382,6 +2447,7 @@ def physics_diagnose_tofd(
 ) -> NDArray[Any]: ...
 
 # --- physics_clouds_fog.rs & physics_aerosol.rs ---
+@final
 class CloudFogConstants:
     def __new__(
         cls,
@@ -2567,11 +2633,73 @@ class CloudFogConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
-    def replace(self, **kwargs: float | None) -> CloudFogConstants: ...
+    def replace(
+        self,
+        *,
+        retahb: float | None = None,
+        retamb: float | None = None,
+        repsec: float | None = None,
+        repclc: float | None = None,
+        rdecorr_cf_km: float | None = None,
+        decolat1_intercept_km: float | None = None,
+        decolat1_slope_km_deg: float | None = None,
+        rcadecor_km: float | None = None,
+        rcbdecor_km: float | None = None,
+        rbase0_m: float | None = None,
+        cbase_cc_min: float | None = None,
+        cbase_cwc_min: float | None = None,
+        ceiling_cc_min: float | None = None,
+        twetb_p_min_pa: float | None = None,
+        precip_min_flux: float | None = None,
+        precip_warm_rain_frac_min: float | None = None,
+        precip_warm_sleet_frac_min: float | None = None,
+        precip_toprfz_drizzle_frac_max: float | None = None,
+        precip_toprfz_pellet_frac_min: float | None = None,
+        precip_cold_rain_frac_thresh: float | None = None,
+        ztw1: float | None = None,
+        ztw2: float | None = None,
+        ztw3: float | None = None,
+        ztw4: float | None = None,
+        ztw5: float | None = None,
+        contrast_threshold: float | None = None,
+        zlogneta: float | None = None,
+        rayleigh_vis_max_m: float | None = None,
+        obsfit_nd_liq_cm3: float | None = None,
+        obsfit_gultepe_scale: float | None = None,
+        obsfit_gultepe_exp: float | None = None,
+        obsfit_ice_coeff: float | None = None,
+        obsfit_snow_coeff: float | None = None,
+        obsfit_snow_exp: float | None = None,
+        obsfit_rain_coeff: float | None = None,
+        obsfit_rain_exp: float | None = None,
+        ifsrad_re_liq_um: float | None = None,
+        ifsrad_de_ice_um: float | None = None,
+        ifsrad_re_rain_um: float | None = None,
+        ifsrad_de_snow_um: float | None = None,
+        ifsrad_rsaswa: float | None = None,
+        ifsrad_rsaswb: float | None = None,
+        ifsrad_rsfua0: float | None = None,
+        ifsrad_rsfua1: float | None = None,
+        ifsrad_k_liq: float | None = None,
+        ifsrad_k_ice: float | None = None,
+        ifsrad_k_rain: float | None = None,
+        ifsrad_k_snow: float | None = None,
+        dense_fog_vis_m: float | None = None,
+        fog_vis_m: float | None = None,
+        mist_vis_m: float | None = None,
+        fog_ql_min_kg_kg: float | None = None,
+        fog_cc_min: float | None = None,
+        fog_top_max_z_m: float | None = None,
+        fog_rh_min: float | None = None,
+        fog_t_td_max_k: float | None = None,
+        fog_sst_inversion_k: float | None = None,
+        lifted_stratus_max_base_m: float | None = None,
+    ) -> CloudFogConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+@final
 class IcingConstants:
     def __new__(
         cls,
@@ -2637,11 +2765,33 @@ class IcingConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
-    def replace(self, **kwargs: float | None) -> IcingConstants: ...
+    def replace(
+        self,
+        *,
+        t_zero_c_k: float | None = None,
+        t1_c: float | None = None,
+        t2_c: float | None = None,
+        t3_c: float | None = None,
+        t4_c: float | None = None,
+        rh_min_pct: float | None = None,
+        eps_c: float | None = None,
+        alpha1: float | None = None,
+        alpha2: float | None = None,
+        alpha3: float | None = None,
+        beta1: float | None = None,
+        beta2: float | None = None,
+        beta3: float | None = None,
+        gamma1: float | None = None,
+        gamma2: float | None = None,
+        gamma3: float | None = None,
+        max_raw_index: float | None = None,
+        output_scale: float | None = None,
+    ) -> IcingConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+@final
 class VisibilityThresholds:
     def __new__(
         cls,
@@ -2675,9 +2825,10 @@ class VisibilityThresholds:
         contrast_threshold: float | None = None,
     ) -> VisibilityThresholds: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+@final
 class AerosolConstants:
     def __new__(
         cls,
@@ -2878,14 +3029,78 @@ class AerosolConstants:
     def to_dict(self) -> dict[str, float | int | tuple[float, ...]]: ...
     def overrides(self) -> dict[str, float | int | tuple[float, ...]]: ...
     def replace(
-        self, **kwargs: float | int | Sequence[float] | None
+        self,
+        *,
+        rssflx_bin1: float | None = None,
+        rssflx_bin2: float | None = None,
+        rssflx_bin3: float | None = None,
+        rss_rh80_massfac: float | None = None,
+        rss_dry_massfac: float | None = None,
+        ssalt_wind_exp: float | None = None,
+        ssalt_grythe_rho: float | None = None,
+        ssalt_albert_scale: float | None = None,
+        lake_threshold: float | None = None,
+        dust_u_thresh_base: float | None = None,
+        dust_c_saltation: float | None = None,
+        dust_clay_moisture_weight: float | None = None,
+        dust_snow_max: float | None = None,
+        opt_scale_ss: float | None = None,
+        opt_scale_dd: float | None = None,
+        opt_scale_om: float | None = None,
+        opt_scale_bc: float | None = None,
+        opt_scale_su: float | None = None,
+        epstau: float | None = None,
+        om_hydrophobic_rh_idx: int | None = None,
+        ssalt_tactic_rmmd_bin1: float | None = None,
+        ssalt_tactic_rmmd_bin2: float | None = None,
+        ssalt_tactic_rmmd_bin3: float | None = None,
+        ssalt_tactic_rho: float | None = None,
+        ssalt_tactic_c1: float | None = None,
+        ssalt_tactic_c2: float | None = None,
+        ssalt_tactic_c3: float | None = None,
+        ssalt_tactic_c4: float | None = None,
+        ssalt_tactic_lim1: float | None = None,
+        ssalt_tactic_lim2: float | None = None,
+        ssalt_tactic_lim3: float | None = None,
+        ssalt_tactic_lim4: float | None = None,
+        ssalt_tactic_rh_max: float | None = None,
+        dust_tactic_rcoefdust: float | None = None,
+        dust_tactic_rho: float | None = None,
+        dust_tactic_z0sal: float | None = None,
+        dust_tactic_repsdd: float | None = None,
+        dust_tactic_rcv_kok: float | None = None,
+        dust_tactic_lambda_kok: float | None = None,
+        dust_tactic_ds_kok: float | None = None,
+        dust_tactic_sigmas_kok: float | None = None,
+        dust_tactic_rwpwp: float | None = None,
+        dust_tactic_rwsat: float | None = None,
+        dust_tactic_lsm_min: float | None = None,
+        dust_tactic_bare_min: float | None = None,
+        tactic_dust_rvonkar: float | None = None,
+        dust_z0s_m: float | None = None,
+        lidar_wl_532_m: float | None = None,
+        lidar_rlidelt: float | None = None,
+        tactic_dust_dp0_cm: float | None = None,
+        tactic_dust_deldp: float | None = None,
+        lidar_rlins: float | None = None,
+        lidar_zboltz: float | None = None,
+        lidar_rlicls: float | None = None,
+        lidar_max_two_way_tau: float | None = None,
+        alf_550_bc: float | None = None,
+        omg_550_bc: float | None = None,
+        asy_550_bc: float | None = None,
+        alf_532_bc: float | None = None,
+        rali_532_bc: float | None = None,
+        dust_bin_weights: Sequence[float] | None = None,
+        grythe_d_um: Sequence[float] | None = None,
     ) -> AerosolConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(
         self,
     ) -> tuple[Any, tuple[dict[str, float | int | tuple[float, ...]]]]: ...
 
+@final
 class CamsHygroscopicExtinction:
     def __new__(
         cls,
@@ -2916,12 +3131,13 @@ class CamsHygroscopicExtinction:
     def extinction_coeff(self, rh: float, mass_conc: float) -> float: ...
     def to_dict(self) -> dict[str, Any]: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]: ...
 
+@final
 class StreamingCloudCoverAccumulator:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         nlev: int,
         ncol: int,
         p_sfc: Any,
@@ -2935,7 +3151,7 @@ class StreamingCloudCoverAccumulator:
         | Mapping[str, float]
         | None = None,
         dtype: Any | None = None,
-    ) -> None: ...
+    ) -> StreamingCloudCoverAccumulator: ...
     @property
     def direction(self) -> str: ...
     @property
@@ -2956,9 +3172,10 @@ class StreamingCloudCoverAccumulator:
     ) -> bool: ...
     def finalize(self, consume: bool = False) -> dict[str, NDArray[Any]]: ...
 
+@final
 class StreamingCloudBaseLevelsAccumulator:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         nlev: int,
         ncol: int,
         *,
@@ -2969,7 +3186,7 @@ class StreamingCloudBaseLevelsAccumulator:
         | Mapping[str, float]
         | None = None,
         dtype: Any | None = None,
-    ) -> None: ...
+    ) -> StreamingCloudBaseLevelsAccumulator: ...
     @property
     def direction(self) -> str: ...
     @property
@@ -2993,9 +3210,10 @@ class StreamingCloudBaseLevelsAccumulator:
     ) -> bool: ...
     def finalize(self, consume: bool = False) -> dict[str, NDArray[Any]]: ...
 
+@final
 class StreamingSeaFogAccumulator:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         nlev: int,
         ncol: int,
         *,
@@ -3010,7 +3228,7 @@ class StreamingSeaFogAccumulator:
         | Mapping[str, float]
         | None = None,
         dtype: Any | None = None,
-    ) -> None: ...
+    ) -> StreamingSeaFogAccumulator: ...
     @property
     def direction(self) -> str: ...
     @property
@@ -3234,6 +3452,7 @@ def physics_diagnose_aerosol_lidar_532nm(
 ) -> dict[str, NDArray[Any]]: ...
 
 # --- physics_convection.rs ---
+@final
 class ConvectionConstants:
     def __new__(
         cls,
@@ -3689,14 +3908,163 @@ class ConvectionConstants:
     def to_dict(self) -> dict[str, float | bool | tuple[float, ...]]: ...
     def overrides(self) -> dict[str, float | bool | tuple[float, ...]]: ...
     def replace(
-        self, **kwargs: float | bool | Sequence[float] | None
+        self,
+        *,
+        entrorg: float | None = None,
+        entr_rh: float | None = None,
+        entshalp: float | None = None,
+        detrpen: float | None = None,
+        entstpc1: float | None = None,
+        entstpc2: float | None = None,
+        entstpc3: float | None = None,
+        entrdd: float | None = None,
+        rmfdeps: float | None = None,
+        rmfdepss: float | None = None,
+        dd_precip_flux_factor: float | None = None,
+        dd_lfs_mix_frac: float | None = None,
+        dd_max_entr_frac: float | None = None,
+        dd_max_mf_up_frac: float | None = None,
+        dd_t_min_k: float | None = None,
+        dd_t_max_k: float | None = None,
+        cupdra_entr_org_factor: float | None = None,
+        cupdra_cldmax: float | None = None,
+        cupdra_precip_frac: float | None = None,
+        cupdra_buo_weight: float | None = None,
+        cupdra_drag_weight: float | None = None,
+        cuascn_dnoprc: float | None = None,
+        cuascn_cldmax: float | None = None,
+        cuascn_cwifrac: float | None = None,
+        cuascn_cprc2: float | None = None,
+        cuascn_cwdrag: float | None = None,
+        rlptrc: float | None = None,
+        rprcon: float | None = None,
+        rmfcmin: float | None = None,
+        rmfcfl: float | None = None,
+        rmflia: float | None = None,
+        rdepths: float | None = None,
+        rcucov: float | None = None,
+        rcpecons: float | None = None,
+        rcvrfactor: float | None = None,
+        rtaumel: float | None = None,
+        rhebc: float | None = None,
+        rtaua: float | None = None,
+        rtaulim: float | None = None,
+        rtaufac: float | None = None,
+        rxmin: float | None = None,
+        rmincape: float | None = None,
+        rmincin: float | None = None,
+        rcapdcycl: float | None = None,
+        rcapqadv: float | None = None,
+        rbase0: float | None = None,
+        rlmin: float | None = None,
+        rplrg: float | None = None,
+        rpldare: float | None = None,
+        cuancape_p_low_pa: float | None = None,
+        cuancape_ml50_pa: float | None = None,
+        cuancape_ml100_pa: float | None = None,
+        cuancape_max_dp_pa: float | None = None,
+        bolton_lcl_c0: float | None = None,
+        bolton_lcl_c1: float | None = None,
+        bolton_lcl_c2: float | None = None,
+        lcl_t_min_k: float | None = None,
+        cape_q_mix_min: float | None = None,
+        cape_q_sat_min: float | None = None,
+        cape_ml_scan_dp_pa: float | None = None,
+        cape_ml_depth_pa: float | None = None,
+        cape_cin_cutoff_j_kg: float | None = None,
+        cubasen_ustar_min_m_s: float | None = None,
+        cubasen_buoy_scale: float | None = None,
+        cubasen_wstar_scale: float | None = None,
+        cubasen_wu2h_offset: float | None = None,
+        cubasen_sfc_dt_max_k: float | None = None,
+        cubasen_sfc_dq_max: float | None = None,
+        cubasen_plume_dt_max_k: float | None = None,
+        cubasen_plume_dq_max: float | None = None,
+        cubasen_land_rh_trigger: float | None = None,
+        cubasen_land_qa_boost: float | None = None,
+        cubasen_land_dq_floor: float | None = None,
+        cubasen_ml_scan_dp_pa: float | None = None,
+        cubasen_ml_depth_pa: float | None = None,
+        cubasen_qmax: float | None = None,
+        vdf_parcel_excess_k: float | None = None,
+        vdf_parcel_q_excess: float | None = None,
+        vdf_ri_cap: float | None = None,
+        vdf_eis_sc_threshold_k: float | None = None,
+        vdf_repdu2: float | None = None,
+        vdf_cm: float | None = None,
+        edmf_dry_mflx_exp: float | None = None,
+        ligh_cdepth_min: float | None = None,
+        ligh_cold_depth_min: float | None = None,
+        ligh_cape_min: float | None = None,
+        ligh_cbase_min_km: float | None = None,
+        ligh_cbase_max_km: float | None = None,
+        ligh_zhbmax_km: float | None = None,
+        ligh_precmx_min: float | None = None,
+        ligh_land_beta: float | None = None,
+        ligh_sea_beta: float | None = None,
+        ligh_charge_scale: float | None = None,
+        ligh_linox_scaling: float | None = None,
+        ligh_graup_fall_ms: float | None = None,
+        ligh_snow_fall_ms: float | None = None,
+        ligh_area_ref_scale: float | None = None,
+        ligh_area_exp: float | None = None,
+        ligh_flash_energy_j: float | None = None,
+        ligh_no_per_j: float | None = None,
+        ligh_no_molar_mass_kg: float | None = None,
+        glaciated_rticecu_offset: float | None = None,
+        unglaciated_rticecu_offset: float | None = None,
+        rtbercu_offset: float | None = None,
+        ligh_grewe_coeff: float | None = None,
+        ligh_grewe_exp: float | None = None,
+        ligh_ap_area_ref_km2: float | None = None,
+        ligh_ap_precip_min_mm_day: float | None = None,
+        ligh_ap_precip_cap_mm_day: float | None = None,
+        ligh_ap_cold_depth_min_km: float | None = None,
+        ligh_ap_cold_depth_cg_thresh_km: float | None = None,
+        ligh_ap_cg_min_frac: float | None = None,
+        ligh_lopez1_warm_depth_min_km: float | None = None,
+        ligh_lopez1_land_coeff: float | None = None,
+        ligh_lopez1_sea_coeff: float | None = None,
+        ligh_lopez2_warm_depth_min_km: float | None = None,
+        ligh_lopez2_cdepth_min_km: float | None = None,
+        ligh_lopez2_w_min_ms: float | None = None,
+        ligh_lopez2_land_coeff: float | None = None,
+        ligh_lopez2_sea_coeff: float | None = None,
+        ligh_lopez3_warm_depth_min_km: float | None = None,
+        ligh_lopez3_cdepth_min_km: float | None = None,
+        ligh_lopez3_w_min_ms: float | None = None,
+        ligh_lopez3_land_coeff: float | None = None,
+        ligh_lopez3_sea_coeff: float | None = None,
+        ligh_meijer_cdepth_min_km: float | None = None,
+        ligh_meijer_flash_scale: float | None = None,
+        ligh_meijer_sea_factor: float | None = None,
+        ligh_pr93_land_coeff: float | None = None,
+        ligh_pr93_land_exp: float | None = None,
+        ligh_pr93_sea_coeff: float | None = None,
+        ligh_pr93_sea_exp: float | None = None,
+        ligh_pr94_cold_depth_min_km: float | None = None,
+        ligh_pr94_cold_depth_max_km: float | None = None,
+        ligh_ap_land_poly: Sequence[float] | None = None,
+        ligh_ap_ocean_poly: Sequence[float] | None = None,
+        ligh_pr94_cg_poly: Sequence[float] | None = None,
+        lmfpen: bool | None = None,
+        lmfscv: bool | None = None,
+        lmfmid: bool | None = None,
+        lmfdd: bool | None = None,
+        lmfglac: bool | None = None,
+        lscvliq: bool | None = None,
+        lmfwetb: bool | None = None,
+        lmfenthcons: bool | None = None,
+        lnewtau: bool | None = None,
+        ligh_cshape: bool | None = None,
     ) -> ConvectionConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(
         self,
     ) -> tuple[Any, tuple[dict[str, float | bool | tuple[float, ...]]]]: ...
 
+@final
 class ConvectionDiagConfig:
     def __new__(
         cls,
@@ -3722,9 +4090,10 @@ class ConvectionDiagConfig:
         cape_threshold_j_kg: float | None = None,
     ) -> ConvectionDiagConfig: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+@final
 class NjktLevels:
     def __new__(
         cls,
@@ -3770,12 +4139,13 @@ class NjktLevels:
         njkt8: int | None = None,
     ) -> NjktLevels: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, int]]]: ...
 
+@final
 class StreamingLightningAccumulator:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         nlev: int,
         ncol: int,
         p_sfc: Any,
@@ -3794,7 +4164,7 @@ class StreamingLightningAccumulator:
         | Mapping[str, float | int | bool | Sequence[float]]
         | None = None,
         dtype: Any | None = None,
-    ) -> None: ...
+    ) -> StreamingLightningAccumulator: ...
     @property
     def direction(self) -> str: ...
     @property
@@ -4124,6 +4494,7 @@ def physics_diagnose_simplified_updraft(
 ) -> dict[str, NDArray[Any]]: ...
 
 # --- physics_gravity_wave.rs ---
+@final
 class GravityWaveConstants:
     def __new__(
         cls,
@@ -4290,11 +4661,66 @@ class GravityWaveConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float | int | bool]: ...
     def overrides(self) -> dict[str, float | int | bool]: ...
-    def replace(self, **kwargs: float | int | bool | None) -> GravityWaveConstants: ...
+    def replace(
+        self,
+        *,
+        gkdrag: float | None = None,
+        gkwake: float | None = None,
+        grcrit: float | None = None,
+        gfrcrit: float | None = None,
+        gvsec: float | None = None,
+        gssec: float | None = None,
+        gtsec: float | None = None,
+        grfplm: float | None = None,
+        gtenlim: float | None = None,
+        sso_active_hstd_min_m: float | None = None,
+        breaking_nu_crit: float | None = None,
+        sugwd_zpr_pa: float | None = None,
+        sugwd_zsigt: float | None = None,
+        sugwd_zplim_high_res_pa: float | None = None,
+        sugwd_zplim_low_res_pa: float | None = None,
+        zcimax: float | None = None,
+        zcimin_operational: float | None = None,
+        zcimin_simplified: float | None = None,
+        zgam: float | None = None,
+        zdxa: float | None = None,
+        zdxb: float | None = None,
+        rlpdrag: float | None = None,
+        gfluxlaun: float | None = None,
+        gfluxlaun2: float | None = None,
+        gfluxlaun3: float | None = None,
+        gcstar: float | None = None,
+        gmstar_l1: float | None = None,
+        gmstar_l2: float | None = None,
+        gmstar_l3: float | None = None,
+        gptwo: float | None = None,
+        gtphygwwms: float | None = None,
+        ggaussa: float | None = None,
+        ggaussb1: float | None = None,
+        ggaussb2: float | None = None,
+        ggaussb3: float | None = None,
+        gcoeff: float | None = None,
+        zlaunchp1: float | None = None,
+        zlaunchp2: float | None = None,
+        zlaunchp3: float | None = None,
+        rplrg: float | None = None,
+        ndiff_strato: int | None = None,
+        nlaunchlev: int | None = None,
+        nslope: int | None = None,
+        ngauss: int | None = None,
+        lrdiff_strato: bool | None = None,
+        ldiag_strato: bool | None = None,
+        lphylin: bool | None = None,
+        lozpr: bool | None = None,
+        lgacalc: bool | None = None,
+        lgsatl: bool | None = None,
+        lgindl: bool | None = None,
+    ) -> GravityWaveConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float | int | bool]]]: ...
 
+@final
 class GravityWaveConfig:
     def __new__(
         cls,
@@ -4320,9 +4746,10 @@ class GravityWaveConfig:
         critical_froude: float | None = None,
     ) -> GravityWaveConfig: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float | bool]]]: ...
 
+@final
 class GwdLevels:
     def __new__(
         cls,
@@ -4356,7 +4783,7 @@ class GwdLevels:
         nlaunchl: Sequence[int] | None = None,
     ) -> GwdLevels: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]: ...
 
 def physics_compute_gwd_levels_from_pressure(
@@ -4473,6 +4900,7 @@ def physics_diagnose_spectral_gwd_simplified(
 ) -> dict[str, NDArray[Any]]: ...
 
 # --- physics_eddy_diffusivity.rs ---
+@final
 class LowLevelEdrConfig:
     def __new__(
         cls,
@@ -4523,11 +4951,28 @@ class LowLevelEdrConfig:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float | bool]: ...
     def overrides(self) -> dict[str, float | bool]: ...
-    def replace(self, **kwargs: float | bool | None) -> LowLevelEdrConfig: ...
+    def replace(
+        self,
+        *,
+        max_height_m: float | None = None,
+        wnd_delta: float | None = None,
+        wnd_ratio: float | None = None,
+        combine_wind: bool | None = None,
+        edr_delta: float | None = None,
+        edr_ratio: float | None = None,
+        combine_edr: bool | None = None,
+        tke_delta: float | None = None,
+        tke_ratio: float | None = None,
+        combine_tke: bool | None = None,
+        edrdc_delta: float | None = None,
+        edrdc_ratio: float | None = None,
+        convert_edrdc: bool | None = None,
+    ) -> LowLevelEdrConfig: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float | bool]]]: ...
 
+@final
 class EddyDiffusivityConstants:
     def __new__(
         cls,
@@ -4635,10 +5080,42 @@ class EddyDiffusivityConstants:
     def to_dict(self) -> dict[str, float | int | bool]: ...
     def overrides(self) -> dict[str, float | int | bool]: ...
     def replace(
-        self, **kwargs: float | int | bool | None
+        self,
+        *,
+        lrdiff_strato: bool | None = None,
+        ndiff_strato: int | None = None,
+        truncate_ptrop_pa: bool | None = None,
+        trop_press_diff_pa: float | None = None,
+        rdiff_strato_upper_pa: float | None = None,
+        strato_upper_lo_factor: float | None = None,
+        strato_upper_hi_factor: float | None = None,
+        strato_ri_crit: float | None = None,
+        strato_min_factor: float | None = None,
+        plam: float | None = None,
+        lmin_m: float | None = None,
+        lmax_stable_m: float | None = None,
+        stable_l_pbl_factor: float | None = None,
+        zcb: float | None = None,
+        zcd: float | None = None,
+        zricri: float | None = None,
+        zentrsfc: float | None = None,
+        zentrrad: float | None = None,
+        k_max_m2_s: float | None = None,
+        rplrg: float | None = None,
+        rpldare: float | None = None,
+        troplev_n2_threshold: float | None = None,
+        troplev_p_min_pa: float | None = None,
+        troplev_p_max_pa: float | None = None,
+        zeps: float | None = None,
+        zdtv_min_k: float | None = None,
+        businger_heat_coeff: float | None = None,
+        businger_mom_coeff: float | None = None,
+        cloud_shf_threshold: float | None = None,
+        cloud_shf_lhf_ratio: float | None = None,
+        sc_k_factor: float | None = None,
     ) -> EddyDiffusivityConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float | int | bool]]]: ...
 
 def physics_diagnose_low_level_edr(
@@ -4682,6 +5159,7 @@ def physics_diagnose_eddy_diffusivity(
 ) -> dict[str, NDArray[Any]]: ...
 
 # --- physics_rad_micro.rs ---
+@final
 class SolarZenithConstants:
     def __new__(
         cls,
@@ -4705,11 +5183,19 @@ class SolarZenithConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
-    def replace(self, **kwargs: float | None) -> SolarZenithConstants: ...
+    def replace(
+        self,
+        *,
+        rday: float | None = None,
+        min_cos_decl_eps: float | None = None,
+        min_cos_lat_eps: float | None = None,
+        min_hour_angle_span_rad: float | None = None,
+    ) -> SolarZenithConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+@final
 class LiquidEffectiveRadiusConstants:
     def __new__(
         cls,
@@ -4804,11 +5290,42 @@ class LiquidEffectiveRadiusConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
-    def replace(self, **kwargs: float | None) -> LiquidEffectiveRadiusConstants: ...
+    def replace(
+        self,
+        *,
+        min_re_um: float | None = None,
+        max_re_um: float | None = None,
+        min_cloud_frac: float | None = None,
+        land_threshold: float | None = None,
+        rccnsea: float | None = None,
+        rccnlnd: float | None = None,
+        rratsea: float | None = None,
+        rratland: float | None = None,
+        rratdri: float | None = None,
+        replog: float | None = None,
+        repscw: float | None = None,
+        era15_base_re_um: float | None = None,
+        era15_ref_pressure_pa: float | None = None,
+        era15_pressure_slope: float | None = None,
+        sea_fixed_re_um: float | None = None,
+        land_fixed_re_um: float | None = None,
+        spp_mu: float | None = None,
+        spp_xmag: float | None = None,
+        martin_sea_c2: float | None = None,
+        martin_sea_c1: float | None = None,
+        martin_sea_c0: float | None = None,
+        martin_land_c2: float | None = None,
+        martin_land_c1: float | None = None,
+        martin_land_c0: float | None = None,
+        wood_drizzle_exp: float | None = None,
+        wood_drizzle_coeff: float | None = None,
+        cube_root_exp: float | None = None,
+    ) -> LiquidEffectiveRadiusConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+@final
 class IceEffectiveRadiusConstants:
     def __new__(
         cls,
@@ -4900,11 +5417,41 @@ class IceEffectiveRadiusConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
-    def replace(self, **kwargs: float | None) -> IceEffectiveRadiusConstants: ...
+    def replace(
+        self,
+        *,
+        fixed_re_um: float | None = None,
+        liou_ou_min_um: float | None = None,
+        liou_ou_max_um: float | None = None,
+        jakob_klein_min_um: float | None = None,
+        jakob_klein_max_um: float | None = None,
+        max_temp_c: float | None = None,
+        rfacdice: float | None = None,
+        default_diameter_um: float | None = None,
+        rre2de: float | None = None,
+        rminice: float | None = None,
+        min_polar_diameter_um: float | None = None,
+        max_diameter_um: float | None = None,
+        min_cloud_frac: float | None = None,
+        spp_mu: float | None = None,
+        spp_xmag: float | None = None,
+        liou_ou_c0: float | None = None,
+        liou_ou_c1: float | None = None,
+        liou_ou_c2: float | None = None,
+        liou_ou_c3: float | None = None,
+        sun_rikus_a_coeff: float | None = None,
+        sun_rikus_a_exp: float | None = None,
+        sun_rikus_b_coeff: float | None = None,
+        sun_rikus_b_exp: float | None = None,
+        sun_rikus_t_offset_c0: float | None = None,
+        sun_rikus_t_slope: float | None = None,
+        sun_rikus_t_ref_k: float | None = None,
+    ) -> IceEffectiveRadiusConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+@final
 class CdncActivationConstants:
     def __new__(
         cls,
@@ -5039,9 +5586,53 @@ class CdncActivationConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
-    def replace(self, **kwargs: float | None) -> CdncActivationConstants: ...
+    def replace(
+        self,
+        *,
+        zepsec: float | None = None,
+        zepstau: float | None = None,
+        rho_ice: float | None = None,
+        rho_liq: float | None = None,
+        rice_crit: float | None = None,
+        rliq_crit: float | None = None,
+        wtot: float | None = None,
+        rccnom: float | None = None,
+        rccnss: float | None = None,
+        rccnsu: float | None = None,
+        rclcrit: float | None = None,
+        rcldmax: float | None = None,
+        rlcritsnow: float | None = None,
+        rnice: float | None = None,
+        ccn_default_prog_cm3: float | None = None,
+        ccn_min_clim_cm3: float | None = None,
+        min_cloud_frac_prog: float | None = None,
+        t_homo_k: float | None = None,
+        maermn_su: float | None = None,
+        maermn_ss: float | None = None,
+        maermn_dd: float | None = None,
+        maermn_bc: float | None = None,
+        maermn_om: float | None = None,
+        optical_wavelength_nm: float | None = None,
+        liou_ou_c0: float | None = None,
+        liou_ou_c1: float | None = None,
+        liou_ou_c2: float | None = None,
+        liou_ou_c3: float | None = None,
+        menon_ccn_intercept: float | None = None,
+        warm_re_coeff: float | None = None,
+        ou_liou_d_offset: float | None = None,
+        ou_liou_d_slope: float | None = None,
+        ou_liou_d_shift: float | None = None,
+        ren_scrit_intercept: float | None = None,
+        ren_scrit_temp_scale: float | None = None,
+        ren_ncrit_coeff: float | None = None,
+        ren_ncrit_temp_exp: float | None = None,
+        ice_nucl_scale: float | None = None,
+        autoconv_sphere_prefactor: float | None = None,
+        cube_root_exp: float | None = None,
+        eps_mol_ratio: float | None = None,
+    ) -> CdncActivationConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
 def physics_diagnose_cos_sza(
@@ -5130,6 +5721,7 @@ def physics_diagnose_cdnc_activation_climatology(
 ) -> dict[str, NDArray[Any]]: ...
 
 # --- physics_supersat.rs ---
+@final
 class SurfaceBlendingConstants:
     def __new__(
         cls,
@@ -5144,11 +5736,16 @@ class SurfaceBlendingConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
-    def replace(self, **kwargs: float | None) -> SurfaceBlendingConstants: ...
+    def replace(
+        self,
+        *,
+        rplrg: float | None = None,
+    ) -> SurfaceBlendingConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+@final
 class CloudSatAdjConstants:
     def __new__(
         cls,
@@ -5202,9 +5799,26 @@ class CloudSatAdjConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
-    def replace(self, **kwargs: float | None) -> CloudSatAdjConstants: ...
+    def replace(
+        self,
+        *,
+        ramid: float | None = None,
+        ramin: float | None = None,
+        rlmin: float | None = None,
+        rthomo: float | None = None,
+        rkooptau: float | None = None,
+        rkoop1: float | None = None,
+        rkoop2: float | None = None,
+        zepsec: float | None = None,
+        min_t_k: float | None = None,
+        sigma_rhc_thresh: float | None = None,
+        koop_blend_weight: float | None = None,
+        tanh_offset_k: float | None = None,
+        tanh_scale_k: float | None = None,
+        env_cond_denom_factor: float | None = None,
+    ) -> CloudSatAdjConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
 def physics_diagnose_height_wind(
@@ -5291,6 +5905,7 @@ def physics_diagnose_cloud_satadj(
 ) -> dict[str, NDArray[Any]]: ...
 
 # --- physics_land_surface.rs ---
+@final
 class LandSurfaceConstants:
     def __new__(
         cls,
@@ -5500,9 +6115,78 @@ class LandSurfaceConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
-    def replace(self, **kwargs: float | None) -> LandSurfaceConstants: ...
+    def replace(
+        self,
+        *,
+        rvtmp2: float | None = None,
+        rsigma: float | None = None,
+        rlstt: float | None = None,
+        kappa: float | None = None,
+        pbl_height_m: float | None = None,
+        rugn: float | None = None,
+        rugna: float | None = None,
+        rugnb: float | None = None,
+        rsalin: float | None = None,
+        rh_ice_min_flk: float | None = None,
+        rvtrsr_low: float | None = None,
+        rvtrsr_high: float | None = None,
+        rlhaero: float | None = None,
+        rlhaeros: float | None = None,
+        rho_cp_snow_canopy: float | None = None,
+        rcepsw: float | None = None,
+        rvlamsk_desert: float | None = None,
+        rvlamsks_desert: float | None = None,
+        rvlamsk_snow: float | None = None,
+        rvlamsks_snow: float | None = None,
+        zepsf3: float | None = None,
+        vsurf_rva: float | None = None,
+        rsnlarge: float | None = None,
+        rsnlargesn: float | None = None,
+        rsnlargewt: float | None = None,
+        rsnsnow: float | None = None,
+        rsnsnowhveg: float | None = None,
+        rsnrttemp: float | None = None,
+        zsnow_glacier: float | None = None,
+        zsnow_sice: float | None = None,
+        rsn_glacier_thresh: float | None = None,
+        rqsncr: float | None = None,
+        rhoci: float | None = None,
+        rhoice: float | None = None,
+        rsminz: float | None = None,
+        fsntconda: float | None = None,
+        fsntcondb: float | None = None,
+        fsntcondc: float | None = None,
+        rlambdamin: float | None = None,
+        rlambdamax: float | None = None,
+        rlambdaice: float | None = None,
+        rlambdawat: float | None = None,
+        rkerst1: float | None = None,
+        rkerst2: float | None = None,
+        rkerst3: float | None = None,
+        rdaw1: float | None = None,
+        rtf1: float | None = None,
+        rtf2: float | None = None,
+        rclu: float | None = None,
+        rrsf1a: float | None = None,
+        rrsf1b: float | None = None,
+        rrsf1c: float | None = None,
+        rwcap: float | None = None,
+        rwpwp: float | None = None,
+        rwsat: float | None = None,
+        rlambdadry: float | None = None,
+        rlamsat1: float | None = None,
+        rvrsminb_default: float | None = None,
+        bare_soil_wilt_floor: float | None = None,
+        rurbtc: float | None = None,
+        rurbres: float | None = None,
+        urban_wall_albedo: float | None = None,
+        urban_road_albedo: float | None = None,
+        urban_canyon_hwr: float | None = None,
+        urban_sky_scatter_frac: float | None = None,
+        urban_tan_theta_floor: float | None = None,
+    ) -> LandSurfaceConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
 def physics_diagnose_surface_kinematic_fluxes(
@@ -5658,6 +6342,7 @@ def physics_diagnose_surface_gust(
 ) -> NDArray[Any]: ...
 
 # --- physics_aerosol_deposition.rs ---
+@final
 class Eqsam4ClimConstants:
     def __new__(
         cls,
@@ -5879,11 +6564,85 @@ class Eqsam4ClimConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
-    def replace(self, **kwargs: float | None) -> Eqsam4ClimConstants: ...
+    def replace(
+        self,
+        *,
+        r_gas_eqsam: float | None = None,
+        p_atm: float | None = None,
+        t_ref: float | None = None,
+        rh_min: float | None = None,
+        rh_max: float | None = None,
+        tinyx: float | None = None,
+        water_min_ph: float | None = None,
+        pm_min_gf: float | None = None,
+        ph_min: float | None = None,
+        ph_max: float | None = None,
+        mw_h2o: float | None = None,
+        rho_h2o: float | None = None,
+        r_gas_ifs: float | None = None,
+        m_air_ifs: float | None = None,
+        avogadro_ifs: float | None = None,
+        d_molec_hno3: float | None = None,
+        gamma_hno3: float | None = None,
+        tau_max: float | None = None,
+        npart_min: float | None = None,
+        cloud_frac_min: float | None = None,
+        precip_cov_min: float | None = None,
+        rho_om: float | None = None,
+        rho_soa: float | None = None,
+        rho_water: float | None = None,
+        rmmd_ni1: float | None = None,
+        rho_ni1: float | None = None,
+        rmmd_ss1: float | None = None,
+        rmmd_ss2: float | None = None,
+        rmmd_ss3: float | None = None,
+        rho_ss: float | None = None,
+        rmmd_dd1: float | None = None,
+        rmmd_dd2: float | None = None,
+        rmmd_dd3: float | None = None,
+        rho_dd: float | None = None,
+        hso4_rhd_x2: float | None = None,
+        keq_acl_ref: float | None = None,
+        keq_acl_t1: float | None = None,
+        keq_acl_t2: float | None = None,
+        keq_ano_ref: float | None = None,
+        keq_ano_t1: float | None = None,
+        keq_ano_t2: float | None = None,
+        keq_acl_wet_factor: float | None = None,
+        kw_ref: float | None = None,
+        kw_t1: float | None = None,
+        kw_t2: float | None = None,
+        ph_neutral: float | None = None,
+        ph_hplus_scale: float | None = None,
+        ph_oh_scale: float | None = None,
+        mw_nh3: float | None = None,
+        mw_hno3: float | None = None,
+        mw_nh4: float | None = None,
+        mw_no3: float | None = None,
+        mw_dust: float | None = None,
+        mw_caco3: float | None = None,
+        mw_ca: float | None = None,
+        mw_nacl: float | None = None,
+        mw_na: float | None = None,
+        mw_om: float | None = None,
+        mw_bc: float | None = None,
+        mw_cl: float | None = None,
+        mw_so4: float | None = None,
+        ss_cl_frac: float | None = None,
+        ss_na_frac: float | None = None,
+        ss_ca_frac: float | None = None,
+        ss_mg_frac: float | None = None,
+        dust_na_frac: float | None = None,
+        dust_k_frac: float | None = None,
+        dust_mg_frac: float | None = None,
+        om_bc_k_frac: float | None = None,
+        fuchs_sutugin_alpha: float | None = None,
+    ) -> Eqsam4ClimConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+@final
 class DryDepositionConstants:
     def __new__(
         cls,
@@ -6138,9 +6897,93 @@ class DryDepositionConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
-    def replace(self, **kwargs: float | None) -> DryDepositionConstants: ...
+    def replace(
+        self,
+        *,
+        pprmax: float | None = None,
+        rsmax: float | None = None,
+        ppkarman: float | None = None,
+        ppinvi: float | None = None,
+        ppdimoh2o: float | None = None,
+        pprand: float | None = None,
+        zlusw: float | None = None,
+        zgss_w: float | None = None,
+        zeps2: float | None = None,
+        min_tile_frac: float | None = None,
+        wet_veg_thresh: float | None = None,
+        zdair: float | None = None,
+        xm_air: float | None = None,
+        rad_air: float | None = None,
+        rad_gas: float | None = None,
+        avogadro: float | None = None,
+        h_plus: float | None = None,
+        hno3_r_min: float | None = None,
+        tcor_t_thresh: float | None = None,
+        tcor_t_min: float | None = None,
+        tcor_t_ref: float | None = None,
+        tcor_t_ref_gc_v2: float | None = None,
+        tcor_scale: float | None = None,
+        rad2deg_ddr: float | None = None,
+        lat_trop_deg: float | None = None,
+        cunningham_a: float | None = None,
+        cunningham_b: float | None = None,
+        cunningham_c: float | None = None,
+        visc_ref: float | None = None,
+        visc_suth: float | None = None,
+        visc_t_ref: float | None = None,
+        visc_num: float | None = None,
+        air_mol_mass: float | None = None,
+        rebound_rho_min: float | None = None,
+        rebound_ustar_min: float | None = None,
+        rebound_diam_min: float | None = None,
+        dust_rebound_default: float | None = None,
+        em20_eb_coeff: float | None = None,
+        em20_eb_exp: float | None = None,
+        em20_eim_coeff: float | None = None,
+        em20_eim_exp: float | None = None,
+        em20_ein_coeff: float | None = None,
+        em20_ein_exp: float | None = None,
+        zhang01_ein_coeff: float | None = None,
+        zhang01_eim_exp: float | None = None,
+        vdep_max_res_zh14: float | None = None,
+        zh14_fine_diam_max: float | None = None,
+        zh14_lai_exp_coeff: float | None = None,
+        zh14_coarse_diam_max: float | None = None,
+        zh14_vds_min: float | None = None,
+        henry_t_ref: float | None = None,
+        nh3_ka1_ref: float | None = None,
+        nh3_ka1_exp: float | None = None,
+        nh3_kw_ref: float | None = None,
+        nh3_kw_exp: float | None = None,
+        rmes_reactivity_coeff: float | None = None,
+        rmes_henry_coeff: float | None = None,
+        rlu_henry_coeff: float | None = None,
+        zluow_coeff: float | None = None,
+        zluprod_henry_coeff: float | None = None,
+        zdc_scale: float | None = None,
+        zdc_rad_num: float | None = None,
+        zdc_rad_offset: float | None = None,
+        biofit_lai_min: float | None = None,
+        biofit_lai_max: float | None = None,
+        biofit_suncos_min: float | None = None,
+        biofit_cfrac: float | None = None,
+        biofit_min: float | None = None,
+        gc_v2_lu_fallback: float | None = None,
+        gc_v2_res_inf: float | None = None,
+        gc_v2_t_min_stom: float | None = None,
+        gc_v2_t_max_stom: float | None = None,
+        gc_v2_t_num_stom: float | None = None,
+        gc_v2_t0_stom: float | None = None,
+        gc_v2_t1_stom: float | None = None,
+        gc_v2_gfac_fallback: float | None = None,
+        mw_h2o_gc: float | None = None,
+        gc_v2_rmes_henry_div: float | None = None,
+        gc_v2_nonveg_stom: float | None = None,
+        gc_v2_o3_water_max: float | None = None,
+        gc_v2_rc_max: float | None = None,
+    ) -> DryDepositionConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
 def physics_diagnose_eqsam4clim(
@@ -6315,6 +7158,7 @@ def physics_diagnose_gas_dry_deposition_velocity(
 ) -> NDArray[Any]: ...
 
 # --- physics_cloud_optics_mcica.rs ---
+@final
 class MeteoFranceVisibilityConstants:
     @property
     def hvisi(self) -> float: ...
@@ -6350,7 +7194,36 @@ class MeteoFranceVisibilityConstants:
     def visibility_max_m(self) -> float: ...
     @property
     def clear_air_beta_km(self) -> float: ...
-    def __init__(
+    def __new__(
+        cls,
+        *,
+        hvisi: float | None = None,
+        coef_cm1: float | None = None,
+        coef_cm2: float | None = None,
+        coef_cm3: float | None = None,
+        coef_cm4: float | None = None,
+        coef_rm1: float | None = None,
+        coef_rm2: float | None = None,
+        coef_im1: float | None = None,
+        coef_im2: float | None = None,
+        coef_sm1: float | None = None,
+        coef_sm2: float | None = None,
+        coef_gm1: float | None = None,
+        coef_gm2: float | None = None,
+        koschmieder_contrast: float | None = None,
+        visibility_min_m: float | None = None,
+        visibility_max_m: float | None = None,
+        clear_air_beta_km: float | None = None,
+    ) -> MeteoFranceVisibilityConstants: ...
+    @classmethod
+    def arome(cls) -> MeteoFranceVisibilityConstants: ...
+    @classmethod
+    def arpege(cls) -> MeteoFranceVisibilityConstants: ...
+    @classmethod
+    def from_mapping(
+        cls, mapping: Mapping[str, float]
+    ) -> MeteoFranceVisibilityConstants: ...
+    def replace(
         self,
         *,
         hvisi: float | None = None,
@@ -6370,23 +7243,16 @@ class MeteoFranceVisibilityConstants:
         visibility_min_m: float | None = None,
         visibility_max_m: float | None = None,
         clear_air_beta_km: float | None = None,
-    ) -> None: ...
-    @classmethod
-    def arome(cls) -> MeteoFranceVisibilityConstants: ...
-    @classmethod
-    def arpege(cls) -> MeteoFranceVisibilityConstants: ...
-    @classmethod
-    def from_mapping(
-        cls, mapping: Mapping[str, float]
     ) -> MeteoFranceVisibilityConstants: ...
-    def replace(self, **kwargs: Any) -> MeteoFranceVisibilityConstants: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
     @property
     def is_default(self) -> bool: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __repr__(self) -> str: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, float]]]: ...
 
+@final
 class MeteoFrancePrecipConstants:
     @property
     def hdprecips(self) -> float: ...
@@ -6430,7 +7296,34 @@ class MeteoFrancePrecipConstants:
     def hail_code(self) -> int: ...
     @property
     def severity_order(self) -> tuple[int, ...]: ...
-    def __init__(
+    def __new__(
+        cls,
+        *,
+        hdprecips: float | None = None,
+        hdclwc: float | None = None,
+        rdhail1: float | None = None,
+        rdhail2: float | None = None,
+        rdseuil1: float | None = None,
+        rdseuil2: float | None = None,
+        rdseuil3: float | None = None,
+        rdseuil4: float | None = None,
+        rdseuil5: float | None = None,
+        rdclwc: float | None = None,
+        rprecseuil: float | None = None,
+        rhtop: float | None = None,
+        rtpw: float | None = None,
+        rawarm: float | None = None,
+        rawarm2: float | None = None,
+        racold: float | None = None,
+        racold2: float | None = None,
+        min_precip_frac: float | None = None,
+        intermittent_frac: float | None = None,
+        hail_code: int | None = None,
+        severity_order: Sequence[int] | None = None,
+    ) -> MeteoFrancePrecipConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, Any]) -> MeteoFrancePrecipConstants: ...
+    def replace(
         self,
         *,
         hdprecips: float | None = None,
@@ -6454,17 +7347,16 @@ class MeteoFrancePrecipConstants:
         intermittent_frac: float | None = None,
         hail_code: int | None = None,
         severity_order: Sequence[int] | None = None,
-    ) -> None: ...
-    @classmethod
-    def from_mapping(cls, mapping: Mapping[str, Any]) -> MeteoFrancePrecipConstants: ...
-    def replace(self, **kwargs: Any) -> MeteoFrancePrecipConstants: ...
+    ) -> MeteoFrancePrecipConstants: ...
     def to_dict(self) -> dict[str, Any]: ...
     def overrides(self) -> dict[str, Any]: ...
     @property
     def is_default(self) -> bool: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __repr__(self) -> str: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]: ...
 
+@final
 class AcranebCloudOpticsConstants:
     @property
     def eoasi(self) -> float: ...
@@ -6578,7 +7470,53 @@ class AcranebCloudOpticsConstants:
     def lrnumx(self) -> bool: ...
     @property
     def eps_tau(self) -> float: ...
-    def __init__(
+    def __new__(
+        cls,
+        *,
+        eoasi: float | None = None,
+        eoasn: float | None = None,
+        eoati: float | None = None,
+        eoatn: float | None = None,
+        eodsi: float | None = None,
+        eodsn: float | None = None,
+        eodti: float | None = None,
+        eodtn: float | None = None,
+        bsfsi: float | None = None,
+        bsfsn: float | None = None,
+        bsfti: float | None = None,
+        bsftn: float | None = None,
+        usai: float | None = None,
+        usan: float | None = None,
+        usbi: float | None = None,
+        usbn: float | None = None,
+        fcm_del_a: Sequence[float] | None = None,
+        fcm_del_d: Sequence[float] | None = None,
+        fcm_mu_a: Sequence[float] | None = None,
+        fcm_mu_d: Sequence[float] | None = None,
+        fcm_n_i: float | None = None,
+        fcm_n_l: float | None = None,
+        rexp_neb: float | None = None,
+        fcm_p_ai: Sequence[Sequence[float]] | None = None,
+        fcm_p_al: Sequence[Sequence[float]] | None = None,
+        fcm_p_di: Sequence[Sequence[float]] | None = None,
+        fcm_p_dl: Sequence[Sequence[float]] | None = None,
+        fcm_p_gi: Sequence[Sequence[float]] | None = None,
+        fcm_p_gl: Sequence[Sequence[float]] | None = None,
+        fcm_q_ai: Sequence[Sequence[float]] | None = None,
+        fcm_q_al: Sequence[Sequence[float]] | None = None,
+        fcm_q_di: Sequence[Sequence[float]] | None = None,
+        fcm_q_dl: Sequence[Sequence[float]] | None = None,
+        fcm_q_gi: Sequence[Sequence[float]] | None = None,
+        fcm_q_gl: Sequence[Sequence[float]] | None = None,
+        lclsatur: bool | None = None,
+        lrnumx: bool | None = None,
+        eps_tau: float | None = None,
+    ) -> AcranebCloudOpticsConstants: ...
+    @classmethod
+    def from_mapping(
+        cls, mapping: Mapping[str, Any]
+    ) -> AcranebCloudOpticsConstants: ...
+    def replace(
         self,
         *,
         eoasi: float | None = None,
@@ -6619,19 +7557,16 @@ class AcranebCloudOpticsConstants:
         lclsatur: bool | None = None,
         lrnumx: bool | None = None,
         eps_tau: float | None = None,
-    ) -> None: ...
-    @classmethod
-    def from_mapping(
-        cls, mapping: Mapping[str, Any]
     ) -> AcranebCloudOpticsConstants: ...
-    def replace(self, **kwargs: Any) -> AcranebCloudOpticsConstants: ...
     def to_dict(self) -> dict[str, Any]: ...
     def overrides(self) -> dict[str, Any]: ...
     @property
     def is_default(self) -> bool: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __repr__(self) -> str: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]: ...
 
+@final
 class Acraneb2CloudOpticsConstants:
     @property
     def eoasi(self) -> float: ...
@@ -6769,7 +7704,65 @@ class Acraneb2CloudOpticsConstants:
     def lclsatur(self) -> bool: ...
     @property
     def ztrli(self) -> float: ...
-    def __init__(
+    def __new__(
+        cls,
+        *,
+        eoasi: float | None = None,
+        eoasn: float | None = None,
+        eoati: float | None = None,
+        eoatn: float | None = None,
+        eodsi: float | None = None,
+        eodsn: float | None = None,
+        eodti: float | None = None,
+        eodtn: float | None = None,
+        bsfsi: float | None = None,
+        bsfsn: float | None = None,
+        bsfti: float | None = None,
+        bsftn: float | None = None,
+        usai: float | None = None,
+        usan: float | None = None,
+        usbi: float | None = None,
+        usbn: float | None = None,
+        fcm_iwc2de: Sequence[Sequence[float]] | None = None,
+        fcm_lwc2re: Sequence[Sequence[float]] | None = None,
+        fcm_ai: float | None = None,
+        fcm_al: float | None = None,
+        fcm_b_ai: float | None = None,
+        fcm_b_al: float | None = None,
+        fcm_b_bi: float | None = None,
+        fcm_b_bl: float | None = None,
+        fcm_del_ai: float | None = None,
+        fcm_del_al: float | None = None,
+        fcm_del_di: float | None = None,
+        fcm_del_dl: float | None = None,
+        fcm_mu_ai: float | None = None,
+        fcm_mu_al: float | None = None,
+        fcm_mu_di: float | None = None,
+        fcm_mu_dl: float | None = None,
+        fcm_nu_ai: float | None = None,
+        fcm_nu_al: float | None = None,
+        fcm_nu_di: float | None = None,
+        fcm_nu_dl: float | None = None,
+        fcm_p_ai: Sequence[Sequence[float]] | None = None,
+        fcm_p_al: Sequence[Sequence[float]] | None = None,
+        fcm_p_di: Sequence[Sequence[float]] | None = None,
+        fcm_p_dl: Sequence[Sequence[float]] | None = None,
+        fcm_p_gi: Sequence[Sequence[float]] | None = None,
+        fcm_p_gl: Sequence[Sequence[float]] | None = None,
+        fcm_q_ai: Sequence[Sequence[float]] | None = None,
+        fcm_q_al: Sequence[Sequence[float]] | None = None,
+        fcm_q_di: Sequence[Sequence[float]] | None = None,
+        fcm_q_dl: Sequence[Sequence[float]] | None = None,
+        fcm_q_gi: Sequence[Sequence[float]] | None = None,
+        fcm_q_gl: Sequence[Sequence[float]] | None = None,
+        lclsatur: bool | None = None,
+        ztrli: float | None = None,
+    ) -> Acraneb2CloudOpticsConstants: ...
+    @classmethod
+    def from_mapping(
+        cls, mapping: Mapping[str, Any]
+    ) -> Acraneb2CloudOpticsConstants: ...
+    def replace(
         self,
         *,
         eoasi: float | None = None,
@@ -6822,19 +7815,16 @@ class Acraneb2CloudOpticsConstants:
         fcm_q_gl: Sequence[Sequence[float]] | None = None,
         lclsatur: bool | None = None,
         ztrli: float | None = None,
-    ) -> None: ...
-    @classmethod
-    def from_mapping(
-        cls, mapping: Mapping[str, Any]
     ) -> Acraneb2CloudOpticsConstants: ...
-    def replace(self, **kwargs: Any) -> Acraneb2CloudOpticsConstants: ...
     def to_dict(self) -> dict[str, Any]: ...
     def overrides(self) -> dict[str, Any]: ...
     @property
     def is_default(self) -> bool: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __repr__(self) -> str: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]: ...
 
+@final
 class McicaConstants:
     @property
     def cut(self) -> float: ...
@@ -6858,7 +7848,24 @@ class McicaConstants:
     def nstep(self) -> int: ...
     @property
     def tstep(self) -> float: ...
-    def __init__(
+    def __new__(
+        cls,
+        *,
+        cut: float | None = None,
+        m2km: float | None = None,
+        rplrg: float | None = None,
+        seed_lon_scale: float | None = None,
+        seed_lat_scale: float | None = None,
+        sigma_scale: float | None = None,
+        sigma_offset: float | None = None,
+        nindat: int | None = None,
+        nsssss: int | None = None,
+        nstep: int | None = None,
+        tstep: float | None = None,
+    ) -> McicaConstants: ...
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, Any]) -> McicaConstants: ...
+    def replace(
         self,
         *,
         cut: float | None = None,
@@ -6872,16 +7879,14 @@ class McicaConstants:
         nsssss: int | None = None,
         nstep: int | None = None,
         tstep: float | None = None,
-    ) -> None: ...
-    @classmethod
-    def from_mapping(cls, mapping: Mapping[str, Any]) -> McicaConstants: ...
-    def replace(self, **kwargs: Any) -> McicaConstants: ...
+    ) -> McicaConstants: ...
     def to_dict(self) -> dict[str, Any]: ...
     def overrides(self) -> dict[str, Any]: ...
     @property
     def is_default(self) -> bool: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __repr__(self) -> str: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]: ...
 
 def physics_diagnose_hydrometeor_visibility(
     rho: Any,
@@ -6930,8 +7935,8 @@ def physics_diagnose_ac_cloud_model2(
     optics_constants: Acraneb2CloudOpticsConstants | Mapping[str, Any] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 def physics_tabulate_mcica_xcw(
-    nmci1: int = 1000,
-    nmci2: int = 140,
+    nmci1: int = ...,
+    nmci2: int = ...,
     *,
     mcica_constants: McicaConstants | Mapping[str, Any] | None = None,
 ) -> NDArray[Any]: ...
@@ -6975,6 +7980,7 @@ def physics_diagnose_mcica_generator(
 ) -> dict[str, NDArray[Any]]: ...
 
 # --- physics_turbulence_edr.rs ---
+@final
 class UpperLevelEdrConstants:
     def __new__(
         cls,
@@ -7066,11 +8072,38 @@ class UpperLevelEdrConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, Any]: ...
     def overrides(self) -> dict[str, Any]: ...
-    def replace(self, **kwargs: Any) -> UpperLevelEdrConstants: ...
+    def replace(
+        self,
+        *,
+        c1: float | None = None,
+        c2: float | None = None,
+        c_eps: float | None = None,
+        diss_exp: float | None = None,
+        cgwd_exp: float | None = None,
+        cat_scale: float | None = None,
+        ellrod_scale: float | None = None,
+        edr_cap: float | None = None,
+        orog_max_m: float | None = None,
+        orog_std_min_m: float | None = None,
+        cgwd_heat_threshold: float | None = None,
+        cgwd_heat_offset: float | None = None,
+        cgwd_tke_max: float | None = None,
+        ellrod_ri_floor: float | None = None,
+        ellrod_ri_num: float | None = None,
+        f3d_deltheta_min: float | None = None,
+        p_ref_pa: float | None = None,
+        sev_sigma_obs: float | None = None,
+        sev_sigma_mod: float | None = None,
+        sev_mu_obs: float | None = None,
+        sev_mu_mod: float | None = None,
+        ev: Sequence[float] | None = None,
+        sd: Sequence[float] | None = None,
+    ) -> UpperLevelEdrConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]: ...
 
+@final
 class MultiLayerEdrConstants:
     def __new__(
         cls,
@@ -7195,9 +8228,29 @@ class MultiLayerEdrConstants:
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, Any]: ...
     def overrides(self) -> dict[str, Any]: ...
-    def replace(self, **kwargs: Any) -> MultiLayerEdrConstants: ...
+    def replace(
+        self,
+        *,
+        p_high_top_pa: float | None = None,
+        p_high_med_pa: float | None = None,
+        p_med_low_pa: float | None = None,
+        p_delta_pa: float | None = None,
+        max_low_height_m: float | None = None,
+        bvf_threshold: float | None = None,
+        ri_threshold: float | None = None,
+        convert_edr_all: bool | None = None,
+        dfr: Mapping[str, Any] | None = None,
+        edr: Mapping[str, Any] | None = None,
+        tke: Mapping[str, Any] | None = None,
+        invritw: Mapping[str, Any] | None = None,
+        vvsq: Mapping[str, Any] | None = None,
+        wnd: Mapping[str, Any] | None = None,
+        dut: Mapping[str, Any] | None = None,
+        edrdc: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> MultiLayerEdrConstants: ...
     def __repr__(self) -> str: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]: ...
 
 def physics_diagnose_upper_level_edr(
@@ -7209,7 +8262,7 @@ def physics_diagnose_upper_level_edr(
     tenogw_v: Any,
     disscu: Any,
     *,
-    k_top: int = 0,
+    k_top: int | None = None,
     compute_ellrod: bool = False,
     severe_turb_opt: bool = False,
     t: Any | None = None,
@@ -8288,7 +9341,7 @@ def diagnose_freezing_level(
     bk: Any | None = None,
     surface_pressure: Any | None = None,
     z_sfc: Any | None = None,
-    axis: int = -1,
+    axis: int = ...,
     target_temp: float = 273.15,
     crossing_mode: str = "highest",
     subfreezing_mode: str = "nan",
@@ -8328,7 +9381,7 @@ def diagnose_precipitation_type(
     surface_pressure: Any | None = None,
     t_sfc: Any | None = None,
     precip: Any | None = None,
-    axis: int = -1,
+    axis: int = ...,
     use_wet_bulb: bool = True,
     precip_threshold: float = 0.0,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
@@ -8345,7 +9398,7 @@ def diagnose_cloud_base(
     bk: Any | None = None,
     surface_pressure: Any | None = None,
     z_sfc: Any | None = None,
-    axis: int = -1,
+    axis: int = ...,
     base_threshold: float = 0.01,
     ceiling_threshold: float = 0.5,
     lcl_fallback: bool = False,
@@ -8482,6 +9535,7 @@ def repack_contiguous_tiles(
     tile_shape: Sequence[int],
 ) -> list[tuple[list[int], list[int], bytes]]: ...
 
+@final
 class StreamingMemoryEstimate:
     @property
     def state_bytes(self) -> int: ...
@@ -8501,7 +9555,9 @@ class StreamingMemoryEstimate:
     def chunk_levels(self) -> int: ...
     def as_tuple(self) -> tuple[int, int, int, int]: ...
     def to_dict(self) -> dict[str, int]: ...
+    def __repr__(self) -> str: ...
 
+@final
 class HydrostaticStreamState:
     @staticmethod
     def new_hybrid(
@@ -8535,9 +9591,10 @@ class HydrostaticStreamState:
     def reset(self) -> None: ...
     def validate_chunk_range(self, k_start: int, k_stop: int) -> None: ...
 
+@final
 class ChunkSeamState:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         ncol: int,
         nlev: int,
         overlap_levels: int = 1,
@@ -8545,7 +9602,7 @@ class ChunkSeamState:
         direction: str = "bottom_up",
         track_done: bool = False,
         half_seam: bool = False,
-    ) -> None: ...
+    ) -> ChunkSeamState: ...
     @property
     def ncol(self) -> int: ...
     @property
@@ -8563,6 +9620,7 @@ class ChunkSeamState:
     def reset(self) -> None: ...
     def validate_chunk_range(self, k_start: int, k_stop: int) -> None: ...
 
+@final
 class StreamingColumnIntegralAccumulator:
     @staticmethod
     def hybrid(
@@ -8686,6 +9744,7 @@ class StreamingColumnIntegralAccumulator:
     def reset(self) -> None: ...
     def merge(self, other: StreamingColumnIntegralAccumulator) -> None: ...
 
+@final
 class StreamingBudgetAccumulator:
     @staticmethod
     def hybrid(
@@ -8742,6 +9801,7 @@ class StreamingBudgetAccumulator:
     def reset(self) -> None: ...
     def merge(self, other: StreamingBudgetAccumulator) -> None: ...
 
+@final
 class StreamingConservativeRemapAccumulator:
     @staticmethod
     def hybrid_to_pressures(
@@ -8808,6 +9868,7 @@ class StreamingConservativeRemapAccumulator:
     def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
     def reset(self) -> None: ...
 
+@final
 class StreamingVerticalInterpAccumulator:
     @staticmethod
     def hybrid(
@@ -8839,6 +9900,7 @@ class StreamingVerticalInterpAccumulator:
     def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
     def reset(self) -> None: ...
 
+@final
 class StreamingOceanVerticalAccumulator:
     @staticmethod
     def create(
@@ -8874,6 +9936,7 @@ class StreamingOceanVerticalAccumulator:
     def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
     def reset(self) -> None: ...
 
+@final
 class StreamingFreezingLevelAccumulator:
     @staticmethod
     def hybrid(
@@ -8883,7 +9946,7 @@ class StreamingFreezingLevelAccumulator:
         z_sfc: Any = None,
         target_temp: float = 273.15,
         crossing_mode: str = "highest",
-        subfreezing_mode: str = "surface",
+        subfreezing_mode: str = "nan",
         constants: Any = None,
         input_itemsize: int = 8,
     ) -> StreamingFreezingLevelAccumulator: ...
@@ -8898,6 +9961,7 @@ class StreamingFreezingLevelAccumulator:
     def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
     def reset(self) -> None: ...
 
+@final
 class StreamingCloudBaseAccumulator:
     @staticmethod
     def hybrid(
@@ -8924,6 +9988,7 @@ class StreamingCloudBaseAccumulator:
     def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
     def reset(self) -> None: ...
 
+@final
 class StreamingSrhAccumulator:
     @staticmethod
     def hybrid(
@@ -8950,6 +10015,7 @@ class StreamingSrhAccumulator:
     def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
     def reset(self) -> None: ...
 
+@final
 class StreamingWindGustAccumulator:
     @staticmethod
     def hybrid(
@@ -8987,6 +10053,7 @@ class StreamingWindGustAccumulator:
     def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
     def reset(self) -> None: ...
 
+@final
 class StreamingPrecipitationTypeAccumulator:
     @staticmethod
     def hybrid(
@@ -9015,6 +10082,7 @@ class StreamingPrecipitationTypeAccumulator:
     def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
     def reset(self) -> None: ...
 
+@final
 class StreamingCapeCinAccumulator:
     @staticmethod
     def hybrid(
@@ -9038,6 +10106,7 @@ class StreamingCapeCinAccumulator:
     def estimate_memory_bytes(self, chunk_levels: int) -> StreamingMemoryEstimate: ...
     def reset(self) -> None: ...
 
+@final
 class StreamingTropopauseAccumulator:
     @staticmethod
     def hybrid(
@@ -9098,7 +10167,7 @@ def mass_streamfunction_native(
     ps: Any | None = None,
     target_pressures: Any | None = None,
     axis: str = "meridional",
-    lat_min: float = -5.0,
+    lat_min: float = ...,
     lat_max: float = 5.0,
     n_bins: int | None = None,
     bin_edges: Any | None = None,
@@ -9135,9 +10204,10 @@ def mesh_cell_areas_sr(
 def active_rayon_threads() -> int: ...
 def set_scoped_threads(n: int | None = None) -> int | None: ...
 
+@final
 class StreamingColumnCumsumAccumulator:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         n_outer: int,
         nlev: int,
         n_inner: int = 1,
@@ -9156,7 +10226,7 @@ class StreamingColumnCumsumAccumulator:
         dtype: str = "float64",
         is_3d: bool = True,
         constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    ) -> None: ...
+    ) -> StreamingColumnCumsumAccumulator: ...
     def estimate_memory_bytes(self, chunk_levels: int = 1) -> dict[str, int]: ...
     def update(
         self,
@@ -9172,9 +10242,10 @@ class StreamingColumnCumsumAccumulator:
     @property
     def nlev(self) -> int: ...
 
+@final
 class StreamingMassStreamfunctionAccumulator:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         n_outer: int,
         nlev: int,
         grid_spec: Mapping[str, Any],
@@ -9186,7 +10257,7 @@ class StreamingMassStreamfunctionAccumulator:
         p_full: Any | None = None,
         ps: Any | None = None,
         axis: str = "meridional",
-        lat_min: float = -5.0,
+        lat_min: float = ...,
         lat_max: float = 5.0,
         n_bins: int | None = None,
         bin_edges: Any | None = None,
@@ -9197,7 +10268,7 @@ class StreamingMassStreamfunctionAccumulator:
         dtype: str = "float64",
         is_3d: bool = True,
         constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    ) -> None: ...
+    ) -> StreamingMassStreamfunctionAccumulator: ...
     def estimate_memory_bytes(self, chunk_levels: int = 1) -> dict[str, int]: ...
     def update(
         self,
@@ -9216,9 +10287,10 @@ class StreamingMassStreamfunctionAccumulator:
     @property
     def axis_coords_deg(self) -> NDArray[np.float64]: ...
 
+@final
 class StreamingVerticalVelocityAccumulator:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         n_outer: int,
         nlev: int,
         n_inner: int = 1,
@@ -9235,7 +10307,7 @@ class StreamingVerticalVelocityAccumulator:
         dtype: str = "float64",
         is_3d: bool = True,
         constants: ThermodynamicConstants | Mapping[str, float] | None = None,
-    ) -> None: ...
+    ) -> StreamingVerticalVelocityAccumulator: ...
     def estimate_memory_bytes(self, chunk_levels: int = 1) -> dict[str, int]: ...
     def update(
         self,
@@ -9259,13 +10331,14 @@ class StreamingVerticalVelocityAccumulator:
     def nlev(self) -> int: ...
 
 # --- hybrid_dynamics.rs ---
+@final
 class HybridDynamicsConstants:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         top_pressure_pa: float | None = None,
-        ndlnpr: int | None = 0,
-    ) -> None: ...
+        ndlnpr: int | None = None,
+    ) -> HybridDynamicsConstants: ...
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, Any]) -> HybridDynamicsConstants: ...
     @property
@@ -9283,7 +10356,10 @@ class HybridDynamicsConstants:
         top_pressure_pa: float | None = None,
         ndlnpr: int | None = None,
     ) -> HybridDynamicsConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object, /) -> bool: ...
 
+@final
 class StreamingColumnTracerAccumulator:
     @classmethod
     def hybrid(
@@ -9435,16 +10511,17 @@ def gptco3(
 ) -> NDArray[Any]: ...
 
 # --- mass_correction.rs ---
+@final
 class MassCorrectionConstants:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         earth_radius_m: float | None = None,
         g: float | None = None,
         r_dry: float | None = None,
         rcmslp0: float | None = None,
         rtsur_k: float | None = None,
-    ) -> None: ...
+    ) -> MassCorrectionConstants: ...
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, Any]) -> MassCorrectionConstants: ...
     @property
@@ -9470,6 +10547,8 @@ class MassCorrectionConstants:
         rcmslp0: float | None = None,
         rtsur_k: float | None = None,
     ) -> MassCorrectionConstants: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object, /) -> bool: ...
 
 def solve_spherical_poisson(
     rhs: Any,
@@ -9495,20 +10574,21 @@ def gpmasscor_surface_pressure(
     *,
     orog: Any | None = None,
     mass_current: Any | None = None,
-    mode: str | int | None = "weighted",
+    mode: str | int | None = None,
     constants: MassCorrectionConstants | Mapping[str, float] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 
 # --- vfe.rs ---
+@final
 class VfeConfig:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         default_pcorr: float | None = None,
         apply_pcorr: bool | None = None,
         pinte_row: int | None = None,
         validate_inputs: bool | None = None,
-    ) -> None: ...
+    ) -> VfeConfig: ...
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, Any]) -> VfeConfig: ...
     @property
@@ -9524,6 +10604,9 @@ class VfeConfig:
     def to_dict(self) -> dict[str, Any]: ...
     def overrides(self) -> dict[str, Any]: ...
     def replace(self, **kwargs: Any) -> VfeConfig: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object, /) -> bool: ...
+    def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]: ...
 
 def vfe_verderfe(
     deta_ratio: Any,

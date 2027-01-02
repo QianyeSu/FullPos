@@ -7,6 +7,7 @@
 
 use fullpos_core::constants::RLMLT;
 use fullpos_core::fast_math::fast_exp_f64;
+use fullpos_core::streaming::par_for_each_vec_with_scratch;
 use fullpos_core::thermo::foealfa_with_span;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
@@ -15,7 +16,6 @@ use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, split_col_tiles, ColTileMut, FullposError,
     FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use super::{
     adaptive_tile_plan, njkt_from_half_pressure, verify_all_lens, verify_len, verify_nlev_min,
@@ -458,16 +458,12 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
             tile.lddraf[lj] = lddraf_out;
         }
     };
-    if par {
-        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-        tiles.into_par_iter().for_each_init(
-            || scratch_pool.checkout(|| LfsScratch::new(nlev)),
-            |sc, tile| run_tile(sc, tile),
-        );
-    } else {
-        let mut sc = LfsScratch::new(nlev);
-        tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
-    }
+    par_for_each_vec_with_scratch(
+        tiles,
+        par,
+        || LfsScratch::new(nlev),
+        |tile, sc| run_tile(sc, tile),
+    );
 
     Ok(out)
 }
@@ -906,16 +902,12 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
             tile.prfl[lj] = T::from_f64(prfl_out);
         }
     };
-    if par {
-        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-        tiles.into_par_iter().for_each_init(
-            || scratch_pool.checkout(|| DowndraftScratch::new(nlev)),
-            |sc, tile| run_tile(sc, tile),
-        );
-    } else {
-        let mut sc = DowndraftScratch::new(nlev);
-        tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
-    }
+    par_for_each_vec_with_scratch(
+        tiles,
+        par,
+        || DowndraftScratch::new(nlev),
+        |tile, sc| run_tile(sc, tile),
+    );
 
     Ok(out)
 }
@@ -1557,16 +1549,12 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             tile.kstup[lj] = st_out.kstup;
         }
     };
-    if par {
-        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-        tiles.into_par_iter().for_each_init(
-            || scratch_pool.checkout(|| CupdraScratch::new(nlev)),
-            |sc, tile| run_tile(sc, tile),
-        );
-    } else {
-        let mut sc = CupdraScratch::new(nlev);
-        tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
-    }
+    par_for_each_vec_with_scratch(
+        tiles,
+        par,
+        || CupdraScratch::new(nlev),
+        |tile, sc| run_tile(sc, tile),
+    );
 
     Ok(out)
 }

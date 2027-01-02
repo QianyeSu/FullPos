@@ -17,11 +17,11 @@
     )
 )]
 
+use fullpos_core::streaming::par_for_each_vec;
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::constants::{
-    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
@@ -717,34 +717,15 @@ impl StreamingBudgetAccumulator {
             n_outer,
             n_inner,
         )?;
-        let custom_opt = if use_default_thermo(Some(self.hydrostatic.constants())) {
-            None
-        } else {
-            Some(self.hydrostatic.constants().into_effective_custom()?)
-        };
+        let thermo = resolve_custom_thermo(Some(self.hydrostatic.constants()))?;
         if self.ncol == 0 {
             return self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some());
         }
 
-        if let Some(custom) = custom_opt {
-            self.update_hybrid_chunk_impl(
-                k_start, k_stop, u_chunk, v_chunk, q_chunk, t_chunk, phi_chunk, n_outer, n_inner,
-                custom,
-            );
-        } else {
-            self.update_hybrid_chunk_impl(
-                k_start,
-                k_stop,
-                u_chunk,
-                v_chunk,
-                q_chunk,
-                t_chunk,
-                phi_chunk,
-                n_outer,
-                n_inner,
-                DefaultThermo,
-            );
-        }
+        self.update_hybrid_chunk_impl(
+            k_start, k_stop, u_chunk, v_chunk, q_chunk, t_chunk, phi_chunk, n_outer, n_inner,
+            &thermo,
+        );
         self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some())
     }
 
@@ -807,46 +788,25 @@ impl StreamingBudgetAccumulator {
             n_inner,
             self.hydrostatic.is_reversed(),
         )?;
-        let custom_opt = if use_default_thermo(Some(self.hydrostatic.constants())) {
-            None
-        } else {
-            Some(self.hydrostatic.constants().into_effective_custom()?)
-        };
+        let thermo = resolve_custom_thermo(Some(self.hydrostatic.constants()))?;
         if self.ncol == 0 {
             return self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some());
         }
 
-        if let Some(custom) = custom_opt {
-            self.update_pressure_chunk_impl(
-                k_start,
-                k_stop,
-                u_chunk,
-                v_chunk,
-                q_chunk,
-                t_chunk,
-                p_half_chunk,
-                p_is_1d,
-                phi_chunk,
-                n_outer,
-                n_inner,
-                custom,
-            );
-        } else {
-            self.update_pressure_chunk_impl(
-                k_start,
-                k_stop,
-                u_chunk,
-                v_chunk,
-                q_chunk,
-                t_chunk,
-                p_half_chunk,
-                p_is_1d,
-                phi_chunk,
-                n_outer,
-                n_inner,
-                DefaultThermo,
-            );
-        }
+        self.update_pressure_chunk_impl(
+            k_start,
+            k_stop,
+            u_chunk,
+            v_chunk,
+            q_chunk,
+            t_chunk,
+            p_half_chunk,
+            p_is_1d,
+            phi_chunk,
+            n_outer,
+            n_inner,
+            &thermo,
+        );
         self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some())
     }
 
@@ -899,7 +859,7 @@ impl StreamingBudgetAccumulator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update_hybrid_chunk_impl<T: FullposFloat, P: FullposFloat, C: ThermoConstSource>(
+    fn update_hybrid_chunk_impl<T: FullposFloat, P: FullposFloat>(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -910,7 +870,7 @@ impl StreamingBudgetAccumulator {
         phi_chunk: Option<&[P]>,
         n_outer: usize,
         n_inner: usize,
-        thermo: C,
+        thermo: &CustomThermo,
     ) {
         let chunk_levels = k_stop.saturating_sub(k_start);
         let nlev = self.nlev;
@@ -1124,20 +1084,15 @@ impl StreamingBudgetAccumulator {
             }
         };
 
-        if should_parallelize(self.ncol.saturating_mul(chunk_levels)) {
-            tile_refs.into_par_iter().for_each(run_strided_tile);
-        } else {
-            tile_refs.into_iter().for_each(run_strided_tile);
-        }
+        par_for_each_vec(
+            tile_refs,
+            should_parallelize(self.ncol.saturating_mul(chunk_levels)),
+            run_strided_tile,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update_pressure_chunk_impl<
-        T: FullposFloat,
-        P: FullposFloat,
-        Q: FullposFloat,
-        C: ThermoConstSource,
-    >(
+    fn update_pressure_chunk_impl<T: FullposFloat, P: FullposFloat, Q: FullposFloat>(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -1150,7 +1105,7 @@ impl StreamingBudgetAccumulator {
         phi_chunk: Option<&[Q]>,
         n_outer: usize,
         n_inner: usize,
-        thermo: C,
+        thermo: &CustomThermo,
     ) {
         let chunk_levels = k_stop.saturating_sub(k_start);
         let p_stride = chunk_levels.saturating_add(1);
@@ -1334,11 +1289,11 @@ impl StreamingBudgetAccumulator {
             }
         };
 
-        if should_parallelize(self.ncol.saturating_mul(chunk_levels)) {
-            tile_refs.into_par_iter().for_each(run_strided_tile);
-        } else {
-            tile_refs.into_iter().for_each(run_strided_tile);
-        }
+        par_for_each_vec(
+            tile_refs,
+            should_parallelize(self.ncol.saturating_mul(chunk_levels)),
+            run_strided_tile,
+        );
     }
 
     /// Reconstruct closed-form barotropic adjusted budgets from accumulated moments and `(du, dv)`.
@@ -1871,13 +1826,13 @@ pub fn finalize_budget(
 }
 
 #[inline(always)]
-fn eval_enthalpy_and_lq<C: ThermoConstSource>(
+fn eval_enthalpy_and_lq(
     q0: f64,
     dry: f64,
     t0: f64,
     phi_k: f64,
     t_ref_h: f64,
-    thermo: C,
+    thermo: &CustomThermo,
     formulation: BudgetFormulation,
 ) -> (f64, f64, f64) {
     let (lv_t, cp_eff) = match formulation {
@@ -1907,7 +1862,7 @@ fn eval_enthalpy_and_lq<C: ThermoConstSource>(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn accumulate_layer_moments<C: ThermoConstSource>(
+fn accumulate_layer_moments(
     tile: &mut BudgetMomentsTile<'_>,
     lj: usize,
     u0: f64,
@@ -1917,7 +1872,7 @@ fn accumulate_layer_moments<C: ThermoConstSource>(
     phi_k: f64,
     dp: f64,
     t_ref_h: f64,
-    thermo: C,
+    thermo: &CustomThermo,
     formulation: BudgetFormulation,
 ) {
     let dry = 1.0 - q0;
@@ -1958,7 +1913,7 @@ fn accumulate_layer_moments<C: ThermoConstSource>(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn step_budget_layer<C: ThermoConstSource>(
+fn step_budget_layer(
     tile: &mut BudgetMomentsTile<'_>,
     lj: usize,
     u0: f64,
@@ -1974,7 +1929,7 @@ fn step_budget_layer<C: ThermoConstSource>(
     last_t: Option<&mut HydroGapState>,
     skipna: bool,
     t_ref_h: f64,
-    thermo: C,
+    thermo: &CustomThermo,
     formulation: BudgetFormulation,
 ) -> bool {
     let phi_k = match phi_explicit {
@@ -2029,7 +1984,7 @@ fn step_budget_layer<C: ThermoConstSource>(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn step_budget_strided_col<C: ThermoConstSource>(
+fn step_budget_strided_col(
     tile: &mut BudgetTile<'_>,
     lj: usize,
     u0: f64,
@@ -2043,7 +1998,7 @@ fn step_budget_strided_col<C: ThermoConstSource>(
     phi_explicit: Option<f64>,
     skipna: bool,
     t_ref_h: f64,
-    thermo: C,
+    thermo: &CustomThermo,
     formulation: BudgetFormulation,
 ) -> bool {
     let gap = tile.last_t.as_deref_mut().map(|s| &mut s[lj]);
@@ -2069,7 +2024,7 @@ fn step_budget_strided_col<C: ThermoConstSource>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F>(
+fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, F>(
     tile_refs: Vec<BudgetTile<'_>>,
     ncol: usize,
     chunk_levels: usize,
@@ -2077,7 +2032,7 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
     reversed: bool,
     skipna: bool,
     t_ref_h: f64,
-    thermo: C,
+    thermo: &CustomThermo,
     formulation: BudgetFormulation,
     u_chunk: &[T],
     v_chunk: &[T],
@@ -2148,11 +2103,12 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
         }
     };
 
-    if should_parallelize(ncol.saturating_mul(chunk_levels)) {
-        tile_refs.into_par_iter().enumerate().for_each(run_tile);
-    } else {
-        tile_refs.into_iter().enumerate().for_each(run_tile);
-    }
+    let indexed: Vec<_> = tile_refs.into_iter().enumerate().collect();
+    par_for_each_vec(
+        indexed,
+        should_parallelize(ncol.saturating_mul(chunk_levels)),
+        run_tile,
+    );
 }
 
 struct BudgetMomentsTile<'a> {

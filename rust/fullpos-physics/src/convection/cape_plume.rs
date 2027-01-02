@@ -3,26 +3,26 @@
 
 use fullpos_core::constants::RATM;
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
+use fullpos_core::streaming::par_for_each_vec_with_scratch;
 use fullpos_core::thermo::foealfa_with_span;
-use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
+use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, gather_level_major_tile_f64, max_nan, min_nan,
     split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use super::{
     adaptive_tile_plan, compute_njkt_from_pressure, cuinin_col, dispatch_conv,
     njkt_from_half_pressure, njkt_from_strided, verify_all_lens, verify_len, verify_nlev_min,
-    ColLevels, ConvectionConstSource, ConvectionConstants, LevelReader, NjktLevels, StridedLevels,
-    NO_LEVEL_U32,
+    ColLevels, ConvectionConstSource, ConvectionConstants, CustomConvection, LevelReader,
+    NjktLevels, StridedLevels, NO_LEVEL_U32,
 };
 use crate::execution::{validate_top_down_fields, VerticalOrder};
 use crate::moist_thermo::{
     cuadjtq_conv_point, foealfcu_with_span, foeewm_with_tc, foeldcp_with_tc, foelh_with_tc,
     satur_conv_with_tc, CuadjtqMode, MoistThermoSource, SaturFlag,
 };
-use crate::pbl::{eval_eis_point, DefaultPbl};
+use crate::pbl::{default_custom_pbl, eval_eis_point};
 use crate::surface_layer::RKAP;
 
 // ---------------------------------------------------------------------------
@@ -82,7 +82,7 @@ impl CapeColScratch {
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn cuancape_lcl_pressure<C: MoistThermoSource, K: ConvectionConstSource>(
+fn cuancape_lcl_pressure(
     q_mix: f64,
     p_mix: f64,
     th_mix: f64,
@@ -90,8 +90,8 @@ fn cuancape_lcl_pressure<C: MoistThermoSource, K: ConvectionConstSource>(
     zcst: f64,
     t_ref: f64,
     zorkappa: f64,
-    tc: C,
-    cc: K,
+    tc: &CustomThermo,
+    cc: &CustomConvection,
 ) -> f64 {
     let r3les = tc.r3les();
     let r4les = tc.r4les();
@@ -127,7 +127,7 @@ impl CapeMicroTileScratch {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource>(
+fn cuancape_col(
     p: &[f64],
     p_h: &[f64],
     t: &[f64],
@@ -135,8 +135,8 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource>(
     nlev: usize,
     njkt: NjktLevels,
     ldphylin: bool,
-    tc: C,
-    cc: K,
+    tc: &CustomThermo,
+    cc: &CustomConvection,
     sc: &mut CapeColScratch,
 ) -> [f64; 8] {
     let rd = tc.rd();
@@ -193,10 +193,10 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource>(
         sc.llpap[k] = active;
         if active {
             let zrpap = 1.0 / pk;
-            let mut zqs = clamp_min_nan(foeewm_with_tc(tk, tc) * zrpap, cape_q_sat_min);
+            let mut zqs = clamp_min_nan(foeewm_with_tc(tk, *tc) * zrpap, cape_q_sat_min);
             zqs /= 1.0 - retv * zqs;
             let zth = tk * sc.zexn[k];
-            let zthetes = zth * fast_exp_f64(foeldcp_with_tc(tk, tc) * zqs / tk);
+            let zthetes = zth * fast_exp_f64(foeldcp_with_tc(tk, *tc) * zqs / tk);
             sc.zthetad[k] = 1.0 / zthetes;
             sc.zthv[k] = 1.0 / (zth * (1.0 + retv * qk));
             let dp = p_h[k + 1] - p_h[k];
@@ -234,7 +234,7 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource>(
             sc.zthmix[jkk] = tk * fast_exp_f64(rkappa * fast_ln_f64(RATM / pk));
         }
         let ztheteu =
-            sc.zthmix[jkk] * fast_exp_f64(foeldcp_with_tc(ztmix, tc) * sc.zqmix[jkk] / ztmix);
+            sc.zthmix[jkk] * fast_exp_f64(foeldcp_with_tc(ztmix, *tc) * sc.zqmix[jkk] / ztmix);
         let llz = (ph_sfc - p_h[jkk]) < max_dp;
         let zplcl = cuancape_lcl_pressure(
             sc.zqmix[jkk],
@@ -349,7 +349,7 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource>(
                             false,
                             rticecu_off,
                             inv_rticecu,
-                            tc,
+                            *tc,
                         );
                         ztu = t_adj;
                         zqs = q_adj;
@@ -523,28 +523,17 @@ pub fn diagnose_cape_cin_batch_with_constants<T: FullposFloat>(
                 sub_off += sub_w;
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || {
-                    scratch_pool.checkout(|| {
-                        (
-                            CapeColScratch::new(nlev),
-                            CapeMicroTileScratch::new(max_micro_cap, nlev),
-                        )
-                    })
-                },
-                |state, tile| run_tile(state, tile),
-            );
-        } else {
-            let mut state = (
-                CapeColScratch::new(nlev),
-                CapeMicroTileScratch::new(max_micro_cap, nlev),
-            );
-            for tile in tiles {
-                run_tile(&mut state, tile);
-            }
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || {
+                (
+                    CapeColScratch::new(nlev),
+                    CapeMicroTileScratch::new(max_micro_cap, nlev),
+                )
+            },
+            |tile, state| run_tile(state, tile),
+        );
         Ok(out)
     })
 }
@@ -658,7 +647,7 @@ struct CubasenColSummary {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cubasen_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat, Q: LevelReader>(
+fn cubasen_col<T: FullposFloat, Q: LevelReader>(
     geom_h: &[T],
     p_h: &[T],
     q_hfl_sfc: f64,
@@ -678,8 +667,8 @@ fn cubasen_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat, 
     nlev: usize,
     ncol: usize,
     j: usize,
-    tc: C,
-    cc: K,
+    tc: &CustomThermo,
+    cc: &CustomConvection,
     sc: &mut CubasenScratch,
 ) -> CubasenColSummary {
     let cpd = tc.cp_dry();
@@ -907,7 +896,7 @@ fn cubasen_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat, 
                     false,
                     rticecu_off,
                     inv_rticecu,
-                    tc,
+                    *tc,
                 );
                 sc.z_tu[jk] = t_adj;
                 sc.z_qu[jk] = q_adj;
@@ -942,7 +931,7 @@ fn cubasen_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat, 
                 if sc.z_lu[jk] > 0.0 && sc.ilab[jk + 1] == 1 {
                     let ph_ik = p_h[(jk + 1) * ncol + j].to_f64();
                     let t_ik = sc.z_tu[jk + 1];
-                    let zesdp = foeewm_with_tc(t_ik, tc) / ph_ik;
+                    let zesdp = foeewm_with_tc(t_ik, *tc) / ph_ik;
                     let mut zqsu = clamp_max_nan(zesdp, cc.cubasen_qmax());
                     zqsu /= 1.0 - retv * zqsu;
                     let zdq_cb = clamp_max_nan(sc.z_qu[jk + 1] - zqsu, 0.0);
@@ -1282,16 +1271,12 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
                 tile.cape[lj] = T::from_f64(s.cape);
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || scratch_pool.checkout(|| CubasenScratch::new(nlev)),
-                |sc, tile| run_tile(sc, tile),
-            );
-        } else {
-            let mut sc = CubasenScratch::new(nlev);
-            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || CubasenScratch::new(nlev),
+            |tile, sc| run_tile(sc, tile),
+        );
         Ok(out)
     })
 }
@@ -1582,7 +1567,7 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                             ldphylin,
                             rticecu_off,
                             inv_rticecu,
-                            tc,
+                            *tc,
                         )
                     } else {
                         q[idx].to_f64()
@@ -1671,7 +1656,7 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                     let qu_k = sc.cubasen.q_u[k];
                     let lu_k = sc.cubasen.l_u[k];
                     let zcpm = tc.cp_moist(qu_k);
-                    let slg = zcpm * tu_k + geom_h[idx].to_f64() - foelh_with_tc(tu_k, tc) * lu_k;
+                    let slg = zcpm * tu_k + geom_h[idx].to_f64() - foelh_with_tc(tu_k, *tc) * lu_k;
                     let qt = qu_k + lu_k;
                     tile.slg_uh.set_local(k, lj, T::from_f64(slg));
                     tile.qt_uh.set_local(k, lj, T::from_f64(qt));
@@ -1690,6 +1675,7 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                 let eis_val = if use_eis {
                     let u_idx = njkt6 * ncol + j;
                     let m_idx = njkt4 * ncol + j;
+                    let def_pbl = default_custom_pbl();
                     let (e, _, _, _, _) = eval_eis_point(
                         t_bot,
                         q_bot,
@@ -1700,7 +1686,7 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                         p[m_idx].to_f64(),
                         Some(pblh[j].to_f64()),
                         tc,
-                        DefaultPbl,
+                        &def_pbl,
                         None,
                     );
                     e
@@ -1832,16 +1818,12 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                 tile.eis[lj] = T::from_f64(eis_val);
             }
         };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || scratch_pool.checkout(|| VdfColScratch::new(nlev)),
-                |sc, tile| run_tile(sc, tile),
-            );
-        } else {
-            let mut sc = VdfColScratch::new(nlev);
-            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
-        }
+        par_for_each_vec_with_scratch(
+            tiles,
+            par,
+            || VdfColScratch::new(nlev),
+            |tile, sc| run_tile(sc, tile),
+        );
         Ok(out)
     })
 }

@@ -26,7 +26,7 @@ from typing import Any
 import numpy as np
 
 from .._grid_utils import _referenced_grid_mapping_names, is_grid_mapping_coord
-from .._resource_budget import scoped_threads
+from .._resource_budget import has_explicit_slab_override, scoped_threads
 from .._units import convert_to_si
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import (
@@ -62,7 +62,6 @@ from ._stream_dispatch import (
 from .column_integral import (
     _auto_lead_chunks_for_budget,
     _budget_ctx,
-    _resolve_col_batch_size,
 )
 from .config import (
     ApacheConfigLike,
@@ -193,6 +192,38 @@ def _iter_strided_col_windows(n_outer: int, n_inner: int, batch_cols: int):
                 yield o, o + 1, i0, i1, base + i0, base + i1
 
 
+def _resolve_apache_batch_cols(
+    ncol: int,
+    nlev: int,
+    itemsize: int,
+    *,
+    name: str,
+    n_fields: int = 1,
+    chunks: Any = None,
+    explicit_batch: int | None = None,
+) -> int:
+    """Resolve column batch size for native strided APACHE 927 kernels.
+
+    Native Rust APACHE kernels tile strided 3D arrays in parallel with O(1)
+    thread-local scratch, so default calls without explicit chunking or active
+    memory/slab budget overrides dispatch directly in a single native call.
+    """
+    if ncol <= 0:
+        return 0
+    if chunks is None and explicit_batch is None and not has_explicit_slab_override():
+        return ncol
+    return resolve_numpy_column_slab_size(
+        ncol,
+        nlev,
+        itemsize,
+        name=name,
+        n_fields=n_fields,
+        chunks=chunks,
+        explicit_batch=explicit_batch,
+        scratch_per_col_level=0,
+    )
+
+
 def _apache_remap_batched(
     *,
     t_3d: np.ndarray,
@@ -238,7 +269,7 @@ def _apache_remap_batched(
         + len(tr_3ds)
         + int(tgt_3d is not None)
     )
-    batch_cols = resolve_numpy_column_slab_size(
+    batch_cols = _resolve_apache_batch_cols(
         ncol,
         max(nlev_in, nout),
         t_3d.dtype.itemsize,
@@ -246,7 +277,6 @@ def _apache_remap_batched(
         n_fields=n_fields,
         chunks=chunks,
         explicit_batch=explicit_batch,
-        scratch_per_col_level=24,
     )
     if batch_cols >= ncol or ncol == 0:
         ps_tgt_1d = target_ps_1d
@@ -618,13 +648,12 @@ def apache_pressure_interpolate(
             + len(tr_arrs)
             + int(targets_si is not None and np.asarray(targets_si).ndim > 1)
         )
-        batch_est = _resolve_col_batch_size(
+        batch_est = _resolve_apache_batch_cols(
             ncol,
             nlev_in,
             work_dtype.itemsize,
             name="apache_pressure_interpolate",
             n_fields=n_fields_est,
-            scratch_per_col_level=24,
             explicit_batch=chunk_size,
         )
         is_legacy_2d = (
@@ -766,6 +795,7 @@ def _surface_array_for_columns(
     h_dims: tuple[str, ...],
     h_shape: tuple[int, ...],
     regridder=None,
+    orient_grid: Any = None,
     chunk_size: int | None = None,
     allow_lnsp: bool = False,
     field_name: str = "surface",
@@ -796,12 +826,39 @@ def _surface_array_for_columns(
                 np.exp(np.asarray(da_t.values)) if is_lnsp else np.asarray(da_t.values)
             )
             if apply_regrid:
+                from .._grid_utils import (
+                    _apply_regular_grid_orient,
+                    _resolve_regular_grid_orient,
+                )
+
+                orient = _resolve_regular_grid_orient(
+                    da_t, h_dims_sel, regridder.source_grid
+                )
+                if not orient.is_identity:
+                    arr_val = _apply_regular_grid_orient(arr_val, orient)
                 h_ax = tuple(
                     range(arr_val.ndim - len(regridder.source_shape), arr_val.ndim)
                 )
                 arr_val = regridder.regrid_values(
                     arr_val, axis=h_ax, chunk_size=chunk_size
                 )
+            elif (
+                eff_orient_grid := (
+                    orient_grid
+                    if orient_grid is not None
+                    else (regridder.target_grid if regridder is not None else None)
+                )
+            ) is not None:
+                from .._grid_utils import (
+                    _apply_regular_grid_orient,
+                    _resolve_regular_grid_orient,
+                )
+
+                tgt_orient = _resolve_regular_grid_orient(
+                    da_t, h_dims_sel, eff_orient_grid
+                )
+                if not tgt_orient.is_identity:
+                    arr_val = _apply_regular_grid_orient(arr_val, tgt_orient)
             return (
                 _broadcast_surface_leading(
                     arr_val,
@@ -1220,15 +1277,23 @@ def _compute_target_sp(
         ).reshape(lead_shape)
     if norm in {"corphy", "surface", "correct_surface_orography", "hydrostatic"}:
         from ..surface import correct_surface_orography
+        from ._level_order import hybrid_levels_reversed
 
-        # Extract lowest full-level temperature (n_outer, n_inner) matching OpenIFS surface layer.
-        t_bot = np.ascontiguousarray(t_3d[:, -1, :], dtype=np.float64).reshape(-1)
+        # Extract lowest atmospheric full-level temperature matching OpenIFS surface layer
+        # regardless of top-down vs bottom-up hybrid coordinate ordering.
+        t_bot_idx = (
+            0 if hybrid_levels_reversed(ak_src, bk_src, ps_h.reshape(-1)) else -1
+        )
+        t_bot = np.ascontiguousarray(t_3d[:, t_bot_idx, :], dtype=np.float64).reshape(
+            -1
+        )
         res = correct_surface_orography(
             oro1.reshape(-1),
             oro2.reshape(-1),
             sp=ps_h.reshape(-1),
             ts=t_bot,
             orography_is_geopotential=True,
+            constants=constants,
         )
         return np.ascontiguousarray(res["sp"], dtype=np.float64).reshape(lead_shape)
     raise ValueError(
@@ -1695,7 +1760,19 @@ def remap_model_levels_3d(
                 raise ValueError(
                     f"variable {da.name!r} shape {da_t.shape} must match {t_name!r}"
                 )
-            return np.asarray(da_t.values)
+            arr_3d = np.asarray(da_t.values)
+            if active_regridder is not None:
+                from .._grid_utils import (
+                    _apply_regular_grid_orient,
+                    _resolve_regular_grid_orient,
+                )
+
+                orient_3d = _resolve_regular_grid_orient(
+                    da_t, h_dims_in, active_regridder.source_grid
+                )
+                if not orient_3d.is_identity:
+                    arr_3d = _apply_regular_grid_orient(arr_3d, orient_3d)
+            return arr_3d
 
         for selection in selections:
             t_da_blk = t_da.isel(selection) if selection else t_da
@@ -1723,6 +1800,7 @@ def remap_model_levels_3d(
                 h_dims: tuple[str, ...],
                 h_shape: tuple[int, ...],
                 regridder_arg: Any,
+                orient_grid: Any = None,
                 allow_lnsp: bool,
                 field_name: str,
                 _selection: dict[str, slice] = selection,
@@ -1742,6 +1820,7 @@ def remap_model_levels_3d(
                     h_dims=h_dims,
                     h_shape=h_shape,
                     regridder=regridder_arg,
+                    orient_grid=orient_grid,
                     chunk_size=chunk_size,
                     allow_lnsp=allow_lnsp,
                     field_name=field_name,
@@ -1783,6 +1862,11 @@ def remap_model_levels_3d(
                         h_dims=tgt_h_dims_oro,
                         h_shape=tgt_h_shape,
                         regridder_arg=None,
+                        orient_grid=(
+                            active_regridder.target_grid
+                            if active_regridder is not None
+                            else None
+                        ),
                         allow_lnsp=False,
                         field_name="target_orography",
                     )[0],
@@ -1793,6 +1877,29 @@ def remap_model_levels_3d(
                 oro2_h = oro1_h
 
             t_in = np.asarray(t_blk_ref.values)
+            if active_regridder is not None:
+                from .._grid_utils import (
+                    _apply_regular_grid_orient,
+                    _resolve_regular_grid_orient,
+                )
+
+                t_orient = _resolve_regular_grid_orient(
+                    t_blk_ref, h_dims_in, active_regridder.source_grid
+                )
+                if not t_orient.is_identity:
+                    t_in = _apply_regular_grid_orient(t_in, t_orient)
+                if include_uv and u_name is not None and v_name is not None:
+                    u_orient = _resolve_regular_grid_orient(
+                        values[u_name], h_dims_in, active_regridder.source_grid
+                    )
+                    v_orient = _resolve_regular_grid_orient(
+                        values[v_name], h_dims_in, active_regridder.source_grid
+                    )
+                    if u_orient != v_orient:
+                        raise ValueError(
+                            "u and v DataArrays have conflicting regular-grid coordinate "
+                            f"orientations (u={u_orient}, v={v_orient})"
+                        )
             u_in = (
                 _prep_3d_arr(
                     values[u_name].isel(selection) if selection else values[u_name],
@@ -1882,6 +1989,11 @@ def remap_model_levels_3d(
                     h_dims=tps_h_dims,
                     h_shape=tps_h_shape,
                     regridder_arg=tps_regridder,
+                    orient_grid=(
+                        active_regridder.target_grid
+                        if tps_regridder is None and active_regridder is not None
+                        else None
+                    ),
                     allow_lnsp=True,
                     field_name="target_surface_pressure",
                 )

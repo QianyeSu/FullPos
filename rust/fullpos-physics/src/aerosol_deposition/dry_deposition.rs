@@ -11,11 +11,11 @@
 
 use fullpos_core::constants::{R, RG, RKBOL, RPI};
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
+use fullpos_core::streaming::{try_par_chunks_mut, try_par_chunks_mut_2};
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{clamp_nan, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
 use crate::execution::{adaptive_tile_plan, eval_chunks_1d, try_eval_chunks_1d};
@@ -27,17 +27,7 @@ fn eval_chunks_1d_pair<T: Send, F: Fn(usize, &mut [T], &mut [T]) -> Result<()> +
     work_items: usize,
     f: F,
 ) -> Result<()> {
-    if should_parallelize(work_items) {
-        a.par_chunks_mut(STREAM_TILE_COLS)
-            .zip(b.par_chunks_mut(STREAM_TILE_COLS))
-            .enumerate()
-            .try_for_each(|(tile_idx, (ta, tb))| f(tile_idx * STREAM_TILE_COLS, ta, tb))
-    } else {
-        a.chunks_mut(STREAM_TILE_COLS)
-            .zip(b.chunks_mut(STREAM_TILE_COLS))
-            .enumerate()
-            .try_for_each(|(tile_idx, (ta, tb))| f(tile_idx * STREAM_TILE_COLS, ta, tb))
-    }
+    try_par_chunks_mut_2(a, b, STREAM_TILE_COLS, should_parallelize(work_items), f)
 }
 
 /// Number of IFS surface tiles (`1..=10`); tile indices outside this range have no resistance branch.
@@ -2554,14 +2544,8 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
         }
         Ok(())
     };
-    if par {
-        out.par_chunks_mut(tile_cols)
-            .enumerate()
-            .try_for_each(run_tile)?;
-    } else {
-        out.chunks_mut(tile_cols)
-            .enumerate()
-            .try_for_each(run_tile)?;
-    }
+    try_par_chunks_mut(&mut out, tile_cols, par, |start, tile| {
+        run_tile((start / tile_cols, tile))
+    })?;
     Ok(out)
 }

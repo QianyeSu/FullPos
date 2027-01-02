@@ -673,3 +673,105 @@ def test_gribx_metadata_compatibility_for_laea_and_space_view(tmp_path: Path) ->
         "geostationary",
         "vertical_perspective",
     }
+
+
+@pytest.mark.parametrize(
+    "i_neg,j_pos",
+    [(False, False), (False, True), (True, False), (True, True)],
+)
+@pytest.mark.parametrize(
+    "xp,yp,xo,yo",
+    [(1.0, 2.0, 0.0, 0.0), (4.0, 5.0, 2.0, 3.0)],
+)
+def test_space_view_from_grid_spec_scan_modes_and_to_grib_attrs_roundtrip(
+    i_neg: bool,
+    j_pos: bool,
+    xp: float,
+    yp: float,
+    xo: float,
+    yo: float,
+) -> None:
+    from fullpos.grids import from_grid_spec
+
+    ni, nj = 10, 10
+    lap, lop = 0.0, 9.5
+    spec = {
+        "family": "projection",
+        "grid_type": "space_view",
+        "ni": ni,
+        "nj": nj,
+        "dx": 36,
+        "dy": 36,
+        "xp": xp,
+        "yp": yp,
+        "xo": xo,
+        "yo": yo,
+        "lap": lap,
+        "lop": lop,
+        "nr": 6.6107,
+        "scanning": {
+            "i_scans_negatively": i_neg,
+            "j_scans_positively": j_pos,
+        },
+        "earth": {
+            "is_oblate": True,
+            "major_axis_m": 6_378_137.0,
+            "minor_axis_m": 6_356_752.314_245,
+        },
+    }
+
+    g = from_grid_spec(spec)
+    assert isinstance(g, ProjectedGrid)
+    assert g.projection == "space_view"
+    assert (g.dx < 0.0) is i_neg
+    assert (g.dy > 0.0) is j_pos
+
+    ix_ssp = int(round(xp - xo))
+    iy_ssp = int(round(yp - yo))
+    assert float(g.x_values()[ix_ssp]) == pytest.approx(0.0, abs=1e-12)
+    assert float(g.y_values()[iy_ssp]) == pytest.approx(0.0, abs=1e-12)
+
+    lats = g.lat_values()
+    lons = g.lon_values()
+    assert float(lats[iy_ssp, ix_ssp]) == pytest.approx(lap, abs=1e-11)
+    dlon = ((float(lons[iy_ssp, ix_ssp]) - lop + 180.0) % 360.0) - 180.0
+    assert dlon == pytest.approx(0.0, abs=1e-11)
+
+    attrs = g.to_grib_attrs()
+    assert attrs["GRIB_iScansNegatively"] == (1 if i_neg else 0)
+    assert attrs["GRIB_jScansPositively"] == (1 if j_pos else 0)
+    assert attrs["GRIB_XpInGridLengths"] == pytest.approx(xp - xo, abs=1e-12)
+    assert attrs["GRIB_YpInGridLengths"] == pytest.approx(yp - yo, abs=1e-12)
+
+    rt_spec = {
+        "family": "projection",
+        "grid_type": "space_view",
+        "ni": attrs["GRIB_Nx"],
+        "nj": attrs["GRIB_Ny"],
+        "dx": attrs["GRIB_dx"],
+        "dy": attrs["GRIB_dy"],
+        "xp": attrs["GRIB_XpInGridLengths"],
+        "yp": attrs["GRIB_YpInGridLengths"],
+        "xo": attrs["GRIB_Xo"],
+        "yo": attrs["GRIB_Yo"],
+        "lap": attrs["GRIB_LapInDegrees"],
+        "lop": attrs["GRIB_LopInDegrees"],
+        "nr": attrs["GRIB_NrInRadiusOfEarth"],
+        "scanning": {
+            "i_scans_negatively": bool(attrs["GRIB_iScansNegatively"]),
+            "j_scans_positively": bool(attrs["GRIB_jScansPositively"]),
+        },
+        "earth": spec["earth"],
+    }
+    g_rt = from_grid_spec(rt_spec)
+    assert g_rt.dx == pytest.approx(g.dx, rel=1e-12, abs=1e-15)
+    assert g_rt.dy == pytest.approx(g.dy, rel=1e-12, abs=1e-15)
+    assert g_rt.x0 == pytest.approx(g.x0, rel=1e-12, abs=1e-15)
+    assert g_rt.y0 == pytest.approx(g.y0, rel=1e-12, abs=1e-15)
+    np.testing.assert_allclose(g_rt.lat_values(), lats, atol=1e-11, equal_nan=True)
+    np.testing.assert_allclose(
+        ((g_rt.lon_values() - lons + 180.0) % 360.0) - 180.0,
+        0.0,
+        atol=1e-11,
+        equal_nan=True,
+    )

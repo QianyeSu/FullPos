@@ -22,10 +22,9 @@ use fullpos_core::constants::{
     RG, RPSUR, RTABOV, RTMEPO, RTMES2, RTMESO, RTSTPO, RTSTR2, RTSTRA, RTSUR, RTT, RTTROP, RV,
     RZABOV, RZMEPO, RZMES2, RZMESO, RZSTPO, RZSTR2, RZSTRA, RZTROP,
 };
-use fullpos_core::streaming::eval_gphpre_layer_fast;
+use fullpos_core::streaming::{eval_gphpre_layer_fast, try_par_chunks_mut, try_par_chunks_mut_2};
 use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::{FullposError, FullposFloat, Result, PAR_WORK_THRESHOLD};
-use rayon::prelude::*;
 
 use crate::constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
@@ -242,18 +241,18 @@ impl FloatOutBuf {
         match self {
             Self::F32(v) => {
                 if par {
-                    v.par_chunks_mut(chunk_elems)
-                        .enumerate()
-                        .try_for_each(|(idx, c)| f(idx, FloatOutSlice::F32(c)))
+                    try_par_chunks_mut(v, chunk_elems, true, |start, c| {
+                        f(start / chunk_elems, FloatOutSlice::F32(c))
+                    })
                 } else {
                     f(0, FloatOutSlice::F32(v))
                 }
             }
             Self::F64(v) => {
                 if par {
-                    v.par_chunks_mut(chunk_elems)
-                        .enumerate()
-                        .try_for_each(|(idx, c)| f(idx, FloatOutSlice::F64(c)))
+                    try_par_chunks_mut(v, chunk_elems, true, |start, c| {
+                        f(start / chunk_elems, FloatOutSlice::F64(c))
+                    })
                 } else {
                     f(0, FloatOutSlice::F64(v))
                 }
@@ -271,24 +270,26 @@ impl FloatOutBuf {
         match (u, v) {
             (Self::F32(uo), Self::F32(vo)) => {
                 if par {
-                    uo.par_chunks_mut(chunk_elems)
-                        .zip(vo.par_chunks_mut(chunk_elems))
-                        .enumerate()
-                        .try_for_each(|(idx, (uc, vc))| {
-                            f(idx, FloatOutSlice::F32(uc), FloatOutSlice::F32(vc))
-                        })
+                    try_par_chunks_mut_2(uo, vo, chunk_elems, true, |start, uc, vc| {
+                        f(
+                            start / chunk_elems,
+                            FloatOutSlice::F32(uc),
+                            FloatOutSlice::F32(vc),
+                        )
+                    })
                 } else {
                     f(0, FloatOutSlice::F32(uo), FloatOutSlice::F32(vo))
                 }
             }
             (Self::F64(uo), Self::F64(vo)) => {
                 if par {
-                    uo.par_chunks_mut(chunk_elems)
-                        .zip(vo.par_chunks_mut(chunk_elems))
-                        .enumerate()
-                        .try_for_each(|(idx, (uc, vc))| {
-                            f(idx, FloatOutSlice::F64(uc), FloatOutSlice::F64(vc))
-                        })
+                    try_par_chunks_mut_2(uo, vo, chunk_elems, true, |start, uc, vc| {
+                        f(
+                            start / chunk_elems,
+                            FloatOutSlice::F64(uc),
+                            FloatOutSlice::F64(vc),
+                        )
+                    })
                 } else {
                     f(0, FloatOutSlice::F64(uo), FloatOutSlice::F64(vo))
                 }
@@ -327,7 +328,7 @@ impl FloatOutSlice<'_> {
 /// Short-circuits unused liquid/ice `exp()` outside the mixed-phase band `(RTT - 23 K, RTT)` with
 /// `0.0` ULP loss, and uses inlineable `<= 1 ULP` [`fast_exp_f64`].
 #[inline]
-pub(crate) fn foeewm_cy49r1_with_tc<C: ThermoConstSource>(t: f64, tc: C) -> f64 {
+pub(crate) fn foeewm_cy49r1_with_tc(t: f64, tc: CustomThermo) -> f64 {
     saturation_vapor_pressure_tetens(
         t,
         tc.t_ref(),
@@ -1076,7 +1077,7 @@ pub(crate) fn ppsta_t_fast(p: f64, lnp: f64, icao_zp: &[f64; 9], rd: f64, rg: f6
 
 /// Fast standard-atmosphere temperature `T_std(p)` using [`fast_exp_f64`] (avoids `libm::pow`).
 #[inline]
-pub(crate) fn ppsta_t_fast_with_tc<C: ThermoConstSource>(p: f64, lnp: f64, thermo: C) -> f64 {
+pub(crate) fn ppsta_t_fast_with_tc(p: f64, lnp: f64, thermo: CustomThermo) -> f64 {
     let rd = thermo.rd();
     let rg = thermo.g();
     let p0 = thermo.standard_surface_pressure();
@@ -1104,7 +1105,7 @@ pub(crate) fn resolve_icao_zp<'a>(
 }
 
 #[inline]
-pub(crate) fn ppsta_icao_zp_with_tc<C: ThermoConstSource>(tc: C) -> [f64; 9] {
+pub(crate) fn ppsta_icao_zp_with_tc(tc: CustomThermo) -> [f64; 9] {
     ppsta_icao_zp(tc.rd(), tc.g(), tc.standard_surface_pressure())
 }
 
@@ -1130,11 +1131,11 @@ fn ppsta_icao_zp(rd: f64, rg: f64, p0_std: f64) -> [f64; 9] {
 /// Evaluate hydrostatically continuous ICAO standard atmosphere (`susta.F90`, `P0 = 101325 Pa`)
 /// for `PPGEOP` departure integration (zero tropopause height discontinuity).
 #[inline]
-pub(crate) fn ppsta_icao_point_with_tc<C: ThermoConstSource>(
+pub(crate) fn ppsta_icao_point_with_tc(
     p: f64,
     lnp: f64,
     zp: &[f64; 9],
-    tc: C,
+    tc: CustomThermo,
 ) -> (f64, f64) {
     ppsta_eval_table(p, lnp, zp, tc.rd(), tc.g())
 }
@@ -1679,7 +1680,7 @@ fn ppt_col_f64(
 /// Single-column `PPT` (`ppt.F90`, `LOLDPP = false`, `LNOTS_T = false`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ppt_col_with_tc<C: ThermoConstSource>(
+pub(crate) fn ppt_col_with_tc(
     tables: &PpColTables,
     brackets: &[PpBracketPoint],
     target_p: &[f64],
@@ -1694,7 +1695,7 @@ pub(crate) fn ppt_col_with_tc<C: ThermoConstSource>(
     ztf_buf: &mut [f64],
     zr0_buf: &mut [f64],
     icao_zp: &[f64; 9],
-    tc: C,
+    tc: CustomThermo,
 ) {
     ppt_col_f64(
         tables,
@@ -1792,7 +1793,7 @@ fn ppt_col_blend_masked_f64(
 /// Active-level `PPT` evaluating `ppsta_t_fast` only on `k_src_start..nlev` and blending into `t_out` where `w < 1.0`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn ppt_col_blend_masked_with_tc<C: ThermoConstSource>(
+pub(crate) fn ppt_col_blend_masked_with_tc(
     tables: &PpColTables,
     brackets: &[PpBracketPoint],
     target_p: &[f64],
@@ -1810,7 +1811,7 @@ pub(crate) fn ppt_col_blend_masked_with_tc<C: ThermoConstSource>(
     ztf_buf: &mut [f64],
     zr0_buf: &mut [f64],
     icao_zp: &[f64; 9],
-    tc: C,
+    tc: CustomThermo,
 ) {
     ppt_col_blend_masked_f64(
         tables,
@@ -1995,13 +1996,13 @@ fn pppmer_point_f64(
 /// Single-point OpenIFS `PPPMER` mean sea-level pressure reduction (`pppmer.F90`) with explicit
 /// [`PpExtrapConfig`].
 #[inline]
-pub(crate) fn pppmer_point_with_config<C: ThermoConstSource>(
+pub(crate) fn pppmer_point_with_config(
     prpress: f64,
     porog: f64,
     ptstar: f64,
     pt0: f64,
     ldqnh: bool,
-    tc: C,
+    tc: CustomThermo,
     extrap: &PpExtrapConfig,
 ) -> f64 {
     pppmer_point_f64(prpress, porog, ptstar, pt0, ldqnh, tc.rd(), tc.g(), extrap)
@@ -4233,12 +4234,12 @@ fn ctstar_point_f64(
 /// Compute OpenIFS CY49R1 surface extrapolation temperature `PTSTAR` and standard sea-level
 /// temperature `PT0` from the lowest model level (`ctstar.F90:93-98`).
 #[inline]
-pub(crate) fn ctstar_point_with_tc<C: ThermoConstSource>(
+pub(crate) fn ctstar_point_with_tc(
     t_bot: f64,
     pres_surf: f64,
     pres_bot: f64,
     orog: f64,
-    tc: C,
+    tc: CustomThermo,
 ) -> (f64, f64) {
     ctstar_point_f64(t_bot, pres_surf, pres_bot, orog, tc.rd(), tc.g())
 }
@@ -5256,7 +5257,7 @@ pub fn diagnose_msl_with_config<T: FullposFloat>(
 #[cfg(test)]
 mod tier1_parity_tests {
     use super::*;
-    use crate::constants::DefaultThermo;
+    use crate::constants::default_custom_thermo;
     use crate::hydrostatic::{
         compute_pp_pressures_col, gphpre_col, gphpre_pressures_col_with_prefix,
     };
@@ -5624,7 +5625,7 @@ mod tier1_parity_tests {
         let custom_tc = custom.into_custom().unwrap();
 
         // 1. Continuous ICAO standard-atmosphere interface pressures under custom (rd, g)
-        let zp_def = ppsta_icao_zp_with_tc(DefaultThermo);
+        let zp_def = ppsta_icao_zp_with_tc(default_custom_thermo());
         assert_eq!(zp_def, PPSTA_ICAO_ZP);
         for (i, (&zp, &ln_zp)) in PPSTA_ICAO_ZP
             .iter()

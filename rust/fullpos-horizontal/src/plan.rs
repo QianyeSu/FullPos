@@ -19,10 +19,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_2, par_chunks_mut_with_scratch, par_map_collect,
+};
 use fullpos_core::{
     runtime_config, FullposError, FullposFloat, GaussianGridSpec, Result, PAR_WORK_THRESHOLD,
 };
-use rayon::prelude::*;
 
 use crate::digest::Digest256;
 use crate::suhow::{
@@ -346,11 +348,12 @@ pub(crate) fn build_ring_lon_tables(
         RingLonTable { col_base, zdlo }
     };
 
-    if should_parallelize(ring_keys.len().saturating_mul(n_tlon)) {
-        ring_keys.par_iter().map(build_ring).collect()
-    } else {
-        ring_keys.iter().map(build_ring).collect()
-    }
+    par_map_collect(
+        ring_keys.len(),
+        16,
+        should_parallelize(ring_keys.len().saturating_mul(n_tlon)),
+        |i| build_ring(&ring_keys[i]),
+    )
 }
 
 /// Compact per-latitude-row descriptor for separable regular horizontal interpolation.
@@ -940,18 +943,19 @@ impl RegularHorizontalPlan {
                     }
                 };
                 if use_par {
-                    indices
-                        .par_chunks_mut(target_tile)
-                        .zip(weights.par_chunks_mut(target_tile))
-                        .enumerate()
-                        .for_each(|(chunk_idx, (idx_c, w_c))| {
-                            let base = chunk_idx * target_tile;
+                    par_chunks_mut_2(
+                        &mut indices,
+                        &mut weights,
+                        target_tile,
+                        true,
+                        |base, idx_c, w_c| {
                             for k in 0..idx_c.len() {
                                 let (idx, w) = fill_pt(base + k);
                                 idx_c[k] = idx;
                                 w_c[k] = w;
                             }
-                        });
+                        },
+                    );
                 } else {
                     for j in 0..n_targets {
                         let (idx, w) = fill_pt(j);
@@ -991,18 +995,19 @@ impl RegularHorizontalPlan {
                     }
                 };
                 if use_par {
-                    indices
-                        .par_chunks_mut(target_tile)
-                        .zip(weights.par_chunks_mut(target_tile))
-                        .enumerate()
-                        .for_each(|(chunk_idx, (idx_c, w_c))| {
-                            let base = chunk_idx * target_tile;
+                    par_chunks_mut_2(
+                        &mut indices,
+                        &mut weights,
+                        target_tile,
+                        true,
+                        |base, idx_c, w_c| {
                             for k in 0..idx_c.len() {
                                 let (idx, w) = fill_pt(base + k);
                                 idx_c[k] = idx;
                                 w_c[k] = w;
                             }
-                        });
+                        },
+                    );
                 } else {
                     for j in 0..n_targets {
                         let (idx, w) = fill_pt(j);
@@ -1024,18 +1029,19 @@ impl RegularHorizontalPlan {
                     compute_cubic_qm_point(ext, plat, plon, p4jp)
                 };
                 if use_par {
-                    indices
-                        .par_chunks_mut(target_tile)
-                        .zip(weights.par_chunks_mut(target_tile))
-                        .enumerate()
-                        .for_each(|(chunk_idx, (idx_c, w_c))| {
-                            let base = chunk_idx * target_tile;
+                    par_chunks_mut_2(
+                        &mut indices,
+                        &mut weights,
+                        target_tile,
+                        true,
+                        |base, idx_c, w_c| {
                             for k in 0..idx_c.len() {
                                 let (idx, w) = fill_pt(base + k);
                                 idx_c[k] = idx;
                                 w_c[k] = w;
                             }
-                        });
+                        },
+                    );
                 } else {
                     for j in 0..n_targets {
                         let (idx, w) = fill_pt(j);
@@ -1095,11 +1101,8 @@ impl RegularHorizontalPlan {
                         pcw,
                     }
                 };
-                let points: Vec<UnstructuredWenoPoint> = if use_par {
-                    (0..n_targets).into_par_iter().map(build_pt).collect()
-                } else {
-                    (0..n_targets).map(build_pt).collect()
-                };
+                let points: Vec<UnstructuredWenoPoint> =
+                    par_map_collect(n_targets, 256, use_par, build_pt);
                 RegularPlanKernel::UnstructuredWeno { points }
             }
             _ => unreachable!(),
@@ -1208,14 +1211,13 @@ impl RegularHorizontalPlan {
                                 }
                             };
                         if par_strips {
-                            out.par_chunks_mut(strip_elems).enumerate().for_each_init(
+                            par_chunks_mut_with_scratch(
+                                out,
+                                strip_elems,
+                                true,
                                 || PaddedRingCache::<2>::new(max_nloen),
-                                |pad_cache, (strip_idx, out_strip)| {
-                                    run_strip(
-                                        strip_idx * SEPARABLE_STRIP_ROWS,
-                                        out_strip,
-                                        pad_cache,
-                                    );
+                                |start, out_strip, pad_cache| {
+                                    run_strip(start / n_tlon, out_strip, pad_cache);
                                 },
                             );
                         } else {
@@ -1247,10 +1249,13 @@ impl RegularHorizontalPlan {
                                 }
                             };
                         if par_strips {
-                            out.par_chunks_mut(strip_elems).enumerate().for_each_init(
+                            par_chunks_mut_with_scratch(
+                                out,
+                                strip_elems,
+                                true,
                                 || Quad12RowCache::new(n_tlon, max_nloen, mono),
-                                |cache, (strip_idx, out_strip)| {
-                                    run_strip(strip_idx * SEPARABLE_STRIP_ROWS, out_strip, cache);
+                                |start, out_strip, cache| {
+                                    run_strip(start / n_tlon, out_strip, cache);
                                 },
                             );
                         } else {
@@ -1282,10 +1287,13 @@ impl RegularHorizontalPlan {
                                 }
                             };
                         if par_strips {
-                            out.par_chunks_mut(strip_elems).enumerate().for_each_init(
+                            par_chunks_mut_with_scratch(
+                                out,
+                                strip_elems,
+                                true,
                                 || CubicQmRowCache::new(n_tlon, max_nloen),
-                                |cache, (strip_idx, out_strip)| {
-                                    run_strip(strip_idx * SEPARABLE_STRIP_ROWS, out_strip, cache);
+                                |start, out_strip, cache| {
+                                    run_strip(start / n_tlon, out_strip, cache);
                                 },
                             );
                         } else {
@@ -1311,14 +1319,15 @@ impl RegularHorizontalPlan {
                     }
                 };
                 if par_strips {
-                    out.par_chunks_mut(SEPARABLE_STRIP_ROWS * n_tlon)
-                        .enumerate()
-                        .for_each_init(
-                            || WenoRowCache::new(n_tlon, max_nloen),
-                            |cache, (strip_idx, out_strip)| {
-                                run_strip(strip_idx * SEPARABLE_STRIP_ROWS, out_strip, cache);
-                            },
-                        );
+                    par_chunks_mut_with_scratch(
+                        out,
+                        SEPARABLE_STRIP_ROWS * n_tlon,
+                        true,
+                        || WenoRowCache::new(n_tlon, max_nloen),
+                        |start, out_strip, cache| {
+                            run_strip(start / n_tlon, out_strip, cache);
+                        },
+                    );
                 } else {
                     let mut cache = WenoRowCache::new(n_tlon, max_nloen);
                     run_strip(0, out, &mut cache);
@@ -1327,14 +1336,14 @@ impl RegularHorizontalPlan {
             RegularPlanKernel::UnstructuredBilinear { indices, weights } => {
                 if parallelize_inner && should_parallelize(self.n_targets) {
                     let target_tile = runtime_config::horizontal_target_tile_size();
-                    out.par_chunks_mut(target_tile)
-                        .zip(indices.par_chunks(target_tile))
-                        .zip(weights.par_chunks(target_tile))
-                        .for_each(|((o_c, i_c), w_c)| {
-                            for k in 0..o_c.len() {
-                                o_c[k] = eval_bilinear_stencil(src, &i_c[k], &w_c[k]);
-                            }
-                        });
+                    par_chunks_mut(out, target_tile, true, |start, o_c| {
+                        let end = start + o_c.len();
+                        let i_c = &indices[start..end];
+                        let w_c = &weights[start..end];
+                        for k in 0..o_c.len() {
+                            o_c[k] = eval_bilinear_stencil(src, &i_c[k], &w_c[k]);
+                        }
+                    });
                 } else {
                     for j in 0..self.n_targets {
                         out[j] = eval_bilinear_stencil(src, &indices[j], &weights[j]);
@@ -1344,14 +1353,14 @@ impl RegularHorizontalPlan {
             RegularPlanKernel::UnstructuredQuadratic12 { indices, weights } => {
                 if parallelize_inner && should_parallelize(self.n_targets) {
                     let target_tile = runtime_config::horizontal_target_tile_size();
-                    out.par_chunks_mut(target_tile)
-                        .zip(indices.par_chunks(target_tile))
-                        .zip(weights.par_chunks(target_tile))
-                        .for_each(|((o_c, i_c), w_c)| {
-                            for k in 0..o_c.len() {
-                                o_c[k] = eval_quadratic12_stencil(src, &i_c[k], &w_c[k], mono);
-                            }
-                        });
+                    par_chunks_mut(out, target_tile, true, |start, o_c| {
+                        let end = start + o_c.len();
+                        let i_c = &indices[start..end];
+                        let w_c = &weights[start..end];
+                        for k in 0..o_c.len() {
+                            o_c[k] = eval_quadratic12_stencil(src, &i_c[k], &w_c[k], mono);
+                        }
+                    });
                 } else {
                     for j in 0..self.n_targets {
                         out[j] = eval_quadratic12_stencil(src, &indices[j], &weights[j], mono);
@@ -1361,14 +1370,14 @@ impl RegularHorizontalPlan {
             RegularPlanKernel::UnstructuredCubicQm { indices, weights } => {
                 if parallelize_inner && should_parallelize(self.n_targets) {
                     let target_tile = runtime_config::horizontal_target_tile_size();
-                    out.par_chunks_mut(target_tile)
-                        .zip(indices.par_chunks(target_tile))
-                        .zip(weights.par_chunks(target_tile))
-                        .for_each(|((o_c, i_c), w_c)| {
-                            for k in 0..o_c.len() {
-                                o_c[k] = eval_cubic_qm_stencil(src, &i_c[k], &w_c[k]);
-                            }
-                        });
+                    par_chunks_mut(out, target_tile, true, |start, o_c| {
+                        let end = start + o_c.len();
+                        let i_c = &indices[start..end];
+                        let w_c = &weights[start..end];
+                        for k in 0..o_c.len() {
+                            o_c[k] = eval_cubic_qm_stencil(src, &i_c[k], &w_c[k]);
+                        }
+                    });
                 } else {
                     for j in 0..self.n_targets {
                         out[j] = eval_cubic_qm_stencil(src, &indices[j], &weights[j]);
@@ -1378,13 +1387,13 @@ impl RegularHorizontalPlan {
             RegularPlanKernel::UnstructuredWeno { points } => {
                 if parallelize_inner && should_parallelize(self.n_targets) {
                     let target_tile = runtime_config::horizontal_target_tile_size();
-                    out.par_chunks_mut(target_tile)
-                        .zip(points.par_chunks(target_tile))
-                        .for_each(|(o_c, p_c)| {
-                            for k in 0..o_c.len() {
-                                o_c[k] = eval_unstructured_weno_point(src, &p_c[k]);
-                            }
-                        });
+                    par_chunks_mut(out, target_tile, true, |start, o_c| {
+                        let end = start + o_c.len();
+                        let p_c = &points[start..end];
+                        for k in 0..o_c.len() {
+                            o_c[k] = eval_unstructured_weno_point(src, &p_c[k]);
+                        }
+                    });
                 } else {
                     for j in 0..self.n_targets {
                         out[j] = eval_unstructured_weno_point(src, &points[j]);
@@ -1448,21 +1457,12 @@ impl RegularHorizontalPlan {
         let nsrc = self.source_grid.npoints;
         let n_threads = fullpos_core::active_rayon_threads();
         if nfields > 1 && should_parallelize(out_len) {
-            if nfields >= n_threads || self.n_targets < PAR_WORK_THRESHOLD {
-                // Parallelize across fields (optimal for 137 vertical levels: zero false sharing!)
-                out.par_chunks_mut(self.n_targets)
-                    .zip(values.par_chunks(nsrc))
-                    .for_each(|(out_f, src_f)| {
-                        self.apply_field_into(src_f, out_f, false);
-                    });
-            } else {
-                // Few large fields (e.g. 2 fields x 1.84M targets): parallelize inner rows/tiles too!
-                out.par_chunks_mut(self.n_targets)
-                    .zip(values.par_chunks(nsrc))
-                    .for_each(|(out_f, src_f)| {
-                        self.apply_field_into(src_f, out_f, true);
-                    });
-            }
+            let par_inner = !(nfields >= n_threads || self.n_targets < PAR_WORK_THRESHOLD);
+            par_chunks_mut(out, self.n_targets, true, |start, out_f| {
+                let f = start / self.n_targets;
+                let src_f = &values[f * nsrc..(f + 1) * nsrc];
+                self.apply_field_into(src_f, out_f, par_inner);
+            });
         } else {
             for (out_f, src_f) in out.chunks_mut(self.n_targets).zip(values.chunks(nsrc)) {
                 self.apply_field_into(src_f, out_f, nfields == 1);
@@ -2670,11 +2670,13 @@ impl HaloHorizontalPlan {
             has_nonfinite_targets = if should_parallelize(n_targets) {
                 let target_tile = runtime_config::horizontal_target_tile_size();
                 let chunk_elems = target_tile * stencil_len;
-                stencils
-                    .par_chunks_mut(chunk_elems)
-                    .enumerate()
-                    .map(|(c_idx, slice)| fill_chunk(c_idx * target_tile, slice))
-                    .reduce(|| false, |a, b| a || b)
+                let any_nf = std::sync::atomic::AtomicBool::new(false);
+                par_chunks_mut(&mut stencils, chunk_elems, true, |start, slice| {
+                    if fill_chunk(start / stencil_len, slice) {
+                        any_nf.store(true, Ordering::Relaxed);
+                    }
+                });
+                any_nf.load(Ordering::Relaxed)
             } else {
                 fill_chunk(0, &mut stencils)
             };
@@ -2791,15 +2793,12 @@ impl HaloHorizontalPlan {
                         _ => unreachable!(),
                     }
                 };
-                if parallelize_inner && should_parallelize(self.n_targets) {
-                    out.par_chunks_mut(n_tlon)
-                        .enumerate()
-                        .for_each(|(ty, out_row)| eval_row(ty, out_row));
-                } else {
-                    for (ty, out_row) in out.chunks_mut(n_tlon).enumerate() {
-                        eval_row(ty, out_row);
-                    }
-                }
+                par_chunks_mut(
+                    out,
+                    n_tlon,
+                    parallelize_inner && should_parallelize(self.n_targets),
+                    |start, out_row| eval_row(start / n_tlon, out_row),
+                );
             }
             HaloPlanKernel::Unstructured {
                 stencil_len,
@@ -2850,9 +2849,11 @@ impl HaloHorizontalPlan {
                 };
                 if parallelize_inner && should_parallelize(self.n_targets) {
                     let target_tile = runtime_config::horizontal_target_tile_size();
-                    out.par_chunks_mut(target_tile)
-                        .zip(stencils.par_chunks(target_tile * slen))
-                        .for_each(|(o_c, s_c)| eval_chunk(o_c, s_c));
+                    par_chunks_mut(out, target_tile, true, |start, o_c| {
+                        let s0 = start * slen;
+                        let s1 = (start + o_c.len()) * slen;
+                        eval_chunk(o_c, &stencils[s0..s1]);
+                    });
                 } else {
                     eval_chunk(out, stencils);
                 }
@@ -2896,11 +2897,11 @@ impl HaloHorizontalPlan {
         let pundef = T::from_f64(DEFAULT_PUNDEF);
         if nfields > 1 && should_parallelize(out_len) {
             let par_inner = nfields < fullpos_core::active_rayon_threads();
-            out.par_chunks_mut(self.n_targets)
-                .zip(values.par_chunks(nsrc))
-                .for_each(|(out_f, src_f)| {
-                    self.apply_field_into(src_f, out_f, pundef, par_inner);
-                });
+            par_chunks_mut(&mut out, self.n_targets, true, |start, out_f| {
+                let f = start / self.n_targets;
+                let src_f = &values[f * nsrc..(f + 1) * nsrc];
+                self.apply_field_into(src_f, out_f, pundef, par_inner);
+            });
         } else {
             for (out_f, src_f) in out.chunks_mut(self.n_targets).zip(values.chunks(nsrc)) {
                 self.apply_field_into(src_f, out_f, pundef, nfields == 1);

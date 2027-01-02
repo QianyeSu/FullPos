@@ -183,6 +183,44 @@ def test_rotated_latlon_nonzero_angle_identity() -> None:
     np.testing.assert_allclose(sa, 0.0, atol=1.0e-12)
 
 
+def test_rotated_latlon_scale_factors_and_map_factor() -> None:
+    rot = rotated_latlon_grid(
+        nx=4,
+        ny=7,
+        dlat=30.0,
+        dlon=20.0,
+        south_pole_lat=-35.0,
+        south_pole_lon=18.0,
+        angle_of_rotation=12.5,
+        rlat_start=-90.0,
+        rlon_start=-30.0,
+    )
+    h, k = rot.scale_factors()
+    mf = rot.map_factor()
+    _, _, _, _, mf_rot = rot.latlon_and_rotation()
+
+    rlats = np.array([-90.0, -60.0, -30.0, 0.0, 30.0, 60.0, 90.0], dtype=np.float64)
+    expected_k_1d = 1.0 / np.maximum(np.cos(np.deg2rad(rlats)), 1.0e-12)
+    expected_k = np.broadcast_to(expected_k_1d[:, None], rot.shape)
+
+    assert np.all(np.isfinite(h))
+    assert np.all(np.isfinite(k))
+    assert np.all(np.isfinite(mf))
+    np.testing.assert_array_equal(h, np.ones(rot.shape, dtype=np.float64))
+    np.testing.assert_allclose(k, expected_k, rtol=1.0e-12, atol=0.0)
+    np.testing.assert_allclose(mf, expected_k, rtol=1.0e-12, atol=0.0)
+    np.testing.assert_array_equal(mf, mf_rot)
+    # Exact unity on the rotated equator (row index 3 -> rlat = 0.0)
+    np.testing.assert_array_equal(k[3, :], np.ones(4, dtype=np.float64))
+    np.testing.assert_array_equal(mf[3, :], np.ones(4, dtype=np.float64))
+    # Specific reference values at 30 deg (2/sqrt(3)) and 60 deg (2.0)
+    np.testing.assert_allclose(k[4, :], 2.0 / np.sqrt(3.0), rtol=1.0e-12)
+    np.testing.assert_allclose(k[5, :], 2.0, rtol=1.0e-12)
+    # Clamped finite values at +-90 deg
+    np.testing.assert_allclose(k[0, :], 1.0e12, rtol=1.0e-12)
+    np.testing.assert_allclose(k[6, :], 1.0e12, rtol=1.0e-12)
+
+
 def test_irregular_latlon_grid_and_regrid_dispatch() -> None:
     lats = np.array([55.0, 52.5, 48.0, 42.0, 35.0])
     lons = np.array([2.0, 4.5, 9.0, 15.5, 24.0])
@@ -1062,3 +1100,303 @@ def test_grid_predicates_and_regrid_accept_json_and_dict_specs() -> None:
         da_hp, source_grid=hp_json, target_grid={"grid": [10.0, 10.0]}, method="nearest"
     )
     assert out.shape == (18, 36)
+
+
+def test_lfric_cubed_sphere_deterministic_across_heap_alignments() -> None:
+    from fullpos.grids import _parse_grid_str
+
+    perturbers: list[np.ndarray] = []
+    for arr in ("C", "V", "E"):
+        grid_name = f"CS-LFR-16-{arr}"
+        _parse_grid_str.cache_clear()
+        ref = parse_grid(grid_name)
+        ref_rot = lfric_cubed_sphere_grid(
+            8,
+            arrangement=arr,
+            equatorial_latitude=30.0,
+            target_north_pole=[15.0, 50.0],
+        )
+        for step in range(40):
+            perturbers.append(np.empty(1 + step * 17, dtype=np.uint8))
+            _parse_grid_str.cache_clear()
+            cur = parse_grid(grid_name)
+            rt = from_grid_spec(json.dumps(to_grid_spec(cur)))
+            assert cur == ref
+            assert rt == ref
+
+            cur_rot = lfric_cubed_sphere_grid(
+                8,
+                arrangement=arr,
+                equatorial_latitude=30.0,
+                target_north_pole=[15.0, 50.0],
+            )
+            rt_rot = from_grid_spec(json.dumps(to_grid_spec(cur_rot)))
+            assert cur_rot == ref_rot
+            assert rt_rot == ref_rot
+
+
+def test_regular_latlon_and_healpix_parser_predicate_parity_and_regrid() -> None:
+    from fullpos.grids import (
+        HealpixGrid,
+        is_healpix_grid,
+        is_regular_latlon_grid,
+        parse_healpix_grid,
+        parse_regular_latlon_grid,
+    )
+
+    ll_specs: list[object] = [
+        "LL30",
+        "LL15x30",
+        {"grid": "LL30"},
+        {"type": "regular_ll", "grid": "LL15x30"},
+        {"grid": [15.0, 30.0]},
+        {"resolution": 30.0},
+        json.dumps({"grid": "LL30"}),
+        json.dumps({"type": "regular_ll", "resolution": 30.0}),
+        json.dumps({"grid": [30.0, 15.0]}),
+    ]
+    for spec in ll_specs:
+        assert is_regular_latlon_grid(spec) is True, f"predicate failed for {spec!r}"
+        parsed = parse_regular_latlon_grid(spec)
+        assert isinstance(parsed, RegularLatLonGrid)
+        assert parsed.kind == "regular_ll"
+        assert parsed == from_grid_spec(spec)
+
+    nested_ll = {"grid": json.dumps({"grid": "LL30"})}
+    assert is_regular_latlon_grid(nested_ll) is True
+    assert parse_regular_latlon_grid(nested_ll) == parse_grid("LL30")
+
+    for bad_ll in (
+        {"grid": "O8"},
+        {"type": "regular_ll", "grid": "H4"},
+        json.dumps({"grid": "O8"}),
+        json.dumps(
+            {
+                "type": "irregular_ll",
+                "latitudes": [-10.0, 0.0, 20.0],
+                "longitudes": [0.0, 10.0, 30.0],
+            }
+        ),
+    ):
+        with pytest.raises(ValueError):
+            parse_regular_latlon_grid(bad_ll)
+
+    hp_specs: list[object] = [
+        "H4",
+        "HN4",
+        "H4R",
+        {"grid": "H4"},
+        {"grid": "HN4"},
+        {"type": "healpix", "grid": "H4"},
+        {"nside": 4},
+        {"type": "healpix", "nside": 4, "order": "nested"},
+        json.dumps({"grid": "H4"}),
+        json.dumps({"grid": "HN4"}),
+        json.dumps({"type": "healpix", "nside": 4, "order": "nested"}),
+        json.dumps({"nside": 4}),
+    ]
+    for spec in hp_specs:
+        assert is_healpix_grid(spec) is True, f"predicate failed for {spec!r}"
+        parsed_hp = parse_healpix_grid(spec)
+        assert isinstance(parsed_hp, HealpixGrid)
+        assert parsed_hp == from_grid_spec(spec)
+
+    nested_hp = {"grid": json.dumps({"nside": 4, "order": "nested"})}
+    assert is_healpix_grid(nested_hp) is True
+    assert parse_healpix_grid(nested_hp) == HealpixGrid(nside=4, order="nested")
+
+    assert parse_healpix_grid({"grid": "H4", "order": "nested"}) == HealpixGrid(
+        nside=4, order="nested"
+    )
+
+    for bad_hp in (
+        {"grid": "LL30"},
+        {"type": "healpix", "grid": "O8"},
+        json.dumps({"grid": "LL30"}),
+    ):
+        with pytest.raises(ValueError):
+            parse_healpix_grid(bad_hp)
+
+    xr = pytest.importorskip("xarray")
+    da_f8 = xr.DataArray(np.ones((16, 32), dtype=np.float64), dims=("lat", "lon"))
+    out_dict = regrid(
+        da_f8, source_grid="F8", target_grid={"grid": "LL30"}, method="bilinear"
+    )
+    out_json = regrid(
+        da_f8,
+        source_grid="F8",
+        target_grid=json.dumps({"grid": "LL30"}),
+        method="bilinear",
+    )
+    out_str = regrid(da_f8, source_grid="F8", target_grid="LL30", method="bilinear")
+    assert out_dict.shape == (6, 12)
+    np.testing.assert_allclose(out_dict.values, out_str.values)
+    np.testing.assert_allclose(out_json.values, out_str.values)
+
+    # Regular lat/lon shorthand dict & JSON string as source_grid as well
+    out_from_ll = regrid(
+        out_dict,
+        source_grid={"grid": "LL30"},
+        target_grid=json.dumps({"grid": "LL45"}),
+        method="bilinear",
+    )
+    assert out_from_ll.shape == (4, 8)
+
+
+def test_unstructured_grid_spec_roundtrips_preserve_areas_and_connectivity() -> None:
+    from fullpos.grids import unstructured_grid
+
+    lats = np.array([0.0, 0.0, 10.0, 10.0], dtype=np.float64)
+    lons = np.array([0.0, 10.0, 10.0, 0.0], dtype=np.float64)
+    areas = np.array([0.25, 0.30, 0.25, 0.20], dtype=np.float64)
+    tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32)
+    quads = np.array([[0, 1, 2, 3]], dtype=np.uint32)
+    offsets = np.array([0, 3, 7], dtype=np.uint32)
+    verts = np.array([0, 1, 2, 0, 1, 2, 3], dtype=np.uint32)
+
+    # Plain point cloud omits optional None fields
+    plain = unstructured_grid(lats, lons, name="plain_pts")
+    plain_spec = to_grid_spec(plain)
+    assert set(plain_spec.keys()) == {"type", "latitudes", "longitudes", "name"}
+    assert from_grid_spec(plain_spec) == plain
+    assert from_grid_spec(json.dumps(plain_spec)) == plain
+
+    # Point cloud with cell_areas only
+    with_areas = unstructured_grid(lats, lons, cell_areas=areas, name="with_areas")
+    areas_spec = to_grid_spec(with_areas)
+    assert "cell_areas" in areas_spec
+    for absent in ("triangles", "quads", "cell_offsets", "cell_vertices"):
+        assert absent not in areas_spec
+    assert from_grid_spec(areas_spec) == with_areas
+    assert from_grid_spec(json.dumps(areas_spec)) == with_areas
+
+    # Triangles + cell_areas
+    tri_grid = unstructured_grid(
+        lats, lons, cell_areas=areas, triangles=tris, name="tri_mesh"
+    )
+    tri_spec = to_grid_spec(tri_grid)
+    assert tri_spec["triangles"] == [[0, 1, 2], [0, 2, 3]]
+    assert "quads" not in tri_spec
+    assert from_grid_spec(tri_spec) == tri_grid
+    assert from_grid_spec(json.dumps(tri_spec)) == tri_grid
+
+    # Quads
+    quad_grid = unstructured_grid(lats, lons, quads=quads, name="quad_mesh")
+    quad_spec = to_grid_spec(quad_grid)
+    assert quad_spec["quads"] == [[0, 1, 2, 3]]
+    assert "cell_areas" not in quad_spec
+    assert "triangles" not in quad_spec
+    assert from_grid_spec(quad_spec) == quad_grid
+    assert from_grid_spec(json.dumps(quad_spec)) == quad_grid
+
+    # Mixed CSR (cell_offsets, cell_vertices) + cell_areas
+    csr_grid = unstructured_grid(
+        lats,
+        lons,
+        cell_areas=areas,
+        cell_offsets=offsets,
+        cell_vertices=verts,
+        name="csr_mesh",
+    )
+    csr_spec = to_grid_spec(csr_grid)
+    assert csr_spec["cell_offsets"] == [0, 3, 7]
+    assert csr_spec["cell_vertices"] == [0, 1, 2, 0, 1, 2, 3]
+    assert "triangles" not in csr_spec
+    assert "quads" not in csr_spec
+    assert from_grid_spec(csr_spec) == csr_grid
+    assert from_grid_spec(json.dumps(csr_spec)) == csr_grid
+
+
+def test_parse_figure_spec_cycle_and_depth_guards() -> None:
+    from fullpos.grids import _MAX_FIGURE_SPEC_DEPTH, _parse_figure_spec
+
+    # Valid nested figure name still unwraps
+    r, a, b = _parse_figure_spec({"name": {"name": "WGS84"}})
+    assert a is not None and b is not None and r == pytest.approx(6_378_137.0)
+
+    # Self-referential cycle raises ValueError instead of RecursionError
+    self_cycle: dict[str, object] = {}
+    self_cycle["name"] = self_cycle
+    with pytest.raises(ValueError, match="cyclic"):
+        _parse_figure_spec(self_cycle)
+
+    # Mutual 2-cycle raises ValueError
+    node_a: dict[str, object] = {}
+    node_b: dict[str, object] = {"name": node_a}
+    node_a["name"] = node_b
+    with pytest.raises(ValueError, match="cyclic"):
+        _parse_figure_spec(node_a)
+
+    # Excessive nesting depth raises ValueError
+    deep: object = "WGS84"
+    for _ in range(_MAX_FIGURE_SPEC_DEPTH + 1):
+        deep = {"name": deep}
+    with pytest.raises(ValueError, match="depth"):
+        _parse_figure_spec(deep)
+
+
+def test_projection_pole_and_nonfinite_guards() -> None:
+    merc = mercator_grid(
+        nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat_ts=20.0, lat0=0.0, lon0=10.0
+    )
+    mx, my = merc.forward(
+        np.array([90.0, -90.0, 90.01, -90.01, 30.0]),
+        np.array([10.0, 10.0, 10.0, 10.0, 10.0]),
+    )
+    assert np.all(np.isnan(mx[:4]))
+    assert np.all(np.isnan(my[:4]))
+    assert np.isfinite(mx[4]) and np.isfinite(my[4])
+
+    polar_n = polar_stereographic_grid(
+        nx=4, ny=4, dx=10_000.0, dy=10_000.0, north_pole=True, lat_ts=60.0, lon0=10.0
+    )
+    pnx, pny = polar_n.forward(
+        np.array([90.0, -90.0, -90.01, np.nan, 70.0]),
+        np.array([25.0, 25.0, 25.0, 25.0, 25.0]),
+    )
+    assert (float(pnx[0]), float(pny[0])) == (0.0, 0.0)
+    assert np.all(np.isnan(pnx[1:4]))
+    assert np.all(np.isnan(pny[1:4]))
+    assert np.isfinite(pnx[4]) and np.isfinite(pny[4])
+
+    polar_s = polar_stereographic_grid(
+        nx=4, ny=4, dx=10_000.0, dy=10_000.0, north_pole=False, lat_ts=-60.0, lon0=10.0
+    )
+    psx, psy = polar_s.forward(
+        np.array([-90.0, 90.0, 90.01, -70.0]),
+        np.array([25.0, 25.0, 25.0, 25.0]),
+    )
+    assert (float(psx[0]), float(psy[0])) == (0.0, 0.0)
+    assert np.all(np.isnan(psx[1:3]))
+    assert np.all(np.isnan(psy[1:3]))
+    assert np.isfinite(psx[3]) and np.isfinite(psy[3])
+
+    lcc_n = lambert_conformal_grid(
+        nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat1=30.0, lat2=60.0, lat0=45.0, lon0=0.0
+    )
+    lcc_s = lambert_conformal_grid(
+        nx=4,
+        ny=4,
+        dx=10_000.0,
+        dy=10_000.0,
+        lat1=-30.0,
+        lat2=-60.0,
+        lat0=-45.0,
+        lon0=0.0,
+    )
+    rot = rotated_latlon_grid(
+        nx=4,
+        ny=4,
+        dlat=5.0,
+        dlon=5.0,
+        south_pole_lat=-90.0,
+        south_pole_lon=0.0,
+        angle_of_rotation=0.0,
+    )
+
+    bad_x = np.array([np.nan, np.inf, np.inf, -np.inf, 0.0, np.nan], dtype=np.float64)
+    bad_y = np.array([np.inf, np.nan, 0.0, -np.inf, np.nan, 0.0], dtype=np.float64)
+    for grid in (lcc_n, lcc_s, merc, polar_n, polar_s, rot):
+        lat, lon = grid.inverse(bad_x, bad_y)
+        assert np.all(np.isnan(lat))
+        assert np.all(np.isnan(lon))

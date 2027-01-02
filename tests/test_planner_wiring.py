@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from fullpos._resource_budget import (
     active_rayon_threads,
     get_active_resource_budget,
     resource_budget,
+    scoped_threads,
 )
 from fullpos.grids import gaussian_latitudes, regular_longitudes
 from fullpos.interpolation import zarr_io
@@ -123,7 +125,8 @@ def test_state_bytes_and_tile_scratch_finalization_headroom() -> None:
         320 * MIB,
     )
     p_zero = rs.plan_streaming_rechunk(*common)
-    assert p_zero["vertical_chunk_levels"] == 4
+    # 3 GiB / 320 MiB = 9 (budget-sized without hard 4-level low-RAM clamp)
+    assert p_zero["vertical_chunk_levels"] == 9
 
     # state_bytes=1 GiB + finalization_headroom=1 GiB leaves 1 GiB -> 3 * 320 MiB <= 1 GiB
     p_state = rs.plan_streaming_rechunk(
@@ -419,8 +422,11 @@ def test_vertical_fn_receives_resource_budget_and_scoped_threads_across_all_path
     rg = Regridder("F4", "LL30.0", method="bilinear")
     hpc_mem = _mock_mem(total_gib=128, avail_gib=64, cpus=8)
     monkeypatch.setattr(zarr_io, "_probe_live_memory", lambda: dict(hpc_mem))
+    monkeypatch.delenv("RAYON_NUM_THREADS", raising=False)
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
 
-    # Even when num_workers=2 > 1, 1-process execution must cap threads to rayon_threads_per_worker=4
+    # Single-process execution restores full single_process_rayon_threads=8 when uncapped,
+    # even when num_workers=2 > 1 (where rayon_threads_per_worker=4 for multi-process pools).
     base_threads = active_rayon_threads()
     zfmt = 3 if zarr_io._zarr_major_version(zarr) >= 3 else 2
 
@@ -452,6 +458,7 @@ def test_vertical_fn_receives_resource_budget_and_scoped_threads_across_all_path
         )
         assert plan.num_workers == 2
         assert plan.rayon_threads_per_worker == 4
+        assert plan.single_process_rayon_threads == 8
         assert plan.vertical_chunk_levels is not None
 
         stream_regrid(
@@ -469,8 +476,8 @@ def test_vertical_fn_receives_resource_budget_and_scoped_threads_across_all_path
         assert observed
         for v_lvl, t_per_w, live_threads in observed:
             assert v_lvl == plan.vertical_chunk_levels
-            assert t_per_w == 4
-            assert live_threads == 4
+            assert t_per_w == 8
+            assert live_threads == 8
         assert get_active_resource_budget() is None
         assert active_rayon_threads() == base_threads
 
@@ -484,6 +491,52 @@ def test_vertical_fn_receives_resource_budget_and_scoped_threads_across_all_path
         {"time": 4, "level": 2, "latitude": 2, "longitude": 4},
         "12KiB",
     )
+
+    # Explicit num_threads, outer scoped_threads, and RAYON_NUM_THREADS caps are honored.
+    cap_observed: list[int] = []
+
+    def _cap_vfn(chunk: xr.DataArray) -> xr.DataArray:
+        cap_observed.append(active_rayon_threads())
+        return chunk
+
+    stream_regrid(
+        ds,
+        regridder=rg,
+        max_mem="4GiB",
+        num_workers=2,
+        num_threads=3,
+        vertical_fn=_cap_vfn,
+        output_store=tmp_path / "cap_explicit.zarr",
+        zarr_format=zfmt,
+    )
+    assert cap_observed and all(t == 3 for t in cap_observed)
+
+    cap_observed.clear()
+    with scoped_threads(2):
+        stream_regrid(
+            ds,
+            regridder=rg,
+            max_mem="4GiB",
+            num_workers=2,
+            vertical_fn=_cap_vfn,
+            output_store=tmp_path / "cap_scoped.zarr",
+            zarr_format=zfmt,
+        )
+    assert cap_observed and all(t == 2 for t in cap_observed)
+
+    cap_observed.clear()
+    monkeypatch.setenv("RAYON_NUM_THREADS", "4")
+    stream_regrid(
+        ds,
+        regridder=rg,
+        max_mem="4GiB",
+        num_workers=2,
+        vertical_fn=_cap_vfn,
+        output_store=tmp_path / "cap_env.zarr",
+        zarr_format=zfmt,
+    )
+    assert cap_observed and all(t == 4 for t in cap_observed)
+    assert active_rayon_threads() == base_threads
 
 
 def test_shared_mmap_bytes_counts_rust_cache_rss_without_fpw(
@@ -741,3 +794,236 @@ def test_resource_budget_restores_on_vertical_fn_exception() -> None:
 
     assert get_active_resource_budget() is None
     assert active_rayon_threads() == base_threads
+
+
+def test_explicit_prefetch_and_extra_private_override_active_resource_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not _has_native_backend():
+        pytest.skip("native extension unavailable")
+
+    fp.register_xarray_accessor()
+    ds = _sample_ds(nt=4, nl=2, dtype=np.float64)[["t"]]
+    da = ds["t"]
+    rg = Regridder("F4", "LL30.0", method="bilinear")
+
+    # Without an active budget, omitting parameters falls back to (1, 0).
+    p_default = plan_stream_regrid(ds, regridder=rg, max_mem="1GiB")
+    assert p_default.prefetch_buffers == 1
+    assert p_default.extra_private_bytes == 0
+
+    observed_plans: list[Any] = []
+    orig_compute_plan = zarr_io._compute_stream_plan
+
+    def _spy_compute_plan(*args: Any, **kwargs: Any) -> Any:
+        res = orig_compute_plan(*args, **kwargs)
+        observed_plans.append(res[0])
+        return res
+
+    with resource_budget(prefetch_buffers=3, extra_private_bytes=4096):
+        # 1. Omitted parameters inherit from active resource_budget.
+        for candidate in (
+            plan_stream_regrid(ds, regridder=rg, max_mem="1GiB"),
+            ds.fp.plan_stream_regrid(regridder=rg, max_mem="1GiB"),
+            da.fp.plan_stream_regrid(regridder=rg, max_mem="1GiB"),
+        ):
+            assert candidate.prefetch_buffers == 3
+            assert candidate.extra_private_bytes == 4096
+
+        # 2. Explicit prefetch_buffers=1 and extra_private_bytes=0 override active budget.
+        for overridden in (
+            plan_stream_regrid(
+                ds,
+                regridder=rg,
+                max_mem="1GiB",
+                prefetch_buffers=1,
+                extra_private_bytes=0,
+            ),
+            ds.fp.plan_stream_regrid(
+                regridder=rg,
+                max_mem="1GiB",
+                prefetch_buffers=1,
+                extra_private_bytes=0,
+            ),
+            da.fp.plan_stream_regrid(
+                regridder=rg,
+                max_mem="1GiB",
+                prefetch_buffers=1,
+                extra_private_bytes=0,
+            ),
+        ):
+            assert overridden.prefetch_buffers == 1
+            assert overridden.extra_private_bytes == 0
+
+        # 3. Verify stream_regrid, regrid_zarr, and .fp execution paths forward overrides.
+        monkeypatch.setattr(zarr_io, "_compute_stream_plan", _spy_compute_plan)
+        zarr = pytest.importorskip("zarr")
+        zfmt = 3 if zarr_io._zarr_major_version(zarr) >= 3 else 2
+        ref = rg.regrid_dataset(ds)
+
+        out_stream = stream_regrid(
+            ds,
+            regridder=rg,
+            max_mem="1GiB",
+            prefetch_buffers=1,
+            extra_private_bytes=0,
+        )
+        np.testing.assert_allclose(
+            out_stream["t"].values, ref["t"].values, rtol=1e-11, atol=1e-12
+        )
+
+        out_da_stream = da.fp.stream_regrid(
+            regridder=rg,
+            max_mem="1GiB",
+            prefetch_buffers=1,
+            extra_private_bytes=0,
+        )
+        np.testing.assert_allclose(
+            out_da_stream.values, ref["t"].values, rtol=1e-11, atol=1e-12
+        )
+
+        out_zarr = fp.regrid_zarr(
+            ds,
+            tmp_path / "override_fn.zarr",
+            regridder=rg,
+            max_mem="1GiB",
+            zarr_format=zfmt,
+            prefetch_buffers=1,
+            extra_private_bytes=0,
+        ).load()
+        np.testing.assert_allclose(
+            out_zarr["t"].values, ref["t"].values, rtol=1e-11, atol=1e-12
+        )
+
+        out_ds_zarr = ds.fp.regrid_zarr(
+            tmp_path / "override_ds.zarr",
+            regridder=rg,
+            max_mem="1GiB",
+            zarr_format=zfmt,
+            prefetch_buffers=1,
+            extra_private_bytes=0,
+        ).load()
+        np.testing.assert_allclose(
+            out_ds_zarr["t"].values, ref["t"].values, rtol=1e-11, atol=1e-12
+        )
+
+        out_da_zarr = da.fp.regrid_zarr(
+            tmp_path / "override_da.zarr",
+            regridder=rg,
+            max_mem="1GiB",
+            zarr_format=zfmt,
+            prefetch_buffers=1,
+            extra_private_bytes=0,
+        ).load()
+        np.testing.assert_allclose(
+            out_da_zarr["t"].values, ref["t"].values, rtol=1e-11, atol=1e-12
+        )
+
+        assert len(observed_plans) == 5
+        for p_obs in observed_plans:
+            assert p_obs.prefetch_buffers == 1
+            assert p_obs.extra_private_bytes == 0
+
+
+@pytest.mark.parametrize("bad_bool", [True, False])
+def test_planner_entry_points_reject_boolean_byte_and_prefetch_args(
+    tmp_path: Path,
+    bad_bool: bool,
+) -> None:
+    if not _has_native_backend():
+        pytest.skip("native extension unavailable")
+
+    from fullpos._vertical.streaming import (
+        AdaptiveVerticalChunker,
+        StreamingBudgetAccumulator,
+        plan_vertical_chunk_levels,
+    )
+
+    fp.register_xarray_accessor()
+    ds = _sample_ds(nt=2, nl=2, dtype=np.float64)[["t"]]
+    da = ds["t"]
+    rg = Regridder("F4", "LL30.0", method="bilinear")
+    zarr = pytest.importorskip("zarr")
+    zfmt = 3 if zarr_io._zarr_major_version(zarr) >= 3 else 2
+
+    acc = StreamingBudgetAccumulator.hybrid(
+        np.array([0.0, 50000.0, 0.0], dtype=np.float64),
+        np.array([0.0, 0.5, 1.0], dtype=np.float64),
+        np.full((4,), 101325.0, dtype=np.float64),
+    )
+    contexts: list[Any] = [
+        None,
+        resource_budget(prefetch_buffers=3, extra_private_bytes=4096),
+    ]
+    for ctx in contexts:
+        cm = ctx if ctx is not None else contextlib.nullcontext()
+        with cm:
+            for kw in (
+                {"prefetch_buffers": bad_bool},
+                {"extra_private_bytes": bad_bool},
+            ):
+                with pytest.raises(ValueError):
+                    plan_stream_regrid(ds, regridder=rg, max_mem="1GiB", **kw)
+                with pytest.raises(ValueError):
+                    ds.fp.plan_stream_regrid(regridder=rg, max_mem="1GiB", **kw)
+                with pytest.raises(ValueError):
+                    da.fp.plan_stream_regrid(regridder=rg, max_mem="1GiB", **kw)
+                with pytest.raises(ValueError):
+                    stream_regrid(ds, regridder=rg, max_mem="1GiB", **kw)
+                with pytest.raises(ValueError):
+                    ds.fp.stream_regrid(regridder=rg, max_mem="1GiB", **kw)
+                with pytest.raises(ValueError):
+                    da.fp.stream_regrid(regridder=rg, max_mem="1GiB", **kw)
+                with pytest.raises(ValueError):
+                    fp.regrid_zarr(
+                        ds,
+                        tmp_path / "bad_fn.zarr",
+                        regridder=rg,
+                        max_mem="1GiB",
+                        zarr_format=zfmt,
+                        overwrite=True,
+                        **kw,
+                    )
+                with pytest.raises(ValueError):
+                    ds.fp.regrid_zarr(
+                        tmp_path / "bad_ds.zarr",
+                        regridder=rg,
+                        max_mem="1GiB",
+                        zarr_format=zfmt,
+                        overwrite=True,
+                        **kw,
+                    )
+                with pytest.raises(ValueError):
+                    da.fp.regrid_zarr(
+                        tmp_path / "bad_da.zarr",
+                        regridder=rg,
+                        max_mem="1GiB",
+                        zarr_format=zfmt,
+                        overwrite=True,
+                        **kw,
+                    )
+
+            for kw in (
+                {"per_worker_base_bytes": bad_bool},
+                {"extra_private_bytes": bad_bool},
+                {"shared_mmap_bytes": bad_bool},
+                {"per_task_bytes": bad_bool},
+                {"prefetch_buffers": bad_bool},
+            ):
+                with pytest.raises(ValueError):
+                    fp.plan_worker_pool(**kw)
+                with pytest.raises(ValueError):
+                    ds.fp.plan_worker_pool(**kw)
+
+            for kw in (
+                {"extra_private_bytes": bad_bool},
+                {"shared_mmap_bytes": bad_bool},
+                {"prefetch_buffers": bad_bool},
+            ):
+                with pytest.raises(ValueError):
+                    AdaptiveVerticalChunker.from_accumulator(acc, **kw)
+                with pytest.raises(ValueError):
+                    plan_vertical_chunk_levels(acc, **kw)
+            with pytest.raises(ValueError):
+                plan_vertical_chunk_levels(acc, per_worker_base_bytes=bad_bool)

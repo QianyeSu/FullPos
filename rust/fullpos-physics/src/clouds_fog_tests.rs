@@ -1,5 +1,6 @@
 use fullpos_core::constants::RG;
 use fullpos_core::streaming::{StreamDirection, StreamingAccumulator};
+use fullpos_core::thermo_constants::{default_custom_thermo, DefaultThermo};
 use fullpos_core::PAR_WORK_THRESHOLD;
 
 use super::*;
@@ -917,17 +918,19 @@ fn cloud_fog_new_constants_validation_and_sensitivity() {
     };
     let rc_custom = ResolvedCloudFogConstants::new(custom_cf).unwrap();
     let src_custom = CustomCloudFog(rc_custom);
+    let def_cf = default_custom_cloud_fog();
+    let def_tc = default_custom_thermo();
     assert_ne!(
-        eval_decorr_len_km(0.5, DecorrLatMode::LinearLat, DefaultCloudFog),
-        eval_decorr_len_km(0.5, DecorrLatMode::LinearLat, src_custom),
+        eval_decorr_len_km(0.5, DecorrLatMode::LinearLat, &def_cf),
+        eval_decorr_len_km(0.5, DecorrLatMode::LinearLat, &src_custom),
     );
     assert_ne!(
-        eval_decorr_len_km(0.5, DecorrLatMode::CosineSqLat, DefaultCloudFog),
-        eval_decorr_len_km(0.5, DecorrLatMode::CosineSqLat, src_custom),
+        eval_decorr_len_km(0.5, DecorrLatMode::CosineSqLat, &def_cf),
+        eval_decorr_len_km(0.5, DecorrLatMode::CosineSqLat, &src_custom),
     );
     assert_ne!(
-        eval_diag_clouds_twetb_c(95_000.0, 275.0, 0.004, DefaultThermo, DefaultCloudFog),
-        eval_diag_clouds_twetb_c(95_000.0, 275.0, 0.004, DefaultThermo, src_custom),
+        eval_diag_clouds_twetb_c(95_000.0, 275.0, 0.004, &def_tc, &def_cf),
+        eval_diag_clouds_twetb_c(95_000.0, 275.0, 0.004, &def_tc, &src_custom),
     );
     // Rayleigh + IFS radiation extinction reflect zlogneta & ifsrad_k_*
     assert_ne!(rc_custom.zrayext, DefaultCloudFog.zrayext());
@@ -1313,18 +1316,18 @@ fn sea_fog_nan_poisoning_no_dp_lwp_and_wmo_rh_continuity() {
     assert!(sst_none.t_sfc_minus_sst_k.iter().all(|v| v.is_nan()));
 
     // 4. WMO liquid-only saturation (FOG-2): continuous across 273.16 K and invalid t <= r4les -> (NaN, NaN)
+    let def_tc = default_custom_thermo();
     let (rh_below, td_below) =
-        eval_surface_rh_and_td_dep(273.159, 0.0038, 100_000.0, DefaultThermo, None);
+        eval_surface_rh_and_td_dep(273.159, 0.0038, 100_000.0, &def_tc, None);
     let (rh_above, td_above) =
-        eval_surface_rh_and_td_dep(273.161, 0.0038, 100_000.0, DefaultThermo, None);
+        eval_surface_rh_and_td_dep(273.161, 0.0038, 100_000.0, &def_tc, None);
     assert!((rh_below - rh_above).abs() < 5.0e-4);
     assert!((td_below - td_above).abs() < 5.0e-3);
     // Just below freezing and near liquid saturation, td_dep must approach 0 continuously
-    let (rh_cold, td_cold) =
-        eval_surface_rh_and_td_dep(268.16, 0.0025, 100_000.0, DefaultThermo, None);
+    let (rh_cold, td_cold) = eval_surface_rh_and_td_dep(268.16, 0.0025, 100_000.0, &def_tc, None);
     assert!(rh_cold > 0.9 && td_cold >= 0.0 && td_cold < 2.0);
     let (rh_bad, td_bad) =
-        eval_surface_rh_and_td_dep(DefaultThermo.r4les(), 0.001, 100_000.0, DefaultThermo, None);
+        eval_surface_rh_and_td_dep(def_tc.r4les(), 0.001, 100_000.0, &def_tc, None);
     assert!(rh_bad.is_nan() && td_bad.is_nan());
 }
 
@@ -2210,6 +2213,68 @@ fn streaming_sea_fog_surface_context_lifecycle_guards() {
     assert!(acc
         .set_surface_context(Some(&sst), Some(&aer), Some(&eis))
         .is_ok());
+}
+
+#[test]
+fn streaming_cloud_base_set_convective_base_lifecycle_guards() {
+    let nlev = 4usize;
+    let ncol = 1usize;
+    let p = [70_000.0_f64, 85_000.0, 95_000.0, 100_000.0];
+    let t = [270.0_f64, 276.0, 282.0, 288.0];
+    let q = [0.002_f64, 0.005, 0.008, 0.010];
+    let ql = [0.0_f64, 5.0e-4, 0.0, 0.0];
+    let qi = [0.0_f64; 4];
+    let cc = [0.0_f64, 0.8, 0.0, 0.0];
+    let geom = [3000.0 * RG, 1500.0 * RG, 500.0 * RG, 50.0 * RG];
+    let conv_init = [600.0_f64];
+    let conv_other = [300.0_f64];
+
+    let mut cb = StreamingCloudBaseAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+    assert!(cb.set_convective_base(&conv_init).is_ok());
+
+    cb.feed_chunk(
+        &p[2..4],
+        &t[2..4],
+        &q[2..4],
+        &ql[2..4],
+        &qi[2..4],
+        &cc[2..4],
+        &geom[2..4],
+        2,
+        4,
+    )
+    .unwrap();
+    assert!(matches!(
+        cb.set_convective_base(&conv_other),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    cb.feed_chunk(
+        &p[0..2],
+        &t[0..2],
+        &q[0..2],
+        &ql[0..2],
+        &qi[0..2],
+        &cc[0..2],
+        &geom[0..2],
+        0,
+        2,
+    )
+    .unwrap();
+    let res = cb.finalize_with_consume(true).unwrap();
+    assert!((res.cbase_m[0] - conv_init[0]).abs() < 1e-12);
+
+    assert!(matches!(
+        cb.set_convective_base(&conv_other),
+        Err(FullposError::NumericalError(_))
+    ));
+
+    cb.reset();
+    assert!(cb.set_convective_base(&conv_other).is_ok());
+    cb.feed_chunk(&p, &t, &q, &ql, &qi, &cc, &geom, 0, nlev)
+        .unwrap();
+    let res_after_reset = cb.finalize_with_consume(true).unwrap();
+    assert!((res_after_reset.cbase_m[0] - conv_other[0]).abs() < 1e-12);
 }
 
 #[test]

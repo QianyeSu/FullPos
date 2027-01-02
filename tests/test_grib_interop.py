@@ -1466,3 +1466,204 @@ def test_gribx_v050_missing_value_and_masked_surface_roundtrip(tmp_path: Path) -
     np.testing.assert_array_equal(np.isnan(rt_t.values), np.isnan(out_masked.values))
     finite = np.isfinite(out_masked.values)
     assert float(np.max(np.abs(rt_t.values[finite] - out_masked.values[finite]))) == 0.0
+
+
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+@pytest.mark.parametrize(
+    "i_neg,j_pos",
+    [(False, True), (False, False), (True, True), (True, False)],
+)
+def test_from_grid_spec_projected_scan_modes_and_origin(
+    i_neg: bool, j_pos: bool
+) -> None:
+    from fullpos.grids import from_grid_spec
+
+    ni, nj = 10, 8
+    step_m = 10_000.0
+    scanning = {"i_scans_negatively": i_neg, "j_scans_positively": j_pos}
+    earth = {"is_oblate": False, "radius_m": 6_371_229.0}
+
+    specs = [
+        (
+            "lambert",
+            {
+                "family": "projection",
+                "grid_type": "lambert",
+                "ni": ni,
+                "nj": nj,
+                "dx_m": step_m,
+                "dy_m": step_m,
+                "latin1": 30.0,
+                "latin2": 60.0,
+                "lad": 45.0,
+                "lov": 10.0,
+                "lat_first": 48.0,
+                "lon_first": 12.0,
+                "scanning": scanning,
+                "earth": earth,
+            },
+        ),
+        (
+            "mercator",
+            {
+                "family": "projection",
+                "grid_type": "mercator",
+                "ni": ni,
+                "nj": nj,
+                "dx_m": step_m,
+                "dy_m": step_m,
+                "lad": 20.0,
+                "lov": 10.0,
+                "lat_first": 15.0,
+                "lon_first": 8.0,
+                "scanning": scanning,
+                "earth": earth,
+            },
+        ),
+        (
+            "polar_stereographic",
+            {
+                "family": "projection",
+                "grid_type": "polar_stereographic",
+                "ni": ni,
+                "nj": nj,
+                "dx_m": step_m,
+                "dy_m": step_m,
+                "lad": 60.0,
+                "lov": 10.0,
+                "south_pole_on_plane": False,
+                "lat_first": 65.0,
+                "lon_first": 15.0,
+                "scanning": scanning,
+                "earth": earth,
+            },
+        ),
+    ]
+
+    expected_dx = -step_m if i_neg else step_m
+    expected_dy = step_m if j_pos else -step_m
+
+    for label, spec in specs:
+        grid = from_grid_spec(spec)
+        assert grid.shape == (nj, ni), label
+        assert grid.dx == pytest.approx(expected_dx), label
+        assert grid.dy == pytest.approx(expected_dy), label
+
+        lats = grid.lat_values()
+        lons = grid.lon_values()
+        assert float(lats[0, 0]) == pytest.approx(float(spec["lat_first"]), abs=1e-9), (
+            label
+        )
+        dlon = ((float(lons[0, 0]) - float(spec["lon_first"]) + 180.0) % 360.0) - 180.0
+        assert dlon == pytest.approx(0.0, abs=1e-9), label
+
+        # Verify scan direction along x and y axes
+        x_vals = grid.x_values()
+        y_vals = grid.y_values()
+        assert float(x_vals[1] - x_vals[0]) == pytest.approx(expected_dx), label
+        assert float(y_vals[1] - y_vals[0]) == pytest.approx(expected_dy), label
+
+        attrs = grid.to_grib_attrs()
+        assert attrs["GRIB_iScansNegatively"] == (1 if i_neg else 0), label
+        assert attrs["GRIB_jScansPositively"] == (1 if j_pos else 0), label
+
+
+def test_from_grid_spec_rejects_unsupported_scan_modes() -> None:
+    from fullpos.grids import RegularLatLonGrid, from_grid_spec
+
+    base_specs = [
+        {
+            "family": "regular_ll",
+            "grid_type": "regular_ll",
+            "ni": 4,
+            "nj": 3,
+            "di": 1.0,
+            "dj": 1.0,
+            "lat_first": 10.0,
+            "lon_first": 0.0,
+            "earth": {},
+        },
+        {
+            "family": "regular_gg",
+            "grid_type": "regular_gg",
+            "N": 8,
+            "earth": {},
+        },
+        {
+            "family": "reduced_gg",
+            "grid_type": "reduced_gg",
+            "N": 8,
+            "earth": {},
+        },
+        {
+            "family": "projection",
+            "grid_type": "lambert",
+            "ni": 4,
+            "nj": 3,
+            "dx_m": 10_000.0,
+            "dy_m": 10_000.0,
+            "latin1": 30.0,
+            "latin2": 60.0,
+            "lad": 45.0,
+            "lov": 10.0,
+            "lat_first": 45.0,
+            "lon_first": 10.0,
+            "earth": {},
+        },
+    ]
+
+    for spec in base_specs:
+        for bad_scan in (
+            {"j_points_are_consecutive": True},
+            {"alternative_row_scanning": True},
+            {"j_points_are_consecutive": True, "alternative_row_scanning": True},
+        ):
+            with pytest.raises(ValueError, match="unsupported gribx scanning mode"):
+                from_grid_spec({**spec, "scanning": bad_scan})
+
+    # Global regular_gg and reduced_gg reject non-canonical i_neg / j_pos
+    for family in ("regular_gg", "reduced_gg"):
+        for bad_scan in (
+            {"i_scans_negatively": True, "j_scans_positively": False},
+            {"i_scans_negatively": False, "j_scans_positively": True},
+            {"i_scans_negatively": True, "j_scans_positively": True},
+        ):
+            with pytest.raises(ValueError, match="unsupported gribx scanning mode"):
+                from_grid_spec(
+                    {
+                        "family": family,
+                        "grid_type": family,
+                        "N": 8,
+                        "scanning": bad_scan,
+                        "earth": {},
+                    }
+                )
+
+    # Regional regular_gg sub-grid still supports i_scans_negatively and j_scans_positively
+    glats_8 = gaussian_latitudes(16)
+    reg_sub = from_grid_spec(
+        {
+            "family": "regular_gg",
+            "grid_type": "regular_gg",
+            "N": 8,
+            "number_of_points": 12,
+            "ni": 4,
+            "nj": 3,
+            "lat_first": float(glats_8[6]),
+            "lat_last": float(glats_8[4]),
+            "lon_first": 45.0,
+            "lon_last": 11.25,
+            "di": 11.25,
+            "scanning": {"i_scans_negatively": True, "j_scans_positively": True},
+            "earth": {},
+        }
+    )
+    assert isinstance(reg_sub, RegularLatLonGrid)
+    assert (reg_sub.nlat, reg_sub.nlon) == (3, 4)
+    np.testing.assert_allclose(reg_sub.lat_values(), glats_8[4:7][::-1], atol=1e-12)
+    np.testing.assert_allclose(
+        reg_sub.lon_values(), [45.0, 33.75, 22.5, 11.25], atol=1e-12
+    )

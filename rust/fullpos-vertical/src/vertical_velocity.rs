@@ -11,9 +11,11 @@
 use std::any::TypeId;
 
 use fullpos_core::constants::RATM;
-use fullpos_core::streaming::eval_thin_alph_over_eps;
+use fullpos_core::streaming::{
+    eval_thin_alph_over_eps, par_chunks_mut, par_chunks_mut_with_scratch,
+    try_par_chunks_mut_with_scratch, try_par_for_each_vec,
+};
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::column_cumsum::{
     boundary_zero_index, for_each_cumsum_k, step_cumsum_state, write_half_step_index,
@@ -66,7 +68,7 @@ impl Default for VerticalVelocityConfig {
 }
 
 #[inline(always)]
-fn omega_to_w<C: ThermoConstSource>(omega: f64, p: f64, t: f64, q: Option<f64>, thermo: C) -> f64 {
+fn omega_to_w(omega: f64, p: f64, t: f64, q: Option<f64>, thermo: CustomThermo) -> f64 {
     if !omega.is_finite() || !t.is_finite() || !p.is_finite() || p <= 0.0 {
         return f64::NAN;
     }
@@ -283,7 +285,7 @@ pub(crate) fn collect_strided_out_tiles_mut(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn dispatch_strided_out_tiles<S>(
+pub(crate) fn dispatch_strided_out_tiles<S: Send>(
     out: &mut FloatOutBuf,
     n_outer: usize,
     out_nlev: usize,
@@ -302,18 +304,13 @@ pub(crate) fn dispatch_strided_out_tiles<S>(
         let tile_cols = (n_inner - col_start).min(tile_w);
         run_tile(sc, o, col_start, tile_cols, out_rows)
     };
-    if par {
-        flat_out
-            .par_chunks_exact_mut(out_nlev)
-            .enumerate()
-            .try_for_each_init(make_scratch, exec)
-    } else {
-        let mut sc = make_scratch();
-        flat_out
-            .chunks_exact_mut(out_nlev)
-            .enumerate()
-            .try_for_each(|item| exec(&mut sc, item))
-    }
+    try_par_chunks_mut_with_scratch(
+        &mut flat_out,
+        out_nlev,
+        par,
+        make_scratch,
+        |start, out_rows, sc| exec(sc, (start / out_nlev, out_rows)),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -685,32 +682,26 @@ fn vertical_velocity_strided_core(
                     };
                 match &mut out {
                     FloatOutBuf::F32(v) => {
-                        if parallel {
-                            v.par_chunks_mut(chunk_elems)
-                                .enumerate()
-                                .for_each_init(make_scratch, |sc, (t, c)| {
-                                    run_chunk(sc, t, FloatOutSlice::F32(c))
-                                });
-                        } else {
-                            let mut sc = make_scratch();
-                            for (t, c) in v.chunks_mut(chunk_elems).enumerate() {
-                                run_chunk(&mut sc, t, FloatOutSlice::F32(c));
-                            }
-                        }
+                        par_chunks_mut_with_scratch(
+                            v,
+                            chunk_elems,
+                            parallel,
+                            make_scratch,
+                            |start, c, sc| {
+                                run_chunk(sc, start / chunk_elems, FloatOutSlice::F32(c))
+                            },
+                        );
                     }
                     FloatOutBuf::F64(v) => {
-                        if parallel {
-                            v.par_chunks_mut(chunk_elems)
-                                .enumerate()
-                                .for_each_init(make_scratch, |sc, (t, c)| {
-                                    run_chunk(sc, t, FloatOutSlice::F64(c))
-                                });
-                        } else {
-                            let mut sc = make_scratch();
-                            for (t, c) in v.chunks_mut(chunk_elems).enumerate() {
-                                run_chunk(&mut sc, t, FloatOutSlice::F64(c));
-                            }
-                        }
+                        par_chunks_mut_with_scratch(
+                            v,
+                            chunk_elems,
+                            parallel,
+                            make_scratch,
+                            |start, c, sc| {
+                                run_chunk(sc, start / chunk_elems, FloatOutSlice::F64(c))
+                            },
+                        );
                     }
                 }
             } else {
@@ -1040,32 +1031,26 @@ fn vertical_velocity_strided_core(
                 let chunk_elems = tile_w * out_nlev;
                 match &mut out {
                     FloatOutBuf::F32(v) => {
-                        if parallel {
-                            v.par_chunks_mut(chunk_elems)
-                                .enumerate()
-                                .try_for_each_init(make_scratch, |sc, (t, c)| {
-                                    run_flat_chunk(sc, t, FloatOutSlice::F32(c))
-                                })?;
-                        } else {
-                            let mut sc = make_scratch();
-                            for (t, c) in v.chunks_mut(chunk_elems).enumerate() {
-                                run_flat_chunk(&mut sc, t, FloatOutSlice::F32(c))?;
-                            }
-                        }
+                        try_par_chunks_mut_with_scratch(
+                            v,
+                            chunk_elems,
+                            parallel,
+                            make_scratch,
+                            |start, c, sc| {
+                                run_flat_chunk(sc, start / chunk_elems, FloatOutSlice::F32(c))
+                            },
+                        )?;
                     }
                     FloatOutBuf::F64(v) => {
-                        if parallel {
-                            v.par_chunks_mut(chunk_elems)
-                                .enumerate()
-                                .try_for_each_init(make_scratch, |sc, (t, c)| {
-                                    run_flat_chunk(sc, t, FloatOutSlice::F64(c))
-                                })?;
-                        } else {
-                            let mut sc = make_scratch();
-                            for (t, c) in v.chunks_mut(chunk_elems).enumerate() {
-                                run_flat_chunk(&mut sc, t, FloatOutSlice::F64(c))?;
-                            }
-                        }
+                        try_par_chunks_mut_with_scratch(
+                            v,
+                            chunk_elems,
+                            parallel,
+                            make_scratch,
+                            |start, c, sc| {
+                                run_flat_chunk(sc, start / chunk_elems, FloatOutSlice::F64(c))
+                            },
+                        )?;
                     }
                 }
             } else {
@@ -1761,16 +1746,9 @@ impl StreamingVerticalVelocityState {
             }
         }
 
-        let (ks, ke) = if self.cumsum.is_forward() {
-            let ks = k_start.unwrap_or_else(|| self.cumsum.steps_done());
-            let ke = k_stop.unwrap_or(ks + chunk_levels);
-            (ks, ke)
-        } else {
-            let ke = k_stop
-                .unwrap_or_else(|| self.cumsum.nlev().saturating_sub(self.cumsum.steps_done()));
-            let ks = k_start.unwrap_or_else(|| ke.saturating_sub(chunk_levels));
-            (ks, ke)
-        };
+        let (ks, ke) = self
+            .cumsum
+            .resolve_chunk_bounds(chunk_levels, k_start, k_stop)?;
         let is_first_chunk = self.cumsum.steps_done() == 0;
         let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
 
@@ -1956,39 +1934,21 @@ impl StreamingVerticalVelocityState {
             })?;
             if n_inner == 1 {
                 let tile_elems = tile_w * chunk_levels;
-                if par {
-                    buf.par_chunks_mut(tile_elems)
-                        .zip(ps_s.par_chunks(tile_w))
-                        .enumerate()
-                        .for_each(|(t_idx, (dst_tile, ps_tile))| {
-                            run_flat_eff_tile(
-                                hyb,
-                                ks,
-                                chunk_levels,
-                                t_idx * tile_w,
-                                dst_tile,
-                                div_in,
-                                ug,
-                                ps_tile,
-                            );
-                        });
-                } else {
-                    buf.chunks_mut(tile_elems)
-                        .zip(ps_s.chunks(tile_w))
-                        .enumerate()
-                        .for_each(|(t_idx, (dst_tile, ps_tile))| {
-                            run_flat_eff_tile(
-                                hyb,
-                                ks,
-                                chunk_levels,
-                                t_idx * tile_w,
-                                dst_tile,
-                                div_in,
-                                ug,
-                                ps_tile,
-                            );
-                        });
-                }
+                par_chunks_mut(&mut buf, tile_elems, par, |start, dst_tile| {
+                    let t_idx = start / tile_elems;
+                    let col_start = t_idx * tile_w;
+                    let col_end = (col_start + tile_w).min(ps_s.len());
+                    run_flat_eff_tile(
+                        hyb,
+                        ks,
+                        chunk_levels,
+                        col_start,
+                        dst_tile,
+                        div_in,
+                        ug,
+                        &ps_s[col_start..col_end],
+                    );
+                });
             } else {
                 let (mut flat_tiles, tiles_per_row) = collect_strided_slice_tiles_mut(
                     &mut buf,
@@ -1997,67 +1957,37 @@ impl StreamingVerticalVelocityState {
                     n_inner,
                     tile_w,
                 )?;
-                if par {
-                    flat_tiles
-                        .par_chunks_exact_mut(chunk_levels)
-                        .enumerate()
-                        .for_each(|(tile_idx, rows)| {
-                            run_strided_eff_tile(
-                                tile_idx,
-                                tiles_per_row,
-                                rows,
-                                hyb,
-                                ps_s,
-                                div_in,
-                                ug,
-                                ks,
-                                chunk_levels,
-                                n_inner,
-                                tile_w,
-                            );
-                        });
-                } else {
-                    flat_tiles
-                        .chunks_exact_mut(chunk_levels)
-                        .enumerate()
-                        .for_each(|(tile_idx, rows)| {
-                            run_strided_eff_tile(
-                                tile_idx,
-                                tiles_per_row,
-                                rows,
-                                hyb,
-                                ps_s,
-                                div_in,
-                                ug,
-                                ks,
-                                chunk_levels,
-                                n_inner,
-                                tile_w,
-                            );
-                        });
-                }
+                par_chunks_mut(&mut flat_tiles, chunk_levels, par, |start, rows| {
+                    run_strided_eff_tile(
+                        start / chunk_levels,
+                        tiles_per_row,
+                        rows,
+                        hyb,
+                        ps_s,
+                        div_in,
+                        ug,
+                        ks,
+                        chunk_levels,
+                        n_inner,
+                        tile_w,
+                    );
+                });
             }
         } else {
             match div_in {
                 FloatSlice::F64(s) => {
                     if par {
-                        buf.par_chunks_mut(tile_w)
-                            .zip(s.par_chunks(tile_w))
-                            .for_each(|(dst, src)| dst.copy_from_slice(src));
+                        par_chunks_mut(&mut buf, tile_w, true, |start, dst| {
+                            dst.copy_from_slice(&s[start..start + dst.len()]);
+                        });
                     } else {
                         buf.copy_from_slice(s);
                     }
                 }
                 FloatSlice::F32(s) => {
-                    if par {
-                        buf.par_chunks_mut(tile_w)
-                            .zip(s.par_chunks(tile_w))
-                            .for_each(|(dst, src)| widen_f32_tile(dst, src));
-                    } else {
-                        buf.chunks_mut(tile_w)
-                            .zip(s.chunks(tile_w))
-                            .for_each(|(dst, src)| widen_f32_tile(dst, src));
-                    }
+                    par_chunks_mut(&mut buf, tile_w, par, |start, dst| {
+                        widen_f32_tile(dst, &s[start..start + dst.len()]);
+                    });
                 }
             }
         }
@@ -2438,7 +2368,7 @@ fn eval_hybrid_half_dp_deta(ak: &[f64], bk: &[f64], nlev: usize, kh: usize, ps_j
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn eval_hybrid_half_val<C: ThermoConstSource>(
+fn eval_hybrid_half_val(
     hyb: &HybridGeom,
     config: VerticalVelocityConfig,
     kh_glob: usize,
@@ -2448,7 +2378,7 @@ fn eval_hybrid_half_val<C: ThermoConstSource>(
     dps_dt: f64,
     t_h: f64,
     q_kh: Option<f64>,
-    thermo: C,
+    thermo: CustomThermo,
 ) -> f64 {
     match config.output {
         VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
@@ -2613,104 +2543,69 @@ fn emit_hybrid_chunk_impl(
         collect_seam_tiles_mut(prev_s, prev_ug, prev_t, prev_q, n_outer, n_inner, tile_w)?;
     if n_inner == 1 {
         let out_tiles = collect_flat_out_tiles_mut(out, tile_w * out_chunk_nlev);
-        if par {
-            seam_tiles
-                .into_par_iter()
-                .zip(out_tiles.into_par_iter())
-                .enumerate()
-                .try_for_each(|(t_idx, (seam_tile, out_tile))| {
-                    run_hybrid_flat_tile(
-                        t_idx,
-                        seam_tile,
-                        out_tile,
-                        hyb,
-                        ps_s,
-                        dlnps_dt,
-                        vc,
-                        has_zero_top,
-                        config,
-                        s_half_chunk,
-                        div_in,
-                        ug_in,
-                        t_in,
-                        q_in,
-                        ks,
-                        chunk_levels,
-                        s_chunk_nlev,
-                        out_chunk_nlev,
-                        is_first_chunk,
-                        is_last_chunk,
-                        tile_w,
-                        thermo,
-                    )
-                })?;
-        } else {
-            seam_tiles
-                .into_iter()
-                .zip(out_tiles)
-                .enumerate()
-                .try_for_each(|(t_idx, (seam_tile, out_tile))| {
-                    run_hybrid_flat_tile(
-                        t_idx,
-                        seam_tile,
-                        out_tile,
-                        hyb,
-                        ps_s,
-                        dlnps_dt,
-                        vc,
-                        has_zero_top,
-                        config,
-                        s_half_chunk,
-                        div_in,
-                        ug_in,
-                        t_in,
-                        q_in,
-                        ks,
-                        chunk_levels,
-                        s_chunk_nlev,
-                        out_chunk_nlev,
-                        is_first_chunk,
-                        is_last_chunk,
-                        tile_w,
-                        thermo,
-                    )
-                })?;
-        }
+        let jobs: Vec<_> = seam_tiles.into_iter().zip(out_tiles).enumerate().collect();
+        try_par_for_each_vec(jobs, par, |(t_idx, (seam_tile, out_tile))| {
+            run_hybrid_flat_tile(
+                t_idx,
+                seam_tile,
+                out_tile,
+                hyb,
+                ps_s,
+                dlnps_dt,
+                vc,
+                has_zero_top,
+                config,
+                s_half_chunk,
+                div_in,
+                ug_in,
+                t_in,
+                q_in,
+                ks,
+                chunk_levels,
+                s_chunk_nlev,
+                out_chunk_nlev,
+                is_first_chunk,
+                is_last_chunk,
+                tile_w,
+                thermo,
+            )
+        })?;
     } else {
         let (mut flat_out, tiles_per_row) =
             collect_strided_out_tiles_mut(out, n_outer, out_chunk_nlev, n_inner, tile_w)?;
         if par {
-            flat_out
-                .par_chunks_exact_mut(out_chunk_nlev)
-                .zip(seam_tiles.into_par_iter())
+            let jobs: Vec<_> = flat_out
+                .chunks_exact_mut(out_chunk_nlev)
+                .zip(seam_tiles)
                 .enumerate()
-                .try_for_each(|(tile_idx, (out_rows, seam_tile))| {
-                    run_hybrid_strided_tile(
-                        tile_idx,
-                        tiles_per_row,
-                        out_rows,
-                        seam_tile,
-                        hyb,
-                        ps_s,
-                        dlnps_dt,
-                        vc,
-                        has_zero_top,
-                        config,
-                        s_half_chunk,
-                        div_in,
-                        ug_in,
-                        t_in,
-                        q_in,
-                        ks,
-                        chunk_levels,
-                        s_chunk_nlev,
-                        is_first_chunk,
-                        is_last_chunk,
-                        n_inner,
-                        tile_w,
-                        thermo,
-                    )
-                })?;
+                .collect();
+            try_par_for_each_vec(jobs, true, |(tile_idx, (out_rows, seam_tile))| {
+                run_hybrid_strided_tile(
+                    tile_idx,
+                    tiles_per_row,
+                    out_rows,
+                    seam_tile,
+                    hyb,
+                    ps_s,
+                    dlnps_dt,
+                    vc,
+                    has_zero_top,
+                    config,
+                    s_half_chunk,
+                    div_in,
+                    ug_in,
+                    t_in,
+                    q_in,
+                    ks,
+                    chunk_levels,
+                    s_chunk_nlev,
+                    is_first_chunk,
+                    is_last_chunk,
+                    n_inner,
+                    tile_w,
+                    thermo,
+                )
+            })?;
         } else {
             flat_out
                 .chunks_exact_mut(out_chunk_nlev)
@@ -3190,86 +3085,57 @@ fn emit_pressure_chunk_impl(
     )?;
     if n_inner == 1 {
         let out_tiles = collect_flat_out_tiles_mut(out, tile_w * out_chunk_nlev);
-        if par {
-            seam_tiles
-                .into_par_iter()
-                .zip(out_tiles.into_par_iter())
-                .enumerate()
-                .try_for_each(|(t_idx, (seam_tile, out_tile))| {
-                    run_pressure_flat_tile(
-                        t_idx,
-                        seam_tile,
-                        out_tile,
-                        p1d,
-                        config,
-                        s_half_chunk,
-                        t_in,
-                        q_in,
-                        ks,
-                        chunk_levels,
-                        s_chunk_nlev,
-                        out_chunk_nlev,
-                        is_first_chunk,
-                        is_last_chunk,
-                        tile_w,
-                        thermo,
-                    )
-                })?;
-        } else {
-            seam_tiles
-                .into_iter()
-                .zip(out_tiles)
-                .enumerate()
-                .try_for_each(|(t_idx, (seam_tile, out_tile))| {
-                    run_pressure_flat_tile(
-                        t_idx,
-                        seam_tile,
-                        out_tile,
-                        p1d,
-                        config,
-                        s_half_chunk,
-                        t_in,
-                        q_in,
-                        ks,
-                        chunk_levels,
-                        s_chunk_nlev,
-                        out_chunk_nlev,
-                        is_first_chunk,
-                        is_last_chunk,
-                        tile_w,
-                        thermo,
-                    )
-                })?;
-        }
+        let jobs: Vec<_> = seam_tiles.into_iter().zip(out_tiles).enumerate().collect();
+        try_par_for_each_vec(jobs, par, |(t_idx, (seam_tile, out_tile))| {
+            run_pressure_flat_tile(
+                t_idx,
+                seam_tile,
+                out_tile,
+                p1d,
+                config,
+                s_half_chunk,
+                t_in,
+                q_in,
+                ks,
+                chunk_levels,
+                s_chunk_nlev,
+                out_chunk_nlev,
+                is_first_chunk,
+                is_last_chunk,
+                tile_w,
+                thermo,
+            )
+        })?;
     } else {
         let (mut flat_out, tiles_per_row) =
             collect_strided_out_tiles_mut(out, n_outer, out_chunk_nlev, n_inner, tile_w)?;
         if par {
-            flat_out
-                .par_chunks_exact_mut(out_chunk_nlev)
-                .zip(seam_tiles.into_par_iter())
+            let jobs: Vec<_> = flat_out
+                .chunks_exact_mut(out_chunk_nlev)
+                .zip(seam_tiles)
                 .enumerate()
-                .try_for_each(|(tile_idx, (out_rows, seam_tile))| {
-                    run_pressure_strided_tile(
-                        tile_idx,
-                        tiles_per_row,
-                        out_rows,
-                        seam_tile,
-                        p1d,
-                        config,
-                        s_half_chunk,
-                        t_in,
-                        q_in,
-                        ks,
-                        chunk_levels,
-                        s_chunk_nlev,
-                        is_first_chunk,
-                        is_last_chunk,
-                        n_inner,
-                        tile_w,
-                        thermo,
-                    )
-                })?;
+                .collect();
+            try_par_for_each_vec(jobs, true, |(tile_idx, (out_rows, seam_tile))| {
+                run_pressure_strided_tile(
+                    tile_idx,
+                    tiles_per_row,
+                    out_rows,
+                    seam_tile,
+                    p1d,
+                    config,
+                    s_half_chunk,
+                    t_in,
+                    q_in,
+                    ks,
+                    chunk_levels,
+                    s_chunk_nlev,
+                    is_first_chunk,
+                    is_last_chunk,
+                    n_inner,
+                    tile_w,
+                    thermo,
+                )
+            })?;
         } else {
             flat_out
                 .chunks_exact_mut(out_chunk_nlev)
@@ -5096,6 +4962,240 @@ mod tests {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_streaming_vertical_velocity_rejects_invalid_chunk_bounds() {
+        let ak_asc = [0.0, 2000.0, 5000.0, 10_000.0, 8000.0, 2000.0, 0.0];
+        let bk_asc = [0.0, 0.0, 0.05, 0.2, 0.5, 0.8, 1.0];
+        let ak_rev: Vec<f64> = ak_asc.iter().copied().rev().collect();
+        let bk_rev: Vec<f64> = bk_asc.iter().copied().rev().collect();
+        let nlev = 6_usize;
+        let tc = ThermodynamicConstants::default();
+        let cfg = VerticalVelocityConfig {
+            output: VerticalVelocityOutput::Omega,
+            level_location: LevelLocation::Half,
+            skipna: false,
+        };
+
+        for (n_outer, n_inner) in [(4_usize, 1_usize), (2_usize, 3_usize)] {
+            let ncol = n_outer * n_inner;
+            let ps: Vec<f64> = (0..ncol).map(|j| 100_000.0 - 400.0 * (j as f64)).collect();
+            let gx: Vec<f64> = (0..ncol).map(|j| 1.0e-7 * ((j as f64) + 1.0)).collect();
+            let gy: Vec<f64> = (0..ncol).map(|j| -1.5e-7 * ((j as f64) + 0.5)).collect();
+            let div_full: Vec<f64> = (0..ncol * nlev)
+                .map(|i| 1.0e-5 * ((i as f64) * 0.37).sin())
+                .collect();
+            let u_full: Vec<f64> = (0..ncol * nlev)
+                .map(|i| 5.0 + 0.2 * ((i as f64) * 0.29).cos())
+                .collect();
+            let v_full: Vec<f64> = (0..ncol * nlev)
+                .map(|i| -3.0 + 0.3 * ((i as f64) * 0.41).sin())
+                .collect();
+            let mut ug_full = vec![0.0_f64; ncol * nlev];
+            for o in 0..n_outer {
+                for k in 0..nlev {
+                    for i in 0..n_inner {
+                        let idx = (o * nlev + k) * n_inner + i;
+                        let col = o * n_inner + i;
+                        ug_full[idx] = u_full[idx] * gx[col] + v_full[idx] * gy[col];
+                    }
+                }
+            }
+
+            let slice_chunk = |src: &[f64], ks: usize, ke: usize| -> Vec<f64> {
+                let cl = ke - ks;
+                let mut out = vec![0.0_f64; n_outer * cl * n_inner];
+                for o in 0..n_outer {
+                    let s_off = (o * nlev + ks) * n_inner;
+                    let d_off = o * cl * n_inner;
+                    out[d_off..d_off + cl * n_inner]
+                        .copy_from_slice(&src[s_off..s_off + cl * n_inner]);
+                }
+                out
+            };
+
+            for is_forward in [true, false] {
+                let (ak, bk) = if is_forward {
+                    (ak_asc.as_slice(), bk_asc.as_slice())
+                } else {
+                    (ak_rev.as_slice(), bk_rev.as_slice())
+                };
+
+                // Compute single-chunk reference surface pressure tendency.
+                let mut ref_state = StreamingVerticalVelocityState::new_hybrid(
+                    n_outer, nlev, n_inner, ak, bk, &ps, None, cfg, tc,
+                )
+                .unwrap();
+                let _ = ref_state
+                    .update_chunk(
+                        &div_full,
+                        Some(ug_full.as_slice()),
+                        None,
+                        None,
+                        nlev,
+                        Some(0),
+                        Some(nlev),
+                    )
+                    .unwrap();
+                let ref_dps = ref_state.finalize_surface_pressure_tendency().unwrap();
+
+                for use_fused in [false, true] {
+                    let mut state = StreamingVerticalVelocityState::new_hybrid(
+                        n_outer, nlev, n_inner, ak, bk, &ps, None, cfg, tc,
+                    )
+                    .unwrap();
+
+                    let call_chunk = |st: &mut StreamingVerticalVelocityState,
+                                      cl: usize,
+                                      ks: Option<usize>,
+                                      ke: Option<usize>,
+                                      div_c: &[f64],
+                                      ug_c: &[f64],
+                                      u_c: &[f64],
+                                      v_c: &[f64]|
+                     -> Result<Vec<f64>> {
+                        if use_fused {
+                            st.update_chunk_fused(
+                                div_c,
+                                FusedUGradLnps {
+                                    u: u_c,
+                                    v: v_c,
+                                    grad_lnps_x: &gx,
+                                    grad_lnps_y: &gy,
+                                },
+                                None,
+                                None,
+                                cl,
+                                ks,
+                                ke,
+                            )
+                        } else {
+                            st.update_chunk(div_c, Some(ug_c), None, None, cl, ks, ke)
+                        }
+                    };
+
+                    let div2 = slice_chunk(&div_full, 0, 2);
+                    let ug2 = slice_chunk(&ug_full, 0, 2);
+                    let u2 = slice_chunk(&u_full, 0, 2);
+                    let v2 = slice_chunk(&v_full, 0, 2);
+
+                    // Invalid initial chunks: k_start >= nlev, overflowing k_start, non-contiguous.
+                    let invalid_initial = [
+                        (Some(nlev), None),
+                        (Some(nlev), Some(nlev + 2)),
+                        (Some(nlev + 3), None),
+                        (Some(usize::MAX), None),
+                        (Some(usize::MAX - 1), None),
+                        (Some(usize::MAX), Some(2)),
+                        (Some(1), Some(3)),
+                    ];
+                    for (ks, ke) in invalid_initial {
+                        let err =
+                            call_chunk(&mut state, 2, ks, ke, &div2, &ug2, &u2, &v2).unwrap_err();
+                        assert!(
+                            matches!(err, FullposError::InvalidArgument(_)),
+                            "expected InvalidArgument for initial bounds ({ks:?}, {ke:?}), forward={is_forward}, fused={use_fused}, n_inner={n_inner}, got {err:?}"
+                        );
+                    }
+
+                    // Oversized chunk (ks + chunk_levels > nlev) before any progress.
+                    let div7 = vec![0.0_f64; ncol * (nlev + 1)];
+                    let ug7 = vec![0.0_f64; ncol * (nlev + 1)];
+                    let u7 = vec![0.0_f64; ncol * (nlev + 1)];
+                    let v7 = vec![0.0_f64; ncol * (nlev + 1)];
+                    let err_oversized =
+                        call_chunk(&mut state, nlev + 1, None, None, &div7, &ug7, &u7, &v7)
+                            .unwrap_err();
+                    assert!(matches!(err_oversized, FullposError::InvalidArgument(_)));
+
+                    // Feed first valid chunk [0, 2) (forward) or [4, 6) (reverse).
+                    let (first_ks, first_ke) = if is_forward { (0, 2) } else { (4, 6) };
+                    let d0 = slice_chunk(&div_full, first_ks, first_ke);
+                    let g0 = slice_chunk(&ug_full, first_ks, first_ke);
+                    let u0 = slice_chunk(&u_full, first_ks, first_ke);
+                    let v0 = slice_chunk(&v_full, first_ks, first_ke);
+                    let _ = call_chunk(
+                        &mut state,
+                        2,
+                        Some(first_ks),
+                        Some(first_ke),
+                        &d0,
+                        &g0,
+                        &u0,
+                        &v0,
+                    )
+                    .unwrap();
+
+                    // Mid-stream invalid chunks: oversized remaining (5 > 4), non-contiguous gap/overlap, overflowing k_start.
+                    let div5 = vec![0.0_f64; ncol * 5];
+                    let ug5 = vec![0.0_f64; ncol * 5];
+                    let u5 = vec![0.0_f64; ncol * 5];
+                    let v5 = vec![0.0_f64; ncol * 5];
+                    let err_mid_oversized =
+                        call_chunk(&mut state, 5, None, None, &div5, &ug5, &u5, &v5).unwrap_err();
+                    assert!(matches!(
+                        err_mid_oversized,
+                        FullposError::InvalidArgument(_)
+                    ));
+
+                    let mid_invalid = [
+                        (Some(first_ks), Some(first_ke)),
+                        (Some(3), Some(5)),
+                        (Some(nlev), None),
+                        (Some(usize::MAX), None),
+                    ];
+                    for (ks, ke) in mid_invalid {
+                        let err =
+                            call_chunk(&mut state, 2, ks, ke, &div2, &ug2, &u2, &v2).unwrap_err();
+                        assert!(
+                            matches!(err, FullposError::InvalidArgument(_)),
+                            "expected InvalidArgument for mid-stream bounds ({ks:?}, {ke:?}), got {err:?}"
+                        );
+                    }
+
+                    // Complete remaining valid chunks; state must be uncorrupted by rejected chunks.
+                    let rest_ranges = if is_forward {
+                        [(2, 4), (4, 6)]
+                    } else {
+                        [(2, 4), (0, 2)]
+                    };
+                    for (rks, rke) in rest_ranges {
+                        let dc = slice_chunk(&div_full, rks, rke);
+                        let gc = slice_chunk(&ug_full, rks, rke);
+                        let uc = slice_chunk(&u_full, rks, rke);
+                        let vc = slice_chunk(&v_full, rks, rke);
+                        let _ = call_chunk(&mut state, 2, Some(rks), Some(rke), &dc, &gc, &uc, &vc)
+                            .unwrap();
+                    }
+
+                    // Extra chunks after all nlev levels have been consumed (omitted and explicit bounds).
+                    for (ks, ke) in [
+                        (None, None),
+                        (Some(nlev), None),
+                        (Some(nlev), Some(nlev + 2)),
+                        (Some(0), Some(2)),
+                        (Some(usize::MAX), None),
+                    ] {
+                        let err =
+                            call_chunk(&mut state, 2, ks, ke, &div2, &ug2, &u2, &v2).unwrap_err();
+                        assert!(
+                            matches!(err, FullposError::InvalidArgument(_)),
+                            "expected InvalidArgument for extra chunk ({ks:?}, {ke:?}), got {err:?}"
+                        );
+                    }
+
+                    // Finalized result must still match reference exactly.
+                    let dps = state.finalize_surface_pressure_tendency().unwrap();
+                    for (idx, (&got, &expected)) in dps.iter().zip(ref_dps.iter()).enumerate() {
+                        assert!(
+                            (got - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+                            "dps mismatch after rejected chunks at idx={idx}: {got} vs {expected}"
+                        );
                     }
                 }
             }

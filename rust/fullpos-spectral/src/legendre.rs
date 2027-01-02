@@ -21,8 +21,8 @@
 
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
+use fullpos_core::streaming::{par_chunks_mut_2, par_chunks_mut_with_scratch, par_for_each_mut};
 use fullpos_core::{nspec2_for_truncation, FullposError, Result};
-use rayon::prelude::*;
 
 use crate::gauss::GaussianQuadrature;
 use crate::geometry::SpectralGeometry;
@@ -446,22 +446,15 @@ fn suleg_core(
         let count = lat1 - lat0;
 
         // 1. Evaluate Belousov triangles for this tile of northern-hemisphere latitudes.
-        if use_par {
-            tile_tris[..count]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(offset, tri)| {
-                    let mut cos_k = vec![0.0_f64; insmax + 1];
-                    let mut sin_k = vec![0.0_f64; insmax + 1];
-                    coeffs.eval_triangle(quad.mu[lat0 + offset], tri, &mut cos_k, &mut sin_k);
-                });
-        } else {
-            let mut cos_k = vec![0.0_f64; insmax + 1];
-            let mut sin_k = vec![0.0_f64; insmax + 1];
-            for (offset, tri) in tile_tris[..count].iter_mut().enumerate() {
-                coeffs.eval_triangle(quad.mu[lat0 + offset], tri, &mut cos_k, &mut sin_k);
-            }
-        }
+        par_chunks_mut_with_scratch(
+            &mut tile_tris[..count],
+            1,
+            use_par,
+            || (vec![0.0_f64; insmax + 1], vec![0.0_f64; insmax + 1]),
+            |offset, chunk, (cos_k, sin_k)| {
+                coeffs.eval_triangle(quad.mu[lat0 + offset], &mut chunk[0], cos_k, sin_k);
+            },
+        );
 
         // 2. Scatter tile rows into per-m symmetric and antisymmetric matrices in parallel over m.
         let tris_slice = &tile_tris[..count];
@@ -493,19 +486,9 @@ fn suleg_core(
             }
         };
 
-        if use_par {
-            sym_blocks
-                .par_iter_mut()
-                .zip(asym_blocks.par_iter_mut())
-                .enumerate()
-                .for_each(scatter_m);
-        } else {
-            sym_blocks
-                .iter_mut()
-                .zip(asym_blocks.iter_mut())
-                .enumerate()
-                .for_each(scatter_m);
-        }
+        par_chunks_mut_2(&mut sym_blocks, &mut asym_blocks, 1, use_par, |m, s, a| {
+            scatter_m((m, (&mut s[0], &mut a[0])));
+        });
 
         lat0 = lat1;
     }
@@ -581,20 +564,15 @@ pub(crate) fn eval_legendre_on_mus(mus: &[f64], max_m: usize, max_deg: usize) ->
         let lat1 = (lat0 + tile_cap).min(nlat);
         let count = lat1 - lat0;
 
-        if use_par {
-            tile_tris[..count].par_iter_mut().enumerate().for_each_init(
-                || (vec![0.0_f64; max_deg + 1], vec![0.0_f64; max_deg + 1]),
-                |(cos_k, sin_k), (offset, tri)| {
-                    coeffs.eval_triangle(mus[lat0 + offset], tri, cos_k, sin_k);
-                },
-            );
-        } else {
-            let mut cos_k = vec![0.0_f64; max_deg + 1];
-            let mut sin_k = vec![0.0_f64; max_deg + 1];
-            for (offset, tri) in tile_tris[..count].iter_mut().enumerate() {
-                coeffs.eval_triangle(mus[lat0 + offset], tri, &mut cos_k, &mut sin_k);
-            }
-        }
+        par_chunks_mut_with_scratch(
+            &mut tile_tris[..count],
+            1,
+            use_par,
+            || (vec![0.0_f64; max_deg + 1], vec![0.0_f64; max_deg + 1]),
+            |offset, chunk, (cos_k, sin_k)| {
+                coeffs.eval_triangle(mus[lat0 + offset], &mut chunk[0], cos_k, sin_k);
+            },
+        );
 
         let tris_slice = &tile_tris[..count];
         let scatter_m = |(m, mat): (usize, &mut Mat<f64>)| {
@@ -607,11 +585,7 @@ pub(crate) fn eval_legendre_on_mus(mus: &[f64], max_m: usize, max_deg: usize) ->
             }
         };
 
-        if use_par {
-            blocks.par_iter_mut().enumerate().for_each(scatter_m);
-        } else {
-            blocks.iter_mut().enumerate().for_each(scatter_m);
-        }
+        par_for_each_mut(&mut blocks, use_par, |m, mat| scatter_m((m, mat)));
 
         lat0 = lat1;
     }
@@ -653,20 +627,15 @@ pub(crate) fn eval_legendre_split_nh(
         let lat1 = (lat0 + tile_cap).min(ndgnh);
         let count = lat1 - lat0;
 
-        if use_par {
-            tile_tris[..count].par_iter_mut().enumerate().for_each_init(
-                || (vec![0.0_f64; max_deg + 1], vec![0.0_f64; max_deg + 1]),
-                |(cos_k, sin_k), (offset, tri)| {
-                    coeffs.eval_triangle(mus_nh[lat0 + offset], tri, cos_k, sin_k);
-                },
-            );
-        } else {
-            let mut cos_k = vec![0.0_f64; max_deg + 1];
-            let mut sin_k = vec![0.0_f64; max_deg + 1];
-            for (offset, tri) in tile_tris[..count].iter_mut().enumerate() {
-                coeffs.eval_triangle(mus_nh[lat0 + offset], tri, &mut cos_k, &mut sin_k);
-            }
-        }
+        par_chunks_mut_with_scratch(
+            &mut tile_tris[..count],
+            1,
+            use_par,
+            || (vec![0.0_f64; max_deg + 1], vec![0.0_f64; max_deg + 1]),
+            |offset, chunk, (cos_k, sin_k)| {
+                coeffs.eval_triangle(mus_nh[lat0 + offset], &mut chunk[0], cos_k, sin_k);
+            },
+        );
 
         let tris_slice = &tile_tris[..count];
         let scatter_m = |(m, (sym, asym)): (usize, (&mut Mat<f64>, &mut Mat<f64>))| {
@@ -683,19 +652,9 @@ pub(crate) fn eval_legendre_split_nh(
             }
         };
 
-        if use_par {
-            sym_blocks
-                .par_iter_mut()
-                .zip(asym_blocks.par_iter_mut())
-                .enumerate()
-                .for_each(scatter_m);
-        } else {
-            sym_blocks
-                .iter_mut()
-                .zip(asym_blocks.iter_mut())
-                .enumerate()
-                .for_each(scatter_m);
-        }
+        par_chunks_mut_2(&mut sym_blocks, &mut asym_blocks, 1, use_par, |m, s, a| {
+            scatter_m((m, (&mut s[0], &mut a[0])));
+        });
 
         lat0 = lat1;
     }

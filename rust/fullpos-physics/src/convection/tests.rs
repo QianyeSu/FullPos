@@ -22,7 +22,7 @@ use super::{
 use crate::moist_thermo::{
     cuadjtq_conv_point, foealfcu_with_span, satur_conv_with_tc, CuadjtqMode, SaturFlag,
 };
-use fullpos_core::thermo_constants::DefaultThermo;
+use fullpos_core::thermo_constants::default_custom_thermo;
 
 fn build_sounding_grid(
     nlev: usize,
@@ -61,7 +61,7 @@ fn build_sounding_grid(
             false,
             38.0,
             1.0 / 38.0,
-            DefaultThermo,
+            default_custom_thermo(),
         );
         q[k] = if k == nlev - 1 {
             q_sfc
@@ -186,7 +186,7 @@ fn cuinin_env_init_supports_nonlinear_ldphylin_f32_and_errors() {
                 false,
                 38.0,
                 1.0 / 38.0,
-                DefaultThermo,
+                default_custom_thermo(),
             )
         })
         .collect();
@@ -439,7 +439,7 @@ fn cubasen_and_vdfhghtn_cover_pbl_regimes_and_cloud_triggers() {
                 false,
                 38.0,
                 1.0 / 38.0,
-                DefaultThermo,
+                default_custom_thermo(),
             )
         })
         .collect();
@@ -616,7 +616,7 @@ fn cuascn_and_cuccdia_exercise_deep_shallow_midlevel_and_radiation() {
                     false,
                     38.0,
                     1.0 / 38.0,
-                    DefaultThermo,
+                    default_custom_thermo(),
                 );
                 if k >= nlev - 8 && k <= nlev - 5 {
                     0.92 * qs
@@ -645,7 +645,7 @@ fn cuascn_and_cuccdia_exercise_deep_shallow_midlevel_and_radiation() {
                 false,
                 38.0,
                 1.0 / 38.0,
-                DefaultThermo,
+                default_custom_thermo(),
             )
         })
         .collect();
@@ -1021,7 +1021,7 @@ fn cuascn_and_cuccdia_exercise_deep_shallow_midlevel_and_radiation() {
         false,
         38.0,
         1.0 / 38.0,
-        DefaultThermo,
+        default_custom_thermo(),
     );
 }
 
@@ -1809,7 +1809,7 @@ fn cubasen_and_cape_cin_cutoff_constants_validation_and_sensitivity() {
             false,
             38.0,
             1.0 / 38.0,
-            DefaultThermo,
+            default_custom_thermo(),
         );
         q[k] = if k >= nlev - 2 {
             0.017
@@ -1828,7 +1828,7 @@ fn cubasen_and_cape_cin_cutoff_constants_validation_and_sensitivity() {
                 false,
                 38.0,
                 1.0 / 38.0,
-                DefaultThermo,
+                default_custom_thermo(),
             )
         })
         .collect();
@@ -2180,7 +2180,7 @@ fn cubasen_and_cape_cin_cutoff_constants_validation_and_sensitivity() {
                 false,
                 38.0,
                 1.0 / 38.0,
-                DefaultThermo,
+                default_custom_thermo(),
             )
         })
         .collect();

@@ -19,7 +19,7 @@
 
 use core::f64::consts::PI;
 
-use rayon::prelude::*;
+use crate::streaming::{par_chunks_mut, STREAM_TILE_COLS};
 
 use crate::error::{FullposError, Result};
 
@@ -819,23 +819,22 @@ struct HealpixReorderPlan {
 )]
 fn build_healpix_lut(spec: HealpixGridSpec, ring_to_nested: bool) -> Vec<u32> {
     let np = spec.npoints;
-    if crate::streaming::should_parallelize(np) {
-        if ring_to_nested {
-            (0..np)
-                .into_par_iter()
-                .map(|n| spec.nest_to_ring(n) as u32)
-                .collect()
-        } else {
-            (0..np)
-                .into_par_iter()
-                .map(|r| spec.ring_to_nest(r) as u32)
-                .collect()
-        }
-    } else if ring_to_nested {
-        (0..np).map(|n| spec.nest_to_ring(n) as u32).collect()
+    let par = crate::streaming::should_parallelize(np);
+    let mut lut = vec![0_u32; np];
+    if ring_to_nested {
+        par_chunks_mut(&mut lut, STREAM_TILE_COLS * 4, par, |start, chunk| {
+            for (k, dst) in chunk.iter_mut().enumerate() {
+                *dst = spec.nest_to_ring(start.saturating_add(k)) as u32;
+            }
+        });
     } else {
-        (0..np).map(|r| spec.ring_to_nest(r) as u32).collect()
+        par_chunks_mut(&mut lut, STREAM_TILE_COLS * 4, par, |start, chunk| {
+            for (k, dst) in chunk.iter_mut().enumerate() {
+                *dst = spec.ring_to_nest(start.saturating_add(k)) as u32;
+            }
+        });
     }
+    lut
 }
 
 #[inline(never)]
@@ -897,36 +896,42 @@ fn reorder_width<W: Copy + Send + Sync>(
 
     // Single-field fast path: 0-byte LUT allocation, single direct write pass.
     if nfields == 1 {
-        return if plan.par {
-            if plan.ring_to_nested {
-                (0..np)
-                    .into_par_iter()
-                    .map(|n| values[spec.nest_to_ring(n)])
-                    .collect()
-            } else {
-                (0..np)
-                    .into_par_iter()
-                    .map(|r| values[spec.ring_to_nest(r)])
-                    .collect()
-            }
-        } else if plan.ring_to_nested {
-            (0..np).map(|n| values[spec.nest_to_ring(n)]).collect()
-        } else {
-            (0..np).map(|r| values[spec.ring_to_nest(r)]).collect()
+        let Some(&first) = values.first() else {
+            return Vec::new();
         };
+        let mut out = vec![first; np];
+        if plan.ring_to_nested {
+            par_chunks_mut(&mut out, STREAM_TILE_COLS * 4, plan.par, |start, chunk| {
+                for (k, dst) in chunk.iter_mut().enumerate() {
+                    *dst = values[spec.nest_to_ring(start + k)];
+                }
+            });
+        } else {
+            par_chunks_mut(&mut out, STREAM_TILE_COLS * 4, plan.par, |start, chunk| {
+                for (k, dst) in chunk.iter_mut().enumerate() {
+                    *dst = values[spec.ring_to_nest(start + k)];
+                }
+            });
+        }
+        return out;
     }
 
     // Multi-field path with precomputed `u32` LUT.
     if let Some(lut) = plan.lut.as_deref() {
         if plan.par {
-            return (0..expected)
-                .into_par_iter()
-                .map(|idx| {
+            let Some(&first) = values.first() else {
+                return Vec::new();
+            };
+            let mut out = vec![first; expected];
+            par_chunks_mut(&mut out, STREAM_TILE_COLS * 4, true, |start, chunk| {
+                for (k, dst) in chunk.iter_mut().enumerate() {
+                    let idx = start + k;
                     let f = idx / np;
                     let i = idx - f * np;
-                    values[f * np + lut[i] as usize]
-                })
-                .collect();
+                    *dst = values[f * np + lut[i] as usize];
+                }
+            });
+            return out;
         }
         let mut out = Vec::with_capacity(expected);
         for f in 0..nfields {
@@ -948,7 +953,16 @@ fn reorder_width<W: Copy + Send + Sync>(
         values[f * np + src_idx]
     };
     if plan.par {
-        (0..expected).into_par_iter().map(map_idx).collect()
+        let Some(&first) = values.first() else {
+            return Vec::new();
+        };
+        let mut out = vec![first; expected];
+        par_chunks_mut(&mut out, STREAM_TILE_COLS * 4, true, |start, chunk| {
+            for (k, dst) in chunk.iter_mut().enumerate() {
+                *dst = map_idx(start + k);
+            }
+        });
+        out
     } else {
         (0..expected).map(map_idx).collect()
     }

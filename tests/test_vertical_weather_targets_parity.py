@@ -306,7 +306,7 @@ def test_issue_274_nan_propagation_fpsaturcap_ppthpw_ppltw_ppltp(
     assert np.isnan(tp[0, 0])
 
     # 4. PPLTP via potential_vorticity_pressures
-    ak4 = np.array([0.0, 10000.0, 30000.0, 60000.0, 0.0], dtype=np.float64)
+    ak4 = np.array([0.0, 10000.0, 30000.0, 20000.0, 0.0], dtype=np.float64)
     bk4 = np.array([0.0, 0.0, 0.2, 0.6, 1.0], dtype=np.float64)
     pv = np.array(
         [[3.0, np.nan, 1.0, 0.5], [np.nan, np.nan, np.nan, np.nan]], dtype=np.float64

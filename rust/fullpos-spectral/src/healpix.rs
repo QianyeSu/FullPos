@@ -26,11 +26,14 @@ use std::sync::{Arc, OnceLock};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
 use fullpos_core::constants::RA;
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_with_scratch, par_map_collect, try_par_chunks_mut_with_scratch,
+    try_par_for_each_vec_with_scratch, try_par_map_collect_with_scratch,
+};
 use fullpos_core::{
     nspec2_for_truncation, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder, Result,
 };
 use num_complex::Complex64;
-use rayon::prelude::*;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
 use crate::engine::{
@@ -365,14 +368,9 @@ impl HealpixSpectralCore {
             )));
         }
         let _ = self.ring_to_nest_u32.get_or_init(|| {
-            if should_parallelize(npix) {
-                (0..npix)
-                    .into_par_iter()
-                    .map(|r| spec.ring_to_nest(r) as u32)
-                    .collect()
-            } else {
-                (0..npix).map(|r| spec.ring_to_nest(r) as u32).collect()
-            }
+            par_map_collect(npix, 4_096, should_parallelize(npix), |r| {
+                spec.ring_to_nest(r) as u32
+            })
         });
         Ok(())
     }
@@ -839,17 +837,9 @@ impl HealpixSpectralPlan {
                     }
                 }
             };
-        if use_par {
-            orig_bins
-                .par_iter_mut()
-                .enumerate()
-                .for_each_init(Vec::new, process_ring);
-        } else {
-            let mut spec_buf = Vec::new();
-            for item in orig_bins.iter_mut().enumerate() {
-                process_ring(&mut spec_buf, item);
-            }
-        }
+        par_chunks_mut_with_scratch(orig_bins, 1, use_par, Vec::new, |jgl, slice, spec_buf| {
+            process_ring(spec_buf, (jgl, &mut slice[0]));
+        });
     }
 
     /// Fourier-space Richardson residual (`res_bins = orig_bins - fold_twiddle(fourier_by_m)`)
@@ -886,18 +876,9 @@ impl HealpixSpectralPlan {
                 }
             }
         };
-        if use_par {
-            orig_bins
-                .par_iter()
-                .zip(res_bins.par_iter_mut())
-                .enumerate()
-                .for_each_init(Vec::new, process_ring);
-        } else {
-            let mut spec_buf = Vec::new();
-            for item in orig_bins.iter().zip(res_bins.iter_mut()).enumerate() {
-                process_ring(&mut spec_buf, item);
-            }
-        }
+        par_chunks_mut_with_scratch(res_bins, 1, use_par, Vec::new, |jgl, slice, spec_buf| {
+            process_ring(spec_buf, (jgl, (&orig_bins[jgl], &mut slice[0])));
+        });
     }
 
     #[inline]
@@ -977,10 +958,13 @@ impl HealpixSpectralPlan {
             }
 
             if chunk_nfld >= 2 * fullpos_core::active_rayon_threads() {
-                return out_gp
-                    .par_chunks_exact_mut(npix)
-                    .enumerate()
-                    .try_for_each_init(HpFtinvRingScratch::default, |scratch, (f, field_out)| {
+                return try_par_chunks_mut_with_scratch(
+                    out_gp,
+                    npix,
+                    true,
+                    HpFtinvRingScratch::default,
+                    |start, field_out, scratch| {
+                        let f = start / npix;
                         for jgl in 0..nrings {
                             let (nlon, scale) = self.ftinv_ring_to_f64(
                                 fourier_by_m,
@@ -998,7 +982,8 @@ impl HealpixSpectralPlan {
                             );
                         }
                         Ok(())
-                    });
+                    },
+                );
             }
 
             let mut rings = Vec::with_capacity(chunk_nfld * nrings);
@@ -1016,9 +1001,11 @@ impl HealpixSpectralPlan {
                     rest = tail;
                 }
             }
-            return rings.into_par_iter().try_for_each_init(
+            return try_par_for_each_vec_with_scratch(
+                rings,
+                true,
                 HpFtinvRingScratch::default,
-                |scratch, (src_f, jgl, ring_out)| {
+                |(src_f, jgl, ring_out), scratch| {
                     let (nlon, scale) =
                         self.ftinv_ring_to_f64(fourier_by_m, src_f, scale_racthe, jgl, scratch)?;
                     Self::write_ring_out(ring_out, &scratch.ring_f64[..nlon], scale_racthe, scale);
@@ -1029,10 +1016,13 @@ impl HealpixSpectralPlan {
 
         // Nested-ordered output: fuse scatter per field with zero full-cube Ring duplicate.
         if use_par && chunk_nfld > 1 {
-            out_gp
-                .par_chunks_exact_mut(npix)
-                .enumerate()
-                .try_for_each_init(HpFtinvRingScratch::default, |scratch, (f, field_out)| {
+            try_par_chunks_mut_with_scratch(
+                out_gp,
+                npix,
+                true,
+                HpFtinvRingScratch::default,
+                |start, field_out, scratch| {
+                    let f = start / npix;
                     for jgl in 0..nrings {
                         let (nlon, scale) = self.ftinv_ring_to_f64(
                             fourier_by_m,
@@ -1051,7 +1041,8 @@ impl HealpixSpectralPlan {
                         );
                     }
                     Ok(())
-                })
+                },
+            )
         } else if use_par && chunk_nfld == 1 {
             let mut ring_tmp = vec![T::ZERO; npix];
             self.ftinv_from_m_chunk(
@@ -1139,40 +1130,39 @@ impl HealpixSpectralPlan {
             }
 
             if cnt >= fullpos_core::active_rayon_threads() {
-                return out_u
-                    .par_chunks_exact_mut(npix)
-                    .zip(out_v.par_chunks_exact_mut(npix))
+                let pairs: Vec<(usize, &mut [T], &mut [T])> = out_u
+                    .chunks_exact_mut(npix)
+                    .zip(out_v.chunks_exact_mut(npix))
                     .enumerate()
-                    .try_for_each_init(
-                        HpFtinvRingScratch::default,
-                        |scratch, (f, (u_field, v_field))| {
-                            for jgl in 0..nrings {
-                                let row_start = self.core.ring_offsets[jgl];
-                                let (nlon, scale) =
-                                    self.ftinv_ring_to_f64(fourier_by_m, f, true, jgl, scratch)?;
-                                Self::write_ring_out(
-                                    &mut u_field[row_start..row_start + nlon],
-                                    &scratch.ring_f64[..nlon],
-                                    true,
-                                    scale,
-                                );
-                                let (_, scale_v) = self.ftinv_ring_to_f64(
-                                    fourier_by_m,
-                                    cnt + f,
-                                    true,
-                                    jgl,
-                                    scratch,
-                                )?;
-                                Self::write_ring_out(
-                                    &mut v_field[row_start..row_start + nlon],
-                                    &scratch.ring_f64[..nlon],
-                                    true,
-                                    scale_v,
-                                );
-                            }
-                            Ok(())
-                        },
-                    );
+                    .map(|(f, (u_f, v_f))| (f, u_f, v_f))
+                    .collect();
+                return try_par_for_each_vec_with_scratch(
+                    pairs,
+                    true,
+                    HpFtinvRingScratch::default,
+                    |(f, u_field, v_field), scratch| {
+                        for jgl in 0..nrings {
+                            let row_start = self.core.ring_offsets[jgl];
+                            let (nlon, scale) =
+                                self.ftinv_ring_to_f64(fourier_by_m, f, true, jgl, scratch)?;
+                            Self::write_ring_out(
+                                &mut u_field[row_start..row_start + nlon],
+                                &scratch.ring_f64[..nlon],
+                                true,
+                                scale,
+                            );
+                            let (_, scale_v) =
+                                self.ftinv_ring_to_f64(fourier_by_m, cnt + f, true, jgl, scratch)?;
+                            Self::write_ring_out(
+                                &mut v_field[row_start..row_start + nlon],
+                                &scratch.ring_f64[..nlon],
+                                true,
+                                scale_v,
+                            );
+                        }
+                        Ok(())
+                    },
+                );
             }
 
             let mut rings = Vec::with_capacity(cnt * nrings);
@@ -1197,9 +1187,11 @@ impl HealpixSpectralPlan {
                     rest_v = tv;
                 }
             }
-            return rings.into_par_iter().try_for_each_init(
+            return try_par_for_each_vec_with_scratch(
+                rings,
+                true,
                 HpFtinvRingScratch::default,
-                |scratch, (f, jgl, u_ring, v_ring)| {
+                |(f, jgl, u_ring, v_ring), scratch| {
                     let (nlon, scale) =
                         self.ftinv_ring_to_f64(fourier_by_m, f, true, jgl, scratch)?;
                     Self::write_ring_out(u_ring, &scratch.ring_f64[..nlon], true, scale);
@@ -1238,9 +1230,11 @@ impl HealpixSpectralPlan {
             for (f, v_field) in out_v.chunks_exact_mut(npix).enumerate() {
                 targets.push((cnt + f, v_field));
             }
-            targets.into_par_iter().try_for_each_init(
+            try_par_for_each_vec_with_scratch(
+                targets,
+                true,
                 HpFtinvRingScratch::default,
-                |scratch, (src_f, field_out)| scatter_field(scratch, src_f, field_out),
+                |(src_f, field_out), scratch| scatter_field(scratch, src_f, field_out),
             )
         } else {
             let mut scratch = HpFtinvRingScratch::default();
@@ -1337,17 +1331,13 @@ impl HealpixSpectralPlan {
             Ok(out_bins)
         };
 
-        if use_par {
-            (0..nrings)
-                .into_par_iter()
-                .map_init(HpFtdirRingScratch::default, transform_ring)
-                .collect()
-        } else {
-            let mut scratch = HpFtdirRingScratch::default();
-            (0..nrings)
-                .map(|jgl| transform_ring(&mut scratch, jgl))
-                .collect()
-        }
+        try_par_map_collect_with_scratch(
+            nrings,
+            1,
+            use_par,
+            HpFtdirRingScratch::default,
+            |jgl, scratch| transform_ring(scratch, jgl),
+        )
     }
 
     /// Direct scalar Legendre transform (`LEDIR`) from per-ring normalized bin-major FFT bins
@@ -1550,17 +1540,12 @@ impl HealpixSpectralPlan {
             }
         };
 
-        if use_par && chunk_nfld > 1 {
-            out_spec
-                .par_chunks_exact_mut(nspec2)
-                .enumerate()
-                .for_each(scatter_field);
-        } else {
-            out_spec
-                .chunks_exact_mut(nspec2)
-                .enumerate()
-                .for_each(scatter_field);
-        }
+        par_chunks_mut(
+            out_spec,
+            nspec2,
+            use_par && chunk_nfld > 1,
+            |start, chunk| scatter_field((start / nspec2, chunk)),
+        );
     }
 
     /// Synthesize scalar ECTRANS spectral coefficients `(nfld, nspec2)` onto this HEALPix grid

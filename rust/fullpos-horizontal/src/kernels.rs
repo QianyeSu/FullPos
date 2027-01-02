@@ -9,8 +9,8 @@
 //! - `extern/fullpos/upstream/arpifs/interpol/fpnear.F90`
 //! - `legacy/src/_fpint_wrappers.F90`
 
+use fullpos_core::streaming::try_par_chunks_mut;
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::plan::should_parallelize;
 use crate::suhow::fpnear_spiral_coords;
@@ -379,15 +379,12 @@ pub fn fpint4_kernel<T: FullposFloat>(inputs: &Fpint4Inputs<'_, T>) -> Result<Ve
         Ok(())
     };
 
-    if kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)) {
-        prow.par_chunks_mut(kfproma)
-            .enumerate()
-            .try_for_each(|(jf, col)| run_field(jf, col))?;
-    } else {
-        for (jf, col) in prow.chunks_mut(kfproma).enumerate() {
-            run_field(jf, col)?;
-        }
-    }
+    try_par_chunks_mut(
+        &mut prow,
+        kfproma,
+        kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)),
+        |start, col| run_field(start / kfproma, col),
+    )?;
 
     Ok(prow)
 }
@@ -616,15 +613,12 @@ pub fn fpint12_kernel<T: FullposFloat>(inputs: &Fpint12Inputs<'_, T>) -> Result<
         Ok(())
     };
 
-    if kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)) {
-        prow.par_chunks_mut(kfproma)
-            .enumerate()
-            .try_for_each(|(jf, col)| run_field(jf, col))?;
-    } else {
-        for (jf, col) in prow.chunks_mut(kfproma).enumerate() {
-            run_field(jf, col)?;
-        }
-    }
+    try_par_chunks_mut(
+        &mut prow,
+        kfproma,
+        kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)),
+        |start, col| run_field(start / kfproma, col),
+    )?;
 
     Ok(prow)
 }
@@ -726,15 +720,12 @@ pub fn fpint4x_kernel<T: FullposFloat>(inputs: &Fpint4xInputs<'_, T>) -> Result<
         Ok(())
     };
 
-    if kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)) {
-        prow.par_chunks_mut(kfproma)
-            .enumerate()
-            .try_for_each(|(jf, col)| run_field(jf, col))?;
-    } else {
-        for (jf, col) in prow.chunks_mut(kfproma).enumerate() {
-            run_field(jf, col)?;
-        }
-    }
+    try_par_chunks_mut(
+        &mut prow,
+        kfproma,
+        kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)),
+        |start, col| run_field(start / kfproma, col),
+    )?;
 
     Ok(prow)
 }
@@ -827,15 +818,12 @@ pub fn fpavg_kernel<T: FullposFloat>(inputs: &HaloKernelInputs<'_, T>) -> Result
         Ok(())
     };
 
-    if kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)) {
-        prow.par_chunks_mut(kfproma)
-            .enumerate()
-            .try_for_each(|(jf, col)| run_field(jf, col))?;
-    } else {
-        for (jf, col) in prow.chunks_mut(kfproma).enumerate() {
-            run_field(jf, col)?;
-        }
-    }
+    try_par_chunks_mut(
+        &mut prow,
+        kfproma,
+        kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)),
+        |start, col| run_field(start / kfproma, col),
+    )?;
 
     Ok(prow)
 }
@@ -891,15 +879,12 @@ pub fn fpnear_kernel<T: FullposFloat>(inputs: &HaloKernelInputs<'_, T>) -> Resul
         Ok(())
     };
 
-    if kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)) {
-        prow.par_chunks_mut(kfproma)
-            .enumerate()
-            .try_for_each(|(jf, col)| run_field(jf, col))?;
-    } else {
-        for (jf, col) in prow.chunks_mut(kfproma).enumerate() {
-            run_field(jf, col)?;
-        }
-    }
+    try_par_chunks_mut(
+        &mut prow,
+        kfproma,
+        kfields > 1 && should_parallelize(kfproma.saturating_mul(kfields)),
+        |start, col| run_field(start / kfproma, col),
+    )?;
 
     Ok(prow)
 }

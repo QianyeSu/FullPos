@@ -42,8 +42,9 @@
 use core::f64::consts::FRAC_PI_2;
 use std::sync::{Arc, OnceLock};
 
+use fullpos_core::streaming::{par_chunks_mut, par_chunks_mut_with_scratch, par_map_collect};
 use fullpos_core::{runtime_config, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
+use rayon::slice::ParallelSliceMut;
 
 use crate::digest::Digest256;
 use crate::nonlinear::heaviest_weight_index;
@@ -58,7 +59,7 @@ use crate::spatial::{
     approx_eq_d2, chord_m_to_unit_chord2, latlon_to_unit_xyz, unit_chord2_to_chord_m, KdScratch,
     SphereKdTree, EARTH_RADIUS_M,
 };
-use crate::weights::eval_csr_row_missing;
+use crate::weights::{eval_csr_row_missing, eval_csr_row_missing_is_stable, RENORM_WSUM_REL_EPS};
 
 /// Earth radius squared [m^2] for exact MIR `Point3::distance2` scaling.
 const EARTH_RADIUS_M2: f64 = EARTH_RADIUS_M * EARTH_RADIUS_M;
@@ -1565,10 +1566,12 @@ impl KnnPlan {
             };
 
             if let Some(tile) = adaptive_build_tile(n_tgt, n_src) {
-                map.par_chunks_mut(tile).enumerate().for_each_init(
+                par_chunks_mut_with_scratch(
+                    &mut map,
+                    tile,
+                    true,
                     KnnBuildScratch::new,
-                    |scratch, (c_idx, chunk)| {
-                        let base = c_idx * tile;
+                    |base, chunk, scratch| {
                         for (k, slot) in chunk.iter_mut().enumerate() {
                             *slot = eval_unit(base + k, scratch);
                         }
@@ -1643,18 +1646,18 @@ impl KnnPlan {
                     }
                 };
                 if let Some(tile) = adaptive_build_tile(n_tgt, n_src) {
-                    col_idx
-                        .par_chunks_mut(tile * k_eff)
-                        .enumerate()
-                        .for_each_init(
-                            || (KdScratch::new(), Vec::with_capacity(k_eff)),
-                            |(kd, closest), (c_idx, chunk)| {
-                                let base = c_idx * tile;
-                                for (i, row_out) in chunk.chunks_exact_mut(k_eff).enumerate() {
-                                    fill_k_row(base + i, row_out, kd, closest);
-                                }
-                            },
-                        );
+                    par_chunks_mut_with_scratch(
+                        &mut col_idx,
+                        tile * k_eff,
+                        true,
+                        || (KdScratch::new(), Vec::with_capacity(k_eff)),
+                        |start, chunk, (kd, closest)| {
+                            let base = start / k_eff;
+                            for (i, row_out) in chunk.chunks_exact_mut(k_eff).enumerate() {
+                                fill_k_row(base + i, row_out, kd, closest);
+                            }
+                        },
+                    );
                 } else {
                     let mut kd = KdScratch::new();
                     let mut closest = Vec::with_capacity(k_eff);
@@ -1721,14 +1724,11 @@ impl KnnPlan {
             };
             let slabs: Vec<UniformSlab> = if let Some(tile) = adaptive_build_tile(n_tgt, n_src) {
                 let n_tiles = n_tgt.div_ceil(tile);
-                (0..n_tiles)
-                    .into_par_iter()
-                    .map(|idx| {
-                        let s = idx * tile;
-                        let e = (s + tile).min(n_tgt);
-                        build_u_slab(s, e)
-                    })
-                    .collect()
+                par_map_collect(n_tiles, 1, true, |idx| {
+                    let s = idx * tile;
+                    let e = (s + tile).min(n_tgt);
+                    build_u_slab(s, e)
+                })
             } else {
                 vec![build_u_slab(0, n_tgt)]
             };
@@ -1849,14 +1849,11 @@ impl KnnPlan {
 
         let mut slabs: Vec<Slab> = if let Some(tile) = adaptive_build_tile(n_tgt, n_src) {
             let n_tiles = n_tgt.div_ceil(tile);
-            (0..n_tiles)
-                .into_par_iter()
-                .map(|idx| {
-                    let s = idx * tile;
-                    let e = (s + tile).min(n_tgt);
-                    build_slab(s, e)
-                })
-                .collect()
+            par_map_collect(n_tiles, 1, true, |idx| {
+                let s = idx * tile;
+                let e = (s + tile).min(n_tgt);
+                build_slab(s, e)
+            })
         } else {
             vec![build_slab(0, n_tgt)]
         };
@@ -1999,9 +1996,7 @@ impl KnnPlan {
                 };
                 if parallelize_inner {
                     if let Some(tile) = adaptive_linear_tile(self.n_tgt) {
-                        out.par_chunks_mut(tile)
-                            .enumerate()
-                            .for_each(|(c_idx, chunk)| eval_range(c_idx * tile, chunk));
+                        par_chunks_mut(out, tile, true, eval_range);
                     } else {
                         eval_range(0, out);
                     }
@@ -2075,9 +2070,7 @@ impl KnnPlan {
                 };
                 if parallelize_inner {
                     if let Some(tile) = adaptive_csr_tile(self.n_tgt, col_idx.len()) {
-                        out.par_chunks_mut(tile)
-                            .enumerate()
-                            .for_each(|(c_idx, chunk)| eval_range(c_idx * tile, chunk));
+                        par_chunks_mut(out, tile, true, eval_range);
                     } else {
                         eval_range(0, out);
                     }
@@ -2177,10 +2170,28 @@ impl KnnPlan {
                                     *dst = T::from_f64(acc);
                                 } else {
                                     let n_entries = end - start;
-                                    let force_nan = n_missing == n_entries
+                                    let bad_wsum = if n_missing == n_entries
                                         || (check_heaviest && heaviest_missing)
-                                        || wsum.abs() <= 1.0e-15;
-                                    *dst = if force_nan {
+                                        || !wsum.is_finite()
+                                        || wsum <= 0.0
+                                    {
+                                        true
+                                    } else {
+                                        let mut total_abs = 0.0_f64;
+                                        for &w in &weights[start..end] {
+                                            total_abs += w.abs();
+                                        }
+                                        !(total_abs.is_finite()
+                                            && wsum > RENORM_WSUM_REL_EPS * total_abs)
+                                            && !eval_csr_row_missing_is_stable(
+                                                wsum,
+                                                src,
+                                                Some(mask),
+                                                &col_idx[start..end],
+                                                &weights[start..end],
+                                            )
+                                    };
+                                    *dst = if bad_wsum {
                                         nan
                                     } else {
                                         T::from_f64(acc / wsum)
@@ -2223,9 +2234,7 @@ impl KnnPlan {
                 };
                 if parallelize_inner {
                     if let Some(tile) = adaptive_csr_tile(self.n_tgt, col_idx.len()) {
-                        out.par_chunks_mut(tile)
-                            .enumerate()
-                            .for_each(|(c_idx, chunk)| eval_range(c_idx * tile, chunk));
+                        par_chunks_mut(out, tile, true, eval_range);
                     } else {
                         eval_range(0, out);
                     }
@@ -2290,13 +2299,12 @@ impl KnnPlan {
             && should_parallelize(out_len.saturating_add(self.nnz().saturating_mul(nfields)))
         {
             let par_inner = nfields < n_threads;
-            out.par_chunks_exact_mut(self.n_tgt)
-                .zip(values.par_chunks_exact(self.n_src))
-                .enumerate()
-                .for_each(|(f, (out_f, src_f))| {
-                    let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
-                    self.apply_field_into(src_f, mask_f, missing_mode, out_f, par_inner);
-                });
+            par_chunks_mut(&mut out, self.n_tgt, true, |start, out_f| {
+                let f = start / self.n_tgt;
+                let src_f = &values[f * self.n_src..(f + 1) * self.n_src];
+                let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
+                self.apply_field_into(src_f, mask_f, missing_mode, out_f, par_inner);
+            });
         } else if nfields > 1 {
             for (f, (out_f, src_f)) in out
                 .chunks_exact_mut(self.n_tgt)
@@ -2420,10 +2428,12 @@ impl RestructurePlan {
         };
 
         if let Some(tile) = adaptive_build_tile(n_src, n_tgt) {
-            nearest_tgt.par_chunks_mut(tile).enumerate().for_each_init(
+            par_chunks_mut_with_scratch(
+                &mut nearest_tgt,
+                tile,
+                true,
                 KdScratch::new,
-                |scratch, (c_idx, chunk)| {
-                    let base = c_idx * tile;
+                |base, chunk, scratch| {
                     for (k, slot) in chunk.iter_mut().enumerate() {
                         *slot = lookup_one(base + k, scratch);
                     }
@@ -2550,7 +2560,7 @@ impl RestructurePlan {
         let fill = T::from_f64(fill_value);
         let mut out = if let Some(tile) = adaptive_linear_tile(self.n_tgt) {
             let mut buf = vec![T::ZERO; self.n_tgt];
-            buf.par_chunks_mut(tile).for_each(|chunk| chunk.fill(fill));
+            par_chunks_mut(&mut buf, tile, true, |_, chunk| chunk.fill(fill));
             buf
         } else {
             vec![fill; self.n_tgt]
@@ -2598,13 +2608,12 @@ impl RestructurePlan {
         let mut out = vec![T::ZERO; out_len];
 
         if nfields > 1 && should_parallelize(out_len) {
-            out.par_chunks_exact_mut(self.n_tgt)
-                .zip(values.par_chunks_exact(self.n_src))
-                .enumerate()
-                .for_each(|(f, (out_f, src_f))| {
-                    let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
-                    self.apply_field_into(src_f, mask_f, fill, out_f);
-                });
+            par_chunks_mut(&mut out, self.n_tgt, true, |start, out_f| {
+                let f = start / self.n_tgt;
+                let src_f = &values[f * self.n_src..(f + 1) * self.n_src];
+                let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
+                self.apply_field_into(src_f, mask_f, fill, out_f);
+            });
         } else {
             for (f, (out_f, src_f)) in out
                 .chunks_exact_mut(self.n_tgt)
@@ -4876,5 +4885,91 @@ mod tests {
         .unwrap();
         assert_eq!(p_n1.engine_name(), "nearest_map");
         assert_eq!(p_n1.to_csr().unwrap().col_idx, vec![0]);
+    }
+
+    #[test]
+    fn knn_pseudo_laplace_renormalization_rejects_negative_and_cancelled_wsum() {
+        // Construct an asymmetric 4-point stencil around target (0, 0) where pseudo_laplace
+        // produces both positive and negative weights summing to 1.0.
+        let src_lats = [
+            0.0_f64.to_radians(),
+            0.2_f64.to_radians(),
+            -0.2_f64.to_radians(),
+            0.0_f64.to_radians(),
+        ];
+        let src_lons = [
+            0.05_f64.to_radians(),
+            0.4_f64.to_radians(),
+            0.4_f64.to_radians(),
+            0.9_f64.to_radians(),
+        ];
+        let tgt_lats = [0.0_f64.to_radians()];
+        let tgt_lons = [0.0_f64.to_radians()];
+
+        let plan = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::PseudoLaplace,
+            None,
+        )
+        .unwrap();
+        let csr = plan.to_csr().unwrap();
+        assert!(
+            csr.weights.iter().any(|&w| w < 0.0),
+            "expected negative weight in pseudo_laplace stencil, got {:?}",
+            csr.weights
+        );
+
+        let vals = [10.0_f64, 14.0, 16.0, 20.0];
+        let mut mask = vec![true; src_lats.len()];
+        let mut vals_nan = vals.to_vec();
+        for (&c, &w) in csr.col_idx.iter().zip(csr.weights.iter()) {
+            if w > 0.0 {
+                mask[c as usize] = false;
+                vals_nan[c as usize] = f64::NAN;
+            }
+        }
+
+        // Both masked SparseCsr loop and unmasked NaN fallback must return NaN
+        let out_masked = plan
+            .apply_single(&vals, Some(&mask), MissingValueMode::Renormalize)
+            .unwrap();
+        let out_nan = plan
+            .apply_single(&vals_nan, None, MissingValueMode::Renormalize)
+            .unwrap();
+        assert!(
+            out_masked[0].is_nan(),
+            "masked pseudo_laplace negative remaining wsum must be NaN, got {}",
+            out_masked[0]
+        );
+        assert!(
+            out_nan[0].is_nan(),
+            "unmasked pseudo_laplace negative remaining wsum must be NaN, got {}",
+            out_nan[0]
+        );
+
+        // Non-negative kNN stencil with one missing point continues to renormalize cleanly
+        let idw_plan = KnnPlan::build(
+            &src_lats,
+            &src_lons,
+            &tgt_lats,
+            &tgt_lons,
+            KnnPick::NClosest(4),
+            DistanceWeighting::InverseDistance,
+            None,
+        )
+        .unwrap();
+        let idw_mask = vec![false, true, true, true];
+        let idw_out = idw_plan
+            .apply_single(&vals, Some(&idw_mask), MissingValueMode::Renormalize)
+            .unwrap();
+        assert!(
+            idw_out[0].is_finite() && (14.0..=20.0).contains(&idw_out[0]),
+            "non-negative kNN renormalization should remain bounded, got {}",
+            idw_out[0]
+        );
     }
 }

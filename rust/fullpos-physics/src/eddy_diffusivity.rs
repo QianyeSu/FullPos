@@ -8,16 +8,15 @@
 //!   Lagrangian-type long-tail and Monin-Obukhov short-tail stratospheric blending
 //!   (`diagnose_eddy_diffusivity_batch*`)
 
+use fullpos_core::streaming::par_for_each_vec_with_scratch;
 use fullpos_core::thermo::troplev_stability_col_checked;
 use fullpos_core::thermo_constants::{
-    resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
-    ThermodynamicConstants,
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, gather_level_major_tile_f64, min_nan, split_col_tiles,
     ColTileMut, FullposError, FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, NO_LEVEL_U32};
 use crate::execution::{adaptive_tile_plan, validate_top_down_fields, VerticalOrder};
@@ -267,11 +266,7 @@ pub fn diagnose_low_level_edr_batch<T: FullposFloat>(
             }
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
 
     Ok(out)
 }
@@ -949,7 +944,7 @@ fn vdfexcu_col_f64(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
+fn run_vdfexcu_with_tc<T: FullposFloat>(
     u: &[T],
     v: &[T],
     t: &[T],
@@ -973,7 +968,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
     pbl_type: &[u8],
     nlev: usize,
     ncol: usize,
-    tc: C,
+    tc: &CustomThermo,
     sfc: SurfaceParams,
     ed: EddyDiffusivityConstants,
 ) -> Result<EddyDiffusivityBatch<T>> {
@@ -1100,34 +1095,20 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
             sub_off += sub_w;
         }
     };
-    if par {
-        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-        tiles.into_par_iter().for_each_init(
-            || {
-                scratch_pool.checkout(|| {
-                    ExcuMicroTileScratch::new(
-                        max_micro_cap,
-                        nlev,
-                        phr_lw.is_some(),
-                        phr_sw.is_some(),
-                        pri.is_some(),
-                    )
-                })
-            },
-            |mt, tile| run_tile(mt, tile),
-        );
-    } else {
-        let mut mt = ExcuMicroTileScratch::new(
-            max_micro_cap,
-            nlev,
-            phr_lw.is_some(),
-            phr_sw.is_some(),
-            pri.is_some(),
-        );
-        for tile in tiles {
-            run_tile(&mut mt, tile);
-        }
-    }
+    par_for_each_vec_with_scratch(
+        tiles,
+        par,
+        || {
+            ExcuMicroTileScratch::new(
+                max_micro_cap,
+                nlev,
+                phr_lw.is_some(),
+                phr_sw.is_some(),
+                pri.is_some(),
+            )
+        },
+        |tile, mt| run_tile(mt, tile),
+    );
 
     Ok(out)
 }
@@ -1257,51 +1238,15 @@ pub fn diagnose_eddy_diffusivity_batch_with_constants<T: FullposFloat>(
         }
     }
 
+    let custom_tc: CustomThermo = resolve_custom_thermo(constants)?;
     if ncol == 0 {
-        // Validate thermo constants even on empty batch so bad constants fail eagerly.
-        if !use_default_thermo(constants) {
-            let _ = resolve_custom_thermo(constants)?;
-        }
         return Ok(EddyDiffusivityBatch::default());
     }
 
-    if use_default_thermo(constants) {
-        run_vdfexcu_with_tc(
-            u,
-            v,
-            t,
-            q,
-            p_full,
-            geom_full,
-            cptgz,
-            phr_lw,
-            phr_sw,
-            pri,
-            p_half,
-            geom_half,
-            z0m,
-            kmfl,
-            khfl,
-            kqfl,
-            khvfl,
-            k_inv,
-            k_cbase,
-            k_ctop,
-            pbl_type,
-            nlev,
-            ncol,
-            DefaultThermo,
-            sfc,
-            ed,
-        )
-    } else {
-        let custom_tc: CustomThermo = resolve_custom_thermo(constants)?;
-        run_vdfexcu_with_tc(
-            u, v, t, q, p_full, geom_full, cptgz, phr_lw, phr_sw, pri, p_half, geom_half, z0m,
-            kmfl, khfl, kqfl, khvfl, k_inv, k_cbase, k_ctop, pbl_type, nlev, ncol, custom_tc, sfc,
-            ed,
-        )
-    }
+    run_vdfexcu_with_tc(
+        u, v, t, q, p_full, geom_full, cptgz, phr_lw, phr_sw, pri, p_half, geom_half, z0m, kmfl,
+        khfl, kqfl, khvfl, k_inv, k_cbase, k_ctop, pbl_type, nlev, ncol, &custom_tc, sfc, ed,
+    )
 }
 
 /// Diagnose OpenIFS CY50R1 `VDFEXCU` vertical eddy diffusivity using default constants.
@@ -1341,6 +1286,7 @@ pub fn diagnose_eddy_diffusivity_batch<T: FullposFloat>(
 #[cfg(test)]
 mod tests {
     use fullpos_core::constants::RG;
+    use fullpos_core::thermo_constants::DefaultThermo;
 
     use super::*;
 

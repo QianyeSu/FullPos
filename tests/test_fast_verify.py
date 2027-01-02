@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import shlex
@@ -95,9 +96,13 @@ def test_pure_python_pr_runs_l1_on_fast_linux_matrix() -> None:
     assert plan.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm")
     assert plan.python_matrix == fast_verify.FAST_PYTHON_MATRIX
     assert plan.python_matrix == (
-        {"os": "ubuntu-24.04", "python-version": "3.10"},
-        {"os": "ubuntu-24.04", "python-version": "3.12"},
-        {"os": "windows-latest", "python-version": "3.12"},
+        {
+            "os": "ubuntu-24.04",
+            "python-version": "3.10",
+            "numpy-spec": "numpy>=1.26,<2",
+        },
+        {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+        {"os": "windows-latest", "python-version": "3.12", "numpy-spec": "numpy>=2"},
     )
 
 
@@ -196,6 +201,12 @@ def test_full_ci_label_promotes_pr_to_full_matrices_and_all_crates() -> None:
     assert plan.rust_crates == tuple(sorted(fast_verify.PURE_RUST_CRATES))
     assert plan.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert plan.python_matrix == fast_verify.FULL_PYTHON_MATRIX
+    assert all(
+        cell["numpy-spec"] == "numpy>=1.26,<2"
+        if cell["python-version"] == "3.10"
+        else cell["numpy-spec"] == "numpy>=2"
+        for cell in plan.python_matrix
+    )
 
 
 def test_push_to_main_uses_full_matrices_and_skips_docs_only() -> None:
@@ -236,6 +247,12 @@ def test_schedule_always_runs_full_suite_even_with_empty_diff() -> None:
     assert plan.rust_crates == tuple(sorted(fast_verify.PURE_RUST_CRATES))
     assert plan.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert plan.python_matrix == fast_verify.FULL_PYTHON_MATRIX
+    assert all(
+        cell["numpy-spec"] == "numpy>=1.26,<2"
+        if cell["python-version"] == "3.10"
+        else cell["numpy-spec"] == "numpy>=2"
+        for cell in plan.python_matrix
+    )
 
 
 def test_private_repo_respects_single_os_unless_workflow_dispatch_full_matrix() -> None:
@@ -333,9 +350,13 @@ def test_ci_plan_cli_writes_all_expected_github_outputs(
         "ubuntu-24.04-arm",
     ]
     assert json.loads(parsed["python_matrix"]) == [
-        {"os": "ubuntu-24.04", "python-version": "3.10"},
-        {"os": "ubuntu-24.04", "python-version": "3.12"},
-        {"os": "windows-latest", "python-version": "3.12"},
+        {
+            "os": "ubuntu-24.04",
+            "python-version": "3.10",
+            "numpy-spec": "numpy>=1.26,<2",
+        },
+        {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+        {"os": "windows-latest", "python-version": "3.12", "numpy-spec": "numpy>=2"},
     ]
 
 
@@ -400,8 +421,12 @@ def test_ci_plan_cli_private_repo_omits_windows(
     assert json.loads(parsed["rust_os_matrix"]) == ["ubuntu-24.04"]
     python_matrix = json.loads(parsed["python_matrix"])
     assert python_matrix == [
-        {"os": "ubuntu-24.04", "python-version": "3.10"},
-        {"os": "ubuntu-24.04", "python-version": "3.12"},
+        {
+            "os": "ubuntu-24.04",
+            "python-version": "3.10",
+            "numpy-spec": "numpy>=1.26,<2",
+        },
+        {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
     ]
     assert all(cell["os"] != "windows-latest" for cell in python_matrix)
 
@@ -437,7 +462,7 @@ def test_build_local_commands_l1_python_targets_and_cpd() -> None:
             py_ver,
             "--no-incremental",
             "--cache-dir",
-            "/dev/null",
+            os.devnull,
             "src/fullpos",
             "tools",
         ]
@@ -453,10 +478,41 @@ def test_build_local_commands_l1_python_targets_and_cpd() -> None:
     assert guardrail_cmds[1][1:] == [
         "-B",
         "tools/check_ci_guardrails.py",
-        "--cpd",
+        "--cpd-only",
         "--cpd-threshold",
         "0.3",
     ]
+    assert any(
+        cmd[1:]
+        == [
+            "-B",
+            "-m",
+            "pytest",
+            "--noconftest",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            "tests/test_typing_stubs.py",
+            "-k",
+            "test_mypy_passes_when_installed",
+        ]
+        for cmd in commands
+    )
+    assert any(
+        cmd[1:]
+        == [
+            "-B",
+            "-m",
+            "mypy.stubtest",
+            "--mypy-config-file",
+            "pyproject.toml",
+            "--ignore-disjoint-bases",
+            "--allowlist",
+            "tools/stubtest_allowlist.txt",
+            "fullpos._fullpos_rs",
+        ]
+        for cmd in commands
+    )
     assert any("pytest" in cmd for cmd in commands)
 
 
@@ -595,6 +651,7 @@ def test_main_local_mode_sets_rustdocflags_in_subprocess_env(
     assert rc == 0
     assert captured_envs
     assert all(env.get("RUSTDOCFLAGS") == "-D warnings" for env in captured_envs)
+    assert all(env.get("FULLPOS_REQUIRE_MYPY") == "1" for env in captured_envs)
 
 
 def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
@@ -638,14 +695,55 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
         assert fmt_cmd[4:] == ci_ruff_check_cmds[0][3:]
 
     # 2. mypy Python versions and target scopes match CI
+    mypy_matrix_match = re.search(
+        r"type-check:.*?matrix:\s*\n\s+python-version:\s*\[([^\]]+)\]",
+        ci_text,
+        re.DOTALL,
+    )
+    assert mypy_matrix_match is not None
+    ci_mypy_versions = [
+        v.strip().strip("\"'") for v in mypy_matrix_match.group(1).split(",")
+    ]
+    assert ci_mypy_versions == ["3.10", "3.12"]
+
     ci_mypy_lines = re.findall(r"python -B -m mypy\s+(.+)", ci_text)
-    assert len(ci_mypy_lines) == 2
+    assert len(ci_mypy_lines) == 1
+    ci_mypy_tokens = shlex.split(ci_mypy_lines[0])
+    assert "--no-incremental" not in ci_mypy_tokens
+    assert "--cache-dir" in ci_mypy_tokens
+    ci_mypy_config_idx = ci_mypy_tokens.index("--config-file")
+    ci_mypy_config = ci_mypy_tokens[ci_mypy_config_idx + 1]
+    ci_mypy_targets = ci_mypy_tokens[-2:]
+
     local_mypy_args = [cmd[4:] for cmd in commands if len(cmd) > 4 and cmd[3] == "mypy"]
-    assert local_mypy_args == [shlex.split(line) for line in ci_mypy_lines]
+    assert len(local_mypy_args) == len(ci_mypy_versions)
+    for expected_ver, local_args in zip(ci_mypy_versions, local_mypy_args, strict=True):
+        assert local_args[local_args.index("--config-file") + 1] == ci_mypy_config
+        assert local_args[local_args.index("--python-version") + 1] == expected_ver
+        assert local_args[-2:] == ci_mypy_targets
+
+    ci_consumer_match = re.search(
+        r"FULLPOS_REQUIRE_MYPY=1 python -B -m pytest\s+(.+)",
+        ci_text,
+    )
+    assert ci_consumer_match is not None
+    expected_consumer_args = shlex.split(ci_consumer_match.group(1))
+    assert any(
+        len(cmd) > 4 and cmd[3] == "pytest" and cmd[4:] == expected_consumer_args
+        for cmd in commands
+    )
+
+    ci_stubtest_match = re.search(r"python -B -m mypy\.stubtest\s+(.+)", ci_text)
+    assert ci_stubtest_match is not None
+    expected_stubtest_args = shlex.split(ci_stubtest_match.group(1))
+    assert any(
+        len(cmd) > 4 and cmd[3] == "mypy.stubtest" and cmd[4:] == expected_stubtest_args
+        for cmd in commands
+    )
 
     # 3. CPD threshold matches CI
     cpd_match = re.search(
-        r"tools/check_ci_guardrails\.py\s+(--cpd\s+--cpd-threshold\s+\S+)",
+        r"tools/check_ci_guardrails\.py\s+(--cpd-only\s+--cpd-threshold\s+\S+)",
         ci_text,
     )
     assert cpd_match is not None
@@ -690,3 +788,99 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
         if len(cmd) >= 2 and cmd[:2] == ["cargo", "clippy"]
     ]
     assert local_clippy_normalized == ci_clippy_normalized
+
+    # 6. Hybrid PR wheel profile preserves dist size cap on Linux Py3.12 and full_ci
+    profile_match = re.search(r"WHEEL_PROFILE:\s*(.+)", ci_text)
+    assert profile_match is not None
+    profile_expr = profile_match.group(1)
+    assert "needs.changes.outputs.full_ci == 'true'" in profile_expr
+    assert "matrix.os == 'windows-latest'" not in profile_expr
+    assert (
+        "matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12'" in profile_expr
+    )
+    assert (
+        'shared-key: "python-wheel-${{ matrix.os }}-py${{ matrix.python-version }}-${{ env.WHEEL_PROFILE }}"'
+        in ci_text
+    )
+    assert 'python -B tools/verify_wheels.py "$WHL"' in ci_text
+
+
+def test_build_mypy_command_and_local_commands_use_dynamic_devnull(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fast_verify.os, "devnull", "nul")
+
+    cmd = fast_verify.build_mypy_command("3.10", py_exe="C:/Python312/python.exe")
+    assert cmd == [
+        "C:/Python312/python.exe",
+        "-B",
+        "-m",
+        "mypy",
+        "--config-file",
+        "pyproject.toml",
+        "--python-version",
+        "3.10",
+        "--no-incremental",
+        "--cache-dir",
+        "nul",
+        "src/fullpos",
+        "tools",
+    ]
+
+    plan = fast_verify.build_verification_plan(
+        ["src/fullpos/api.py"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    commands = fast_verify.build_local_commands(plan, base_ref="origin/main")
+    mypy_cmds = [c for c in commands if "mypy" in c]
+    assert len(mypy_cmds) == 2
+    for c in mypy_cmds:
+        cache_idx = c.index("--cache-dir")
+        assert c[cache_idx + 1] == "nul"
+
+
+def test_main_run_mypy_sets_bytecode_env_and_forwards_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fast_verify.os, "devnull", "nul")
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+
+    captured: dict[str, object] = {}
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        cwd: pathlib.Path,
+        env: dict[str, str],
+        check: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        captured["cwd"] = cwd
+        captured["env"] = env
+        captured["check"] = check
+        return subprocess.CompletedProcess(cmd, 3)
+
+    monkeypatch.setattr(fast_verify.subprocess, "run", _fake_run)
+
+    rc = fast_verify.main(["--run-mypy", "3.12"])
+    assert rc == 3
+    assert captured["cmd"] == fast_verify.build_mypy_command("3.12")
+    assert captured["cwd"] == fast_verify.REPO_ROOT
+    assert captured["check"] is False
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+
+def test_ci_requirements_change_triggers_type_check_and_python_test() -> None:
+    plan = fast_verify.build_verification_plan(
+        [".github/requirements/type-check.txt"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.type_check
+    assert plan.python_test

@@ -7,8 +7,12 @@
 //! - [`StreamingCapeCinAccumulator`] (`diagnose_cape_cin`)
 //! - [`StreamingTropopauseAccumulator`] (`diagnose_tropopause`)
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use fullpos_core::streaming::{
+    par_chunks_mut, par_chunks_mut_3, par_for_each_vec, try_par_for_each_vec,
+};
 use fullpos_core::{eval_troplev_stability_hit, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
@@ -196,21 +200,27 @@ macro_rules! define_weather_tile {
                     if !parallel {
                         run_1d(0, self)
                     } else {
-                        self.collect_1d(tile_w, ncol.div_ceil(tile_w))
-                            .into_par_iter()
+                        let tiles: Vec<_> = self
+                            .collect_1d(tile_w, ncol.div_ceil(tile_w))
+                            .into_iter()
                             .enumerate()
-                            .map(|(t_idx, tile)| run_1d(t_idx * tile_w, tile))
-                            .sum()
+                            .collect();
+                        let total = AtomicUsize::new(0);
+                        par_for_each_vec(tiles, true, |(t_idx, tile)| {
+                            total.fetch_add(run_1d(t_idx * tile_w, tile), Ordering::Relaxed);
+                        });
+                        total.into_inner()
                     }
                 } else if !parallel && n_outer == 1 && n_inner <= tile_w {
                     run_strided(0, 0, self)
                 } else {
                     let tiles = self.collect_strided(n_outer, n_inner, tile_w);
                     if parallel {
-                        tiles
-                            .into_par_iter()
-                            .map(|(o, col_start, tile)| run_strided(o, col_start, tile))
-                            .sum()
+                        let total = AtomicUsize::new(0);
+                        par_for_each_vec(tiles, true, |(o, col_start, tile)| {
+                            total.fetch_add(run_strided(o, col_start, tile), Ordering::Relaxed);
+                        });
+                        total.into_inner()
                     } else {
                         tiles
                             .into_iter()
@@ -240,21 +250,29 @@ macro_rules! define_weather_tile {
                     if !parallel {
                         run_1d(0, self)
                     } else {
-                        self.collect_1d(tile_w, ncol.div_ceil(tile_w))
-                            .into_par_iter()
+                        let tiles: Vec<_> = self
+                            .collect_1d(tile_w, ncol.div_ceil(tile_w))
+                            .into_iter()
                             .enumerate()
-                            .map(|(t_idx, tile)| run_1d(t_idx * tile_w, tile))
-                            .try_reduce(|| 0usize, |a, b| Ok(a + b))
+                            .collect();
+                        let total = AtomicUsize::new(0);
+                        try_par_for_each_vec(tiles, true, |(t_idx, tile)| {
+                            total.fetch_add(run_1d(t_idx * tile_w, tile)?, Ordering::Relaxed);
+                            Ok(())
+                        })?;
+                        Ok(total.into_inner())
                     }
                 } else if !parallel && n_outer == 1 && n_inner <= tile_w {
                     run_strided(0, 0, self)
                 } else {
                     let tiles = self.collect_strided(n_outer, n_inner, tile_w);
                     if parallel {
-                        tiles
-                            .into_par_iter()
-                            .map(|(o, col_start, tile)| run_strided(o, col_start, tile))
-                            .try_reduce(|| 0usize, |a, b| Ok(a + b))
+                        let total = AtomicUsize::new(0);
+                        try_par_for_each_vec(tiles, true, |(o, col_start, tile)| {
+                            total.fetch_add(run_strided(o, col_start, tile)?, Ordering::Relaxed);
+                            Ok(())
+                        })?;
+                        Ok(total.into_inner())
                     } else {
                         tiles
                             .into_iter()
@@ -656,17 +674,14 @@ impl StreamingFreezingLevelAccumulator {
             }
         };
         let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
-        if should_parallelize(self.ncol) {
-            h.par_chunks_mut(tile_w)
-                .zip(h_agl.par_chunks_mut(tile_w))
-                .zip(p.par_chunks_mut(tile_w))
-                .enumerate()
-                .for_each(|(t_idx, ((ht, hat), pt))| {
-                    apply_tile(t_idx * tile_w, ht, hat, pt);
-                });
-        } else {
-            apply_tile(0, h, h_agl, p);
-        }
+        par_chunks_mut_3(
+            h,
+            h_agl,
+            p,
+            tile_w,
+            should_parallelize(self.ncol),
+            apply_tile,
+        );
     }
 }
 
@@ -3062,13 +3077,7 @@ impl StreamingPrecipitationTypeAccumulator {
             }
         };
         let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
-        if should_parallelize(self.ncol) {
-            out.par_chunks_mut(tile_w)
-                .enumerate()
-                .for_each(|(t_idx, out_t)| apply_tile(t_idx * tile_w, out_t));
-        } else {
-            apply_tile(0, out);
-        }
+        par_chunks_mut(out, tile_w, should_parallelize(self.ncol), apply_tile);
     }
 }
 

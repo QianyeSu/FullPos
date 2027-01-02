@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._column_layout import stitch_target_into
 from .._units import convert_to_si
 from .._xarray_compat import is_dataarray, is_dataset
 from ..native import get_native_module
@@ -24,6 +25,7 @@ from ._hybrid import (
     _resolve_core_tuvq_names,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
+    validate_hybrid_ab_tolerant,
 )
 from ._lazy_blocks import (
     TargetPressureSpec,
@@ -598,6 +600,12 @@ def _interpolate_pressure_coupled(
     for selection in selections:
         t_block = t.isel(selection) if selection else t
         ps_flat = _flatten_surface_columns(_surface_block(source_ps_da, selection))
+        if t_block.size == 0:
+            if t_block.sizes[hybrid_dim] < 2:
+                raise ValueError(
+                    f"APACHE pressure interpolation requires nlev >= 2, got {t_block.sizes[hybrid_dim]}"
+                )
+            validate_hybrid_ab_tolerant(request.ak, request.bk, ps_flat)
         target_ps_flat = (
             ps_flat
             if same_target_ps
@@ -699,9 +707,10 @@ def _interpolate_pressure_coupled(
                 selection, t, hybrid_dim=hybrid_dim, nlevels=request.levels.size
             )
             for name, native_arr in pairs:
-                output_values[name][target] = _unflatten_output_columns(
+                unflat = _unflatten_output_columns(
                     native_arr, t_block, hybrid_dim, request.levels.size
                 )
+                stitch_target_into(output_values[name], unflat, target)
 
     history = _pressure_history_line(request.levels)
     apache_attrs = {

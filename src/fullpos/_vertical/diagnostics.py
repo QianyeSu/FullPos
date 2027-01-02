@@ -6,7 +6,14 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .._grid_utils import _find_packed_dim, _native_pl
+from .._column_layout import pack_vertical_2d, stitch_target_into
+from .._grid_utils import (
+    RegularGridOrient,
+    _find_packed_dim,
+    _native_pl,
+    _resolve_regular_grid_orient,
+    _validate_regular_coord_alignment,
+)
 from .._resource_budget import resolve_slab_chunk_size, scoped_threads
 from .._units import (
     convert_to_si,
@@ -35,6 +42,8 @@ from ._hybrid import (
     _normalize_surface_pressure,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
+    validate_hybrid_ab_tolerant,
+    validate_positive_finite_1d,
 )
 from ._lazy_blocks import (
     TargetPressureSpec,
@@ -415,6 +424,7 @@ def diagnose_potential_vorticity(
                 n_fields=8,
                 itemsize=work_dtype.itemsize,
                 vertical_streaming_supported=False,
+                force_stream=(auto_stream is True),
             )
     else:
         validate_hybrid_data_array(
@@ -434,6 +444,7 @@ def diagnose_potential_vorticity(
                 n_fields=8,
                 itemsize=work_dtype.itemsize,
                 vertical_streaming_supported=False,
+                force_stream=(auto_stream is True),
             )
     selections = list(
         leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=lead_chunks)
@@ -553,8 +564,8 @@ def diagnose_potential_vorticity(
                 target = output_selection(
                     selection, temperature, hybrid_dim=hybrid_dim, nlevels=nlev
                 )
-                pv_values[target] = pv_unflat
-                theta_values[target] = theta_unflat
+                stitch_target_into(pv_values, pv_unflat, target)
+                stitch_target_into(theta_values, theta_unflat, target)
 
     assert pv_values is not None and theta_values is not None
     if is_rev:
@@ -588,12 +599,7 @@ def diagnose_potential_vorticity(
 def _flatten_hybrid_array(
     arr: np.ndarray, h_axis: int, dtype: np.dtype = _FLOAT64_DTYPE
 ) -> np.ndarray:
-    target = np.dtype(dtype)
-    moved = arr if h_axis == arr.ndim - 1 else np.moveaxis(arr, h_axis, -1)
-    nlev = arr.shape[h_axis]
-    if moved.dtype == target and moved.flags.c_contiguous:
-        return moved.reshape((-1, nlev))
-    return np.ascontiguousarray(moved, dtype=target).reshape((-1, nlev))
+    return pack_vertical_2d(arr, h_axis, dtype, "col_lev")
 
 
 def _validate_pv_core_inputs(
@@ -668,29 +674,54 @@ def _run_ectrans_diagnostics_block(
             f"horizontal dimensions contain {point_count} points, but {grid.name} expects {grid.size}"
         )
 
+    _validate_regular_coord_alignment(
+        u, v, horizontal_dims, ref_label="u", other_label="v", grid=grid
+    )
+    _validate_regular_coord_alignment(
+        u,
+        temperature,
+        horizontal_dims,
+        ref_label="u",
+        other_label="temperature",
+        grid=grid,
+    )
+    _validate_regular_coord_alignment(
+        u,
+        surface_pressure,
+        horizontal_dims,
+        ref_label="u",
+        other_label="surface_pressure",
+        grid=grid,
+    )
+    orient = _resolve_regular_grid_orient(temperature, horizontal_dims, grid)
+
     u_flat = _flatten_grid_block(
         u,
         (*leading_dims, hybrid_dim, *horizontal_dims),
         horizontal_dims,
         dtype=work_dtype,
+        orient=orient,
     )
     v_flat = _flatten_grid_block(
         v,
         (*leading_dims, hybrid_dim, *horizontal_dims),
         horizontal_dims,
         dtype=work_dtype,
+        orient=orient,
     )
     t_flat = _flatten_grid_block(
         temperature,
         (*leading_dims, hybrid_dim, *horizontal_dims),
         horizontal_dims,
         dtype=work_dtype,
+        orient=orient,
     )
     sp_flat = _flatten_grid_block(
         surface_pressure,
         (*leading_dims, *horizontal_dims),
         horizontal_dims,
         dtype=np.dtype(np.float64),
+        orient=orient,
     )
     if np.any(sp_flat <= 0.0):
         raise ValueError(
@@ -726,18 +757,39 @@ def _run_ectrans_diagnostics_block(
             hybrid_dims,
             hybrid_shape,
             dtype=work_dtype,
+            orient=orient,
         ),
         _unflatten_grid_block(
-            tm_flat, temperature, hybrid_dims, hybrid_shape, dtype=work_dtype
+            tm_flat,
+            temperature,
+            hybrid_dims,
+            hybrid_shape,
+            dtype=work_dtype,
+            orient=orient,
         ),
         _unflatten_grid_block(
-            tl_flat, temperature, hybrid_dims, hybrid_shape, dtype=work_dtype
+            tl_flat,
+            temperature,
+            hybrid_dims,
+            hybrid_shape,
+            dtype=work_dtype,
+            orient=orient,
         ),
         _unflatten_grid_block(
-            spm_flat, surface_pressure, surf_dims, surf_shape, dtype=work_dtype
+            spm_flat,
+            surface_pressure,
+            surf_dims,
+            surf_shape,
+            dtype=work_dtype,
+            orient=orient,
         ),
         _unflatten_grid_block(
-            spl_flat, surface_pressure, surf_dims, surf_shape, dtype=work_dtype
+            spl_flat,
+            surface_pressure,
+            surf_dims,
+            surf_shape,
+            dtype=work_dtype,
+            orient=orient,
         ),
     )
 
@@ -811,11 +863,14 @@ def _auto_coriolis(
             name="coriolis",
         )
     else:
+        lat_dim = horizontal_dims[0] if horizontal_dims else "latitude"
+        orient = _resolve_regular_grid_orient(reference, horizontal_dims, grid)
+        lat_values = lats[::-1] if orient.flip_lat else lats
         coriolis = xr.DataArray(
-            2.0 * omega * np.sin(np.deg2rad(lats)),
-            dims=("latitude",),
-            coords={"latitude": reference.coords["latitude"]}
-            if "latitude" in reference.coords
+            2.0 * omega * np.sin(np.deg2rad(lat_values)),
+            dims=(lat_dim,),
+            coords={lat_dim: reference.coords[lat_dim]}
+            if lat_dim in reference.coords
             else None,
             name="coriolis",
         )
@@ -874,6 +929,7 @@ def _flatten_grid_block(
     target_dims: tuple[str, ...],
     horizontal_dims: tuple[str, ...],
     dtype: np.dtype = _FLOAT64_DTYPE,
+    orient: RegularGridOrient | None = None,
 ) -> np.ndarray:
     """Flatten a grid block to ``(-1, n_horiz)`` in the native ECTRANS layout."""
     target = np.dtype(dtype)
@@ -883,6 +939,8 @@ def _flatten_grid_block(
         if obj.dims == target_dims
         else np.transpose(raw, tuple(obj.dims.index(d) for d in target_dims))
     )
+    if orient is not None and not orient.is_identity:
+        moved = orient.to_canonical(moved)
     point_count = int(
         np.prod([obj.sizes[dim] for dim in horizontal_dims], dtype=np.int64)
     )
@@ -897,9 +955,12 @@ def _unflatten_grid_block(
     dims: tuple[str, ...],
     shape: tuple[int, ...],
     dtype: np.dtype = _FLOAT64_DTYPE,
+    orient: RegularGridOrient | None = None,
 ) -> np.ndarray:
     """Restore a native ECTRANS block to ``template.dims`` order."""
     arr = np.asarray(values, dtype=np.dtype(dtype)).reshape(shape)
+    if orient is not None and not orient.is_identity:
+        arr = orient.from_canonical(arr)
     if dims == template.dims:
         return arr
     return np.transpose(arr, tuple(dims.index(d) for d in template.dims))
@@ -1529,6 +1590,27 @@ def _run_rh_slabbed(
         p_nd_block = slice_aligned(p_nd, selection) if p_nd is not None else None
         ps_block = slice_aligned(ps, selection) if ps is not None else None
 
+        if t_block.size == 0:
+            if ak is not None and bk is not None:
+                ps_flat_empty = (
+                    np.empty(0, dtype=np.float64)
+                    if ps_block is None
+                    else flatten_surface_columns(ps_block)
+                )
+                validate_hybrid_ab_tolerant(ak, bk, ps_flat_empty)
+            elif p_1d is not None:
+                validate_positive_finite_1d(p_1d, label="pressure levels")
+            unflat = np.empty(t_block.shape, dtype=out_dtype)
+            if single_chunk:
+                out_values = unflat
+            else:
+                assert out_values is not None
+                target = output_selection(
+                    selection, temperature, hybrid_dim=vert_dim, nlevels=nlev
+                )
+                stitch_target_into(out_values, unflat, target)
+            continue
+
         if plan.should_stream:
             assert out_values is not None
             ncol_slab = max(1, int(t_block.size) // max(1, nlev))
@@ -1586,7 +1668,7 @@ def _run_rh_slabbed(
                     else selection.get(str(dim), slice(None))
                     for dim in temperature.dims
                 )
-                out_values[target] = unflat
+                stitch_target_into(out_values, unflat, target)
             continue
 
         if p_nd_block is not None:
@@ -1616,7 +1698,7 @@ def _run_rh_slabbed(
             target = output_selection(
                 selection, temperature, hybrid_dim=vert_dim, nlevels=nlev
             )
-            out_values[target] = unflat
+            stitch_target_into(out_values, unflat, target)
 
     assert out_values is not None
     return out_values

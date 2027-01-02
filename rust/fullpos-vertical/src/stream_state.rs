@@ -11,21 +11,20 @@
 //!   optional per-column early-exit mask (`done`).
 //! - [`StreamingAccumulator`] / [`MergeableAccumulator`]: shared lifecycle traits.
 
-use fullpos_core::streaming::should_parallelize;
 pub(crate) use fullpos_core::streaming::{
     ensure_not_consumed, eval_gphpre_layer_fast, finalize_scalar, fmax_fast, fmin_fast,
     layer_overlap, reset_vec_with, take_or_clone_vec, Row4Buf, RowBuf, StackScratchBuf,
 };
+use fullpos_core::streaming::{par_chunks_mut, par_for_each_vec, should_parallelize};
 pub use fullpos_core::streaming::{
     MergeableAccumulator, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
     STREAM_TILE_COLS,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::column_integral::BoundSpec;
 use crate::constants::{
-    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 
 #[cold]
@@ -67,29 +66,6 @@ pub(crate) fn orient_hybrid_ab<'a>(
             std::borrow::Cow::Borrowed(bk),
         )
     }
-}
-
-#[inline(never)]
-pub(crate) fn canonicalize_hybrid_ab<'a>(
-    ak: &'a [f64],
-    bk: &'a [f64],
-    ps: &[f64],
-) -> (
-    bool,
-    std::borrow::Cow<'a, [f64]>,
-    std::borrow::Cow<'a, [f64]>,
-) {
-    let nlev = ak.len().saturating_sub(1);
-    let ps_ref = ps
-        .iter()
-        .copied()
-        .find(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(101_325.0);
-    let first = ak[0] + bk[0] * ps_ref;
-    let last = ak[nlev] + bk[nlev] * ps_ref;
-    let reversed = first.is_finite() && last.is_finite() && first > last;
-    let (ak_c, bk_c) = orient_hybrid_ab(ak, bk, reversed);
-    (reversed, ak_c, bk_c)
 }
 
 #[cold]
@@ -1724,36 +1700,23 @@ impl HydrostaticStreamState {
             return Ok(());
         }
 
-        if use_default_thermo(Some(&self.constants)) {
-            self.advance_hybrid_chunk_impl(
-                k_start,
-                k_stop,
-                t_chunk,
-                q_chunk,
-                n_outer,
-                n_inner,
-                phi_full_out,
-                DefaultThermo,
-            );
-        } else {
-            let custom = self.constants.into_effective_custom()?;
-            self.advance_hybrid_chunk_impl(
-                k_start,
-                k_stop,
-                t_chunk,
-                q_chunk,
-                n_outer,
-                n_inner,
-                phi_full_out,
-                custom,
-            );
-        }
+        let thermo = resolve_custom_thermo(Some(&self.constants))?;
+        self.advance_hybrid_chunk_impl(
+            k_start,
+            k_stop,
+            t_chunk,
+            q_chunk,
+            n_outer,
+            n_inner,
+            phi_full_out,
+            &thermo,
+        );
         self.cursor_k = if self.reversed { k_stop } else { k_start };
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn advance_hybrid_chunk_impl<T: FullposFloat, C: ThermoConstSource>(
+    fn advance_hybrid_chunk_impl<T: FullposFloat>(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -1762,7 +1725,7 @@ impl HydrostaticStreamState {
         n_outer: usize,
         n_inner: usize,
         phi_full_out: Option<&mut [f64]>,
-        thermo: C,
+        thermo: &CustomThermo,
     ) {
         let chunk_levels = k_stop - k_start;
         let ak = &self.ak;
@@ -1949,40 +1912,25 @@ impl HydrostaticStreamState {
             return Ok(());
         }
 
-        if use_default_thermo(Some(&self.constants)) {
-            self.advance_pressure_chunk_impl(
-                k_start,
-                k_stop,
-                t_chunk,
-                q_chunk,
-                p_half_chunk,
-                p_is_1d,
-                n_outer,
-                n_inner,
-                phi_full_out,
-                DefaultThermo,
-            );
-        } else {
-            let custom = self.constants.into_effective_custom()?;
-            self.advance_pressure_chunk_impl(
-                k_start,
-                k_stop,
-                t_chunk,
-                q_chunk,
-                p_half_chunk,
-                p_is_1d,
-                n_outer,
-                n_inner,
-                phi_full_out,
-                custom,
-            );
-        }
+        let thermo = resolve_custom_thermo(Some(&self.constants))?;
+        self.advance_pressure_chunk_impl(
+            k_start,
+            k_stop,
+            t_chunk,
+            q_chunk,
+            p_half_chunk,
+            p_is_1d,
+            n_outer,
+            n_inner,
+            phi_full_out,
+            &thermo,
+        );
         self.cursor_k = if self.reversed { k_stop } else { k_start };
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn advance_pressure_chunk_impl<T: FullposFloat, P: FullposFloat, C: ThermoConstSource>(
+    fn advance_pressure_chunk_impl<T: FullposFloat, P: FullposFloat>(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -1993,7 +1941,7 @@ impl HydrostaticStreamState {
         n_outer: usize,
         n_inner: usize,
         phi_full_out: Option<&mut [f64]>,
-        thermo: C,
+        thermo: &CustomThermo,
     ) {
         let chunk_levels = k_stop - k_start;
         let nlev = self.nlev;
@@ -2143,7 +2091,7 @@ impl HydrostaticStreamState {
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn run_col_tile_1d<T: FullposFloat, C: ThermoConstSource, L>(
+fn run_col_tile_1d<T: FullposFloat, L>(
     col_start: usize,
     phi_tile: &mut [f64],
     mut out_tile: Option<&mut [f64]>,
@@ -2151,7 +2099,7 @@ fn run_col_tile_1d<T: FullposFloat, C: ThermoConstSource, L>(
     reversed: bool,
     t_chunk: &[T],
     q_chunk: Option<&[T]>,
-    thermo: &C,
+    thermo: &CustomThermo,
     layer_fn: L,
 ) where
     L: Fn(usize, usize) -> (f64, f64),
@@ -2206,21 +2154,19 @@ fn dispatch_phi_tiles_1d<F>(
     if should_parallelize(ncol * chunk_levels) {
         match phi_full_out {
             Some(out_slice) => {
-                phi_half
-                    .par_chunks_mut(stream_tile)
-                    .zip(out_slice.par_chunks_mut(out_chunk_elems))
+                let tiles: Vec<_> = phi_half
+                    .chunks_mut(stream_tile)
+                    .zip(out_slice.chunks_mut(out_chunk_elems))
                     .enumerate()
-                    .for_each(|(t_idx, (pt, ot))| {
-                        run_tile(t_idx * stream_tile, pt, Some(ot));
-                    });
+                    .collect();
+                par_for_each_vec(tiles, true, |(t_idx, (pt, ot))| {
+                    run_tile(t_idx * stream_tile, pt, Some(ot));
+                });
             }
             None => {
-                phi_half
-                    .par_chunks_mut(stream_tile)
-                    .enumerate()
-                    .for_each(|(t_idx, pt)| {
-                        run_tile(t_idx * stream_tile, pt, None);
-                    });
+                par_chunks_mut(phi_half, stream_tile, true, |start, pt| {
+                    run_tile(start, pt, None);
+                });
             }
         }
     } else {
@@ -2245,13 +2191,14 @@ fn dispatch_phi_rows_strided<F>(
     if let Some(out_slice) = phi_full_out {
         let out_o_len = chunk_levels * n_inner;
         if should_parallelize(ncol * chunk_levels) && n_outer > 1 {
-            phi_half
-                .par_chunks_mut(n_inner)
-                .zip(out_slice.par_chunks_mut(out_o_len))
+            let tiles: Vec<_> = phi_half
+                .chunks_mut(n_inner)
+                .zip(out_slice.chunks_mut(out_o_len))
                 .enumerate()
-                .for_each(|(o, (phi_o, out_o))| {
-                    run_row(o, 0, phi_o, Some(out_o));
-                });
+                .collect();
+            par_for_each_vec(tiles, true, |(o, (phi_o, out_o))| {
+                run_row(o, 0, phi_o, Some(out_o));
+            });
         } else {
             for o in 0..n_outer {
                 let phi_o = &mut phi_half[o * n_inner..(o + 1) * n_inner];
@@ -2267,9 +2214,9 @@ fn dispatch_phi_rows_strided<F>(
                 tiles.push((o, t_idx * stream_tile, seg));
             }
         }
-        tiles
-            .into_par_iter()
-            .for_each(|(o, col_start, seg)| run_row(o, col_start, seg, None));
+        par_for_each_vec(tiles, true, |(o, col_start, seg)| {
+            run_row(o, col_start, seg, None)
+        });
     } else {
         for (o, phi_o) in phi_half.chunks_exact_mut(n_inner).enumerate() {
             for (t_idx, seg) in phi_o.chunks_mut(stream_tile).enumerate() {

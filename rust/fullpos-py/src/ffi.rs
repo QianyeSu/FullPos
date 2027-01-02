@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
 use fullpos_core::streaming::StreamingMemoryEstimate;
+use fullpos_core::streaming::{par_chunks_mut, par_for_each_range_dyn};
 use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec};
 use numpy::ndarray::{
     Array2, Array3, ArrayD, ArrayView1, ArrayView2, ArrayView3, ArrayViewD, IxDyn, ShapeBuilder,
@@ -21,7 +22,6 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple};
 #[cfg(feature = "physics")]
 use pyo3::types::{PyBytes, PyString};
-use rayon::prelude::*;
 
 // ============================================================================
 // Float Element Trait & Precision Dispatch Macros
@@ -457,6 +457,14 @@ impl FloatBuf2D<'_> {
             Self::F64(b) => FloatSlice::F64(b.as_slice()),
         }
     }
+
+    #[inline]
+    pub(crate) fn as_slice_ref(&self) -> fullpos_core::FloatSliceRef<'_> {
+        match self {
+            Self::F32(b) => fullpos_core::FloatSliceRef::F32(b.as_slice()),
+            Self::F64(b) => fullpos_core::FloatSliceRef::F64(b.as_slice()),
+        }
+    }
 }
 
 pub(crate) enum FloatBuf2Or3D<'py> {
@@ -565,6 +573,114 @@ pub(crate) fn extract_opt_f64(
     extract_req_f64(val, field).map(Some)
 }
 
+/// Return `true` if `val` exposes a NumPy-like `dtype.kind == "b"`.
+#[inline(never)]
+pub(crate) fn has_bool_dtype(val: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if let Some(dt) = val.getattr_opt("dtype")? {
+        return Ok(dt
+            .getattr_opt("kind")?
+            .and_then(|k| k.extract::<String>().ok())
+            .is_some_and(|k| k == "b"));
+    }
+    Ok(false)
+}
+
+/// Reject Python `bool` and objects with `dtype.kind == "b"` (e.g. `numpy.bool_`)
+/// for strict PyO3 numeric parameters.
+#[inline(never)]
+fn reject_strict_bool(obj: &Bound<'_, PyAny>, expected: &str) -> PyResult<()> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(crate::type_err(format!("expected {expected}, got bool")));
+    }
+    if obj.is_instance_of::<PyFloat>() || obj.is_instance_of::<PyInt>() {
+        return Ok(());
+    }
+    if has_bool_dtype(obj)? {
+        return Err(crate::type_err(format!(
+            "expected {expected}, got {}",
+            type_name_str(obj)
+        )));
+    }
+    Ok(())
+}
+
+macro_rules! define_strict_extract_fn {
+    ($inner:ty, $helper:ident, $expected:literal) => {
+        #[inline(never)]
+        pub(crate) fn $helper(obj: &Bound<'_, PyAny>) -> PyResult<$inner> {
+            reject_strict_bool(obj, $expected)?;
+            obj.extract::<$inner>()
+        }
+    };
+}
+
+macro_rules! define_strict_numeric {
+    ($(#[$meta:meta])* $name:ident, $inner:ty, $helper:ident, $expected:literal) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+        pub(crate) struct $name(pub(crate) $inner);
+
+        define_strict_extract_fn!($inner, $helper, $expected);
+
+        impl<'a, 'py> FromPyObject<'a, 'py> for $name {
+            type Error = PyErr;
+
+            fn extract(obj: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
+                $helper(&obj).map(Self)
+            }
+        }
+    };
+}
+
+define_strict_numeric!(StrictF64, f64, extract_strict_f64, "a float");
+define_strict_numeric!(StrictI64, i64, extract_strict_i64, "an integer");
+define_strict_numeric!(StrictI32, i32, extract_strict_i32, "an integer");
+define_strict_numeric!(StrictIsize, isize, extract_strict_isize, "an integer");
+define_strict_numeric!(
+    StrictUsize,
+    usize,
+    extract_strict_usize,
+    "a non-negative integer"
+);
+define_strict_numeric!(StrictU64, u64, extract_strict_u64, "a non-negative integer");
+define_strict_numeric!(
+    StrictU128,
+    u128,
+    extract_strict_u128,
+    "a non-negative integer"
+);
+define_strict_extract_fn!(i8, extract_strict_i8, "an integer");
+define_strict_extract_fn!(u8, extract_strict_u8, "a non-negative integer");
+
+/// Extract an optional strict boolean accepting `None`, Python `bool`, and 0-D
+/// NumPy boolean scalars (`ndim == 0` and `dtype.kind == "b"`).
+#[inline(never)]
+pub(crate) fn extract_opt_bool(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+) -> PyResult<Option<bool>> {
+    let Some(val) = obj.filter(|v| !v.is_none()) else {
+        return Ok(None);
+    };
+    if val.is_instance_of::<PyBool>() {
+        return val.extract::<bool>().map(Some);
+    }
+    if let (Some(dt), Some(ndim_obj)) = (val.getattr_opt("dtype")?, val.getattr_opt("ndim")?) {
+        let ndim = ndim_obj.extract::<usize>().ok();
+        let kind = dt
+            .getattr_opt("kind")?
+            .and_then(|k| k.extract::<String>().ok());
+        if ndim == Some(0) && kind.as_deref() == Some("b") {
+            return val.call_method0("item")?.extract::<bool>().map(Some);
+        }
+    }
+    Err(crate::type_err(format!(
+        "{field} must be a bool or None, got {}",
+        type_name_str(val)
+    )))
+}
+
 /// Return `true` for Python `bool`, `np.bool_`, boolean `ndarray`/`DataArray` (`dtype.kind == "b"`),
 /// or `list`/`tuple` containing any bool-like element.
 #[inline(never)]
@@ -575,11 +691,8 @@ pub(crate) fn is_bool_like(val: &Bound<'_, PyAny>) -> PyResult<bool> {
     if val.is_instance_of::<PyFloat>() || val.is_instance_of::<PyInt>() {
         return Ok(false);
     }
-    if let Some(dt) = val.getattr_opt("dtype")? {
-        return Ok(dt
-            .getattr_opt("kind")?
-            .and_then(|k| k.extract::<String>().ok())
-            .is_some_and(|k| k == "b"));
+    if has_bool_dtype(val)? {
+        return Ok(true);
     }
     if val.is_instance_of::<PyList>() || val.is_instance_of::<PyTuple>() {
         for item in val.try_iter()? {
@@ -609,6 +722,9 @@ pub(crate) fn try_extract_scalar_f64(val: &Bound<'_, PyAny>) -> Option<f64> {
         return None;
     }
     if !(val.is_instance_of::<PyFloat>() || val.is_instance_of::<PyInt>()) {
+        if has_bool_dtype(val).unwrap_or(false) {
+            return None;
+        }
         // ndarray, DataArray and other array-likes with ndim > 0 are never scalars,
         // even when they hold a single element.
         let ndim = val
@@ -702,7 +818,7 @@ pub(crate) fn extract_opt_f64_array<const N: usize>(
     Ok(Some(arr))
 }
 
-#[cfg(feature = "physics")]
+#[inline(never)]
 pub(crate) fn extract_req_nonneg_usize(val: &Bound<'_, PyAny>, field: &str) -> PyResult<usize> {
     if val.is_none() || is_auto_str(val) {
         return Err(crate::type_err(format!(
@@ -720,7 +836,7 @@ pub(crate) fn extract_req_nonneg_usize(val: &Bound<'_, PyAny>, field: &str) -> P
         .map_err(|_| crate::argument_err(format!("{field} value {u} exceeds usize::MAX")))
 }
 
-#[cfg(feature = "physics")]
+#[inline(never)]
 pub(crate) fn extract_opt_nonneg_usize(
     obj: Option<&Bound<'_, PyAny>>,
     field: &str,
@@ -729,6 +845,60 @@ pub(crate) fn extract_opt_nonneg_usize(
         return Ok(None);
     };
     extract_req_nonneg_usize(val, field).map(Some)
+}
+
+#[inline]
+fn is_integer_dtype_kind(kind: &str) -> bool {
+    kind == "i" || kind == "u"
+}
+
+/// Extract an exact integer scalar as `i128` from Python `int`, `__index__`
+/// scalars (such as NumPy integer scalars and 0-d integer `ndarray`s), or 0-d
+/// integer array-likes (such as 0-d `xarray.DataArray` objects).
+///
+/// Rejects booleans, floats, non-integer dtypes, and arrays with `ndim > 0` by
+/// returning `Ok(None)`.
+#[inline(never)]
+pub(crate) fn try_extract_scalar_i128(val: &Bound<'_, PyAny>) -> PyResult<Option<i128>> {
+    if is_bool_like(val)? {
+        return Ok(None);
+    }
+    if val.is_instance_of::<PyInt>() {
+        return Ok(val.extract::<i128>().ok());
+    }
+    if val.is_instance_of::<PyFloat>() {
+        return Ok(None);
+    }
+    // Array-likes with ndim > 0 are never scalar integers, even when size == 1.
+    let ndim = val
+        .getattr_opt("ndim")?
+        .and_then(|n| n.extract::<usize>().ok());
+    if ndim.is_some_and(|n| n > 0) {
+        return Ok(None);
+    }
+    // Fast path for objects implementing `__index__` (e.g., NumPy integer scalars,
+    // 0-d integer `ndarray`, or custom `__index__` objects).
+    if let Ok(v) = val.extract::<i128>() {
+        return Ok(Some(v));
+    }
+    // Fallback for 0-d integer array-likes without `__index__` (e.g., 0-d `xarray.DataArray`).
+    if ndim == Some(0) {
+        let is_int_dtype = val
+            .getattr_opt("dtype")?
+            .and_then(|dt| dt.getattr_opt("kind").ok().flatten())
+            .and_then(|k| k.extract::<String>().ok())
+            .is_some_and(|k| is_integer_dtype_kind(&k));
+        if is_int_dtype {
+            if let Ok(item) = val.call_method0("item") {
+                if !is_bool_like(&item)? {
+                    if let Ok(v) = item.extract::<i128>() {
+                        return Ok(Some(v));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[inline(never)]
@@ -747,12 +917,12 @@ pub(crate) fn extract_opt_usize(
             "{field} must be a positive integer, got bool"
         )));
     }
-    let v: i128 = val.extract().map_err(|_| {
-        crate::type_err(format!(
+    let Some(v) = try_extract_scalar_i128(val)? else {
+        return Err(crate::type_err(format!(
             "{field} must be a positive integer, got {}",
             type_name_str(val)
-        ))
-    })?;
+        )));
+    };
     if v <= 0 {
         return Err(crate::argument_err(format!(
             "{field} must be >= 1, got {v}"
@@ -779,12 +949,12 @@ pub(crate) fn extract_opt_u64(
             "{field} must be a non-negative integer, got bool"
         )));
     }
-    let v: i128 = val.extract().map_err(|_| {
-        crate::type_err(format!(
+    let Some(v) = try_extract_scalar_i128(val)? else {
+        return Err(crate::type_err(format!(
             "{field} must be a non-negative integer, got {}",
             type_name_str(val)
-        ))
-    })?;
+        )));
+    };
     if v < 0 {
         return Err(crate::argument_err(format!(
             "{field} must be >= 0, got {v}"
@@ -818,12 +988,12 @@ pub(crate) fn extract_opt_mem_bytes(
                 crate::argument_err(format!("{field}: invalid memory size string {s:?}"))
             });
     }
-    let v: i128 = val.extract().map_err(|_| {
-        crate::type_err(format!(
+    let Some(v) = try_extract_scalar_i128(val)? else {
+        return Err(crate::type_err(format!(
             "{field} must be an integer or memory size string, got {}",
             type_name_str(val)
-        ))
-    })?;
+        )));
+    };
     if v < 0 {
         return Err(crate::argument_err(format!(
             "{field} must be >= 0, got {v}"
@@ -1294,6 +1464,22 @@ pub(crate) fn check_untyped_ndim_range(
                 "{label} must be {min_ndim}D..={max_ndim}D, got {ndim}D"
             )));
         }
+        return Ok(());
+    }
+    if min_ndim > 0 && (obj.is_instance_of::<PyFloat>() || obj.is_instance_of::<PyInt>()) {
+        return Err(crate::dimension_err(format!(
+            "{label} must be {min_ndim}D..={max_ndim}D, got 0D"
+        )));
+    }
+    if let Some(ndim) = obj
+        .getattr_opt("ndim")?
+        .and_then(|n| n.extract::<usize>().ok())
+    {
+        if ndim < min_ndim || ndim > max_ndim {
+            return Err(crate::dimension_err(format!(
+                "{label} must be {min_ndim}D..={max_ndim}D, got {ndim}D"
+            )));
+        }
     }
     Ok(())
 }
@@ -1348,6 +1534,41 @@ pub(crate) fn is_f32_ndarray(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
     false
 }
 
+/// Strictly classify a NumPy ndarray as `float32` (`Some(true)`), `float64`
+/// (`Some(false)`), or other/non-ndarray (`None`).
+#[inline(never)]
+pub(crate) fn ndarray_is_f32_strict(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Option<bool> {
+    let arr = obj.cast::<PyUntypedArray>().ok()?;
+    let dt = arr.dtype();
+    if dt.is_equiv_to(&dtype::<f32>(py)) {
+        Some(true)
+    } else if dt.is_equiv_to(&dtype::<f64>(py)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolve a pair of inputs to `f32` (`true`) or `f64` (`false`), rejecting
+/// mixed `float32`/`float64` NumPy ndarray pairs instead of silently promoting.
+#[inline(never)]
+pub(crate) fn resolve_pair_f32_strict(
+    py: Python<'_>,
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    name_a: &str,
+    name_b: &str,
+) -> PyResult<bool> {
+    match (ndarray_is_f32_strict(py, a), ndarray_is_f32_strict(py, b)) {
+        (Some(true), Some(true)) => Ok(true),
+        (Some(false), Some(false)) => Ok(false),
+        (Some(true), Some(false)) | (Some(false), Some(true)) => Err(crate::argument_err(format!(
+            "{name_a} and {name_b} must have matching float32 or float64 dtypes"
+        ))),
+        _ => Ok(false),
+    }
+}
+
 #[inline(never)]
 pub(crate) fn is_f32_array(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
     if let Ok(arr) = obj.cast::<PyUntypedArray>() {
@@ -1384,7 +1605,8 @@ pub(crate) fn is_f32_ndim_range(
 }
 
 #[inline(never)]
-pub(crate) fn parse_pos_usize(val: i64, name: &str) -> PyResult<usize> {
+pub(crate) fn parse_pos_usize(val: StrictI64, name: &str) -> PyResult<usize> {
+    let val = val.0;
     if val <= 0 {
         return Err(crate::argument_err(format!(
             "{name} must be >= 1, got {val}"
@@ -1394,7 +1616,8 @@ pub(crate) fn parse_pos_usize(val: i64, name: &str) -> PyResult<usize> {
 }
 
 #[inline(never)]
-pub(crate) fn parse_nonneg_usize(val: i64, name: &str) -> PyResult<usize> {
+pub(crate) fn parse_nonneg_usize(val: StrictI64, name: &str) -> PyResult<usize> {
+    let val = val.0;
     if val < 0 {
         return Err(crate::argument_err(format!(
             "{name} must be non-negative, got {val}"
@@ -1404,7 +1627,10 @@ pub(crate) fn parse_nonneg_usize(val: i64, name: &str) -> PyResult<usize> {
 }
 
 #[inline(never)]
-pub(crate) fn parse_opt_nonneg_usize(val: Option<i64>, name: &str) -> PyResult<Option<usize>> {
+pub(crate) fn parse_opt_nonneg_usize(
+    val: Option<StrictI64>,
+    name: &str,
+) -> PyResult<Option<usize>> {
     match val {
         None => Ok(None),
         Some(v) => Ok(Some(parse_nonneg_usize(v, name)?)),
@@ -1568,17 +1794,9 @@ fn init_vec_chunks<T: Copy + Send + Sync>(
     }
     let mut dst: Vec<T> = Vec::with_capacity(total);
     let uninit = &mut dst.spare_capacity_mut()[..total];
-    if use_par {
-        uninit
-            .par_chunks_mut(chunk_len)
-            .enumerate()
-            .for_each(|(ci, chunk)| fill_chunk(ci, chunk));
-    } else {
-        uninit
-            .chunks_mut(chunk_len)
-            .enumerate()
-            .for_each(|(ci, chunk)| fill_chunk(ci, chunk));
-    }
+    par_chunks_mut(uninit, chunk_len, use_par, |start, chunk| {
+        fill_chunk(start / chunk_len, chunk);
+    });
     // SAFETY: `fill_chunk` initializes every slot in `0..total`.
     unsafe { dst.set_len(total) };
     dst
@@ -1595,13 +1813,11 @@ fn init_vec_strips<T: Copy + Send + Sync>(
     }
     let mut dst: Vec<T> = Vec::with_capacity(total);
     let dst_ptr = SendMutUninitPtr(dst.spare_capacity_mut()[..total].as_mut_ptr());
-    if use_par {
-        (0..n_strips)
-            .into_par_iter()
-            .for_each(|s| fill_strip(s, dst_ptr));
-    } else {
-        (0..n_strips).for_each(|s| fill_strip(s, dst_ptr));
-    }
+    par_for_each_range_dyn(n_strips, 1, use_par, &|start, end| {
+        for s in start..end {
+            fill_strip(s, dst_ptr);
+        }
+    });
     // SAFETY: `fill_strip` partitions `0..total` into disjoint initialized strips.
     unsafe { dst.set_len(total) };
     dst
@@ -2718,7 +2934,7 @@ pub(crate) fn borrow_1d_or_2d<'py, T: Element + Copy + Send + Sync>(
     match ndim {
         1 => Ok(finish_1d_or_2d_arr1(py, conv.cast::<PyArray1<T>>()?)),
         2 => Ok(finish_1d_or_2d_arr2(conv.cast::<PyArray2<T>>()?)),
-        _ => Err(value_err(format!(
+        _ => Err(crate::dimension_err(format!(
             "{name} must be a 1D or 2D array, got {ndim}D"
         ))),
     }
@@ -2774,7 +2990,7 @@ pub(crate) fn borrow_2d_or_3d<'py, T: Element + Copy + Send + Sync>(
     match ndim {
         2 => Ok(finish_2d_or_3d_arr2(conv.cast::<PyArray2<T>>()?)),
         3 => Ok(finish_2d_or_3d_arr3(conv.cast::<PyArray3<T>>()?)),
-        _ => Err(value_err(format!(
+        _ => Err(crate::dimension_err(format!(
             "{name} must be 2D (ncol, nlev) or 3D (n_outer, nlev, n_inner), got {ndim}D"
         ))),
     }
@@ -2851,7 +3067,7 @@ pub(crate) fn borrow_1_2_3d<'py, T: Element + Copy + Send + Sync>(
         1 => Ok(finish_123_arr1(py, conv.cast::<PyArray1<T>>()?)),
         2 => Ok(finish_123_arr2(conv.cast::<PyArray2<T>>()?)),
         3 => Ok(finish_123_arr3(conv.cast::<PyArray3<T>>()?)),
-        _ => Err(value_err(format!(
+        _ => Err(crate::dimension_err(format!(
             "{name} must be 1D, 2D, or 3D, got {ndim}D"
         ))),
     }
@@ -3429,6 +3645,91 @@ pub(crate) fn extract_grid_spec(
     GaussianGridSpec::from_nloen(nloen).map_err(crate::error_to_py)
 }
 
+/// Verify two contiguous raw byte spans `[a_ptr, a_ptr + a_len * elem_bytes)`
+/// and `[b_ptr, b_ptr + b_len * elem_bytes)` do not overlap, using checked
+/// arithmetic before any mutable borrow or slice creation.
+#[inline(never)]
+pub(crate) fn check_disjoint_ranges(
+    a_ptr: *const u8,
+    a_len: usize,
+    b_ptr: *const u8,
+    b_len: usize,
+    elem_bytes: usize,
+    err_msg: &str,
+) -> PyResult<()> {
+    if a_len == 0 || b_len == 0 || elem_bytes == 0 {
+        return Ok(());
+    }
+    if a_ptr.is_null() || b_ptr.is_null() {
+        return Err(crate::argument_err(
+            "array data buffer pointer is null".to_string(),
+        ));
+    }
+    let a_bytes = a_len.checked_mul(elem_bytes).ok_or_else(|| {
+        crate::argument_err("input buffer byte length overflows usize".to_string())
+    })?;
+    let b_bytes = b_len.checked_mul(elem_bytes).ok_or_else(|| {
+        crate::argument_err("output buffer byte length overflows usize".to_string())
+    })?;
+    let a_start = a_ptr as usize;
+    let b_start = b_ptr as usize;
+    let a_end = a_start.checked_add(a_bytes).ok_or_else(|| {
+        crate::argument_err("input buffer address range overflows usize".to_string())
+    })?;
+    let b_end = b_start.checked_add(b_bytes).ok_or_else(|| {
+        crate::argument_err("output buffer address range overflows usize".to_string())
+    })?;
+    if a_start < b_end && b_start < a_end {
+        return Err(crate::argument_err(err_msg.to_string()));
+    }
+    Ok(())
+}
+
+/// Return the raw data pointer of a non-empty `PyUntypedArray` (or null when empty).
+#[inline]
+pub(crate) fn untyped_array_data_ptr(arr: &Bound<'_, PyUntypedArray>) -> PyResult<*const u8> {
+    if arr.is_empty() {
+        return Ok(std::ptr::null());
+    }
+    // SAFETY: `arr` is a valid non-empty `PyUntypedArray`; reading `fields.data` is valid.
+    let ptr = unsafe { (*arr.as_array_ptr()).fields.data.cast::<u8>() };
+    if ptr.is_null() {
+        return Err(crate::argument_err(
+            "array data buffer pointer is null".to_string(),
+        ));
+    }
+    Ok(ptr)
+}
+
+/// Verify an output buffer has exact shape `(out_cols,)` for 1D inputs or
+/// `(nfld, out_cols)` for 2D inputs.
+#[inline(never)]
+pub(crate) fn check_out_shape_1d_or_2d(
+    out_shape: &[usize],
+    ndim: usize,
+    nfld: usize,
+    out_cols: usize,
+    name: &str,
+) -> PyResult<()> {
+    let valid = match ndim {
+        1 => out_shape == [out_cols],
+        2 => out_shape == [nfld, out_cols],
+        _ => false,
+    };
+    if !valid {
+        let expected_shape = if ndim == 1 {
+            format!("({out_cols},)")
+        } else {
+            format!("({nfld}, {out_cols})")
+        };
+        let expected_len = nfld.saturating_mul(out_cols);
+        return Err(crate::dimension_err(format!(
+            "{name} must have shape {expected_shape} (expected {expected_len} elements), got {out_shape:?}"
+        )));
+    }
+    Ok(())
+}
+
 #[inline(never)]
 pub(crate) fn borrow_mut_c_array<'py, T: Element>(
     out: &Bound<'py, PyAny>,
@@ -3447,6 +3748,19 @@ pub(crate) fn borrow_mut_c_array<'py, T: Element>(
     let len = arr.len();
     if len != expected_len {
         return Err(len_mismatch_err(name, len, expected_len));
+    }
+    let aligned_ok = if expected_len > 0 {
+        is_untyped_aligned_strict::<T>(arr.as_untyped())
+    } else {
+        // SAFETY: `arr` is a valid `PyArrayDyn<T>`; reading `fields.data` checks
+        // pointer non-nullness and alignment before creating any `&mut [T]` slice.
+        let ptr = unsafe { (*arr.as_untyped().as_array_ptr()).fields.data.cast::<u8>() };
+        !ptr.is_null() && (ptr as usize).is_multiple_of(std::mem::align_of::<T>())
+    };
+    if !aligned_ok {
+        return Err(crate::argument_err(format!(
+            "{name} buffer must be properly aligned for {dtype_name}"
+        )));
     }
     arr.try_readwrite().map_err(|e| {
         crate::argument_err(format!("{name} buffer must be writable and unaliased: {e}"))
@@ -3782,5 +4096,31 @@ mod tests {
         assert!(!is_real_float_dtype("complex128"));
         assert!(!is_real_float_dtype("int32"));
         assert!(!is_real_float_dtype("bool"));
+    }
+
+    #[test]
+    fn is_integer_dtype_kind_rejects_bool_float_and_non_numeric() {
+        assert!(is_integer_dtype_kind("i"));
+        assert!(is_integer_dtype_kind("u"));
+        assert!(!is_integer_dtype_kind("b"));
+        assert!(!is_integer_dtype_kind("f"));
+        assert!(!is_integer_dtype_kind("c"));
+        assert!(!is_integer_dtype_kind("U"));
+        assert!(!is_integer_dtype_kind("O"));
+    }
+
+    #[test]
+    fn check_disjoint_ranges_rejects_overlap_and_overflow() {
+        let buf = [0_u8; 64];
+        let base = buf.as_ptr();
+        // Disjoint adjacent ranges pass.
+        assert!(check_disjoint_ranges(base, 4, buf[32..].as_ptr(), 4, 8, "overlap").is_ok());
+        // Empty ranges always pass.
+        assert!(check_disjoint_ranges(base, 0, base, 4, 8, "overlap").is_ok());
+        assert!(check_disjoint_ranges(base, 4, std::ptr::null(), 0, 8, "overlap").is_ok());
+        // Partial sub-range overlap rejected.
+        assert!(check_disjoint_ranges(base, 4, buf[24..].as_ptr(), 4, 8, "overlap").is_err());
+        // Byte-length overflow rejected cleanly.
+        assert!(check_disjoint_ranges(base, usize::MAX, base, 1, 8, "overlap").is_err());
     }
 }

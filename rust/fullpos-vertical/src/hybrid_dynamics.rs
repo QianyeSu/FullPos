@@ -21,15 +21,15 @@
 //! - `extern/fullpos/upstream/arpifs/adiab/gptco3.F90`
 
 use fullpos_core::constants::{RCVD, RD, RHYDR0};
+use fullpos_core::streaming::try_par_for_each_vec;
 use fullpos_core::streaming::{
     ensure_not_consumed, eval_thin_alph_over_eps, reset_vec_with, take_or_clone_vec,
     StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::constants::{
-    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use crate::hydrostatic::{build_vdelb_vc, gphpre_with_laprxpk, validate_hybrid_ab};
 use crate::pp_chain::should_parallelize;
@@ -53,14 +53,9 @@ macro_rules! check_batch {
 
 macro_rules! with_thermo {
     ($constants:expr, $tc:ident => $body:expr) => {{
-        $constants.validate()?;
-        if use_default_thermo(Some($constants)) {
-            let $tc = DefaultThermo;
-            $body
-        } else {
-            let $tc = $constants.into_effective_custom()?;
-            $body
-        }
+        let $tc = resolve_custom_thermo(Some($constants))?;
+        let $tc = &$tc;
+        $body
     }};
 }
 
@@ -355,14 +350,7 @@ fn dispatch_tile_work<W: Send, F>(work_items: usize, tiles: Vec<W>, f: F) -> Res
 where
     F: Fn(W) -> Result<()> + Send + Sync,
 {
-    if should_parallelize(work_items) && tiles.len() > 1 {
-        tiles.into_par_iter().try_for_each(f)
-    } else {
-        for tile in tiles {
-            f(tile)?;
-        }
-        Ok(())
-    }
+    try_par_for_each_vec(tiles, should_parallelize(work_items), f)
 }
 
 fn check_batch_finite<T: FullposFloat>(expected: usize, checks: &[(&str, &[T])]) -> Result<()> {
@@ -1555,7 +1543,7 @@ pub fn gpgrp<T: FullposFloat>(
     )
 }
 
-fn diagnose_geo_and_pgf_impl<T: FullposFloat, C: ThermoConstSource>(
+fn diagnose_geo_and_pgf_impl<T: FullposFloat>(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
@@ -1569,7 +1557,7 @@ fn diagnose_geo_and_pgf_impl<T: FullposFloat, C: ThermoConstSource>(
     q: Option<&[T]>,
     ql: Option<&[T]>,
     qm: Option<&[T]>,
-    tc: C,
+    tc: &CustomThermo,
     top_pressure: f64,
     ndlnpr: u8,
     compute_pgf: bool,
@@ -2165,12 +2153,12 @@ pub fn gptco3_delp_col(o3: &[f64], delp: &[f64], g: f64) -> Result<f64> {
     Ok(acc)
 }
 
-fn tracer_explicit_impl<T: FullposFloat, C: ThermoConstSource>(
+fn tracer_explicit_impl<T: FullposFloat>(
     tracer: &[T],
     coord: &[T],
     ncol: usize,
     nlev: usize,
-    tc: C,
+    tc: &CustomThermo,
     from_presh: bool,
 ) -> Result<Vec<T>> {
     let op = if from_presh {
@@ -2248,12 +2236,12 @@ pub fn gppwc_presh<T: FullposFloat>(
     gppwc_presh_batch_with_constants(q, presh, ncol, nlev, &ThermodynamicConstants::default())
 }
 
-fn tracer_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
+fn tracer_hybrid_impl<T: FullposFloat>(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
     tracer: &[T],
-    tc: C,
+    tc: &CustomThermo,
     cumulative: bool,
 ) -> Result<Vec<T>> {
     let op = if cumulative {
