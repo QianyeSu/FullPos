@@ -11,6 +11,67 @@ import pytest
 from fullpos import FullposTypeError, _fullpos_rs as rs
 
 BOOL_BAD_VALUES = [True, False, np.bool_(True), np.bool_(False), np.array(True)]
+NON_BOOL_FLAG_VALUES = [
+    "false",
+    0,
+    1,
+    1.0,
+    [False],
+    np.array([False, True]),
+]
+
+
+def _strip_rust_comments_and_strings(text: str) -> str:
+    out = list(text)
+    n = len(text)
+    i = 0
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out[i] = " "
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                else:
+                    if text[i] != "\n":
+                        out[i] = " "
+                    i += 1
+            continue
+        if c == '"':
+            out[i] = " "
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                elif text[i] == '"':
+                    out[i] = " "
+                    i += 1
+                    break
+                else:
+                    if text[i] != "\n":
+                        out[i] = " "
+                    i += 1
+            continue
+        i += 1
+    return "".join(out)
 
 
 @pytest.mark.parametrize("bad", BOOL_BAD_VALUES)
@@ -280,58 +341,6 @@ def test_no_unguarded_raw_numeric_params_in_pyo3_entrypoints() -> None:
     }
     raw_num_re = re.compile(r"\b(" + "|".join(sorted(raw_num_types)) + r")\b")
 
-    def strip_comments_and_strings(text: str) -> str:
-        out = list(text)
-        n = len(text)
-        i = 0
-        while i < n:
-            c = text[i]
-            if c == "/" and i + 1 < n and text[i + 1] == "/":
-                while i < n and text[i] != "\n":
-                    out[i] = " "
-                    i += 1
-                continue
-            if c == "/" and i + 1 < n and text[i + 1] == "*":
-                depth = 1
-                out[i] = " "
-                out[i + 1] = " "
-                i += 2
-                while i < n and depth > 0:
-                    if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
-                        depth += 1
-                        out[i] = " "
-                        out[i + 1] = " "
-                        i += 2
-                    elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                        depth -= 1
-                        out[i] = " "
-                        out[i + 1] = " "
-                        i += 2
-                    else:
-                        if text[i] != "\n":
-                            out[i] = " "
-                        i += 1
-                continue
-            if c == '"':
-                out[i] = " "
-                i += 1
-                while i < n:
-                    if text[i] == "\\" and i + 1 < n:
-                        out[i] = " "
-                        out[i + 1] = " "
-                        i += 2
-                    elif text[i] == '"':
-                        out[i] = " "
-                        i += 1
-                        break
-                    else:
-                        if text[i] != "\n":
-                            out[i] = " "
-                        i += 1
-                continue
-            i += 1
-        return "".join(out)
-
     def find_matching(text: str, pos: int, open_ch: str, close_ch: str) -> int:
         depth = 0
         for idx in range(pos, len(text)):
@@ -400,7 +409,7 @@ def test_no_unguarded_raw_numeric_params_in_pyo3_entrypoints() -> None:
 
     for path in sorted(src_dir.glob("*.rs")):
         text = path.read_text(encoding="utf-8")
-        clean = strip_comments_and_strings(text)
+        clean = _strip_rust_comments_and_strings(text)
         fns: list[tuple[int, str, int, int]] = []
 
         for m in re.finditer(r"#\s*\[\s*pymethods\b[^\]]*\]", clean):
@@ -572,3 +581,418 @@ def test_streaming_hydrostatic_pressure_and_seam_state_reject_bools(
         rs.ChunkSeamState(4, 4, overlap_levels=bad)  # type: ignore[arg-type]
     with pytest.raises(FullposTypeError):
         rs.ChunkSeamState(4, 4, n_fields=bad)  # type: ignore[arg-type]
+
+
+def test_no_unguarded_is_truthy_in_pyo3_src() -> None:
+    """Static check ensuring no unguarded `.is_truthy()` calls exist in rust/fullpos-py/src/."""
+    src_dir = (
+        pathlib.Path(__file__).resolve().parents[1] / "rust" / "fullpos-py" / "src"
+    )
+    assert src_dir.is_dir(), f"missing {src_dir}"
+
+    violations: list[str] = []
+    for path in sorted(src_dir.glob("*.rs")):
+        text = path.read_text(encoding="utf-8")
+        clean = _strip_rust_comments_and_strings(text)
+        lines = clean.splitlines()
+        for m in re.finditer(r"\.is_truthy\s*\(", clean):
+            lineno = clean[: m.start()].count("\n") + 1
+            # Only allow .is_truthy() when immediately guarded by is_instance_of::<PyBool>()
+            window = "\n".join(lines[max(0, lineno - 3) : lineno])
+            if "is_instance_of::<PyBool>()" not in window:
+                violations.append(
+                    f"{path.name}:{lineno}: {text.splitlines()[lineno - 1].strip()}"
+                )
+
+    assert not violations, "Unguarded .is_truthy() calls found:\n" + "\n".join(
+        violations
+    )
+
+
+def _curvilinear_spec(**extra: object) -> dict[str, object]:
+    ny, nx = 3, 4
+    lat1d = np.linspace(-0.4, 0.4, ny, dtype=np.float64)
+    lon1d = np.linspace(0.0, 1.2, nx, dtype=np.float64)
+    lon2d, lat2d = np.meshgrid(lon1d, lat1d)
+    spec: dict[str, object] = {
+        "kind": "curvilinear",
+        "lats_rad": np.ascontiguousarray(lat2d.ravel()),
+        "lons_rad": np.ascontiguousarray(lon2d.ravel()),
+        "ny": ny,
+        "nx": nx,
+    }
+    spec.update(extra)
+    return spec
+
+
+def _gaussian_spec(
+    kind: str = "gaussian",
+    lats_rad: np.ndarray | None = None,
+    **extra: object,
+) -> dict[str, object]:
+    lats = (
+        np.array([1.0, 0.3, -0.3, -1.0], dtype=np.float64)
+        if lats_rad is None
+        else lats_rad
+    )
+    if kind == "regular_gaussian":
+        spec: dict[str, object] = {
+            "kind": "regular_gaussian",
+            "lats_rad": lats,
+            "nlon": 4,
+        }
+    else:
+        spec = {
+            "kind": kind,
+            "lats_rad": lats,
+            "nloen": np.array([4] * len(lats), dtype=np.int64),
+        }
+    spec.update(extra)
+    return spec
+
+
+def _area_binned_spec(**extra: object) -> dict[str, object]:
+    spec: dict[str, object] = {
+        "kind": "area_binned",
+        "lats_deg": np.array([-30.0, 30.0, -30.0, 30.0], dtype=np.float64),
+        "lons_deg": np.array([0.0, 0.0, 180.0, 180.0], dtype=np.float64),
+        "cell_areas_sr": np.full(4, np.pi, dtype=np.float64),
+    }
+    spec.update(extra)
+    return spec
+
+
+@pytest.mark.parametrize("bad", NON_BOOL_FLAG_VALUES)
+def test_nabla_grid_spec_flags_reject_non_bools(bad: object) -> None:
+    vals_g = np.arange(16, dtype=np.float64)
+    u_g = np.ones(16, dtype=np.float64)
+    v_g = np.zeros(16, dtype=np.float64)
+    vals_c = np.arange(12, dtype=np.float64)
+    u_c = np.ones(12, dtype=np.float64)
+    v_c = np.zeros(12, dtype=np.float64)
+
+    for kind in ("regular_gaussian", "reduced_gaussian"):
+        spec = _gaussian_spec(kind, use_gaussian_weights=bad)
+        with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+            rs.nabla_gradient_batch(vals_g, spec)
+        with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+            rs.nabla_divergence_batch(u_g, v_g, spec)
+        with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+            rs.nabla_curl_batch(u_g, v_g, spec)
+        with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+            rs.nabla_laplacian_batch(vals_g, spec)
+
+    for flag in ("periodic_x", "tripolar_north"):
+        spec = _curvilinear_spec(**{flag: bad})
+        with pytest.raises(FullposTypeError, match=flag):
+            rs.nabla_gradient_batch(vals_c, spec)
+        with pytest.raises(FullposTypeError, match=flag):
+            rs.nabla_divergence_batch(u_c, v_c, spec)
+        with pytest.raises(FullposTypeError, match=flag):
+            rs.nabla_curl_batch(u_c, v_c, spec)
+        with pytest.raises(FullposTypeError, match=flag):
+            rs.nabla_laplacian_batch(vals_c, spec)
+
+
+def test_nabla_grid_spec_flags_accept_valid_bools_and_defaults() -> None:
+    vals_g = np.sin(np.arange(16, dtype=np.float64))
+    for kind in ("regular_gaussian", "reduced_gaussian"):
+        base_true = rs.nabla_laplacian_batch(
+            vals_g, _gaussian_spec(kind, use_gaussian_weights=True)
+        )
+        base_false = rs.nabla_laplacian_batch(
+            vals_g, _gaussian_spec(kind, use_gaussian_weights=False)
+        )
+        # Omitted and None default to True
+        np.testing.assert_allclose(
+            rs.nabla_laplacian_batch(vals_g, _gaussian_spec(kind)), base_true
+        )
+        np.testing.assert_allclose(
+            rs.nabla_laplacian_batch(
+                vals_g, _gaussian_spec(kind, use_gaussian_weights=None)
+            ),
+            base_true,
+        )
+        for v_true in (np.bool_(True), np.array(True)):
+            np.testing.assert_allclose(
+                rs.nabla_laplacian_batch(
+                    vals_g, _gaussian_spec(kind, use_gaussian_weights=v_true)
+                ),
+                base_true,
+            )
+        for v_false in (np.bool_(False), np.array(False)):
+            np.testing.assert_allclose(
+                rs.nabla_laplacian_batch(
+                    vals_g, _gaussian_spec(kind, use_gaussian_weights=v_false)
+                ),
+                base_false,
+            )
+
+    vals_c = np.sin(np.arange(12, dtype=np.float64))
+    base_default = rs.nabla_gradient_batch(vals_c, _curvilinear_spec())
+    for flag in ("periodic_x", "tripolar_north"):
+        for v_false in (False, np.bool_(False), np.array(False), None):
+            out = rs.nabla_gradient_batch(vals_c, _curvilinear_spec(**{flag: v_false}))
+            np.testing.assert_allclose(out[0], base_default[0])
+            np.testing.assert_allclose(out[1], base_default[1])
+        base_flag_true = rs.nabla_gradient_batch(
+            vals_c, _curvilinear_spec(**{flag: True})
+        )
+        for v_true in (np.bool_(True), np.array(True)):
+            out = rs.nabla_gradient_batch(vals_c, _curvilinear_spec(**{flag: v_true}))
+            np.testing.assert_allclose(out[0], base_flag_true[0])
+            np.testing.assert_allclose(out[1], base_flag_true[1])
+
+
+@pytest.mark.parametrize("bad", NON_BOOL_FLAG_VALUES)
+def test_conservative_grid_spec_flag_rejects_non_bools_across_all_entrypoints(
+    bad: object,
+) -> None:
+    bad_src = _gaussian_spec("gaussian", use_gaussian_weights=bad)
+    tgt = {"kind": "healpix", "nside": 2}
+    vals = np.ones(16, dtype=np.float64)
+    dp = np.full(16, 100.0, dtype=np.float64)
+
+    with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+        rs.grid_cell_areas(bad_src)
+    with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+        rs.apply_conservative_batch(vals, bad_src, tgt)
+    with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+        rs.apply_conservative_2nd_batch(vals, bad_src, tgt)
+    with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+        rs.conservative_mass_weighted_batch(vals, bad_src, tgt, dp=dp)
+    with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+        rs.csr_extract_conservative(bad_src, tgt)
+    with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+        rs.apply_conservative_fct_batch(vals, bad_src, tgt)
+    with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+        rs.conservative_mass_weighted_fct_batch(vals, bad_src, tgt, dp=dp)
+    with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+        rs.gridbox_statistics_batch(vals, bad_src, tgt)
+
+
+def test_conservative_grid_tristate_use_gaussian_weights() -> None:
+    # True symmetric global Gaussian latitudes: None/omitted auto-detects True
+    gauss_lats = np.deg2rad(rs.gaussian_latitudes_ecmwf(4))
+    areas_true = rs.grid_cell_areas(
+        _gaussian_spec("gaussian", lats_rad=gauss_lats, use_gaussian_weights=True)
+    )
+    areas_false = rs.grid_cell_areas(
+        _gaussian_spec("gaussian", lats_rad=gauss_lats, use_gaussian_weights=False)
+    )
+    assert not np.allclose(areas_true, areas_false)
+
+    np.testing.assert_allclose(
+        rs.grid_cell_areas(_gaussian_spec("gaussian", lats_rad=gauss_lats)),
+        areas_true,
+    )
+    np.testing.assert_allclose(
+        rs.grid_cell_areas(
+            _gaussian_spec("gaussian", lats_rad=gauss_lats, use_gaussian_weights=None)
+        ),
+        areas_true,
+    )
+    for v_true in (np.bool_(True), np.array(True)):
+        np.testing.assert_allclose(
+            rs.grid_cell_areas(
+                _gaussian_spec(
+                    "gaussian", lats_rad=gauss_lats, use_gaussian_weights=v_true
+                )
+            ),
+            areas_true,
+        )
+    for v_false in (np.bool_(False), np.array(False)):
+        np.testing.assert_allclose(
+            rs.grid_cell_areas(
+                _gaussian_spec(
+                    "gaussian", lats_rad=gauss_lats, use_gaussian_weights=v_false
+                )
+            ),
+            areas_false,
+        )
+
+    # Non-Gaussian symmetric latitudes: None/omitted auto-detects False, True forces weights
+    non_gauss_lats = np.array([1.0, 0.3, -0.3, -1.0], dtype=np.float64)
+    ng_true = rs.grid_cell_areas(
+        _gaussian_spec("gaussian", lats_rad=non_gauss_lats, use_gaussian_weights=True)
+    )
+    ng_false = rs.grid_cell_areas(
+        _gaussian_spec("gaussian", lats_rad=non_gauss_lats, use_gaussian_weights=False)
+    )
+    assert not np.allclose(ng_true, ng_false)
+    np.testing.assert_allclose(
+        rs.grid_cell_areas(_gaussian_spec("gaussian", lats_rad=non_gauss_lats)),
+        ng_false,
+    )
+    np.testing.assert_allclose(
+        rs.grid_cell_areas(
+            _gaussian_spec(
+                "gaussian", lats_rad=non_gauss_lats, use_gaussian_weights=None
+            )
+        ),
+        ng_false,
+    )
+
+
+@pytest.mark.parametrize("bad", NON_BOOL_FLAG_VALUES)
+def test_cubed_sphere_grid_spec_flag_rejects_non_bools(bad: object) -> None:
+    src_cs = {"kind": "cubed_sphere", "n": 2}
+    bad_tgt = _gaussian_spec("gaussian", use_gaussian_weights=bad)
+    vals_cs = np.ones(6 * 2 * 2, dtype=np.float64)
+
+    with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+        rs.csr_extract_cubed_sphere_conservative(src_cs, bad_tgt)
+    with pytest.raises(FullposTypeError, match="use_gaussian_weights"):
+        rs.apply_cubed_sphere_conservative_batch(vals_cs, src_cs, bad_tgt)
+
+
+def test_cubed_sphere_grid_spec_flag_accepts_valid_bools_and_defaults() -> None:
+    src_cs = {"kind": "cubed_sphere", "n": 2}
+    vals_cs = np.arange(6 * 2 * 2, dtype=np.float64)
+
+    out_true = rs.apply_cubed_sphere_conservative_batch(
+        vals_cs, src_cs, _gaussian_spec("gaussian", use_gaussian_weights=True)
+    )
+    out_false = rs.apply_cubed_sphere_conservative_batch(
+        vals_cs, src_cs, _gaussian_spec("gaussian", use_gaussian_weights=False)
+    )
+    np.testing.assert_allclose(
+        rs.apply_cubed_sphere_conservative_batch(
+            vals_cs, src_cs, _gaussian_spec("gaussian")
+        ),
+        out_true,
+    )
+    np.testing.assert_allclose(
+        rs.apply_cubed_sphere_conservative_batch(
+            vals_cs, src_cs, _gaussian_spec("gaussian", use_gaussian_weights=None)
+        ),
+        out_true,
+    )
+    for v_true in (np.bool_(True), np.array(True)):
+        np.testing.assert_allclose(
+            rs.apply_cubed_sphere_conservative_batch(
+                vals_cs, src_cs, _gaussian_spec("gaussian", use_gaussian_weights=v_true)
+            ),
+            out_true,
+        )
+    for v_false in (np.bool_(False), np.array(False)):
+        np.testing.assert_allclose(
+            rs.apply_cubed_sphere_conservative_batch(
+                vals_cs,
+                src_cs,
+                _gaussian_spec("gaussian", use_gaussian_weights=v_false),
+            ),
+            out_false,
+        )
+
+
+@pytest.mark.parametrize("bad", NON_BOOL_FLAG_VALUES)
+def test_circulation_grid_spec_flags_reject_non_bools(bad: object) -> None:
+    wind = np.ones((2, 4), dtype=np.float64)
+    p_full = np.array([50000.0, 90000.0], dtype=np.float64)
+    p_targets = np.array([50000.0, 90000.0], dtype=np.float64)
+    bad_msf_spec = _area_binned_spec(is_global=bad)
+
+    with pytest.raises(FullposTypeError, match="is_global"):
+        rs.mass_streamfunction_native(
+            wind,
+            grid_spec=bad_msf_spec,
+            p_full=p_full,
+            target_pressures=p_targets,
+            n_bins=2,
+        )
+    with pytest.raises(FullposTypeError, match="is_global"):
+        rs.StreamingMassStreamfunctionAccumulator(
+            1,
+            2,
+            bad_msf_spec,
+            p_targets,
+            p_full=p_full,
+            n_bins=2,
+            is_3d=False,
+        )
+
+    for flag in ("periodic_x", "tripolar_north"):
+        with pytest.raises(FullposTypeError, match=flag):
+            rs.mesh_cell_areas_sr(_curvilinear_spec(**{flag: bad}))
+
+
+def test_circulation_grid_spec_flags_accept_valid_bools_and_defaults() -> None:
+    wind = np.ones((2, 4), dtype=np.float64)
+    p_full = np.array([50000.0, 90000.0], dtype=np.float64)
+    p_targets = np.array([50000.0, 90000.0], dtype=np.float64)
+
+    psi_true, bins_true = rs.mass_streamfunction_native(
+        wind,
+        grid_spec=_area_binned_spec(is_global=True),
+        p_full=p_full,
+        target_pressures=p_targets,
+        n_bins=2,
+    )
+    psi_false, bins_false = rs.mass_streamfunction_native(
+        wind,
+        grid_spec=_area_binned_spec(is_global=False),
+        p_full=p_full,
+        target_pressures=p_targets,
+        n_bins=2,
+    )
+    for v_true in (None, np.bool_(True), np.array(True)):
+        psi, bins = rs.mass_streamfunction_native(
+            wind,
+            grid_spec=_area_binned_spec(is_global=v_true),
+            p_full=p_full,
+            target_pressures=p_targets,
+            n_bins=2,
+        )
+        np.testing.assert_allclose(psi, psi_true)
+        np.testing.assert_allclose(bins, bins_true)
+    psi_omitted, bins_omitted = rs.mass_streamfunction_native(
+        wind,
+        grid_spec=_area_binned_spec(),
+        p_full=p_full,
+        target_pressures=p_targets,
+        n_bins=2,
+    )
+    np.testing.assert_allclose(psi_omitted, psi_true)
+    np.testing.assert_allclose(bins_omitted, bins_true)
+    for v_false in (np.bool_(False), np.array(False)):
+        psi, bins = rs.mass_streamfunction_native(
+            wind,
+            grid_spec=_area_binned_spec(is_global=v_false),
+            p_full=p_full,
+            target_pressures=p_targets,
+            n_bins=2,
+        )
+        np.testing.assert_allclose(psi, psi_false)
+        np.testing.assert_allclose(bins, bins_false)
+
+    # StreamingMassStreamfunctionAccumulator accepts valid bools and None
+    for v in (True, False, np.bool_(True), np.bool_(False), np.array(False), None):
+        acc = rs.StreamingMassStreamfunctionAccumulator(
+            1,
+            2,
+            _area_binned_spec(is_global=v),
+            p_targets,
+            p_full=p_full,
+            n_bins=2,
+            is_3d=False,
+        )
+        acc.update(wind)
+        psi_acc, _ = acc.finalize()
+        expected = psi_false if v is False or v == np.bool_(False) else psi_true
+        np.testing.assert_allclose(psi_acc, expected)
+
+    # mesh_cell_areas_sr accepts valid bools and defaults periodic_x/tripolar_north to False
+    areas_default = rs.mesh_cell_areas_sr(_curvilinear_spec())
+    for flag in ("periodic_x", "tripolar_north"):
+        for v_false in (False, np.bool_(False), np.array(False), None):
+            np.testing.assert_allclose(
+                rs.mesh_cell_areas_sr(_curvilinear_spec(**{flag: v_false})),
+                areas_default,
+            )
+        areas_true = rs.mesh_cell_areas_sr(_curvilinear_spec(**{flag: True}))
+        for v_true in (np.bool_(True), np.array(True)):
+            np.testing.assert_allclose(
+                rs.mesh_cell_areas_sr(_curvilinear_spec(**{flag: v_true})),
+                areas_true,
+            )

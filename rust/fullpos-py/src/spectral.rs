@@ -31,12 +31,12 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 
 use crate::ffi::{
-    borrow_1d, borrow_1d_or_2d, borrow_2d_or_3d, borrow_mut_c_array, check_disjoint_ranges,
-    check_out_shape_1d_or_2d, dispatch_f32_f64, extract_grid_spec, into_pyarray_1d_or_2d,
-    is_f32_ndarray, ndarray_is_f32_strict, parse_nonneg_usize as parse_nonneg,
-    parse_opt_nonneg_usize as parse_opt_nonneg, resolve_pair_f32_strict, run_into_c_1d_or_2d,
-    run_into_c_pair_1d_or_2d, untyped_array_data_ptr, value_err, Buf1D, Buf1Or2D, Buf2Or3D,
-    FfiFloat,
+    borrow_1d, borrow_1d_or_2d, borrow_2d_or_3d, borrow_many_mut_c_arrays_disjoint,
+    borrow_mut_c_array_disjoint, check_out_shape_1d_or_2d, dispatch_f32_f64, extract_grid_spec,
+    into_pyarray_1d_or_2d, is_f32_ndarray, ndarray_is_f32_strict,
+    parse_nonneg_usize as parse_nonneg, parse_opt_nonneg_usize as parse_opt_nonneg,
+    resolve_pair_f32_strict, run_into_c_1d_or_2d, run_into_c_pair_1d_or_2d, value_err, Buf1D,
+    Buf1Or2D, Buf2Or3D, ByteSpan, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -269,22 +269,14 @@ fn synthesis_into_typed<'py, T: FfiFloat>(
         crate::argument_err(format!("out must be a {} NumPy ndarray", T::DTYPE_NAME))
     })?;
     check_out_shape_1d_or_2d(out_arr.shape(), ndim, nfld, grid.npoints, "out")?;
-    if !out_arr.is_c_contiguous() {
-        return Err(crate::argument_err(
-            "out buffer must be C-contiguous".to_string(),
-        ));
-    }
     let in_slice = arr.as_slice();
-    let out_ptr = untyped_array_data_ptr(out_arr.as_untyped())?;
-    check_disjoint_ranges(
-        in_slice.as_ptr().cast::<u8>(),
-        in_slice.len(),
-        out_ptr,
+    let mut out_rw = borrow_mut_c_array_disjoint::<T>(
+        out,
+        T::DTYPE_NAME,
+        "out",
         expected_out_len,
-        std::mem::size_of::<T>(),
-        "out buffer must not overlap coefficients",
+        &[ByteSpan::from_slice("coefficients", in_slice)],
     )?;
-    let mut out_rw = borrow_mut_c_array::<T>(out, T::DTYPE_NAME, "out", expected_out_len)?;
     let out_slice = out_rw
         .as_slice_mut()
         .map_err(|e| value_err(format!("out buffer error: {e}")))?;
@@ -443,7 +435,6 @@ fn vordiv_synthesis_into_typed<'py, T: FfiFloat>(
     check_trunc_nspec2(vor_coeffs, trunc, "vorticity/divergence")?;
     let npoints = grid.npoints;
     let expected_out_len = checked_out_len(nvordiv, npoints)?;
-    let elem_bytes = std::mem::size_of::<T>();
 
     let u_arr = u_out.cast::<PyArrayDyn<T>>().map_err(|_| {
         crate::argument_err(format!("u_out must be a {} NumPy ndarray", T::DTYPE_NAME))
@@ -453,58 +444,26 @@ fn vordiv_synthesis_into_typed<'py, T: FfiFloat>(
     })?;
     check_out_shape_1d_or_2d(u_arr.shape(), vor_ndim, nvordiv, npoints, "u_out")?;
     check_out_shape_1d_or_2d(v_arr.shape(), vor_ndim, nvordiv, npoints, "v_out")?;
-    if !u_arr.is_c_contiguous() {
-        return Err(crate::argument_err(
-            "u_out buffer must be C-contiguous".to_string(),
-        ));
-    }
-    if !v_arr.is_c_contiguous() {
-        return Err(crate::argument_err(
-            "v_out buffer must be C-contiguous".to_string(),
-        ));
-    }
 
     let vor_slice = vor_arr.as_slice();
     let div_slice = div_arr.as_slice();
-    let u_ptr = untyped_array_data_ptr(u_arr.as_untyped())?;
-    let v_ptr = untyped_array_data_ptr(v_arr.as_untyped())?;
-    for (in_ptr, in_len, out_ptr, msg) in [
-        (
-            vor_slice.as_ptr().cast::<u8>(),
-            vor_slice.len(),
-            u_ptr,
-            "u_out buffer must not overlap vorticity",
-        ),
-        (
-            vor_slice.as_ptr().cast::<u8>(),
-            vor_slice.len(),
-            v_ptr,
-            "v_out buffer must not overlap vorticity",
-        ),
-        (
-            div_slice.as_ptr().cast::<u8>(),
-            div_slice.len(),
-            u_ptr,
-            "u_out buffer must not overlap divergence",
-        ),
-        (
-            div_slice.as_ptr().cast::<u8>(),
-            div_slice.len(),
-            v_ptr,
-            "v_out buffer must not overlap divergence",
-        ),
-        (
-            u_ptr,
-            expected_out_len,
-            v_ptr,
-            "u_out and v_out buffers must not overlap",
-        ),
-    ] {
-        check_disjoint_ranges(in_ptr, in_len, out_ptr, expected_out_len, elem_bytes, msg)?;
-    }
-
-    let mut u_rw = borrow_mut_c_array::<T>(u_out, T::DTYPE_NAME, "u_out", expected_out_len)?;
-    let mut v_rw = borrow_mut_c_array::<T>(v_out, T::DTYPE_NAME, "v_out", expected_out_len)?;
+    let rws = borrow_many_mut_c_arrays_disjoint::<T>(
+        &[
+            (u_out, "u_out", expected_out_len),
+            (v_out, "v_out", expected_out_len),
+        ],
+        T::DTYPE_NAME,
+        &[
+            ByteSpan::from_slice("vorticity", vor_slice),
+            ByteSpan::from_slice("divergence", div_slice),
+        ],
+    )?;
+    let mut rws_iter = rws.into_iter();
+    let (Some(mut u_rw), Some(mut v_rw)) = (rws_iter.next(), rws_iter.next()) else {
+        return Err(value_err(
+            "internal output buffer count mismatch".to_string(),
+        ));
+    };
     let u_slice = u_rw
         .as_slice_mut()
         .map_err(|e| value_err(format!("u_out buffer error: {e}")))?;
@@ -562,7 +521,6 @@ fn inv_trans_scalar_wind_into_typed<'py, T: FfiFloat>(
     let npoints = grid.npoints;
     let s_out_len = checked_out_len(n_scalars, npoints)?;
     let w_out_len = checked_out_len(n_winds, npoints)?;
-    let elem_bytes = std::mem::size_of::<T>();
 
     let s_out_arr = scalars_out.cast::<PyArrayDyn<T>>().map_err(|_| {
         crate::argument_err(format!(
@@ -596,59 +554,27 @@ fn inv_trans_scalar_wind_into_typed<'py, T: FfiFloat>(
     let s_in = s_arr.as_slice();
     let vor_in = vor_arr.as_slice();
     let div_in = div_arr.as_slice();
-    let s_out_ptr = untyped_array_data_ptr(s_out_arr.as_untyped())?;
-    let u_out_ptr = untyped_array_data_ptr(u_out_arr.as_untyped())?;
-    let v_out_ptr = untyped_array_data_ptr(v_out_arr.as_untyped())?;
-    let outs = [
-        ("scalars_out", s_out_ptr, s_out_len),
-        ("u_out", u_out_ptr, w_out_len),
-        ("v_out", v_out_ptr, w_out_len),
-    ];
-    let ins = [
-        ("scalars", s_in.as_ptr().cast::<u8>(), s_in.len()),
-        ("vorticity", vor_in.as_ptr().cast::<u8>(), vor_in.len()),
-        ("divergence", div_in.as_ptr().cast::<u8>(), div_in.len()),
-    ];
-    check_disjoint_ranges(
-        outs[0].1,
-        outs[0].2,
-        outs[1].1,
-        outs[1].2,
-        elem_bytes,
-        "scalars_out and u_out buffers must not overlap",
+    let rws = borrow_many_mut_c_arrays_disjoint::<T>(
+        &[
+            (scalars_out, "scalars_out", s_out_len),
+            (u_out, "u_out", w_out_len),
+            (v_out, "v_out", w_out_len),
+        ],
+        T::DTYPE_NAME,
+        &[
+            ByteSpan::from_slice("scalars", s_in),
+            ByteSpan::from_slice("vorticity", vor_in),
+            ByteSpan::from_slice("divergence", div_in),
+        ],
     )?;
-    check_disjoint_ranges(
-        outs[0].1,
-        outs[0].2,
-        outs[2].1,
-        outs[2].2,
-        elem_bytes,
-        "scalars_out and v_out buffers must not overlap",
-    )?;
-    check_disjoint_ranges(
-        outs[1].1,
-        outs[1].2,
-        outs[2].1,
-        outs[2].2,
-        elem_bytes,
-        "u_out and v_out buffers must not overlap",
-    )?;
-    for &(o_name, o_ptr, o_len) in &outs {
-        for &(i_name, i_ptr, i_len) in &ins {
-            check_disjoint_ranges(
-                o_ptr,
-                o_len,
-                i_ptr,
-                i_len,
-                elem_bytes,
-                &format!("{o_name} buffer must not overlap {i_name}"),
-            )?;
-        }
-    }
-
-    let mut s_rw = borrow_mut_c_array::<T>(scalars_out, T::DTYPE_NAME, "scalars_out", s_out_len)?;
-    let mut u_rw = borrow_mut_c_array::<T>(u_out, T::DTYPE_NAME, "u_out", w_out_len)?;
-    let mut v_rw = borrow_mut_c_array::<T>(v_out, T::DTYPE_NAME, "v_out", w_out_len)?;
+    let mut rws_iter = rws.into_iter();
+    let (Some(mut s_rw), Some(mut u_rw), Some(mut v_rw)) =
+        (rws_iter.next(), rws_iter.next(), rws_iter.next())
+    else {
+        return Err(value_err(
+            "internal output buffer count mismatch".to_string(),
+        ));
+    };
     let s_slice = s_rw
         .as_slice_mut()
         .map_err(|e| value_err(format!("scalars_out buffer error: {e}")))?;

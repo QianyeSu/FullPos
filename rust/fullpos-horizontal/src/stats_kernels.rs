@@ -144,7 +144,15 @@ fn eval_heaviest_range<T: FullposFloat, R: RowPtrIndex>(
         let best_off = if weights.is_empty() {
             0
         } else {
-            heaviest_weight_index(&weights[s..e]).unwrap_or(0)
+            let Some(off) = heaviest_weight_index(&weights[s..e]) else {
+                *out_cell = if stat == StatKind::Count {
+                    T::ZERO
+                } else {
+                    nan
+                };
+                continue;
+            };
+            off
         };
         let idx = col_idx[s + best_off] as usize;
         let v = src[idx];
@@ -216,7 +224,11 @@ fn apply_missing_postpass<T: FullposFloat, R: RowPtrIndex>(
                 let best_off = if weights.is_empty() {
                     0
                 } else {
-                    heaviest_weight_index(&weights[s..e]).unwrap_or(0)
+                    let Some(off) = heaviest_weight_index(&weights[s..e]) else {
+                        *out_cell = nan;
+                        continue;
+                    };
+                    off
                 };
                 let idx = col_idx[s + best_off] as usize;
                 if !is_valid_src(src_mask, idx, src[idx].to_f64()) {
@@ -1384,4 +1396,95 @@ pub(crate) fn eval_quantile_weighted(vw_buf: &mut [(f64, f64)], q: f64) -> f64 {
         }
     }
     vw_buf[m - 1].0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_zero_weight_row_heaviest_and_missing_if_heaviest_all_stat_kinds() {
+        let row_ptr = [0_u32, 2];
+        let col_idx = [0_u32, 1];
+        let weights = [0.0_f64, 0.0];
+        let src = [42.0_f64, 99.0];
+
+        let all_stats = [
+            (StatKind::Mean, false),
+            (StatKind::WeightedMean, false),
+            (StatKind::Sum, false),
+            (StatKind::Min, false),
+            (StatKind::Max, false),
+            (StatKind::Count, false),
+            (StatKind::Variance, false),
+            (StatKind::StdDev, false),
+            (StatKind::Median, false),
+            (StatKind::MedianIntegral, false),
+            (StatKind::Mode, false),
+            (StatKind::ModeIntegral, false),
+            (StatKind::ModeBoolean, false),
+            (StatKind::Quantile, false),
+            (StatKind::Quantile, true),
+        ];
+
+        for (stat, weighted_quantile) in all_stats {
+            let mut dst = [0.0_f64; 1];
+            let mut scratch = StatScratch::for_stat(stat, weighted_quantile);
+            eval_stats_range_with_mode(
+                &row_ptr,
+                &col_idx,
+                &weights,
+                false,
+                &src,
+                None,
+                &mut dst,
+                0,
+                stat,
+                0.5,
+                true,
+                weighted_quantile,
+                MissingValueMode::Heaviest,
+                false,
+                &mut scratch,
+            );
+            if stat == StatKind::Count {
+                assert_eq!(
+                    dst[0], 0.0,
+                    "Heaviest Count on all-zero weights must be 0.0"
+                );
+            } else {
+                assert!(
+                    dst[0].is_nan(),
+                    "Heaviest {stat:?} (weighted_q={weighted_quantile}) on all-zero weights must be NaN, got {}",
+                    dst[0]
+                );
+            }
+
+            if stat != StatKind::Count {
+                let mut dst_mih = [0.0_f64; 1];
+                eval_stats_range_with_mode(
+                    &row_ptr,
+                    &col_idx,
+                    &weights,
+                    false,
+                    &src,
+                    None,
+                    &mut dst_mih,
+                    0,
+                    stat,
+                    0.5,
+                    true,
+                    weighted_quantile,
+                    MissingValueMode::MissingIfHeaviest,
+                    false,
+                    &mut scratch,
+                );
+                assert!(
+                    dst_mih[0].is_nan(),
+                    "MissingIfHeaviest {stat:?} (weighted_q={weighted_quantile}) on all-zero weights must be NaN, got {}",
+                    dst_mih[0]
+                );
+            }
+        }
+    }
 }

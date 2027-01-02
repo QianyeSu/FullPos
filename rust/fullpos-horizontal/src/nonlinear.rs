@@ -29,12 +29,13 @@ impl MissingValueMode {
     }
 }
 
-/// Find the index of the heaviest weight in `weights` using exact `MIR 1.30.2` strict `<`
-/// tie-breaking (`if best_w < w`), returning `None` if `weights` is empty.
+/// Find the index of the heaviest strictly positive weight (`w > 0.0`) in `weights` using exact
+/// `MIR 1.30.2` strict `<` tie-breaking (`if best_w < w`), returning `None` if `weights` is empty
+/// or contains no strictly positive weight.
 #[inline]
 pub(crate) fn heaviest_weight_index(weights: &[f64]) -> Option<usize> {
     let mut best_idx = None;
-    let mut best_w = f64::NEG_INFINITY;
+    let mut best_w = 0.0_f64;
     for (idx, &w) in weights.iter().enumerate() {
         if best_w < w {
             best_w = w;
@@ -42,4 +43,21 @@ pub(crate) fn heaviest_weight_index(weights: &[f64]) -> Option<usize> {
         }
     }
     best_idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::heaviest_weight_index;
+
+    #[test]
+    fn heaviest_weight_index_requires_strictly_positive_weights() {
+        assert_eq!(heaviest_weight_index(&[]), None);
+        assert_eq!(heaviest_weight_index(&[0.0, 0.0]), None);
+        assert_eq!(heaviest_weight_index(&[-1.0, -0.5, 0.0]), None);
+        assert_eq!(heaviest_weight_index(&[f64::NAN, 0.0]), None);
+        // Preserves strict `<` tie-breaking among strictly positive weights.
+        assert_eq!(heaviest_weight_index(&[0.0, 0.25, 0.25]), Some(1));
+        assert_eq!(heaviest_weight_index(&[0.3, 0.5, 0.5, 0.2]), Some(1));
+        assert_eq!(heaviest_weight_index(&[0.0, 0.1, 0.4]), Some(2));
+    }
 }
