@@ -23,8 +23,9 @@
 use fullpos_core::constants::{RCVD, RD, RHYDR0};
 use fullpos_core::streaming::try_par_for_each_vec;
 use fullpos_core::streaming::{
-    ensure_not_consumed, eval_thin_alph_over_eps, reset_vec_with, take_or_clone_vec,
-    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, ensure_stream_complete, eval_thin_alph_over_eps, reset_vec_with,
+    take_or_clone_vec, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    STREAM_TILE_COLS,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
 
@@ -2696,11 +2697,27 @@ impl StreamingAccumulator for StreamingColumnTracerAccumulator {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        ensure_stream_complete(
+            "StreamingColumnTracerAccumulator::finalize",
+            StreamDirection::TopDown,
+            self.levels_accumulated,
+            self.nlev,
+            false,
+            false,
+        )?;
         Ok(self.acc.clone())
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        ensure_stream_complete(
+            "StreamingColumnTracerAccumulator::finalize",
+            StreamDirection::TopDown,
+            self.levels_accumulated,
+            self.nlev,
+            false,
+            false,
+        )?;
         if consume {
             self.consumed = true;
             Ok(take_or_clone_vec(&mut self.acc, true))
