@@ -422,7 +422,7 @@ FROM quay.io/pypa/manylinux2014_x86_64:latest
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y
 """
     df_errs = guardrails.check_dockerfile_supply_chain_source(
-        bad_df, ".github/docker/Dockerfile.bad"
+        bad_df, "docker/Dockerfile.bad"
     )
     assert any("unpinned Dockerfile base image" in e for e in df_errs)
     assert any("mutable :latest container image" in e for e in df_errs)
@@ -435,17 +435,17 @@ RUN echo "ok"
 """
     assert (
         guardrails.check_dockerfile_supply_chain_source(
-            good_df, ".github/docker/Dockerfile.good"
+            good_df, "docker/Dockerfile.good"
         )
         == []
     )
 
-    docker_dir = tmp_path / ".github" / "docker"
+    docker_dir = tmp_path / "docker"
     docker_dir.mkdir(parents=True)
     (docker_dir / "Dockerfile.bad").write_text(bad_df, encoding="utf-8")
     (docker_dir / "Dockerfile.good").write_text(good_df, encoding="utf-8")
     scan_errs = guardrails.scan_dockerfile_supply_chain(tmp_path)
-    assert scan_errs and all(".github/docker/Dockerfile.bad:" in e for e in scan_errs)
+    assert scan_errs and all("docker/Dockerfile.bad:" in e for e in scan_errs)
 
 
 def test_workflow_supply_chain_guardrail_checks_gh_release_download() -> None:
@@ -765,7 +765,7 @@ RUN bash <(curl -sSf https://example.com/install.sh)
 RUN sh <(wget -qO- https://example.com/install.sh)
 """
     df_errs = guardrails.check_dockerfile_supply_chain_source(
-        bad_dockerfile, ".github/docker/Dockerfile.exec"
+        bad_dockerfile, "docker/Dockerfile.exec"
     )
     assert sum("unverified curl-to-shell pipe" in e for e in df_errs) == 3
 

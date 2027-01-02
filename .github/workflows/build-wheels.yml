@@ -13,7 +13,7 @@ on:
       - "Cargo.lock"
       - "pyproject.toml"
       - "tools/verify_wheels.py"
-      - ".github/docker/**"
+      - "docker/**"
       - ".github/requirements/smoke-test.txt"
       - ".github/workflows/build-wheels.yml"
   schedule:
@@ -114,9 +114,9 @@ jobs:
           IMAGE="fullpos-manylinux2014-x86_64:local"
           for attempt in 1 2 3; do
             if docker build \
-              -f .github/docker/Dockerfile.manylinux2014_x86_64 \
+              -f docker/Dockerfile.manylinux2014_x86_64 \
               -t "$IMAGE" \
-              .github/docker; then
+              docker; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -133,7 +133,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/manylinux-cargo-target
-          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-cargo-target-${{ steps.image.outputs.rustc_hash }}-${{ hashFiles('.github/docker/Dockerfile.manylinux2014_x86_64', '.github/docker/requirements-build.txt', 'Cargo.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-cargo-target-${{ steps.image.outputs.rustc_hash }}-${{ hashFiles('docker/Dockerfile.manylinux2014_x86_64', 'docker/requirements-build.txt', 'Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-cargo-target-${{ steps.image.outputs.rustc_hash }}-
 
@@ -292,9 +292,9 @@ jobs:
           IMAGE="fullpos-manylinux2014-aarch64:local"
           for attempt in 1 2 3; do
             if docker build \
-              -f .github/docker/Dockerfile.manylinux2014_aarch64 \
+              -f docker/Dockerfile.manylinux2014_aarch64 \
               -t "$IMAGE" \
-              .github/docker; then
+              docker; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -311,7 +311,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/manylinux-cargo-target
-          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-cargo-target-${{ steps.image.outputs.rustc_hash }}-${{ hashFiles('.github/docker/Dockerfile.manylinux2014_aarch64', '.github/docker/requirements-build.txt', 'Cargo.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-cargo-target-${{ steps.image.outputs.rustc_hash }}-${{ hashFiles('docker/Dockerfile.manylinux2014_aarch64', 'docker/requirements-build.txt', 'Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-cargo-target-${{ steps.image.outputs.rustc_hash }}-
 

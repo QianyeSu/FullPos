@@ -1954,8 +1954,8 @@ def check_dockerfile_supply_chain_source(source: str, label: str) -> list[str]:
 
 
 def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
-    """Fail if any .github/docker/Dockerfile* uses unpinned FROM images, :latest, or curl|sh."""
-    docker_dir = root / ".github" / "docker"
+    """Fail if any docker/Dockerfile* uses unpinned FROM images, :latest, or curl|sh."""
+    docker_dir = root / "docker"
     if not docker_dir.is_dir():
         return []
     errors: list[str] = []
