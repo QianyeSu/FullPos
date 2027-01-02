@@ -1247,31 +1247,6 @@ pub(crate) fn is_stable_renorm_wsum(wsum: f64, abs_wsum: f64) -> bool {
     wsum.is_finite() && abs_wsum.is_finite() && wsum > 0.0 && wsum > RENORM_WSUM_REL_EPS * abs_wsum
 }
 
-/// Precompute `2 * RENORM_WSUM_REL_EPS * max(|w|)` once per batch so masked rows
-/// can prove renormalization stability inline in a single multiply-compare.
-///
-/// Kept non-generic and `#[inline(never)]` so the scan always compiles at the kernel
-/// crate's optimization level rather than being inlined into size-optimized FFI wrappers.
-/// Returns `f64::INFINITY` if any weight is non-finite (`NaN` or `±inf`) or if
-/// `max(|w|)` falls outside `[1e-290, 1e290]`.
-#[inline(never)]
-pub(crate) fn precompute_renorm_eps_max_w(weights: &[f64]) -> f64 {
-    let mut max_abs_w = 0.0_f64;
-    let mut any_bad = false;
-    for &w in weights {
-        let aw = w.abs();
-        any_bad |= !aw.is_finite();
-        if aw > max_abs_w {
-            max_abs_w = aw;
-        }
-    }
-    if !any_bad && (1.0e-290..=1.0e290).contains(&max_abs_w) {
-        (2.0 * RENORM_WSUM_REL_EPS) * max_abs_w
-    } else {
-        f64::INFINITY
-    }
-}
-
 #[cold]
 #[inline(never)]
 pub(crate) fn eval_csr_row_missing_is_stable<T: FullposFloat>(
@@ -1283,10 +1258,6 @@ pub(crate) fn eval_csr_row_missing_is_stable<T: FullposFloat>(
 ) -> bool {
     if !wsum.is_finite() || wsum <= 0.0 {
         return false;
-    }
-    let total_abs: f64 = ws.iter().map(|w| w.abs()).sum();
-    if total_abs.is_finite() && wsum > RENORM_WSUM_REL_EPS * total_abs {
-        return true;
     }
     let mut abs_wsum = 0.0_f64;
     for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
@@ -1311,33 +1282,6 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
     nan: T,
     oob: Option<&AtomicBool>,
     always_normalize: bool,
-) -> T {
-    eval_csr_row_missing_bounded(
-        src,
-        mask,
-        cols,
-        ws,
-        mode,
-        nan,
-        oob,
-        always_normalize,
-        f64::INFINITY,
-    )
-}
-
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn eval_csr_row_missing_bounded<T: FullposFloat>(
-    src: &[T],
-    mask: Option<&[bool]>,
-    cols: &[u32],
-    ws: &[f64],
-    mode: MissingValueMode,
-    nan: T,
-    oob: Option<&AtomicBool>,
-    always_normalize: bool,
-    fast_eps_max_w: f64,
 ) -> T {
     if cols.is_empty() {
         return nan;
@@ -1426,10 +1370,19 @@ fn eval_csr_row_missing_bounded<T: FullposFloat>(
     if n_missing == 0 && !always_normalize {
         return T::from_f64(acc);
     }
-    let fast_ok = wsum.is_finite() && wsum > fast_eps_max_w * (ws.len() as f64);
     if n_missing == cols.len()
         || (check_heaviest && heaviest_missing)
-        || (!fast_ok && !eval_csr_row_missing_is_stable(wsum, src, mask, cols, ws))
+        || !wsum.is_finite()
+        || wsum <= 0.0
+    {
+        return nan;
+    }
+    let mut total_abs = 0.0_f64;
+    for &w in ws {
+        total_abs += w.abs();
+    }
+    if !(total_abs.is_finite() && wsum > RENORM_WSUM_REL_EPS * total_abs)
+        && !eval_csr_row_missing_is_stable(wsum, src, mask, cols, ws)
     {
         nan
     } else {
@@ -1451,7 +1404,6 @@ fn eval_csr_field_range<T: FullposFloat>(
     mode: MissingValueMode,
     oob: &AtomicBool,
     bad_rp: &AtomicBool,
-    fast_eps_max_w: f64,
 ) {
     let nan = T::from_f64(f64::NAN);
     if mode == MissingValueMode::Heaviest || mask.is_some() {
@@ -1465,7 +1417,7 @@ fn eval_csr_field_range<T: FullposFloat>(
             }
             let start = start_u64 as usize;
             let end = end_u64 as usize;
-            *dst = eval_csr_row_missing_bounded(
+            *dst = eval_csr_row_missing(
                 src,
                 mask,
                 &col_idx[start..end],
@@ -1474,7 +1426,6 @@ fn eval_csr_field_range<T: FullposFloat>(
                 nan,
                 Some(oob),
                 false,
-                fast_eps_max_w,
             );
         }
         return;
@@ -1531,41 +1482,18 @@ fn eval_csr_field<T: FullposFloat>(
     parallelize_inner: bool,
     oob: &AtomicBool,
     bad_rp: &AtomicBool,
-    fast_eps_max_w: f64,
 ) {
     let n_tgt = out.len();
     if parallelize_inner && should_parallelize(n_tgt) {
         let tile = target_tile_size();
         par_chunks_mut(out, tile, true, |start, chunk| {
             eval_csr_field_range(
-                row_ptr,
-                col_idx,
-                weights,
-                nnz_u64,
-                src,
-                mask,
-                start,
-                chunk,
-                mode,
-                oob,
-                bad_rp,
-                fast_eps_max_w,
+                row_ptr, col_idx, weights, nnz_u64, src, mask, start, chunk, mode, oob, bad_rp,
             );
         });
     } else {
         eval_csr_field_range(
-            row_ptr,
-            col_idx,
-            weights,
-            nnz_u64,
-            src,
-            mask,
-            0,
-            out,
-            mode,
-            oob,
-            bad_rp,
-            fast_eps_max_w,
+            row_ptr, col_idx, weights, nnz_u64, src, mask, 0, out, mode, oob, bad_rp,
         );
     }
 }
@@ -1928,15 +1856,6 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
     let bad_rp = AtomicBool::new(false);
     let nan = T::from_f64(f64::NAN);
     let tile_size = target_tile_size();
-    let fast_eps_max_w = if src_mask.is_some()
-        && matches!(
-            missing_mode,
-            MissingValueMode::Renormalize | MissingValueMode::MissingIfHeaviest
-        ) {
-        precompute_renorm_eps_max_w(weights)
-    } else {
-        f64::INFINITY
-    };
 
     // Target-row-tiled SpMM fast path: streams in bounded field slabs and bounded waves of
     // `tile_size` target rows with a single reusable flat slice buffer (zero `Vec<Vec<...>>`).
@@ -1955,7 +1874,6 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
                 nfields == 1,
                 &oob,
                 &bad_rp,
-                fast_eps_max_w,
             );
         }
     } else if nfields >= 2 && src_mask.is_none() && missing_mode != MissingValueMode::Heaviest {
@@ -1994,7 +1912,6 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
                     true,
                     &oob,
                     &bad_rp,
-                    f64::INFINITY,
                 );
                 continue;
             }
@@ -2067,7 +1984,6 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
                     par_inner,
                     &oob,
                     &bad_rp,
-                    fast_eps_max_w,
                 );
             });
         } else {
@@ -2095,7 +2011,6 @@ fn apply_csr_slabs_into_core<T: FullposFloat>(
                     nfields == 1,
                     &oob,
                     &bad_rp,
-                    fast_eps_max_w,
                 );
             }
         }
