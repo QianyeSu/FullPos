@@ -1247,6 +1247,51 @@ pub(crate) fn is_stable_renorm_wsum(wsum: f64, abs_wsum: f64) -> bool {
     wsum.is_finite() && abs_wsum.is_finite() && wsum > 0.0 && wsum > RENORM_WSUM_REL_EPS * abs_wsum
 }
 
+/// Fast post-loop stability bound over the contiguous row weight slice.
+///
+/// Keeps `abs_wsum` out of the hot stencil accumulation loop: since surviving
+/// `sum(|w|) <= sum(|ws|)`, `Some(true)` proves stability without re-reading
+/// source values or masks. Returns `None` only in the rare near-cancelled or
+/// non-finite weight case where the caller evaluates the exact surviving `sum(|w|)`.
+#[inline(never)]
+pub(crate) fn check_renorm_wsum_upper_bound(wsum: f64, ws: &[f64]) -> Option<bool> {
+    if !wsum.is_finite() || wsum <= 0.0 {
+        return Some(false);
+    }
+    let total_abs: f64 = ws.iter().map(|w| w.abs()).sum();
+    if total_abs.is_finite() && wsum > RENORM_WSUM_REL_EPS * total_abs {
+        return Some(true);
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn eval_csr_row_missing_is_stable<T: FullposFloat>(
+    wsum: f64,
+    src: &[T],
+    mask: Option<&[bool]>,
+    cols: &[u32],
+    ws: &[f64],
+) -> bool {
+    if !wsum.is_finite() || wsum <= 0.0 {
+        return false;
+    }
+    if let Some(stable) = check_renorm_wsum_upper_bound(wsum, ws) {
+        return stable;
+    }
+    let mut abs_wsum = 0.0_f64;
+    for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+        let c = c_u32 as usize;
+        if let Some(&raw_v) = src.get(c) {
+            if mask.is_none_or(|m| m[c]) && raw_v.to_f64().is_finite() {
+                abs_wsum += w.abs();
+            }
+        }
+    }
+    is_stable_renorm_wsum(wsum, abs_wsum)
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
@@ -1281,7 +1326,6 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
     if mode == MissingValueMode::MissingIfAny {
         let mut acc = 0.0_f64;
         let mut wsum = 0.0_f64;
-        let mut abs_wsum = 0.0_f64;
         for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
             let c = c_u32 as usize;
             let Some(&raw_v) = src.get(c) else {
@@ -1302,9 +1346,9 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
             }
             acc = w.mul_add(v, acc);
             wsum += w;
-            abs_wsum += w.abs();
         }
         return if always_normalize {
+            let abs_wsum: f64 = ws.iter().map(|w| w.abs()).sum();
             if is_stable_renorm_wsum(wsum, abs_wsum) {
                 T::from_f64(acc / wsum)
             } else {
@@ -1318,7 +1362,6 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
     let check_heaviest = mode == MissingValueMode::MissingIfHeaviest;
     let mut acc = 0.0_f64;
     let mut wsum = 0.0_f64;
-    let mut abs_wsum = 0.0_f64;
     let mut n_missing = 0_usize;
     let mut heaviest_w = f64::NEG_INFINITY;
     let mut heaviest_missing = false;
@@ -1338,7 +1381,6 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
         } else {
             acc = w.mul_add(v, acc);
             wsum += w;
-            abs_wsum += w.abs();
         }
         if check_heaviest && heaviest_w < w {
             heaviest_w = w;
@@ -1349,8 +1391,10 @@ pub(crate) fn eval_csr_row_missing<T: FullposFloat>(
     if n_missing == 0 && !always_normalize {
         return T::from_f64(acc);
     }
-    let bad_wsum = !is_stable_renorm_wsum(wsum, abs_wsum);
-    if n_missing == cols.len() || (check_heaviest && heaviest_missing) || bad_wsum {
+    if n_missing == cols.len()
+        || (check_heaviest && heaviest_missing)
+        || !eval_csr_row_missing_is_stable(wsum, src, mask, cols, ws)
+    {
         nan
     } else {
         T::from_f64(acc / wsum)
@@ -2007,7 +2051,6 @@ fn eval_quad12_renormalized_clamped<T: FullposFloat>(
 ) -> T {
     let mut sum_wv = 0.0_f64;
     let mut sum_w = 0.0_f64;
-    let mut abs_wsum = 0.0_f64;
     let mut init = false;
     let mut zmn = 0.0_f64;
     let mut zmx = 0.0_f64;
@@ -2021,13 +2064,12 @@ fn eval_quad12_renormalized_clamped<T: FullposFloat>(
             let v = src[c].to_f64();
             sum_wv += w * v;
             sum_w += w;
-            abs_wsum += w.abs();
             if k < 4 && w >= ze {
                 update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, v);
             }
         }
     }
-    if !is_stable_renorm_wsum(sum_w, abs_wsum) {
+    if !eval_csr_row_missing_is_stable(sum_w, src, mask_row, &idx_s[..12], &w_s[..12]) {
         return nan;
     }
     let val = sum_wv / sum_w;

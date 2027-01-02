@@ -17,7 +17,7 @@ use fullpos_core::{runtime_config, FullposError, FullposFloat, Result};
 
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{should_parallelize, validate_batch_and_mask};
-use crate::weights::is_stable_renorm_wsum;
+use crate::weights::{check_renorm_wsum_upper_bound, is_stable_renorm_wsum};
 
 type TileSlices3<'a, T> = (
     usize,
@@ -832,7 +832,6 @@ fn eval_vector_csr_row_cold<T: FullposFloat>(
     let mut acc_vy = 0.0_f64;
     let mut acc_vz = 0.0_f64;
     let mut wsum = 0.0_f64;
-    let mut abs_wsum = 0.0_f64;
     let mut n_missing = 0_usize;
     let mut heaviest_w = f64::NEG_INFINITY;
     let mut heaviest_missing = false;
@@ -854,7 +853,6 @@ fn eval_vector_csr_row_cold<T: FullposFloat>(
             acc_vy += w * (u * b[1] + v * b[4]);
             acc_vz += w * (u * b[2] + v * b[5]);
             wsum += w;
-            abs_wsum += w.abs();
         }
         if check_heaviest && heaviest_w < w {
             heaviest_w = w;
@@ -867,10 +865,27 @@ fn eval_vector_csr_row_cold<T: FullposFloat>(
         let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
         return (T::from_f64(u_out), T::from_f64(v_out));
     }
-    if n_missing == cols.len()
-        || (check_heaviest && heaviest_missing)
-        || !is_stable_renorm_wsum(wsum, abs_wsum)
-    {
+    let bad_wsum = if n_missing == cols.len() || (check_heaviest && heaviest_missing) {
+        true
+    } else {
+        match check_renorm_wsum_upper_bound(wsum, ws) {
+            Some(stable) => !stable,
+            None => {
+                let mut abs_wsum = 0.0_f64;
+                for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+                    let c = c_u32 as usize;
+                    if mask.is_none_or(|m| m[c])
+                        && u_src[c].to_f64().is_finite()
+                        && v_src[c].to_f64().is_finite()
+                    {
+                        abs_wsum += w.abs();
+                    }
+                }
+                !is_stable_renorm_wsum(wsum, abs_wsum)
+            }
+        }
+    };
+    if bad_wsum {
         (nan, nan)
     } else {
         let inv_w = 1.0 / wsum;
@@ -1242,7 +1257,6 @@ fn eval_vector_csr_row_cold_vec3<T: FullposFloat>(
     let mut acc_vy = 0.0_f64;
     let mut acc_vz = 0.0_f64;
     let mut wsum = 0.0_f64;
-    let mut abs_wsum = 0.0_f64;
     let mut n_missing = 0_usize;
     let mut heaviest_w = f64::NEG_INFINITY;
     let mut heaviest_missing = false;
@@ -1262,7 +1276,6 @@ fn eval_vector_csr_row_cold_vec3<T: FullposFloat>(
             acc_vy += w * v3[1];
             acc_vz += w * v3[2];
             wsum += w;
-            abs_wsum += w.abs();
         }
         if check_heaviest && heaviest_w < w {
             heaviest_w = w;
@@ -1275,10 +1288,24 @@ fn eval_vector_csr_row_cold_vec3<T: FullposFloat>(
         let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
         return (T::from_f64(u_out), T::from_f64(v_out));
     }
-    if n_missing == cols.len()
-        || (check_heaviest && heaviest_missing)
-        || !is_stable_renorm_wsum(wsum, abs_wsum)
-    {
+    let bad_wsum = if n_missing == cols.len() || (check_heaviest && heaviest_missing) {
+        true
+    } else {
+        match check_renorm_wsum_upper_bound(wsum, ws) {
+            Some(stable) => !stable,
+            None => {
+                let mut abs_wsum = 0.0_f64;
+                for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+                    let v3 = src_vec3[c_u32 as usize];
+                    if v3[0].is_finite() && v3[1].is_finite() && v3[2].is_finite() {
+                        abs_wsum += w.abs();
+                    }
+                }
+                !is_stable_renorm_wsum(wsum, abs_wsum)
+            }
+        }
+    };
+    if bad_wsum {
         (nan, nan)
     } else {
         let inv_w = 1.0 / wsum;

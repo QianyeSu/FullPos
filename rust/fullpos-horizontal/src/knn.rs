@@ -59,7 +59,7 @@ use crate::spatial::{
     approx_eq_d2, chord_m_to_unit_chord2, latlon_to_unit_xyz, unit_chord2_to_chord_m, KdScratch,
     SphereKdTree, EARTH_RADIUS_M,
 };
-use crate::weights::{eval_csr_row_missing, is_stable_renorm_wsum};
+use crate::weights::{check_renorm_wsum_upper_bound, eval_csr_row_missing, is_stable_renorm_wsum};
 
 /// Earth radius squared [m^2] for exact MIR `Point3::distance2` scaling.
 const EARTH_RADIUS_M2: f64 = EARTH_RADIUS_M * EARTH_RADIUS_M;
@@ -2147,7 +2147,6 @@ impl KnnPlan {
                                 }
                                 let mut acc = 0.0_f64;
                                 let mut wsum = 0.0_f64;
-                                let mut abs_wsum = 0.0_f64;
                                 let mut n_missing = 0_usize;
                                 let mut heaviest = f64::NEG_INFINITY;
                                 let mut heaviest_missing = false;
@@ -2161,7 +2160,6 @@ impl KnnPlan {
                                     } else {
                                         acc = w.mul_add(v, acc);
                                         wsum += w;
-                                        abs_wsum += w.abs();
                                     }
                                     if check_heaviest && heaviest < w {
                                         heaviest = w;
@@ -2172,10 +2170,29 @@ impl KnnPlan {
                                     *dst = T::from_f64(acc);
                                 } else {
                                     let n_entries = end - start;
-                                    let force_nan = n_missing == n_entries
+                                    let bad_wsum = if n_missing == n_entries
                                         || (check_heaviest && heaviest_missing)
-                                        || !is_stable_renorm_wsum(wsum, abs_wsum);
-                                    *dst = if force_nan {
+                                    {
+                                        true
+                                    } else {
+                                        match check_renorm_wsum_upper_bound(
+                                            wsum,
+                                            &weights[start..end],
+                                        ) {
+                                            Some(stable) => !stable,
+                                            None => {
+                                                let mut abs_wsum = 0.0_f64;
+                                                for j in start..end {
+                                                    let c = col_idx[j] as usize;
+                                                    if mask[c] && src[c].to_f64().is_finite() {
+                                                        abs_wsum += weights[j].abs();
+                                                    }
+                                                }
+                                                !is_stable_renorm_wsum(wsum, abs_wsum)
+                                            }
+                                        }
+                                    };
+                                    *dst = if bad_wsum {
                                         nan
                                     } else {
                                         T::from_f64(acc / wsum)
