@@ -1,0 +1,5 @@
+# Pinned static typing and typing-test dependencies for CI (Python 3.12 runner).
+mypy==2.5.0
+pytest==9.2.0
+numpy==2.6.0
+xarray==2026.12.0

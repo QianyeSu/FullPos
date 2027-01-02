@@ -579,8 +579,9 @@ macro_rules! impl_pbl_streaming_methods {
             fn estimate_memory_bytes<'py>(
                 &self,
                 py: Python<'py>,
-                chunk_levels: usize,
+                chunk_levels: crate::ffi::StrictUsize,
             ) -> PyResult<Bound<'py, PyDict>> {
+    let chunk_levels = chunk_levels.0;
                 let est = match &self.inner {
                     DualAcc::F32(acc) => acc.estimate_memory_bytes(chunk_levels),
                     DualAcc::F64(acc) => acc.estimate_memory_bytes(chunk_levels),

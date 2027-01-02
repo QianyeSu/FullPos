@@ -311,7 +311,7 @@ fn apply_weights_csr_vector<'py>(
     row_ptr: &Bound<'py, PyAny>,
     col_idx: &Bound<'py, PyAny>,
     weights: &Bound<'py, PyAny>,
-    n_src: usize,
+    n_src: crate::ffi::StrictUsize,
     src_lats_rad: &Bound<'py, PyAny>,
     src_lons_rad: &Bound<'py, PyAny>,
     tgt_lats_rad: &Bound<'py, PyAny>,
@@ -323,6 +323,7 @@ fn apply_weights_csr_vector<'py>(
     tgt_cos_alpha: Option<&Bound<'py, PyAny>>,
     tgt_sin_alpha: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let n_src = n_src.0;
     let rp_b = borrow_1d::<u64>(py, row_ptr, "row_ptr", "uint64")?;
     let ci_b = borrow_1d::<u32>(py, col_idx, "col_idx", "uint32")?;
     let w_b = borrow_1d::<f64>(py, weights, "weights", "float64")?;

@@ -202,16 +202,31 @@ def _align_target_mask_da(
     tm_dims = tuple(str(d) for d in target_mask.dims)
     for expected_dims in (("latitude", "longitude"), ("lat", "lon")):
         if set(tm_dims) == set(expected_dims) and target_mask.ndim == 2:
+            from ._grid_utils import (
+                _apply_regular_grid_orient,
+                _resolve_regular_grid_orient,
+            )
+
             if tm_dims != expected_dims:
                 target_mask = target_mask.transpose(*expected_dims)
-            tm_shape = tuple(int(s) for s in target_mask.shape)
+            tm_orient = _resolve_regular_grid_orient(
+                target_mask, expected_dims, tgt_grid
+            )
+            tm_data: Any = (
+                target_mask.data
+                if (keep_lazy and is_dask_array(target_mask.data))
+                else target_mask.values
+            )
+            if not tm_orient.is_identity:
+                tm_data = _apply_regular_grid_orient(tm_data, tm_orient)
+            tm_shape = tuple(int(s) for s in tm_data.shape)
             if tm_shape != tgt_shape:
                 raise ValueError(
                     f"target_mask shape {tm_shape} does not match target shape {tgt_shape}"
                 )
-            if keep_lazy and is_dask_array(target_mask.data):
-                return coerce_lazy_bool_mask(target_mask.data, name="target_mask")
-            return coerce_bool_mask(target_mask.values, name="target_mask")
+            if keep_lazy and is_dask_array(tm_data):
+                return coerce_lazy_bool_mask(tm_data, name="target_mask")
+            return coerce_bool_mask(tm_data, name="target_mask")
     raise ValueError(
         f"target_mask dims {tm_dims} must be ('latitude', 'longitude') or ('lat', 'lon') for regular target grid"
     )
@@ -686,6 +701,19 @@ def masked_regrid_data_array(
     transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
     leading_shape = transposed.shape[: len(leading_dims)]
     expected_hshape = _horizontal_shape(src_grid)
+    actual_hshape = tuple(int(transposed.sizes[d]) for d in horizontal_dims)
+
+    from ._grid_utils import (
+        _apply_regular_grid_orient,
+        _apply_regular_grid_orient_to_mask,
+        _resolve_mask_orient,
+        _resolve_regular_grid_orient,
+    )
+
+    orient = _resolve_regular_grid_orient(transposed, horizontal_dims, src_grid)
+    mask_orient = _resolve_mask_orient(
+        source_mask, horizontal_dims, src_grid, fallback_orient=orient
+    )
 
     aligned_source_mask: Any = source_mask
     if is_dataarray(source_mask):
@@ -739,6 +767,11 @@ def masked_regrid_data_array(
                 f"source_mask shape {sm_raw.shape} does not match source shape {expected_hshape} or {transposed.shape}"
             )
 
+    if aligned_source_mask is not None and not mask_orient.is_identity:
+        aligned_source_mask = _apply_regular_grid_orient_to_mask(
+            aligned_source_mask, mask_orient, horiz_shape=actual_hshape
+        )
+
     eff_target_mask = _align_target_mask_da(target_mask, tgt_grid, keep_lazy=True)
 
     if (
@@ -757,6 +790,8 @@ def masked_regrid_data_array(
                 if is_dask_array(aligned_source_mask)
                 else dask_da.from_array(np.asarray(d_vals), chunks="auto")
             )
+        if not orient.is_identity:
+            d_vals = _apply_regular_grid_orient(d_vals, orient)
         stacked: Any = _lazy_masked_regrid_array(
             d_vals,
             src_grid=src_grid,
@@ -776,6 +811,8 @@ def masked_regrid_data_array(
         )
     else:
         raw_vals = np.asarray(transposed.values)
+        if not orient.is_identity:
+            raw_vals = _apply_regular_grid_orient(raw_vals, orient)
         if not raw_vals.flags.c_contiguous:
             val_dtype = np.float32 if raw_vals.dtype == np.float32 else np.float64
             raw_vals = np.ascontiguousarray(raw_vals, dtype=val_dtype)

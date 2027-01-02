@@ -206,7 +206,7 @@ fn ocean_potential_density<'py>(
     temperature: &Bound<'py, PyAny>,
     salinity: &Bound<'py, PyAny>,
     pressure: Option<&Bound<'py, PyAny>>,
-    p_ref: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] p_ref: f64,
     eos: &str,
     anomaly: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -280,7 +280,7 @@ fn ocean_vertical_interp_depth<'py>(
     values: &Bound<'py, PyAny>,
     src_z: &Bound<'py, PyAny>,
     dst_z: &Bound<'py, PyAny>,
-    axis: isize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_isize)] axis: isize,
     method: &str,
     extrapolate: &str,
     bottom_depth: Option<&Bound<'py, PyAny>>,
@@ -366,7 +366,7 @@ fn ocean_conservative_remap_depth<'py>(
     values: &Bound<'py, PyAny>,
     src_edges: &Bound<'py, PyAny>,
     dst_edges: &Bound<'py, PyAny>,
-    axis: isize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_isize)] axis: isize,
     bottom_depth: Option<&Bound<'py, PyAny>>,
     positive_down: Option<bool>,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -451,13 +451,13 @@ fn ocean_vertical_interp_sigma<'py>(
     src_z: &Bound<'py, PyAny>,
     s_levels: &Bound<'py, PyAny>,
     bathymetry: &Bound<'py, PyAny>,
-    axis: isize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_isize)] axis: isize,
     method: &str,
     extrapolate: &str,
     ssh: Option<&Bound<'py, PyAny>>,
     cs: Option<&Bound<'py, PyAny>>,
-    hc: f64,
-    vtransform: u8,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] hc: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u8)] vtransform: u8,
     positive_down: Option<bool>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let method_lc = method.trim().to_ascii_lowercase();
@@ -579,7 +579,7 @@ fn ocean_vertical_interp_isopycnal<'py>(
     values: &Bound<'py, PyAny>,
     density: &Bound<'py, PyAny>,
     target_sigma: &Bound<'py, PyAny>,
-    axis: isize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_isize)] axis: isize,
     method: &str,
     inversion_mode: &str,
     extrapolate: &str,
@@ -670,10 +670,10 @@ fn ocean_sigma_to_depth<'py>(
     bathymetry: &Bound<'py, PyAny>,
     ssh: Option<&Bound<'py, PyAny>>,
     cs: Option<&Bound<'py, PyAny>>,
-    hc: f64,
-    vtransform: u8,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] hc: f64,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_u8)] vtransform: u8,
     positive_down: bool,
-    axis: isize,
+    #[pyo3(from_py_with = crate::ffi::extract_strict_isize)] axis: isize,
 ) -> PyResult<Bound<'py, PyAny>> {
     let use_f32 = is_f32_ndarray(py, bathymetry) && ssh.is_none_or(|o| is_f32_ndarray(py, o));
 

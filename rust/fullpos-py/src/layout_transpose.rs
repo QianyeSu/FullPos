@@ -308,10 +308,11 @@ fn unpack_pod<'py, T: Copy + Send + Sync>(
 fn pack_vertical_to_2d<'py>(
     py: Python<'py>,
     arr: &Bound<'py, PyUntypedArray>,
-    v_axis: isize,
+    v_axis: crate::ffi::StrictIsize,
     target_dtype: Option<&Bound<'py, PyAny>>,
     layout: &str,
 ) -> PyResult<Py<PyAny>> {
+    let v_axis = v_axis.0;
     let ndim = arr.ndim();
     let ax = normalize_axis(v_axis, ndim, "pack_vertical_to_2d")?;
     let col_layout = parse_layout(layout)?;
@@ -421,10 +422,12 @@ fn pack_vertical_to_2d<'py>(
 fn unpack_2d_to_vertical<'py>(
     py: Python<'py>,
     arr_2d: &Bound<'py, PyUntypedArray>,
-    spatial_shape: Vec<usize>,
-    v_axis: isize,
+    spatial_shape: Vec<crate::ffi::StrictUsize>,
+    v_axis: crate::ffi::StrictIsize,
     layout: &str,
 ) -> PyResult<Py<PyAny>> {
+    let spatial_shape: Vec<usize> = spatial_shape.into_iter().map(|v| v.0).collect();
+    let v_axis = v_axis.0;
     if arr_2d.ndim() != 2 {
         return Err(PyValueError::new_err(format!(
             "unpack_2d_to_vertical expects a 2D array, got {}D",
@@ -493,8 +496,9 @@ fn stitch_slab_into<'py>(
     py: Python<'py>,
     dst: &Bound<'py, PyUntypedArray>,
     src: &Bound<'py, PyUntypedArray>,
-    starts: Vec<usize>,
+    starts: Vec<crate::ffi::StrictUsize>,
 ) -> PyResult<()> {
+    let starts: Vec<usize> = starts.into_iter().map(|v| v.0).collect();
     if dst.dtype().has_object() || src.dtype().has_object() {
         return Err(PyValueError::new_err(
             "stitch_slab_into does not support object dtypes",

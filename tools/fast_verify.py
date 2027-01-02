@@ -68,6 +68,8 @@ GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     "pyproject.toml",
     ".cargo/*",
     ".cargo/**",
+    ".github/requirements/*",
+    ".github/requirements/**",
     ".github/workflows/ci.yml",
 )
 

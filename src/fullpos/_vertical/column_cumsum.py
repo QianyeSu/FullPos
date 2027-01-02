@@ -232,6 +232,7 @@ def _run_column_cumsum_da_values(
             n_3d_fields=1,
             include_output_3d=True,
             raw_chunks=chunks,
+            auto_stream=auto_stream,
         )
     selections = list(
         leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=lead_chunks)

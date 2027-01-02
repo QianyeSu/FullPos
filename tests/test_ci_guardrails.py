@@ -926,3 +926,49 @@ jobs:
         assert any(
             job_name in e and "must guard execution on refs/tags/v" in e for e in errs
         )
+
+
+def test_workflow_supply_chain_guardrail_flags_unpinned_pip_and_allows_pinned() -> None:
+    bad_pip_workflow = """
+name: Bad Pip Installs
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Floating pip upgrade and unpinned packages
+        run: |
+          pip install --upgrade pip mypy
+          pip install pytest
+          python -B -m pip install --upgrade pip "maturin>=1.0,<2.0" xarray
+          "$VENV_PY" -m pip install -r .github/requirements/smoke-test.txt xarray
+          & $vpy -m pip install --upgrade pip $case.Spec xarray
+"""
+    for checker in (
+        guardrails.check_workflow_supply_chain_source,
+        guardrails._check_workflow_supply_chain_fallback,
+    ):
+        errs = checker(bad_pip_workflow, ".github/workflows/bad_pip.yml")
+        assert sum("floating pip upgrade in workflow" in e for e in errs) == 3
+        assert sum("unpinned pip install in workflow" in e for e in errs) == 5
+
+    good_pip_workflow = """
+name: Pinned Pip Installs
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Pinned requirement files, constraints, exact pins, and local wheels
+        run: |
+          python -B -m pip install -r .github/requirements/type-check.txt
+          python -B -m pip install -c .github/requirements/test-constraints.txt maturin "$NUMPY_SPEC" xarray pytest "dask[array]" zarr scipy pyproj
+          python -B -m pip install -c .github/requirements/test-constraints.txt mypy
+          "$VENV_PY" -m pip install -r .github/requirements/smoke-test.txt "$numpy_spec"
+          & $vpy -m pip install -r .github/requirements/smoke-test.txt $case.Spec
+          python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          pip install mypy==2.5.0 pytest==9.2.0
+"""
+    for checker in (
+        guardrails.check_workflow_supply_chain_source,
+        guardrails._check_workflow_supply_chain_fallback,
+    ):
+        assert checker(good_pip_workflow, ".github/workflows/good_pip.yml") == []
