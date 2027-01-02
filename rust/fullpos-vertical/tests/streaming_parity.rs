@@ -5991,3 +5991,248 @@ fn streaming_tropopause_nonfinite_temperature_geopotential_parity() {
         }
     }
 }
+
+#[test]
+fn streaming_accumulators_reject_mixed_optional_chunk_presence() {
+    let (ak, bk) = build_l20_hybrid();
+    let nlev = ak.len() - 1;
+    let ncol = 3;
+    let (ps, orog, t, q, u, v) = synthetic_profiles(ncol, nlev, 1, &ak, &bk);
+    let tc = ThermodynamicConstants::default();
+    let mid = nlev / 2;
+
+    let t_bot = slice_chunk(&t, ncol, nlev, 1, mid, nlev);
+    let t_top = slice_chunk(&t, ncol, nlev, 1, 0, mid);
+    let q_bot = slice_chunk(&q, ncol, nlev, 1, mid, nlev);
+    let q_top = slice_chunk(&q, ncol, nlev, 1, 0, mid);
+    let u_bot = slice_chunk(&u, ncol, nlev, 1, mid, nlev);
+    let u_top = slice_chunk(&u, ncol, nlev, 1, 0, mid);
+    let v_bot = slice_chunk(&v, ncol, nlev, 1, mid, nlev);
+    let v_top = slice_chunk(&v, ncol, nlev, 1, 0, mid);
+    let cc_bot = vec![0.05_f64; ncol * (nlev - mid)];
+    let cc_top = vec![0.05_f64; ncol * mid];
+    let div_top = vec![1e-5_f64; ncol * mid];
+    let div_bot = vec![1e-5_f64; ncol * (nlev - mid)];
+    let ug_top = vec![2e-6_f64; ncol * mid];
+    let ug_bot = vec![2e-6_f64; ncol * (nlev - mid)];
+
+    // 1. StreamingVerticalVelocityState (hybrid W + Half)
+    let mut vv = StreamingVerticalVelocityState::new_hybrid(
+        ncol,
+        nlev,
+        1,
+        &ak,
+        &bk,
+        &ps,
+        None,
+        VerticalVelocityConfig {
+            output: VerticalVelocityOutput::W,
+            level_location: LevelLocation::Half,
+            skipna: false,
+        },
+        tc,
+    )
+    .unwrap();
+    vv.update_chunk(&div_top, None, Some(&t_top), None, mid, Some(0), Some(mid))
+        .unwrap();
+    assert!(matches!(
+        vv.update_chunk(
+            &div_bot,
+            None,
+            Some(&t_bot),
+            Some(&q_bot),
+            nlev - mid,
+            Some(mid),
+            Some(nlev),
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        vv.update_chunk(
+            &div_bot,
+            Some(&ug_bot),
+            Some(&t_bot),
+            None,
+            nlev - mid,
+            Some(mid),
+            Some(nlev),
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    vv.reset();
+    vv.update_chunk(
+        &div_top,
+        Some(&ug_top),
+        Some(&t_top),
+        Some(&q_top),
+        mid,
+        Some(0),
+        Some(mid),
+    )
+    .unwrap();
+    assert!(matches!(
+        vv.update_chunk(
+            &div_bot,
+            Some(&ug_bot),
+            Some(&t_bot),
+            None,
+            nlev - mid,
+            Some(mid),
+            Some(nlev),
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // 2. StreamingVerticalInterpAccumulator (Ppgeop mode + failed first chunk + ncol == 0 + reset)
+    let targets = [85_000.0_f64, 50_000.0];
+    let mut interp = StreamingVerticalInterpAccumulator::new_hybrid(
+        VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+        &ak,
+        &bk,
+        &ps,
+        Some(&orog),
+        &targets,
+        true,
+        targets.len(),
+        tc,
+        8,
+    )
+    .unwrap();
+    assert!(matches!(
+        interp.update_chunk(mid, nlev, &t_bot[..1], Some(&q_bot), ncol, 1),
+        Err(FullposError::DimensionMismatch { .. })
+    ));
+    interp
+        .update_chunk(mid, nlev, &t_bot, None, ncol, 1)
+        .unwrap();
+    assert!(matches!(
+        interp.update_chunk(0, mid, &t_top, Some(&q_top), ncol, 1),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    interp.update_chunk(0, mid, &t_top, None, ncol, 1).unwrap();
+    let (geop_dry, _) = interp.finalize().unwrap();
+    assert_eq!(geop_dry.len(), ncol * targets.len());
+
+    interp.reset();
+    interp
+        .update_chunk(mid, nlev, &t_bot, Some(&q_bot), ncol, 1)
+        .unwrap();
+    assert!(matches!(
+        interp.update_chunk(0, mid, &t_top, None, ncol, 1),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    interp
+        .update_chunk(0, mid, &t_top, Some(&q_top), ncol, 1)
+        .unwrap();
+    let (geop_moist, _) = interp.finalize().unwrap();
+    assert_eq!(geop_moist.len(), ncol * targets.len());
+
+    let mut interp_empty = StreamingVerticalInterpAccumulator::new_hybrid(
+        VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+        &ak,
+        &bk,
+        &[],
+        None,
+        &targets,
+        true,
+        targets.len(),
+        tc,
+        8,
+    )
+    .unwrap();
+    interp_empty
+        .update_chunk::<f64>(mid, nlev, &[], None, 0, 1)
+        .unwrap();
+    assert!(matches!(
+        interp_empty.update_chunk::<f64>(0, mid, &[], Some(&[]), 0, 1),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // 3-7. Weather accumulators (None -> Some rejected across chunks)
+    let mut fz = StreamingFreezingLevelAccumulator::new_hybrid(
+        &ak,
+        &bk,
+        &ps,
+        None,
+        273.15,
+        FreezingCrossingMode::Highest,
+        SubfreezingMode::Surface,
+        tc,
+        8,
+    )
+    .unwrap();
+    fz.update_chunk(mid, nlev, &t_bot, None, ncol, 1).unwrap();
+    assert!(matches!(
+        fz.update_chunk(0, mid, &t_top, Some(&q_top), ncol, 1),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    let mut cb =
+        StreamingCloudBaseAccumulator::new_hybrid(&ak, &bk, &ps, None, 0.2, 0.5, tc, 8).unwrap();
+    cb.update_chunk(mid, nlev, &cc_bot, &t_bot, None, ncol, 1)
+        .unwrap();
+    assert!(matches!(
+        cb.update_chunk(0, mid, &cc_top, &t_top, Some(&q_top), ncol, 1),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    let storm = vec![5.0_f64; ncol];
+    let mut srh = StreamingSrhAccumulator::new_hybrid(
+        &ak,
+        &bk,
+        &ps,
+        Some(&orog),
+        3000.0,
+        &storm,
+        &storm,
+        tc,
+        8,
+    )
+    .unwrap();
+    srh.update_chunk(mid, nlev, &u_bot, &v_bot, &t_bot, None, ncol, 1)
+        .unwrap();
+    assert!(matches!(
+        srh.update_chunk(0, mid, &u_top, &v_top, &t_top, Some(&q_top), ncol, 1),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    let mut pt = StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+        &ak,
+        &bk,
+        &ps,
+        PtypeOptions {
+            use_wet_bulb: true,
+            top_pressure_pa: 10_000.0,
+            constants: Some(&tc),
+            ..PtypeOptions::default()
+        },
+        8,
+    )
+    .unwrap();
+    pt.update_chunk_with_humidity(mid, nlev, &t_bot, None, None, ncol, 1)
+        .unwrap();
+    assert!(matches!(
+        pt.update_chunk_with_humidity(0, mid, &t_top, Some(&q_top), None, ncol, 1),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    let mut trop = StreamingTropopauseAccumulator::new_hybrid_with_options(
+        &ak,
+        &bk,
+        &ps,
+        TropopauseOptions {
+            mode: 2,
+            config: None,
+            orography_geopotential: Some(&orog),
+            constants: Some(&tc),
+        },
+        8,
+    )
+    .unwrap();
+    trop.update_chunk_with_humidity(mid, nlev, &t_bot, None, ncol, 1)
+        .unwrap();
+    assert!(matches!(
+        trop.update_chunk_with_humidity(0, mid, &t_top, Some(&q_top), ncol, 1),
+        Err(FullposError::InvalidArgument(_))
+    ));
+}
