@@ -2316,10 +2316,10 @@ impl PreparedProjection {
                 let (st, ct) = theta.sin_cos();
                 let mf = if e < 1.0e-12 {
                     (2.0 * k0_pole) / (1.0 + hemi * phi.sin()).max(1.0e-12)
-                } else if phi.cos().abs() <= 1.0e-7 {
+                } else if hemi * phi > 0.0 && phi.cos().abs() <= 1.0e-7 {
                     k0_pole
                 } else {
-                    rho / (a * conformal_m(phi, e2))
+                    rho / (a * conformal_m(phi, e2).max(1.0e-12))
                 };
                 (
                     phi * RAD2DEG,
@@ -4432,6 +4432,16 @@ mod tests {
         let (px, py) = wgs_specs[3].forward(&[60.0], &[-45.0]).unwrap();
         let (_, _, _, _, mf_p) = ps_prep.inverse_with_rotation(px[0], py[0]);
         assert!((mf_p - 1.0).abs() < 1.0e-14, "polar mf at lat_ts={mf_p}");
+        let (np_lat, _, _, _, mf_np) = ps_prep.inverse_with_rotation(0.0, 0.0);
+        assert!(
+            (np_lat - 90.0).abs() < 1.0e-12 && mf_np > 0.9 && mf_np < 1.0,
+            "north pole mf should snap to k0_pole: lat={np_lat}, mf={mf_np}"
+        );
+        let (sp_lat, _, _, _, mf_sp) = ps_prep.inverse_with_rotation(0.0, -1.0e15);
+        assert!(
+            (sp_lat + 90.0).abs() < 1.0e-6 && mf_sp > 1.0e6,
+            "antipodal pole mf should diverge instead of snapping to k0_pole: lat={sp_lat}, mf={mf_sp}"
+        );
 
         // 3. Invalid figure axes rejected at prepare()
         let bad_specs = [
