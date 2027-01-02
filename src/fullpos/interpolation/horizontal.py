@@ -328,7 +328,12 @@ def horizontal_interpolate(
         if target_grid is None:
             raise ValueError("target_grid is required for method='conservative'")
         eff_cons_values = _replace_missing_sentinel_with_nan(
-            values, missing_value, is_xarray_mode=is_xarray(values)
+            values,
+            missing_value,
+            is_xarray_mode=is_xarray(values),
+            source_grid=source_grid,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
         )
         eff_axis = -1 if axis is None else axis
         with use_prepared_geom(_prepared_geom):
@@ -764,12 +769,47 @@ def _extract_target_mask_array(
     return mask
 
 
+def _should_skip_dataset_var(
+    name: str,
+    input_obj: Any,
+    *,
+    selected_set: set[str] | None,
+    skip_non_horizontal: bool,
+    source_grid: Any,
+    ds_source_grid: Any,
+) -> bool:
+    if selected_set is not None:
+        return name not in selected_set
+    if skip_non_horizontal and is_dataset(input_obj) and name in input_obj.data_vars:
+        from .regridder import _has_horizontal_dims_for_grid
+
+        src_da = input_obj[name]
+        eff_src = _effective_dataset_var_source_grid(
+            src_da, source_grid, ds_source_grid
+        )
+        if eff_src is None:
+            try:
+                eff_src = infer_source_grid(src_da)
+            except ValueError:
+                eff_src = None
+        if eff_src is not None:
+            return not _has_horizontal_dims_for_grid(src_da, parse_grid(eff_src))
+        return not (
+            ("latitude" in src_da.coords or "lat" in src_da.coords)
+            and ("longitude" in src_da.coords or "lon" in src_da.coords)
+        )
+    return False
+
+
 def _replace_missing_sentinel_with_nan(
     obj: Any,
     missing_value: Any,
     *,
     is_xarray_mode: bool,
     src_hp_npoints: int | None = None,
+    source_grid: Any = None,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
 ) -> Any:
     if missing_value is None:
         return obj
@@ -777,10 +817,25 @@ def _replace_missing_sentinel_with_nan(
     if np.isnan(mv):
         return obj
     if is_xarray_mode and is_dataset(obj):
+        selected_set = None if variables is None else {str(v) for v in variables}
+        ds_source_grid = (
+            _infer_dataset_source_grid_fallback(obj)
+            if (selected_set is None and skip_non_horizontal and source_grid is None)
+            else None
+        )
         out_vars: dict[str, Any] = {}
         for name, da in obj.data_vars.items():
             name_s = str(name)
-            if da.ndim > 0 and (
+            if _should_skip_dataset_var(
+                name_s,
+                obj,
+                selected_set=selected_set,
+                skip_non_horizontal=skip_non_horizontal,
+                source_grid=source_grid,
+                ds_source_grid=ds_source_grid,
+            ):
+                out_vars[name_s] = da
+            elif da.ndim > 0 and (
                 src_hp_npoints is None
                 or any(int(s) == src_hp_npoints for s in da.shape)
             ):
@@ -832,8 +887,6 @@ def _apply_target_mask_to_output(
         masked.name = saved_name
         return masked
     if is_xarray_mode and is_dataset(out):
-        from .regridder import _has_horizontal_dims_for_grid
-
         t_hdims, _ = _target_horiz_coords(tgt_parsed)
         xr = import_xarray()
         t_mask_da = xr.DataArray(t_mask, dims=t_hdims)
@@ -850,29 +903,15 @@ def _apply_target_mask_to_output(
         )
         for _name in list(out.data_vars):
             da = out[_name]
-            if (
-                selected_set is None
-                and skip_non_horizontal
-                and is_dataset(input_obj)
-                and _name in input_obj.data_vars
+            if _should_skip_dataset_var(
+                str(_name),
+                input_obj,
+                selected_set=selected_set,
+                skip_non_horizontal=skip_non_horizontal,
+                source_grid=source_grid,
+                ds_source_grid=ds_source_grid,
             ):
-                src_da = input_obj[_name]
-                eff_src = _effective_dataset_var_source_grid(
-                    src_da, source_grid, ds_source_grid
-                )
-                if eff_src is None:
-                    try:
-                        eff_src = infer_source_grid(src_da)
-                    except ValueError:
-                        eff_src = None
-                if eff_src is not None:
-                    if not _has_horizontal_dims_for_grid(src_da, parse_grid(eff_src)):
-                        continue
-                elif not (
-                    ("latitude" in src_da.coords or "lat" in src_da.coords)
-                    and ("longitude" in src_da.coords or "lon" in src_da.coords)
-                ):
-                    continue
+                continue
             if all(d in da.dims for d in t_hdims) and (
                 tuple(int(da.sizes[d]) for d in t_hdims) == t_shape
             ):

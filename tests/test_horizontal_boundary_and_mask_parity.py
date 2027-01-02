@@ -1021,3 +1021,139 @@ def test_conservative_horizontal_interpolate_applies_target_mask_parity(
             method="conservative",
             fallback_radius=1,
         )
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_conservative_missing_value_parity_and_non_horizontal_preserved(
+    dtype: type,
+) -> None:
+    o8 = parse_grid("O8")
+    mv = -9999.0
+    vals_nan = np.linspace(260.0, 300.0, o8.size, dtype=dtype)
+    vals_nan[:24] = np.nan
+    vals_mv = vals_nan.copy()
+    vals_mv[:24] = dtype(mv)
+
+    ref = fp.horizontal_interpolate(
+        vals_nan,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+    )
+    out_hi_np = fp.horizontal_interpolate(
+        vals_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_regrid_np = fp.regrid(
+        vals_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_rv = fp.regrid_values(
+        vals_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    rg = fp.Regridder(
+        "O8",
+        "LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_rg_np = rg.regrid_values(vals_mv)
+
+    da_mv = xr.DataArray(vals_mv, dims=("values",), attrs=o8.to_grib_attrs())
+    aux_int = xr.DataArray(np.array([1, -9999], dtype=np.int64), dims=("level",))
+    ds_mv = xr.Dataset({"precip": da_mv, "aux": aux_int})
+
+    out_hi_da = fp.horizontal_interpolate(
+        da_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_regrid_da = fp.regrid(
+        da_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_hi_ds = fp.horizontal_interpolate(
+        ds_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_regrid_ds = fp.regrid(
+        ds_mv,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+    )
+    out_rg_ds = rg.regrid_dataset(ds_mv)
+
+    for arr in (
+        out_hi_np,
+        out_regrid_np,
+        out_rv,
+        out_rg_np,
+        out_hi_da.values,
+        out_regrid_da.values,
+        out_hi_ds["precip"].values,
+        out_regrid_ds["precip"].values,
+        out_rg_ds["precip"].values,
+    ):
+        assert arr.dtype == dtype
+        np.testing.assert_allclose(arr, ref, equal_nan=True)
+
+    for ds_out in (out_hi_ds, out_regrid_ds, out_rg_ds):
+        assert ds_out["aux"].dtype == np.int64
+        np.testing.assert_array_equal(
+            ds_out["aux"].values, np.array([1, -9999], dtype=np.int64)
+        )
+
+    # Explicit variables filter leaves unselected variables untouched (including sentinel values)
+    ds_sel = xr.Dataset(
+        {
+            "precip": da_mv,
+            "other": xr.DataArray(
+                np.full(o8.size, mv, dtype=dtype),
+                dims=("values",),
+                attrs=o8.to_grib_attrs(),
+            ),
+        }
+    )
+    out_sel_ds = fp.regrid(
+        ds_sel,
+        source_grid="O8",
+        target_grid="LL20.0",
+        method="conservative",
+        missing_policy="renormalize",
+        missing_value=mv,
+        variables=["precip"],
+    )
+    np.testing.assert_allclose(out_sel_ds["precip"].values, ref, equal_nan=True)
+    if "other" in out_sel_ds:
+        np.testing.assert_array_equal(
+            out_sel_ds["other"].values, np.full(o8.size, mv, dtype=dtype)
+        )

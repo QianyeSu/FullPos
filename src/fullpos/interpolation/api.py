@@ -359,6 +359,7 @@ def _try_dispatch_unstructured_or_conservative(
     nonlinear: str | None,
     caller: str,
     is_xarray_mode: bool,
+    missing_value: Any = None,
     axis: Any = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -383,10 +384,18 @@ def _try_dispatch_unstructured_or_conservative(
             missing_policy=missing_policy,
             allow_spectral_default=True,
         )
+        eff_cons_input = _replace_missing_sentinel_with_nan(
+            obj_or_values,
+            missing_value,
+            is_xarray_mode=is_xarray_mode,
+            source_grid=source_grid,
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+        )
         with use_prepared_geom(_prepared_geom):
             if is_xarray_mode:
                 out = conservative_interpolate(
-                    obj_or_values,
+                    eff_cons_input,
                     source_grid=source_grid,
                     target_grid=target_grid,
                     missing_policy=policy,
@@ -400,7 +409,7 @@ def _try_dispatch_unstructured_or_conservative(
                 )
             else:
                 out = conservative_interpolate(
-                    obj_or_values,
+                    eff_cons_input,
                     source_grid=source_grid,
                     target_grid=target_grid,
                     missing_policy=policy,
@@ -843,7 +852,13 @@ def _dispatch_healpix_route(
             src_npoints = None
 
     eff_input = _replace_missing_sentinel_with_nan(
-        obj_or_values, eff_mv, is_xarray_mode=is_xarray_mode, src_hp_npoints=src_npoints
+        obj_or_values,
+        eff_mv,
+        is_xarray_mode=is_xarray_mode,
+        src_hp_npoints=src_npoints,
+        source_grid=source_grid,
+        variables=variables,
+        skip_non_horizontal=skip_non_horizontal,
     )
     eff_policy = policy if policy is not None else "renormalize"
     knn_kw: dict[str, Any] = {
@@ -963,6 +978,7 @@ def _regrid_impl(
         nonlinear=nonlinear,
         caller="regrid",
         is_xarray_mode=True,
+        missing_value=missing_value,
         chunk_size=chunk_size,
         chunks=chunks,
         num_threads=num_threads,
@@ -1266,6 +1282,7 @@ def _regrid_values_impl(
         nonlinear=nonlinear,
         caller="regrid_values",
         is_xarray_mode=False,
+        missing_value=missing_value,
         axis=axis,
         chunk_size=chunk_size,
         num_threads=num_threads,
