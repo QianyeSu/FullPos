@@ -633,11 +633,22 @@ def _resolve_mask_orient(
             mask_hdims = ("lat", "lon")
         if mask_hdims is not None:
             lat_d, lon_d = mask_hdims
-            if (
-                _extract_numeric_1d_coord(raw_mask, lat_d) is not None
-                and _extract_numeric_1d_coord(raw_mask, lon_d) is not None
-            ):
-                return _resolve_regular_grid_orient(raw_mask, mask_hdims, source_grid)
+            has_lat = _extract_numeric_1d_coord(raw_mask, lat_d) is not None
+            has_lon = _extract_numeric_1d_coord(raw_mask, lon_d) is not None
+            if has_lat or has_lon:
+                resolved = _resolve_regular_grid_orient(
+                    raw_mask, mask_hdims, source_grid
+                )
+                return RegularGridOrient(
+                    flip_lat=resolved.flip_lat if has_lat else fallback_orient.flip_lat,
+                    flip_lon=resolved.flip_lon if has_lon else fallback_orient.flip_lon,
+                    drop_seam=(
+                        resolved.drop_seam if has_lon else fallback_orient.drop_seam
+                    ),
+                    lon_shift=(
+                        resolved.lon_shift if has_lon else fallback_orient.lon_shift
+                    ),
+                )
     return fallback_orient
 
 

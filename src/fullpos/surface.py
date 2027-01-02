@@ -202,16 +202,31 @@ def _align_target_mask_da(
     tm_dims = tuple(str(d) for d in target_mask.dims)
     for expected_dims in (("latitude", "longitude"), ("lat", "lon")):
         if set(tm_dims) == set(expected_dims) and target_mask.ndim == 2:
+            from ._grid_utils import (
+                _apply_regular_grid_orient,
+                _resolve_regular_grid_orient,
+            )
+
             if tm_dims != expected_dims:
                 target_mask = target_mask.transpose(*expected_dims)
-            tm_shape = tuple(int(s) for s in target_mask.shape)
+            tm_orient = _resolve_regular_grid_orient(
+                target_mask, expected_dims, tgt_grid
+            )
+            tm_data: Any = (
+                target_mask.data
+                if (keep_lazy and is_dask_array(target_mask.data))
+                else target_mask.values
+            )
+            if not tm_orient.is_identity:
+                tm_data = _apply_regular_grid_orient(tm_data, tm_orient)
+            tm_shape = tuple(int(s) for s in tm_data.shape)
             if tm_shape != tgt_shape:
                 raise ValueError(
                     f"target_mask shape {tm_shape} does not match target shape {tgt_shape}"
                 )
-            if keep_lazy and is_dask_array(target_mask.data):
-                return coerce_lazy_bool_mask(target_mask.data, name="target_mask")
-            return coerce_bool_mask(target_mask.values, name="target_mask")
+            if keep_lazy and is_dask_array(tm_data):
+                return coerce_lazy_bool_mask(tm_data, name="target_mask")
+            return coerce_bool_mask(tm_data, name="target_mask")
     raise ValueError(
         f"target_mask dims {tm_dims} must be ('latitude', 'longitude') or ('lat', 'lon') for regular target grid"
     )

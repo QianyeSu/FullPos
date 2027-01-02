@@ -2368,7 +2368,36 @@ def mass_weighted_conservative_interpolate(
             da_in if da_in.dims == target_dims else da_in.transpose(*target_dims)
         )
         leading_shape = transposed.shape[: len(leading_dims)]
+        actual_hshape = tuple(int(transposed.sizes[d]) for d in hdims)
         n_src = _grid_size(src_parsed)
+        orient = _resolve_regular_grid_orient(transposed, hdims, src_parsed)
+        has_orient = not orient.is_identity
+        mask_orient = _resolve_mask_orient(
+            raw_mask, hdims, src_parsed, fallback_orient=orient
+        )
+        has_mask_orient = not mask_orient.is_identity
+
+        def _orient_dp_vals(dp_vals: np.ndarray) -> np.ndarray:
+            dp_orient = _resolve_mask_orient(
+                dp, hdims, src_parsed, fallback_orient=orient
+            )
+            if (
+                not dp_orient.is_identity
+                and dp_vals.shape[-len(actual_hshape) :] == actual_hshape
+            ):
+                return _apply_regular_grid_orient(dp_vals, dp_orient)
+            return dp_vals
+
+        def _orient_sp_vals(sp_obj: Any, sp_vals: np.ndarray) -> np.ndarray:
+            sp_orient = _resolve_mask_orient(
+                sp_obj, hdims, src_parsed, fallback_orient=orient
+            )
+            if (
+                not sp_orient.is_identity
+                and sp_vals.shape[-len(actual_hshape) :] == actual_hshape
+            ):
+                return _apply_regular_grid_orient(sp_vals, sp_orient)
+            return sp_vals
 
         if is_dask_xarray(transposed):
             if return_dp:
@@ -2428,10 +2457,13 @@ def mass_weighted_conservative_interpolate(
                         dp_vals = np.asarray(dp.transpose(*transposed.dims).values)
                 else:
                     dp_vals = np.asarray(dp)
+                dp_vals = _orient_dp_vals(dp_vals)
                 flat_dp_d = (
                     dp_vals.reshape((n_src,))
                     if dp_vals.shape == src_shape or dp_vals.shape == (n_src,)
-                    else np.broadcast_to(dp_vals, transposed.shape).reshape((-1, n_src))
+                    else np.broadcast_to(dp_vals, (*leading_shape, *src_shape)).reshape(
+                        (-1, n_src)
+                    )
                 )
             else:
                 sp_obj = raw_sp if raw_sp is not None else sp_override
@@ -2451,13 +2483,16 @@ def mass_weighted_conservative_interpolate(
                     da=da_in,
                     hybrid_dim=hdim,
                 )
-                sp_vals = _align_labeled_surface_pressure(
+                sp_vals = _orient_sp_vals(
                     sp_obj,
-                    src_shape=src_shape,
-                    grid=src_parsed,
-                    transposed=transposed,
-                    hdims=hdims,
-                    hdim=hdim,
+                    _align_labeled_surface_pressure(
+                        sp_obj,
+                        src_shape=src_shape,
+                        grid=src_parsed,
+                        transposed=transposed,
+                        hdims=hdims,
+                        hdim=hdim,
+                    ),
                 )
                 lev_ax = transposed.dims.index(hdim) if hdim is not None else None
                 sp_flat_d, da_d, db_d, nlev_d, inner_stride_d = (
@@ -2474,14 +2509,18 @@ def mass_weighted_conservative_interpolate(
                 )
             mask_arg_d = _prepare_conservative_mask(
                 raw_mask,
-                src_shape=src_shape,
+                src_shape=actual_hshape,
                 leading_shape=leading_shape,
-                n_src=n_src,
+                n_src=int(math.prod(actual_hshape)),
                 da_dims=tuple(str(d) for d in da_in.dims),
                 leading_dims=leading_dims,
                 hdims=hdims,
                 grid=src_parsed,
             )
+            if mask_arg_d is not None and has_mask_orient:
+                mask_arg_d = _apply_regular_grid_orient_to_mask(
+                    mask_arg_d, mask_orient, horiz_shape=actual_hshape
+                )
 
             aux_lead_mw: list[Any] = []
             has_aux_dp_da = flat_dp_d is not None and flat_dp_d.ndim >= 2
@@ -2543,8 +2582,13 @@ def mass_weighted_conservative_interpolate(
                 )
                 return q_b
 
+            aligned_data = (
+                _apply_regular_grid_orient(aligned.data, orient)
+                if has_orient
+                else aligned.data
+            )
             q_dask = _run_horiz_lazy_array(
-                aligned.data,
+                aligned_data,
                 horiz_shape=src_shape,
                 tgt_shape=tgt_shape,
                 axis=-1,
@@ -2556,6 +2600,8 @@ def mass_weighted_conservative_interpolate(
             return q_dask, None
 
         raw_q = np.asarray(transposed.data)
+        if has_orient:
+            raw_q = _apply_regular_grid_orient(raw_q, orient)
         flat_dp: np.ndarray[Any, Any] | None = None
         sp_flat = None
         da_c = None
@@ -2566,10 +2612,10 @@ def mass_weighted_conservative_interpolate(
         if dp is not None:
             if is_dataarray(dp):
                 if tuple(dp.dims) == hdims:
-                    dp_vals = np.asarray(dp.values)
+                    dp_vals = _orient_dp_vals(np.asarray(dp.values))
                     flat_dp = dp_vals.reshape((n_src,))
                 elif set(dp.dims) == set(hdims):
-                    dp_vals = np.asarray(dp.transpose(*hdims).values)
+                    dp_vals = _orient_dp_vals(np.asarray(dp.transpose(*hdims).values))
                     flat_dp = dp_vals.reshape((n_src,))
                 else:
                     dp_b = (
@@ -2579,18 +2625,18 @@ def mass_weighted_conservative_interpolate(
                     )
                     if dp_b.dims != transposed.dims:
                         dp_b = dp_b.transpose(*transposed.dims)
-                    dp_vals = np.asarray(dp_b.values)
+                    dp_vals = _orient_dp_vals(np.asarray(dp_b.values))
                     flat_dp = (
                         dp_vals.reshape((n_src,))
                         if not leading_shape
                         else dp_vals.reshape((-1, n_src))
                     )
             else:
-                dp_np = np.asarray(dp)
+                dp_np = _orient_dp_vals(np.asarray(dp))
                 if dp_np.shape == src_shape:
                     flat_dp = dp_np.reshape((n_src,))
                 else:
-                    dp_arr = np.broadcast_to(dp_np, transposed.shape)
+                    dp_arr = np.broadcast_to(dp_np, (*leading_shape, *src_shape))
                     flat_dp = (
                         dp_arr.reshape((n_src,))
                         if not leading_shape
@@ -2614,13 +2660,16 @@ def mass_weighted_conservative_interpolate(
                 da=da_in,
                 hybrid_dim=hdim,
             )
-            sp_vals = _align_labeled_surface_pressure(
+            sp_vals = _orient_sp_vals(
                 sp_obj,
-                src_shape=src_shape,
-                grid=src_parsed,
-                transposed=transposed,
-                hdims=hdims,
-                hdim=hdim,
+                _align_labeled_surface_pressure(
+                    sp_obj,
+                    src_shape=src_shape,
+                    grid=src_parsed,
+                    transposed=transposed,
+                    hdims=hdims,
+                    hdim=hdim,
+                ),
             )
             lev_ax = transposed.dims.index(hdim) if hdim is not None else None
             sp_flat, da_c, db_c, nlev, inner_stride = _resolve_hybrid_sp_layout(
@@ -2636,13 +2685,18 @@ def mass_weighted_conservative_interpolate(
 
         mask_arg = _prepare_conservative_mask(
             raw_mask,
-            src_shape=src_shape,
+            src_shape=actual_hshape,
             leading_shape=leading_shape,
-            n_src=n_src,
+            n_src=int(math.prod(actual_hshape)),
             da_dims=tuple(str(d) for d in da_in.dims),
             leading_dims=leading_dims,
             hdims=hdims,
+            grid=src_parsed,
         )
+        if mask_arg is not None and has_mask_orient:
+            mask_arg = _apply_regular_grid_orient_to_mask(
+                mask_arg, mask_orient, horiz_shape=actual_hshape
+            )
         return _run_mw_moved(
             raw_q,
             leading_shape,

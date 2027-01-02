@@ -841,6 +841,17 @@ def _surface_array_for_columns(
                 arr_val = regridder.regrid_values(
                     arr_val, axis=h_ax, chunk_size=chunk_size
                 )
+            elif regridder is not None:
+                from .._grid_utils import (
+                    _apply_regular_grid_orient,
+                    _resolve_regular_grid_orient,
+                )
+
+                tgt_orient = _resolve_regular_grid_orient(
+                    da_t, h_dims_sel, regridder.target_grid
+                )
+                if not tgt_orient.is_identity:
+                    arr_val = _apply_regular_grid_orient(arr_val, tgt_orient)
             return (
                 _broadcast_surface_leading(
                     arr_val,
