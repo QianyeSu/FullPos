@@ -4,6 +4,7 @@
 //! construction live in non-generic `#[inline(never)]` helpers so monomorphized element wrappers
 //! remain small and `.text` size stays minimal.
 
+#[cfg(feature = "physics")]
 use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
@@ -383,8 +384,11 @@ pub(crate) enum FloatSlice<'a> {
 
 impl<'a> FloatSlice<'a> {
     #[inline]
-    pub(crate) fn is_f32(self) -> bool {
-        matches!(self, Self::F32(_))
+    pub(crate) fn as_core_ref(self) -> fullpos_core::FloatSliceRef<'a> {
+        match self {
+            Self::F32(s) => fullpos_core::FloatSliceRef::F32(s),
+            Self::F64(s) => fullpos_core::FloatSliceRef::F64(s),
+        }
     }
 
     #[inline]
@@ -407,6 +411,7 @@ impl<'a> FloatSlice<'a> {
         }
     }
 
+    #[cfg(feature = "physics")]
     #[inline]
     pub(crate) fn as_f64_cow(self) -> Cow<'a, [f64]> {
         match self {

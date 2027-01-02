@@ -16,7 +16,7 @@ use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
     build_1d_full_pressures, build_1d_half_pressures, ensure_not_consumed, eval_gphpre_layer_fast,
     fmax_fast, fmin_fast, layer_overlap, reset_vec_with, validate_bound_pair,
-    validate_surface_pressures, ChunkSeamState, FloatSlice, HydrostaticStreamState,
+    validate_surface_pressures, ChunkSeamState, FloatSlice, FloatSliceIn, HydrostaticStreamState,
     MergeableAccumulator, RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::streaming_budget::{
@@ -631,6 +631,31 @@ impl StreamingColumnIntegralAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        self.update_scalar_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(values_chunk),
+            p_chunk.map(P::as_float_slice),
+            p_is_1d,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Update a scalar (`Generic` or `Tcwv`) accumulator with per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_scalar_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        values_chunk: FloatSliceIn<'_>,
+        p_chunk: Option<FloatSliceIn<'_>>,
+        p_is_1d: bool,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let values_s = FloatSlice::from(values_chunk);
+        let p_s = p_chunk.map(FloatSlice::from);
         ensure_not_consumed(self.consumed)?;
         if !matches!(
             self.mode,
@@ -643,7 +668,7 @@ impl StreamingColumnIntegralAccumulator {
         let chunk_levels = self.validate_chunk_common(
             k_start,
             k_stop,
-            &[("values", values_chunk.len())],
+            &[("values", values_s.len())],
             n_outer,
             n_inner,
         )?;
@@ -653,8 +678,8 @@ impl StreamingColumnIntegralAccumulator {
             k_start,
             k_stop,
             chunk_levels,
-            FloatSlice::from_slice(values_chunk),
-            p_chunk.map(FloatSlice::from_slice),
+            values_s,
+            p_s,
             p_is_1d,
             n_outer,
             n_inner,
@@ -675,6 +700,37 @@ impl StreamingColumnIntegralAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        self.update_ivt_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(q_chunk),
+            T::as_float_slice(u_chunk),
+            T::as_float_slice(v_chunk),
+            p_chunk.map(P::as_float_slice),
+            p_is_1d,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Update an `Ivt` accumulator with per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_ivt_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        q_chunk: FloatSliceIn<'_>,
+        u_chunk: FloatSliceIn<'_>,
+        v_chunk: FloatSliceIn<'_>,
+        p_chunk: Option<FloatSliceIn<'_>>,
+        p_is_1d: bool,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let q_s = FloatSlice::from(q_chunk);
+        let u_s = FloatSlice::from(u_chunk);
+        let v_s = FloatSlice::from(v_chunk);
+        let p_s = p_chunk.map(FloatSlice::from);
         ensure_not_consumed(self.consumed)?;
         if !matches!(self.mode, StreamingColumnIntegralMode::Ivt { .. }) {
             return Err(FullposError::InvalidArgument(
@@ -684,11 +740,7 @@ impl StreamingColumnIntegralAccumulator {
         let chunk_levels = self.validate_chunk_common(
             k_start,
             k_stop,
-            &[
-                ("q", q_chunk.len()),
-                ("u", u_chunk.len()),
-                ("v", v_chunk.len()),
-            ],
+            &[("q", q_s.len()), ("u", u_s.len()), ("v", v_s.len())],
             n_outer,
             n_inner,
         )?;
@@ -698,10 +750,10 @@ impl StreamingColumnIntegralAccumulator {
             k_start,
             k_stop,
             chunk_levels,
-            FloatSlice::from_slice(q_chunk),
-            FloatSlice::from_slice(u_chunk),
-            FloatSlice::from_slice(v_chunk),
-            p_chunk.map(FloatSlice::from_slice),
+            q_s,
+            u_s,
+            v_s,
+            p_s,
             p_is_1d,
             n_outer,
             n_inner,
@@ -724,6 +776,43 @@ impl StreamingColumnIntegralAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
+        self.update_energy_chunk_slices(
+            k_start,
+            k_stop,
+            T::as_float_slice(t_chunk),
+            q_chunk.map(T::as_float_slice),
+            phi_chunk.map(Q::as_float_slice),
+            u_chunk.map(T::as_float_slice),
+            v_chunk.map(T::as_float_slice),
+            p_chunk.map(P::as_float_slice),
+            p_is_1d,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Update a `ColumnEnergy` accumulator with per-field borrowed `f32`/`f64` slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_energy_chunk_slices(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: FloatSliceIn<'_>,
+        q_chunk: Option<FloatSliceIn<'_>>,
+        phi_chunk: Option<FloatSliceIn<'_>>,
+        u_chunk: Option<FloatSliceIn<'_>>,
+        v_chunk: Option<FloatSliceIn<'_>>,
+        p_chunk: Option<FloatSliceIn<'_>>,
+        p_is_1d: bool,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        let t_s = FloatSlice::from(t_chunk);
+        let q_s = q_chunk.map(FloatSlice::from);
+        let phi_s = phi_chunk.map(FloatSlice::from);
+        let u_s = u_chunk.map(FloatSlice::from);
+        let v_s = v_chunk.map(FloatSlice::from);
+        let p_s = p_chunk.map(FloatSlice::from);
         ensure_not_consumed(self.consumed)?;
         let (has_q, has_ke) = match self.mode {
             StreamingColumnIntegralMode::ColumnEnergy { has_q, has_ke, .. } => (has_q, has_ke),
@@ -733,40 +822,40 @@ impl StreamingColumnIntegralAccumulator {
                 ))
             }
         };
-        if q_chunk.is_some() != has_q {
+        if q_s.is_some() != has_q {
             return Err(FullposError::InvalidArgument(format!(
                 "q_chunk presence ({}) must match mode has_q={has_q}",
-                q_chunk.is_some()
+                q_s.is_some()
             )));
         }
-        if (u_chunk.is_some() || v_chunk.is_some()) && (u_chunk.is_none() || v_chunk.is_none()) {
+        if (u_s.is_some() || v_s.is_some()) && (u_s.is_none() || v_s.is_none()) {
             return Err(FullposError::InvalidArgument(
                 "u_chunk and v_chunk must both be provided or both omitted".to_string(),
             ));
         }
-        if u_chunk.is_some() != has_ke {
+        if u_s.is_some() != has_ke {
             return Err(FullposError::InvalidArgument(format!(
                 "u/v presence ({}) must match mode has_ke={has_ke}",
-                u_chunk.is_some()
+                u_s.is_some()
             )));
         }
-        if self.levels_accumulated > 0 && phi_chunk.is_some() != self.has_explicit_phi {
+        if self.levels_accumulated > 0 && phi_s.is_some() != self.has_explicit_phi {
             return Err(FullposError::InvalidArgument(
                 "cannot mix explicit phi chunks and hydrostatic (phi=None) chunks in StreamingColumnIntegralAccumulator"
                     .to_string(),
             ));
         }
-        let mut checks = vec![("t", t_chunk.len())];
-        if let Some(qs) = q_chunk {
+        let mut checks = vec![("t", t_s.len())];
+        if let Some(qs) = q_s {
             checks.push(("q", qs.len()));
         }
-        if let Some(ps) = phi_chunk {
+        if let Some(ps) = phi_s {
             checks.push(("phi", ps.len()));
         }
-        if let Some(us) = u_chunk {
+        if let Some(us) = u_s {
             checks.push(("u", us.len()));
         }
-        if let Some(vs) = v_chunk {
+        if let Some(vs) = v_s {
             checks.push(("v", vs.len()));
         }
         let chunk_levels =
@@ -778,12 +867,12 @@ impl StreamingColumnIntegralAccumulator {
             k_start,
             k_stop,
             chunk_levels,
-            FloatSlice::from_slice(t_chunk),
-            q_chunk.map(FloatSlice::from_slice),
-            phi_chunk.map(FloatSlice::from_slice),
-            u_chunk.map(FloatSlice::from_slice),
-            v_chunk.map(FloatSlice::from_slice),
-            p_chunk.map(FloatSlice::from_slice),
+            t_s,
+            q_s,
+            phi_s,
+            u_s,
+            v_s,
+            p_s,
             p_is_1d,
             n_outer,
             n_inner,
@@ -2530,7 +2619,7 @@ impl<'a> ChunkedHalfSource<'a> {
 
 const VALIDATE_HALF_P_TILE_COLS: usize = 64;
 
-fn validate_chunked_half_pressures(
+pub(crate) fn validate_chunked_half_pressures(
     p_s: FloatSlice<'_>,
     p_is_1d: bool,
     n_half: usize,

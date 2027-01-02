@@ -298,6 +298,80 @@ def test_clear_caches_resets_conservative_and_healpix_caches_cleanly():
     np.testing.assert_array_equal(a1, a2)
 
 
+@pytest.mark.parametrize(
+    "src_name,tgt_name",
+    [
+        ("H3", "H6"),
+        ("H6", "H3"),
+        ("H3", "H9"),
+        ("H6", "H12"),
+        ("H3", "H5"),
+        ("H5", "H7"),
+    ],
+)
+def test_healpix_non_pow2_polar_ring_exact_conservation_and_zero_leakage(
+    src_name: str, tgt_name: str
+) -> None:
+    src_grid = parse_healpix_grid(src_name)
+    src_areas = grid_cell_areas(src_name)
+    tgt_areas = grid_cell_areas(tgt_name)
+
+    for pole_slice in (slice(0, 4), slice(src_grid.npoints - 4, src_grid.npoints)):
+        field = np.zeros(src_grid.npoints, dtype=np.float64)
+        field[pole_slice] = 1.0
+        out = conservative_interpolate(
+            field, source_grid=src_name, target_grid=tgt_name
+        )
+        src_mass = float(np.sum(field * src_areas))
+        tgt_mass = float(np.sum(out * tgt_areas))
+        rel_err = abs(tgt_mass - src_mass) / src_mass
+        assert rel_err < 1.0e-14, (
+            f"{src_name}->{tgt_name} ({pole_slice}): rel_err={rel_err:.3e}"
+        )
+
+        if src_name == "H3" and tgt_name == "H6" and pole_slice == slice(0, 4):
+            nz = np.flatnonzero(out > 0.0)
+            assert nz.size == 16, (
+                f"H3->H6 North polar ring expected 16 nonzero pixels, got {nz.size}"
+            )
+            np.testing.assert_allclose(out[nz], 1.0, rtol=1.0e-14, atol=1.0e-14)
+            # Zero leakage beyond the 16 exact child pixels (rings 3+ start at index 24)
+            assert float(np.max(np.abs(out[24:]))) == 0.0
+
+
+@pytest.mark.parametrize(
+    "src_name,tgt_name",
+    [
+        ("H3", "C4"),
+        ("C4", "H3"),
+        ("H6", "C8"),
+        ("C8", "H6"),
+        ("H5", "C6"),
+        ("C6", "H5"),
+    ],
+)
+def test_healpix_cubed_sphere_exact_polar_conservation(
+    src_name: str, tgt_name: str
+) -> None:
+    src_areas = grid_cell_areas(src_name).reshape(-1)
+    tgt_areas = grid_cell_areas(tgt_name).reshape(-1)
+    if src_name.startswith("H"):
+        src_grid = parse_healpix_grid(src_name)
+        field = np.zeros(src_grid.npoints, dtype=np.float64)
+        field[:4] = 1.0
+        field[-4:] = 2.0
+    else:
+        n = int(src_name[1:])
+        rng = np.random.default_rng(123)
+        field = (1.0 + rng.random((6, n, n))).astype(np.float64)
+
+    out = conservative_interpolate(field, source_grid=src_name, target_grid=tgt_name)
+    src_mass = float(np.sum(field.reshape(-1) * src_areas))
+    tgt_mass = float(np.sum(out.reshape(-1) * tgt_areas))
+    rel_err = abs(tgt_mass - src_mass) / src_mass
+    assert rel_err < 1.0e-13, f"{src_name}->{tgt_name}: rel_err={rel_err:.3e}"
+
+
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_gaussian_to_healpix_masks_nonlinear_and_quadratic12_parity(dtype):
     o8 = fullpos.grids.parse_grid("O8")
@@ -432,3 +506,119 @@ def test_healpix_source_masked_fallback_radius_and_unsupported_options(dtype):
             source_mask=src_mask,
             shape_preserving=True,
         )
+
+
+def test_healpix_reorder_lut_cache_lifecycle_and_eviction():
+    from fullpos._runtime_config import cached_memory_bytes
+
+    clear_caches()
+    try:
+        assert cached_memory_bytes() == {
+            "spectral_bytes": 0,
+            "horizontal_bytes": 0,
+            "total_bytes": 0,
+        }
+
+        h16 = healpix_grid(16, order="ring")
+        vals16 = np.arange(2 * h16.npoints, dtype=np.float64).reshape(2, h16.npoints)
+        out1 = healpix_reorder(vals16, grid=h16, to_order="nested")
+
+        expected_h16_lut = h16.npoints * 4
+        after_first = cached_memory_bytes()
+        assert after_first["horizontal_bytes"] >= expected_h16_lut
+        assert (
+            after_first["total_bytes"]
+            == after_first["spectral_bytes"] + after_first["horizontal_bytes"]
+        )
+
+        # Warm call reuses the cached LUT with 0 additional cache bytes.
+        out2 = healpix_reorder(vals16, grid=h16, to_order="nested")
+        np.testing.assert_array_equal(out1, out2)
+        assert (
+            cached_memory_bytes()["horizontal_bytes"] == after_first["horizontal_bytes"]
+        )
+
+        # Lowering entry/byte limits evicts older LUT entries immediately.
+        h32 = healpix_grid(32, order="ring")
+        vals32 = np.arange(2 * h32.npoints, dtype=np.float32).reshape(2, h32.npoints)
+        _ = healpix_reorder(vals32, grid=h32, to_order="nested")
+        both_bytes = cached_memory_bytes()["horizontal_bytes"]
+        assert both_bytes >= (h16.npoints + h32.npoints) * 4
+
+        with fullpos.runtime_config(
+            healpix_coord_cache_size=1,
+            horizontal_cache_max_bytes=1024,
+        ):
+            evicted_bytes = cached_memory_bytes()["horizontal_bytes"]
+            assert evicted_bytes < both_bytes
+            assert evicted_bytes >= h32.npoints * 4
+
+        clear_caches()
+        assert cached_memory_bytes() == {
+            "spectral_bytes": 0,
+            "horizontal_bytes": 0,
+            "total_bytes": 0,
+        }
+    finally:
+        clear_caches()
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_healpix_reorder_bit_exact_special_floats_and_edge_cases(dtype):
+    h16 = healpix_grid(16, order="ring")
+    npix = h16.npoints
+    nfields = 3
+    if dtype is np.float32:
+        uint_dtype = np.uint32
+        special = np.array(
+            [
+                0x7FC01234,
+                0x7F800001,
+                0xFFC0CAFE,
+                0x80000000,
+                0x00000000,
+                0x7F800000,
+                0xFF800000,
+                0x00000001,
+            ],
+            dtype=np.uint32,
+        ).view(np.float32)
+    else:
+        uint_dtype = np.uint64
+        special = np.array(
+            [
+                0x7FF8000000001234,
+                0x7FF0000000000001,
+                0xFFF8DEADBEEFCAFE,
+                0x8000000000000000,
+                0x0000000000000000,
+                0x7FF0000000000000,
+                0xFFF0000000000000,
+                0x0000000000000001,
+            ],
+            dtype=np.uint64,
+        ).view(np.float64)
+
+    vals = np.arange(nfields * npix, dtype=dtype).reshape(nfields, npix)
+    for idx, val in enumerate(special):
+        vals[:, idx * 17] = val
+
+    # Same-order no-op preserves bits identically.
+    same = healpix_reorder(vals, grid=h16, to_order="ring")
+    np.testing.assert_array_equal(same.view(uint_dtype), vals.view(uint_dtype))
+
+    # Ring -> Nested -> Ring round-trip preserves exact bit patterns (0.0 ULP, including NaN payloads and -0.0).
+    nested = healpix_reorder(vals, grid=h16, to_order="nested")
+    ring_back = healpix_reorder(nested, grid="HN16", to_order="ring")
+    np.testing.assert_array_equal(ring_back.view(uint_dtype), vals.view(uint_dtype))
+
+    # Non-power-of-two nside and dimension mismatch raise errors.
+    with pytest.raises((ValueError, RuntimeError)):
+        healpix_reorder(
+            np.zeros(12 * 3 * 3, dtype=dtype),
+            nside=3,
+            from_order="ring",
+            to_order="nested",
+        )
+    with pytest.raises((ValueError, RuntimeError)):
+        healpix_reorder(np.zeros(npix - 1, dtype=dtype), grid=h16, to_order="nested")

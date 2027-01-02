@@ -83,6 +83,10 @@ fn dim_mismatch(expected: impl Into<String>, actual: usize) -> FullposError {
     }
 }
 
+/// Public borrowed per-field `f32`/`f64` slice view accepted by non-generic streaming
+/// accumulator chunk update entrypoints.
+pub type FloatSliceIn<'a> = fullpos_core::FloatSliceRef<'a>;
+
 /// Zero-copy monomorphized `f32`/`f64` slice wrapper for column and weather kernels.
 #[derive(Clone, Copy)]
 pub(crate) enum FloatSlice<'a> {
@@ -90,13 +94,25 @@ pub(crate) enum FloatSlice<'a> {
     F64(&'a [f64]),
 }
 
+impl<'a> From<FloatSliceIn<'a>> for FloatSlice<'a> {
+    #[inline(always)]
+    fn from(slice: FloatSliceIn<'a>) -> Self {
+        match slice {
+            FloatSliceIn::F32(s) => Self::F32(s),
+            FloatSliceIn::F64(s) => Self::F64(s),
+        }
+    }
+}
+
 impl<'a> FloatSlice<'a> {
     #[inline]
     pub(crate) fn from_slice<T: FullposFloat>(slice: &'a [T]) -> Self {
-        match T::as_float_slice(slice) {
-            fullpos_core::FloatSliceRef::F64(s) => Self::F64(s),
-            fullpos_core::FloatSliceRef::F32(s) => Self::F32(s),
-        }
+        Self::from(T::as_float_slice(slice))
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_f64(self) -> bool {
+        matches!(self, Self::F64(_))
     }
 
     #[inline(always)]

@@ -100,7 +100,11 @@ from ._grid_utils import (
 )
 from ._policy import normalize_nonlinear_policy, resolve_optional_nonlinear_policy
 from ._weights import LoadedFpwWeights, read_fpw, write_fpw
-from .unstructured import is_unstructured_method, resolve_unstructured_dispatch
+from .unstructured import (
+    _canonical_unstructured_method,
+    is_unstructured_method,
+    resolve_unstructured_dispatch,
+)
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -1141,9 +1145,14 @@ class Regridder:
     def _effective_csr_missing_mode(self) -> str:
         if self.nonlinear is not None:
             return normalize_nonlinear_policy(self.nonlinear)
-        if self.method in {"conservative", "voronoi"}:
+        eff_method = (
+            _canonical_unstructured_method(self.method)
+            if is_unstructured_method(self.method)
+            else self.method
+        )
+        if eff_method in {"conservative", "voronoi"}:
             return "missing_if_all_missing"
-        if self.method in {
+        if eff_method in {
             "knn",
             "nearest_lsm",
             "nearest_lsm_lowest_index",
@@ -2357,7 +2366,10 @@ class Regridder:
             "property_preservation"
         ) not in (None, "none", "off"):
             return False
-        if self.method == "voronoi":
+        if (
+            is_unstructured_method(self.method)
+            and _canonical_unstructured_method(self.method) == "voronoi"
+        ):
             stat = self.method_kwargs.get("stat")
             norm_stat = (
                 None if stat is None else str(stat).strip().lower().replace("-", "_")
@@ -4507,8 +4519,9 @@ def _normalize_method(
         "conservative2nd": "conservative_2nd",
         "gridbox_2nd": "conservative_2nd",
         "area_weighted_2nd": "conservative_2nd",
-        "finite_element": "fe",
     }
+    if is_unstructured_method(normalized):
+        return _canonical_unstructured_method(normalized), implied_mono
     return aliases.get(normalized, normalized), implied_mono
 
 
@@ -4718,8 +4731,13 @@ def _extract_unstructured_csr(
     )
 
     dispatched = resolve_unstructured_dispatch(src, method, kw)
-    assert dispatched is not None
+    if dispatched is None:
+        raise ValueError(
+            f"unsupported unstructured method {method!r} for CSR extraction"
+        )
     eff_method, kw = dispatched
+    if is_unstructured_method(eff_method):
+        eff_method = _canonical_unstructured_method(eff_method)
 
     s_lats_rad, s_lons_rad, src_disk_mask = _safe_latlon_rad_with_disk_mask(src)
     t_lats_rad, t_lons_rad, tgt_disk_mask = _safe_latlon_rad_with_disk_mask(tgt)
@@ -4729,13 +4747,7 @@ def _extract_unstructured_csr(
     tgt_n = int(np.prod(tgt_shape))
     src_valid_idx = None if src_disk_mask is None else np.flatnonzero(src_disk_mask)
 
-    if eff_method in {
-        "knn",
-        "k_nearest",
-        "knearest",
-        "nearest_lsm",
-        "nearest_lsm_lowest_index",
-    }:
+    if eff_method in {"knn", "nearest_lsm", "nearest_lsm_lowest_index"}:
         weighting = kw.get("weighting", "inverse_distance")
         if eff_method in {"nearest_lsm", "nearest_lsm_lowest_index"}:
             weighting = kw.get("weighting", eff_method)
@@ -4805,7 +4817,7 @@ def _extract_unstructured_csr(
             sh = (sh[0], src_n)
         return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
 
-    if eff_method in {"voronoi", "voronoi_statistics", "voronoi_stats"}:
+    if eff_method == "voronoi":
         from .._grid_utils import resolve_grid_radius
 
         eff_planet_radius = resolve_grid_radius(
@@ -4884,67 +4896,80 @@ def _extract_unstructured_csr(
             sh = (sh[0], src_n)
         return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
 
-    # FiniteElement ("fe" / "finite_element")
-    from .unstructured import _resolve_fe_connectivity_kwargs, _resolve_fe_figure_axes
+    if eff_method == "fe":
+        # FiniteElement ("fe" / "finite_element" / "finite_elements")
+        from .unstructured import (
+            _resolve_fe_connectivity_kwargs,
+            _resolve_fe_figure_axes,
+        )
 
-    conn = _resolve_fe_connectivity_kwargs(
-        {"grid": src, "shape": src_shape, "npoints": src_n, "valid_idx": src_valid_idx},
-        triangles=kw.get("triangles"),
-        quads=kw.get("quads"),
-        cell_offsets=kw.get("cell_offsets"),
-        cell_vertices=kw.get("cell_vertices"),
-        ny=kw.get("ny"),
-        nx=kw.get("nx"),
-        periodic_x=kw.get("periodic_x"),
-        tripolar_north=kw.get("tripolar_north"),
+        conn = _resolve_fe_connectivity_kwargs(
+            {
+                "grid": src,
+                "shape": src_shape,
+                "npoints": src_n,
+                "valid_idx": src_valid_idx,
+            },
+            triangles=kw.get("triangles"),
+            quads=kw.get("quads"),
+            cell_offsets=kw.get("cell_offsets"),
+            cell_vertices=kw.get("cell_vertices"),
+            ny=kw.get("ny"),
+            nx=kw.get("nx"),
+            periodic_x=kw.get("periodic_x"),
+            tripolar_north=kw.get("tripolar_north"),
+        )
+        s_lsm = _prepare_bool_1d_lsm(
+            kw.get("src_lsm"), expected_shape=src_shape, npoints=src_n, name="src_lsm"
+        )
+        t_lsm = _prepare_bool_1d_lsm(
+            kw.get("tgt_lsm"), expected_shape=tgt_shape, npoints=tgt_n, name="tgt_lsm"
+        )
+        eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
+        eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
+        eff_s_lsm = (
+            s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
+        )
+        eff_a, eff_b = _resolve_fe_figure_axes(
+            src, kw.get("semi_major_axis"), kw.get("semi_minor_axis")
+        )
+        rp, ci, ws, sh = _load_rs_fn("csr_extract_fe")(
+            eff_s_lats,
+            eff_s_lons,
+            t_lats_rad,
+            t_lons_rad,
+            triangles=conn["triangles"],
+            quads=conn["quads"],
+            cell_offsets=conn["cell_offsets"],
+            cell_vertices=conn["cell_vertices"],
+            ny=conn["ny"],
+            nx=conn["nx"],
+            periodic_x=bool(conn["periodic_x"]),
+            tripolar_north=bool(conn["tripolar_north"]),
+            src_lsm=eff_s_lsm,
+            tgt_lsm=t_lsm,
+            quad_mode=str(kw.get("quad_mode", "isoparametric")),
+            projection_fail=str(kw.get("projection_fail", "missing_value")),
+            missing_mode=str(kw.get("missing_mode", "missing_if_heaviest")),
+            lsm_weight_adjustment=_float_no_bool(
+                kw.get("lsm_weight_adjustment", 0.0), "lsm_weight_adjustment"
+            ),
+            validate_mesh=bool(kw.get("validate_mesh", False)),
+            epsilon=kw.get("epsilon"),
+            max_epsilon_attempts=kw.get("max_epsilon_attempts"),
+            quad_newton_max_iters=kw.get("quad_newton_max_iters"),
+            semi_major_axis=eff_a,
+            semi_minor_axis=eff_b,
+            weight_prune_epsilon=kw.get("weight_prune_epsilon"),
+        )
+        if src_valid_idx is not None:
+            ci = np.ascontiguousarray(src_valid_idx[ci], dtype=ci.dtype)
+            sh = (sh[0], src_n)
+        return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
+
+    raise ValueError(
+        f"unsupported unstructured method {method!r} (canonical {eff_method!r}) for CSR extraction"
     )
-    s_lsm = _prepare_bool_1d_lsm(
-        kw.get("src_lsm"), expected_shape=src_shape, npoints=src_n, name="src_lsm"
-    )
-    t_lsm = _prepare_bool_1d_lsm(
-        kw.get("tgt_lsm"), expected_shape=tgt_shape, npoints=tgt_n, name="tgt_lsm"
-    )
-    eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
-    eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
-    eff_s_lsm = (
-        s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
-    )
-    eff_a, eff_b = _resolve_fe_figure_axes(
-        src, kw.get("semi_major_axis"), kw.get("semi_minor_axis")
-    )
-    rp, ci, ws, sh = _load_rs_fn("csr_extract_fe")(
-        eff_s_lats,
-        eff_s_lons,
-        t_lats_rad,
-        t_lons_rad,
-        triangles=conn["triangles"],
-        quads=conn["quads"],
-        cell_offsets=conn["cell_offsets"],
-        cell_vertices=conn["cell_vertices"],
-        ny=conn["ny"],
-        nx=conn["nx"],
-        periodic_x=bool(conn["periodic_x"]),
-        tripolar_north=bool(conn["tripolar_north"]),
-        src_lsm=eff_s_lsm,
-        tgt_lsm=t_lsm,
-        quad_mode=str(kw.get("quad_mode", "isoparametric")),
-        projection_fail=str(kw.get("projection_fail", "missing_value")),
-        missing_mode=str(kw.get("missing_mode", "missing_if_heaviest")),
-        lsm_weight_adjustment=_float_no_bool(
-            kw.get("lsm_weight_adjustment", 0.0), "lsm_weight_adjustment"
-        ),
-        validate_mesh=bool(kw.get("validate_mesh", False)),
-        epsilon=kw.get("epsilon"),
-        max_epsilon_attempts=kw.get("max_epsilon_attempts"),
-        quad_newton_max_iters=kw.get("quad_newton_max_iters"),
-        semi_major_axis=eff_a,
-        semi_minor_axis=eff_b,
-        weight_prune_epsilon=kw.get("weight_prune_epsilon"),
-    )
-    if src_valid_idx is not None:
-        ci = np.ascontiguousarray(src_valid_idx[ci], dtype=ci.dtype)
-        sh = (sh[0], src_n)
-    return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
 
 
 def _extract_healpix_csr(

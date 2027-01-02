@@ -167,7 +167,7 @@ pub use sl3d::{
     Sl3dStencil,
 };
 pub use stream_state::{
-    ChunkSeamState, HydrostaticStreamState, MergeableAccumulator, StreamDirection,
+    ChunkSeamState, FloatSliceIn, HydrostaticStreamState, MergeableAccumulator, StreamDirection,
     StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 pub use streaming_budget::{

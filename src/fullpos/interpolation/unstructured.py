@@ -153,7 +153,7 @@ def resolve_unstructured_dispatch(
     normalized = str(method).strip().lower().replace("-", "_")
     kw = dict(method_kwargs or {})
     if is_unstructured_method(normalized):
-        return str(method), kw
+        return _canonical_unstructured_method(normalized), kw
     resolved_src = source_grid
     if isinstance(source_grid, (str, Mapping)):
         try:

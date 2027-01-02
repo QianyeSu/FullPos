@@ -754,6 +754,7 @@ def _build_schmidt_target_da(
     lat_p: float,
     history_msg: str,
     name_suffix: str = "",
+    preserve_horiz_coords: bool = False,
 ) -> xr.DataArray:
     xr = import_xarray()
     target_shape = _horizontal_shape(target_grid)
@@ -793,11 +794,27 @@ def _build_schmidt_target_da(
         coords["latitude"] = ((pdim,), lat_geo, dict(_LAT_ATTRS))
         coords["longitude"] = ((pdim,), lon_geo, dict(_LON_ATTRS))
     elif untilted:
-        target_dims = ("latitude", "longitude")
-        lat_1d = lat_geo.reshape(target_grid.nlat, target_grid.work_nlon)[:, 0].copy()
-        lon_1d = lon_geo.reshape(target_grid.nlat, target_grid.work_nlon)[0, :].copy()
-        coords["latitude"] = (("latitude",), lat_1d, dict(_LAT_ATTRS))
-        coords["longitude"] = (("longitude",), lon_1d, dict(_LON_ATTRS))
+        src_hdims = tuple(src_dims[ax] for ax in orig_axes)
+        if (
+            preserve_horiz_coords
+            and len(src_hdims) == 2
+            and all(d in template.coords for d in src_hdims)
+        ):
+            target_dims = src_hdims
+            hdim_set = set(src_hdims)
+            for cname, coord in template.coords.items():
+                if coord.dims and set(coord.dims).issubset(hdim_set):
+                    coords[cname] = coord
+        else:
+            target_dims = ("latitude", "longitude")
+            lat_1d = lat_geo.reshape(target_grid.nlat, target_grid.work_nlon)[
+                :, 0
+            ].copy()
+            lon_1d = lon_geo.reshape(target_grid.nlat, target_grid.work_nlon)[
+                0, :
+            ].copy()
+            coords["latitude"] = (("latitude",), lat_1d, dict(_LAT_ATTRS))
+            coords["longitude"] = (("longitude",), lon_1d, dict(_LON_ATTRS))
     else:
         target_dims = ("y", "x")
         lat_comp = (
@@ -1762,6 +1779,14 @@ def schmidt_spectral_regrid(
     moved, lead_shape, orig_axes, _, work_dtype, src_hshape, da, is_dask, orient = (
         _prepare_grid_view(values, src_g, axis=axis)
     )
+    preserve_orient = (
+        da is not None
+        and same_cfg
+        and src_g == tgt_g
+        and not tgt_g.is_reduced
+        and c2 == 1.0
+        and _is_untilted_zero_lon(lp2, latp2)
+    )
     tgt_hshape = _horizontal_shape(tgt_g)
     eff_chunk = _resolve_view_chunk_size(
         moved,
@@ -1778,13 +1803,9 @@ def schmidt_spectral_regrid(
     )
 
     if is_dask:
-        out_nd = _map_blocks_schmidt_single(
-            moved,
-            src_hndim=len(src_hshape),
-            out_cols=tgt_hshape,
-            out_dtype=work_dtype,
-            eff_chunk=eff_chunk,
-            blk_fn=lambda blk: schmidt_spectral_regrid(
+
+        def _regrid_blk(blk: np.ndarray) -> np.ndarray:
+            out_b = schmidt_spectral_regrid(
                 orient.to_canonical(np.asarray(blk)),
                 source_grid=src_g,
                 target_grid=tgt_g,
@@ -1798,7 +1819,16 @@ def schmidt_spectral_regrid(
                 missing_policy=missing_policy,
                 chunk_size=chunk_size,
                 num_threads=num_threads,
-            ),
+            )
+            return orient.from_canonical(out_b) if preserve_orient else out_b
+
+        out_nd = _map_blocks_schmidt_single(
+            moved,
+            src_hndim=len(src_hshape),
+            out_cols=tgt_hshape,
+            out_dtype=work_dtype,
+            eff_chunk=eff_chunk,
+            blk_fn=_regrid_blk,
         )
     else:
         fn = _load_native_fn("schmidt_spectral_regrid")
@@ -1827,6 +1857,8 @@ def schmidt_spectral_regrid(
             ),
         )
         out_nd = out_end.reshape(lead_shape + tgt_hshape)
+        if preserve_orient:
+            out_nd = orient.from_canonical(out_nd)
 
     if da is None:
         return _move_horizontal_from_end(out_nd, tgt_hshape, orig_axes, len(src_hshape))
@@ -1844,6 +1876,7 @@ def schmidt_spectral_regrid(
             f"schmidt_spectral_regrid({src_g.name}[c={c1},lon_p={lp1},lat_p={latp1}] -> "
             f"{tgt_g.name}[c={c2},lon_p={lp2},lat_p={latp2}], ntrunc={trunc})"
         ),
+        preserve_horiz_coords=preserve_orient,
     )
 
 
@@ -1947,6 +1980,15 @@ def schmidt_spectral_regrid_vector(
         raise ValueError(
             "u and v have mismatched regular horizontal coordinate orientation"
         )
+    preserve_orient = (
+        u_da is not None
+        and v_da is not None
+        and same_cfg
+        and src_g == tgt_g
+        and not tgt_g.is_reduced
+        and c2 == 1.0
+        and _is_untilted_zero_lon(lp2, latp2)
+    )
     work_dtype = (
         np.dtype(np.float32)
         if (u_dt == np.float32 and v_dt == np.float32)
@@ -1993,6 +2035,9 @@ def schmidt_spectral_regrid_vector(
                 chunk_size=chunk_size,
                 num_threads=num_threads,
             )
+            if preserve_orient:
+                uo_b = u_orient.from_canonical(uo_b)
+                vo_b = u_orient.from_canonical(vo_b)
             return np.stack([uo_b, vo_b], axis=0)
 
         uo_nd, vo_nd = _map_blocks_schmidt_pair(
@@ -2036,6 +2081,9 @@ def schmidt_spectral_regrid_vector(
         )
         uo_nd = uo_end.reshape(u_lead + tgt_hshape)
         vo_nd = vo_end.reshape(u_lead + tgt_hshape)
+        if preserve_orient:
+            uo_nd = u_orient.from_canonical(uo_nd)
+            vo_nd = u_orient.from_canonical(vo_nd)
 
     if u_da is None or v_da is None:
         return (
@@ -2059,6 +2107,7 @@ def schmidt_spectral_regrid_vector(
             lon_p=lp2,
             lat_p=latp2,
             history_msg=hist,
+            preserve_horiz_coords=preserve_orient,
         ),
         _build_schmidt_target_da(
             vo_nd,
@@ -2070,6 +2119,7 @@ def schmidt_spectral_regrid_vector(
             lon_p=lp2,
             lat_p=latp2,
             history_msg=hist,
+            preserve_horiz_coords=preserve_orient,
         ),
     )
 
