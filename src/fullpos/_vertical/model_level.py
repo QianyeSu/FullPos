@@ -535,10 +535,16 @@ def _compute_fpps_target_ps_da(
                     f"fpps_terrain_ps requires nlev >= 2, got {t_da.sizes[hybrid_dim]}"
                 )
             validate_hybrid_ab_tolerant(request_ak, request_bk, ps_flat)
+        in_dtype = (
+            np.dtype(np.float32)
+            if t_da.dtype == np.float32
+            and (q_aligned is None or q_aligned.dtype == np.float32)
+            else np.dtype(np.float64)
+        )
         ps_out = (
             get_native_module()
             .fpps_terrain_ps(
-                flatten_hybrid_columns(t_da, hybrid_dim),
+                flatten_hybrid_columns(t_da, hybrid_dim, dtype=in_dtype),
                 request_ak,
                 request_bk,
                 ps_flat,
@@ -546,7 +552,7 @@ def _compute_fpps_target_ps_da(
                 flatten_surface_columns(oro2_aligned),
                 q=None
                 if q_aligned is None
-                else flatten_hybrid_columns(q_aligned, hybrid_dim),
+                else flatten_hybrid_columns(q_aligned, hybrid_dim, dtype=in_dtype),
                 constants=constants,
             )
             .reshape(ps_aligned.shape)

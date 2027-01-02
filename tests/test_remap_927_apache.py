@@ -2077,3 +2077,197 @@ def test_apache_pressure_interpolate_dataarray_mismatch_and_legacy_2d() -> None:
             np.array([50000.0, 85000.0]),
             axis=0,
         )
+
+
+def test_fpps_terrain_ps_wrappers_preserve_float32_and_f64_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eager and lazy fpps_terrain_ps wrappers pass float32 inputs while returning float64 ps."""
+    from fullpos._vertical.model_level import _compute_fpps_target_ps_da
+    from fullpos.native import get_native_module
+
+    nlev, nlat, nlon = 10, 4, 3
+    ak, bk = _ifs_ab(nlev)
+    rng = np.random.default_rng(2027)
+    coords_3d = {
+        "level": np.arange(1, nlev + 1),
+        "lat": np.linspace(30.0, 60.0, nlat),
+        "lon": np.linspace(0.0, 20.0, nlon),
+    }
+    coords_2d = {"lat": coords_3d["lat"], "lon": coords_3d["lon"]}
+
+    t_vals = (
+        np.linspace(215.0, 290.0, nlev)[:, None, None]
+        + rng.uniform(-2.0, 2.0, size=(nlev, nlat, nlon))
+    ).astype(np.float64)
+    q_vals = (
+        np.geomspace(1e-5, 1.2e-2, nlev)[:, None, None]
+        * rng.uniform(0.85, 1.15, size=(nlev, nlat, nlon))
+    ).astype(np.float64)
+    t_vals[2, 0, 0] = np.nan
+    q_vals[2, 0, 0] = np.nan
+
+    t_f64 = xr.DataArray(t_vals, dims=("level", "lat", "lon"), coords=coords_3d)
+    q_f64 = xr.DataArray(q_vals, dims=("level", "lat", "lon"), coords=coords_3d)
+    t_f32 = t_f64.astype(np.float32)
+    q_f32 = q_f64.astype(np.float32)
+    ps_da = xr.DataArray(
+        rng.uniform(96_000.0, 102_000.0, size=(nlat, nlon)).astype(np.float64),
+        dims=("lat", "lon"),
+        coords=coords_2d,
+    )
+    oro1_da = xr.DataArray(
+        rng.uniform(0.0, 500.0 * _RG, size=(nlat, nlon)).astype(np.float64),
+        dims=("lat", "lon"),
+        coords=coords_2d,
+    )
+    oro2_da = xr.DataArray(
+        rng.uniform(100.0 * _RG, 1200.0 * _RG, size=(nlat, nlon)).astype(np.float64),
+        dims=("lat", "lon"),
+        coords=coords_2d,
+    )
+
+    native = get_native_module()
+    orig_fpps = native.fpps_terrain_ps
+    seen_dtypes: list[tuple[np.dtype, np.dtype | None]] = []
+
+    def _spy_fpps(t_arr, ak_a, bk_a, ps_a, o1_a, o2_a, q=None, **kwargs):
+        seen_dtypes.append(
+            (np.asarray(t_arr).dtype, None if q is None else np.asarray(q).dtype)
+        )
+        return orig_fpps(t_arr, ak_a, bk_a, ps_a, o1_a, o2_a, q=q, **kwargs)
+
+    monkeypatch.setattr(native, "fpps_terrain_ps", _spy_fpps)
+
+    # 1. float32 inputs (with q and q=None): pass float32 into Rust, return float64 ps
+    for q_in, expected_q_dtype in ((q_f32, np.dtype(np.float32)), (None, None)):
+        seen_dtypes.clear()
+        out_eager = _compute_fpps_target_ps_da(
+            t_da=t_f32,
+            q_da=q_in,
+            request_ak=ak,
+            request_bk=bk,
+            hybrid_dim="level",
+            source_ps=ps_da,
+            oro1=oro1_da,
+            oro2=oro2_da,
+        )
+        assert out_eager.dtype == np.float64
+        assert seen_dtypes == [(np.dtype(np.float32), expected_q_dtype)]
+
+        seen_dtypes.clear()
+        out_lazy = _compute_fpps_target_ps_da(
+            t_da=t_f32.chunk({"lat": 2}),
+            q_da=None if q_in is None else q_in.chunk({"lat": 2}),
+            request_ak=ak,
+            request_bk=bk,
+            hybrid_dim="level",
+            source_ps=ps_da.chunk({"lat": 2}),
+            oro1=oro1_da.chunk({"lat": 2}),
+            oro2=oro2_da.chunk({"lat": 2}),
+        )
+        assert out_lazy.dtype == np.float64
+        assert out_lazy.data._meta.dtype == np.float64
+        comp = out_lazy.compute()
+        assert comp.dtype == np.float64
+        assert seen_dtypes
+        assert all(
+            pair == (np.dtype(np.float32), expected_q_dtype) for pair in seen_dtypes
+        )
+        np.testing.assert_allclose(
+            comp.values, out_eager.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
+    # 2. float64, mixed f32/f64, and f16 promote to float64 with exact f64 parity
+    for t_in, q_in in (
+        (t_f64, q_f64),
+        (t_f32, q_f64),
+        (t_f64, q_f32),
+        (t_f64.astype(np.float16), q_f64.astype(np.float16)),
+        (t_f64, None),
+    ):
+        expected_q_dtype = None if q_in is None else np.dtype(np.float64)
+        ref = _compute_fpps_target_ps_da(
+            t_da=t_in.astype(np.float64),
+            q_da=None if q_in is None else q_in.astype(np.float64),
+            request_ak=ak,
+            request_bk=bk,
+            hybrid_dim="level",
+            source_ps=ps_da,
+            oro1=oro1_da,
+            oro2=oro2_da,
+        )
+        seen_dtypes.clear()
+        got_eager = _compute_fpps_target_ps_da(
+            t_da=t_in,
+            q_da=q_in,
+            request_ak=ak,
+            request_bk=bk,
+            hybrid_dim="level",
+            source_ps=ps_da,
+            oro1=oro1_da,
+            oro2=oro2_da,
+        )
+        assert got_eager.dtype == np.float64
+        assert seen_dtypes == [(np.dtype(np.float64), expected_q_dtype)]
+        np.testing.assert_allclose(
+            got_eager.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
+        seen_dtypes.clear()
+        got_lazy = _compute_fpps_target_ps_da(
+            t_da=t_in.chunk({"lat": 2}),
+            q_da=None if q_in is None else q_in.chunk({"lat": 2}),
+            request_ak=ak,
+            request_bk=bk,
+            hybrid_dim="level",
+            source_ps=ps_da.chunk({"lat": 2}),
+            oro1=oro1_da.chunk({"lat": 2}),
+            oro2=oro2_da.chunk({"lat": 2}),
+        )
+        assert got_lazy.dtype == np.float64
+        assert got_lazy.data._meta.dtype == np.float64
+        got_lazy_val = got_lazy.compute()
+        assert got_lazy_val.dtype == np.float64
+        assert seen_dtypes
+        assert all(
+            pair == (np.dtype(np.float64), expected_q_dtype) for pair in seen_dtypes
+        )
+        np.testing.assert_allclose(
+            got_lazy_val.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
+    # 3. Empty chunks (eager and lazy Dask) with float32 and q=None keep float64 output & meta
+    for t_in, q_in in ((t_f32, q_f32), (t_f32, None), (t_f64, q_f64)):
+        t_empty = t_in.isel(lat=slice(0, 0))
+        q_empty = None if q_in is None else q_in.isel(lat=slice(0, 0))
+        ps_empty = ps_da.isel(lat=slice(0, 0))
+        o1_empty = oro1_da.isel(lat=slice(0, 0))
+        o2_empty = oro2_da.isel(lat=slice(0, 0))
+
+        out_empty_eager = _compute_fpps_target_ps_da(
+            t_da=t_empty,
+            q_da=q_empty,
+            request_ak=ak,
+            request_bk=bk,
+            hybrid_dim="level",
+            source_ps=ps_empty,
+            oro1=o1_empty,
+            oro2=o2_empty,
+        )
+        out_empty_lazy = _compute_fpps_target_ps_da(
+            t_da=t_empty.chunk({"lat": 1}),
+            q_da=None if q_empty is None else q_empty.chunk({"lat": 1}),
+            request_ak=ak,
+            request_bk=bk,
+            hybrid_dim="level",
+            source_ps=ps_empty.chunk({"lat": 1}),
+            oro1=o1_empty.chunk({"lat": 1}),
+            oro2=o2_empty.chunk({"lat": 1}),
+        )
+        assert out_empty_eager.dtype == np.float64
+        assert out_empty_lazy.dtype == np.float64
+        assert out_empty_lazy.data._meta.dtype == np.float64
+        comp_empty = out_empty_lazy.compute()
+        assert comp_empty.dtype == np.float64
+        assert comp_empty.shape == out_empty_eager.shape

@@ -1538,12 +1538,18 @@ def _lazy_fpps_terrain_ps_block(
         _validate_lazy_hybrid_geometry(ak, bk, ps_block, nlev=t_block.shape[v_axis])
         return np.empty(out_shape, dtype=np.float64)
     q_block = rest_blocks[0] if has_q else None
+    in_dtype = (
+        np.dtype(np.float32)
+        if t_block.dtype == np.float32
+        and (q_block is None or q_block.dtype == np.float32)
+        else np.dtype(np.float64)
+    )
     with scoped_threads(num_threads):
-        t_flat = _flatten_block_vertical(t_block, v_axis, np.dtype(np.float64))
+        t_flat = _flatten_block_vertical(t_block, v_axis, in_dtype)
         q_flat = (
             None
             if q_block is None
-            else _flatten_block_vertical(q_block, v_axis, np.dtype(np.float64))
+            else _flatten_block_vertical(q_block, v_axis, in_dtype)
         )
         ps_flat = _flatten_block_surface(ps_block)
         oro1_flat = _flatten_block_surface(oro1_block)
