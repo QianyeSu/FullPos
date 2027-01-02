@@ -595,10 +595,14 @@ def strip_wheel_shared_objects(
                         new_info.internal_attr = info.internal_attr
                         out_zf.writestr(new_info, payload)
                 os.chmod(tmp_whl, whl_path.stat().st_mode & 0o777)
-                os.replace(tmp_whl, whl_path)
             except BaseException:
                 tmp_whl.unlink(missing_ok=True)
                 raise
+        try:
+            os.replace(tmp_whl, whl_path)
+        except BaseException:
+            tmp_whl.unlink(missing_ok=True)
+            raise
 
     return stripped_count, errors
 

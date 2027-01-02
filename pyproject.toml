@@ -77,7 +77,6 @@ docs = [
 python-source = "src"
 manifest-path = "rust/fullpos-py/Cargo.toml"
 module-name = "fullpos._fullpos_rs"
-strip = true
 exclude = [
     "docker/**",
     "extern/**",
