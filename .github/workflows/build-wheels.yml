@@ -13,8 +13,9 @@ on:
       - "Cargo.lock"
       - "pyproject.toml"
       - "tools/verify_wheels.py"
-      - ".github/docker/**"
-      - ".github/requirements/smoke-test.txt"
+      - "docker/**"
+      - ".github/requirements/smoke-test-numpy1.txt"
+      - ".github/requirements/smoke-test-numpy2.txt"
       - ".github/workflows/build-wheels.yml"
   schedule:
     - cron: "17 3 * * 0"
@@ -114,9 +115,9 @@ jobs:
           IMAGE="fullpos-manylinux2014-x86_64:local"
           for attempt in 1 2 3; do
             if docker build \
-              -f .github/docker/Dockerfile.manylinux2014_x86_64 \
+              -f docker/Dockerfile.manylinux2014_x86_64 \
               -t "$IMAGE" \
-              .github/docker; then
+              docker; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -133,7 +134,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/manylinux-cargo-target
-          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-cargo-target-${{ steps.image.outputs.rustc_hash }}-${{ hashFiles('.github/docker/Dockerfile.manylinux2014_x86_64', '.github/docker/requirements-build.txt', 'Cargo.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-cargo-target-${{ steps.image.outputs.rustc_hash }}-${{ hashFiles('docker/Dockerfile.manylinux2014_x86_64', 'docker/requirements-build.txt', 'Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-cargo-target-${{ steps.image.outputs.rustc_hash }}-
 
@@ -205,7 +206,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: .github/requirements/smoke-test.txt
+          cache-dependency-path: |
+            .github/requirements/smoke-test-numpy1.txt
+            .github/requirements/smoke-test-numpy2.txt
 
       - name: Smoke test Linux wheel, real kernel call & zero external Fortran/BLAS linkage
         shell: bash
@@ -214,11 +217,14 @@ jobs:
           WHL=$(find dist -name 'fullpos-*-cp312-*manylinux*.whl' | head -n 1)
           test -n "$WHL"
           echo "Testing $WHL"
-          for spec_pair in "verify-venv:numpy>=2:2" "verify-venv-numpy1:numpy>=1.26,<2:1"; do
-            IFS=':' read -r venv_name numpy_spec expected_major <<< "$spec_pair"
+          for spec_pair in \
+            "verify-venv:numpy>=2:2:.github/requirements/smoke-test-numpy2.txt" \
+            "verify-venv-numpy1:numpy>=1.26,<2:1:.github/requirements/smoke-test-numpy1.txt"
+          do
+            IFS=':' read -r venv_name numpy_spec expected_major req_file <<< "$spec_pair"
             VENV_PY="$RUNNER_TEMP/${venv_name}/bin/python"
             python -m venv "$RUNNER_TEMP/${venv_name}"
-            "$VENV_PY" -m pip install -r .github/requirements/smoke-test.txt "$numpy_spec"
+            "$VENV_PY" -m pip install -r "$req_file" "$numpy_spec"
             "$VENV_PY" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
             EXPECTED_NUMPY_MAJOR="$expected_major" "$VENV_PY" -B - <<'PY'
           import os, pathlib, subprocess
@@ -292,9 +298,9 @@ jobs:
           IMAGE="fullpos-manylinux2014-aarch64:local"
           for attempt in 1 2 3; do
             if docker build \
-              -f .github/docker/Dockerfile.manylinux2014_aarch64 \
+              -f docker/Dockerfile.manylinux2014_aarch64 \
               -t "$IMAGE" \
-              .github/docker; then
+              docker; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -311,7 +317,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/manylinux-cargo-target
-          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-cargo-target-${{ steps.image.outputs.rustc_hash }}-${{ hashFiles('.github/docker/Dockerfile.manylinux2014_aarch64', '.github/docker/requirements-build.txt', 'Cargo.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-cargo-target-${{ steps.image.outputs.rustc_hash }}-${{ hashFiles('docker/Dockerfile.manylinux2014_aarch64', 'docker/requirements-build.txt', 'Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-cargo-target-${{ steps.image.outputs.rustc_hash }}-
 
@@ -383,7 +389,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: .github/requirements/smoke-test.txt
+          cache-dependency-path: |
+            .github/requirements/smoke-test-numpy1.txt
+            .github/requirements/smoke-test-numpy2.txt
 
       - name: Smoke test Linux aarch64 wheel, real kernel call & zero external Fortran/BLAS linkage
         shell: bash
@@ -393,11 +401,14 @@ jobs:
           WHL=$(find dist -name 'fullpos-*-cp312-*manylinux*aarch64*.whl' | head -n 1)
           test -n "$WHL"
           echo "Testing $WHL ($(stat -c%s "$WHL") bytes)"
-          for spec_pair in "verify-venv:numpy>=2:2" "verify-venv-numpy1:numpy>=1.26,<2:1"; do
-            IFS=':' read -r venv_name numpy_spec expected_major <<< "$spec_pair"
+          for spec_pair in \
+            "verify-venv:numpy>=2:2:.github/requirements/smoke-test-numpy2.txt" \
+            "verify-venv-numpy1:numpy>=1.26,<2:1:.github/requirements/smoke-test-numpy1.txt"
+          do
+            IFS=':' read -r venv_name numpy_spec expected_major req_file <<< "$spec_pair"
             VENV_PY="$RUNNER_TEMP/${venv_name}/bin/python"
             python -m venv "$RUNNER_TEMP/${venv_name}"
-            "$VENV_PY" -m pip install -r .github/requirements/smoke-test.txt "$numpy_spec"
+            "$VENV_PY" -m pip install -r "$req_file" "$numpy_spec"
             "$VENV_PY" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
             EXPECTED_NUMPY_MAJOR="$expected_major" "$VENV_PY" -B - <<'PY'
           import os, pathlib, platform, re, subprocess
@@ -471,7 +482,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: ${{ matrix.target == 'aarch64-apple-darwin' && 'pip' || '' }}
-          cache-dependency-path: ${{ matrix.target == 'aarch64-apple-darwin' && '.github/requirements/smoke-test.txt' || '' }}
+          cache-dependency-path: ${{ matrix.target == 'aarch64-apple-darwin' && '.github/requirements/smoke-test-numpy*.txt' || '' }}
 
       - name: Setup Python 3.10-3.15 (Full matrix)
         if: ${{ env.FULL_MATRIX == 'true' }}
@@ -539,11 +550,14 @@ jobs:
             WHL=$(find dist -name 'fullpos-*-cp312-*arm64.whl' | head -n 1)
             test -n "$WHL"
             echo "Testing $WHL"
-            for spec_pair in "verify-venv:numpy>=2:2" "verify-venv-numpy1:numpy>=1.26,<2:1"; do
-              IFS=':' read -r venv_name numpy_spec expected_major <<< "$spec_pair"
+            for spec_pair in \
+              "verify-venv:numpy>=2:2:.github/requirements/smoke-test-numpy2.txt" \
+              "verify-venv-numpy1:numpy>=1.26,<2:1:.github/requirements/smoke-test-numpy1.txt"
+            do
+              IFS=':' read -r venv_name numpy_spec expected_major req_file <<< "$spec_pair"
               VENV_PY="$RUNNER_TEMP/${venv_name}/bin/python"
               "$PY312" -m venv "$RUNNER_TEMP/${venv_name}"
-              "$VENV_PY" -m pip install -r .github/requirements/smoke-test.txt "$numpy_spec"
+              "$VENV_PY" -m pip install -r "$req_file" "$numpy_spec"
               "$VENV_PY" -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
               EXPECTED_NUMPY_MAJOR="$expected_major" "$VENV_PY" -B - <<'PY'
           import os, pathlib, subprocess
@@ -629,7 +643,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: .github/requirements/smoke-test.txt
+          cache-dependency-path: |
+            .github/requirements/smoke-test-numpy1.txt
+            .github/requirements/smoke-test-numpy2.txt
 
       - name: Setup Python 3.10-3.15 (Full matrix)
         if: ${{ env.FULL_MATRIX == 'true' }}
@@ -695,15 +711,15 @@ jobs:
           print(f"WINDOWS_WHEEL_SMOKE_OK numpy={np.__version__}")
           '@
           $cases = @(
-            @{ Name = "verify-venv"; Spec = "numpy>=2"; Major = "2" },
-            @{ Name = "verify-venv-numpy1"; Spec = "numpy>=1.26,<2"; Major = "1" }
+            @{ Name = "verify-venv"; Spec = "numpy>=2"; Major = "2"; ReqFile = ".github/requirements/smoke-test-numpy2.txt" },
+            @{ Name = "verify-venv-numpy1"; Spec = "numpy>=1.26,<2"; Major = "1"; ReqFile = ".github/requirements/smoke-test-numpy1.txt" }
           )
           foreach ($case in $cases) {
             $venvDir = Join-Path $env:RUNNER_TEMP $case.Name
             & $py312 -m venv $venvDir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $vpy = Join-Path $venvDir "Scripts\python.exe"
-            & $vpy -m pip install -r .github/requirements/smoke-test.txt $case.Spec
+            & $vpy -m pip install -r $case.ReqFile $case.Spec
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $vpy -B -m pip install --no-deps --force-reinstall --no-cache-dir $whl
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
