@@ -2758,11 +2758,7 @@ fn merge_boundary(primary: SpanBoundary, fallback: SpanBoundary) -> SpanBoundary
                 at_edge: mut pe,
                 has_nan: p_nan,
             },
-            SpanBoundary::PerCol {
-                vals: f,
-                has_nan: f_nan,
-                ..
-            },
+            SpanBoundary::PerCol { vals: f, .. },
         ) => {
             let mut has_nan = p_nan;
             if p_nan {
@@ -2777,7 +2773,7 @@ fn merge_boundary(primary: SpanBoundary, fallback: SpanBoundary) -> SpanBoundary
                         }
                     }
                 }
-                has_nan = any_nan && f_nan;
+                has_nan = any_nan;
             }
             SpanBoundary::PerCol {
                 vals: p,
@@ -2836,28 +2832,13 @@ fn check_half_seam_values(
 }
 
 #[inline(always)]
-fn f32_to_f64(v: f32) -> f64 {
-    v as f64
-}
-
-#[inline(always)]
-fn f64_id(v: f64) -> f64 {
-    v
-}
-
-#[inline(always)]
-fn first_finite_1d<T: Copy>(
-    src: &[T],
-    base: usize,
-    n_half: usize,
-    to_f64: fn(T) -> f64,
-) -> (f64, bool) {
-    let v0 = to_f64(src[base]);
+fn first_finite_1d<T: FullposFloat>(src: &[T], base: usize, n_half: usize) -> (f64, bool) {
+    let v0 = src[base].to_f64();
     if v0.is_finite() {
         return (v0, true);
     }
     for k in 1..n_half {
-        let v = to_f64(src[base + k]);
+        let v = src[base + k].to_f64();
         if v.is_finite() {
             return (v, false);
         }
@@ -2866,18 +2847,13 @@ fn first_finite_1d<T: Copy>(
 }
 
 #[inline(always)]
-fn last_finite_1d<T: Copy>(
-    src: &[T],
-    base: usize,
-    n_half: usize,
-    to_f64: fn(T) -> f64,
-) -> (f64, bool) {
-    let vl = to_f64(src[base + n_half - 1]);
+fn last_finite_1d<T: FullposFloat>(src: &[T], base: usize, n_half: usize) -> (f64, bool) {
+    let vl = src[base + n_half - 1].to_f64();
     if vl.is_finite() {
         return (vl, true);
     }
     for k in (0..n_half - 1).rev() {
-        let v = to_f64(src[base + k]);
+        let v = src[base + k].to_f64();
         if v.is_finite() {
             return (v, false);
         }
@@ -2886,20 +2862,19 @@ fn last_finite_1d<T: Copy>(
 }
 
 #[inline(always)]
-fn first_finite_strided<T: Copy>(
+fn first_finite_strided<T: FullposFloat>(
     src: &[T],
     p_base: usize,
     i: usize,
     n_half: usize,
     n_inner: usize,
-    to_f64: fn(T) -> f64,
 ) -> (f64, bool) {
-    let v0 = to_f64(src[p_base + i]);
+    let v0 = src[p_base + i].to_f64();
     if v0.is_finite() {
         return (v0, true);
     }
     for k in 1..n_half {
-        let v = to_f64(src[p_base + k * n_inner + i]);
+        let v = src[p_base + k * n_inner + i].to_f64();
         if v.is_finite() {
             return (v, false);
         }
@@ -2908,20 +2883,19 @@ fn first_finite_strided<T: Copy>(
 }
 
 #[inline(always)]
-fn last_finite_strided<T: Copy>(
+fn last_finite_strided<T: FullposFloat>(
     src: &[T],
     p_base: usize,
     i: usize,
     n_half: usize,
     n_inner: usize,
-    to_f64: fn(T) -> f64,
 ) -> (f64, bool) {
-    let vl = to_f64(src[p_base + (n_half - 1) * n_inner + i]);
+    let vl = src[p_base + (n_half - 1) * n_inner + i].to_f64();
     if vl.is_finite() {
         return (vl, true);
     }
     for k in (0..n_half - 1).rev() {
-        let v = to_f64(src[p_base + k * n_inner + i]);
+        let v = src[p_base + k * n_inner + i].to_f64();
         if v.is_finite() {
             return (v, false);
         }
@@ -2929,7 +2903,38 @@ fn last_finite_strided<T: Copy>(
     (f64::NAN, false)
 }
 
-fn fill_extracted_1d<T: Copy + Sync>(
+#[inline(always)]
+fn boundary_finite_1d<T: FullposFloat>(
+    src: &[T],
+    base: usize,
+    n_half: usize,
+    from_start: bool,
+) -> (f64, bool) {
+    if from_start {
+        first_finite_1d(src, base, n_half)
+    } else {
+        last_finite_1d(src, base, n_half)
+    }
+}
+
+#[inline(always)]
+fn boundary_finite_strided<T: FullposFloat>(
+    src: &[T],
+    p_base: usize,
+    i: usize,
+    n_half: usize,
+    n_inner: usize,
+    from_start: bool,
+) -> (f64, bool) {
+    if from_start {
+        first_finite_strided(src, p_base, i, n_half, n_inner)
+    } else {
+        last_finite_strided(src, p_base, i, n_half, n_inner)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_extracted_1d<T: FullposFloat>(
     src: &[T],
     n_half: usize,
     lo_vec: &mut [f64],
@@ -2939,7 +2944,6 @@ fn fill_extracted_1d<T: Copy + Sync>(
     lo_has_nan: &AtomicBool,
     hi_has_nan: &AtomicBool,
     parallelize: bool,
-    to_f64: fn(T) -> f64,
 ) {
     let chunk = balanced_chunk_size(lo_vec.len(), 64, 4_096);
     let jobs: Vec<_> = lo_vec
@@ -2958,11 +2962,11 @@ fn fill_extracted_1d<T: Copy + Sync>(
             let mut any_hi_nan = false;
             for lj in 0..lo_c.len() {
                 let base = (start + lj) * n_half;
-                let (lv, le) = first_finite_1d(src, base, n_half, to_f64);
+                let (lv, le) = first_finite_1d(src, base, n_half);
                 lo_c[lj] = lv;
                 le_c[lj] = u8::from(le);
                 any_lo_nan |= !lv.is_finite();
-                let (hv, he) = last_finite_1d(src, base, n_half, to_f64);
+                let (hv, he) = last_finite_1d(src, base, n_half);
                 hi_c[lj] = hv;
                 he_c[lj] = u8::from(he);
                 any_hi_nan |= !hv.is_finite();
@@ -2977,9 +2981,11 @@ fn fill_extracted_1d<T: Copy + Sync>(
     );
 }
 
-fn fill_extracted_strided<T: Copy + Sync>(
+#[allow(clippy::too_many_arguments)]
+fn fill_extracted_strided<T: FullposFloat>(
     src: &[T],
     n_half: usize,
+    n_outer: usize,
     n_inner: usize,
     lo_vec: &mut [f64],
     lo_edge: &mut [u8],
@@ -2988,63 +2994,79 @@ fn fill_extracted_strided<T: Copy + Sync>(
     lo_has_nan: &AtomicBool,
     hi_has_nan: &AtomicBool,
     parallelize: bool,
-    to_f64: fn(T) -> f64,
 ) {
+    let chunk = if n_outer == 1 {
+        balanced_chunk_size(n_inner, 64, 4_096)
+    } else {
+        n_inner
+    };
     let jobs: Vec<_> = lo_vec
-        .chunks_exact_mut(n_inner)
-        .zip(lo_edge.chunks_exact_mut(n_inner))
-        .zip(hi_vec.chunks_exact_mut(n_inner))
-        .zip(hi_edge.chunks_exact_mut(n_inner))
+        .chunks_mut(chunk)
+        .zip(lo_edge.chunks_mut(chunk))
+        .zip(hi_vec.chunks_mut(chunk))
+        .zip(hi_edge.chunks_mut(chunk))
         .enumerate()
         .collect();
-    par_for_each_vec(jobs, parallelize, |(o, (((lo_c, le_c), hi_c), he_c))| {
-        let p_base = o * n_half * n_inner;
-        let last_off = p_base + (n_half - 1) * n_inner;
-        let mut any_lo_nan = false;
-        let mut any_hi_nan = false;
-        for i in 0..n_inner {
-            let v0 = to_f64(src[p_base + i]);
-            lo_c[i] = v0;
-            if v0.is_finite() {
-                le_c[i] = 1;
+    par_for_each_vec(
+        jobs,
+        parallelize,
+        |(t_idx, (((lo_c, le_c), hi_c), he_c))| {
+            let (o, i_start) = if n_outer == 1 {
+                (0, t_idx * chunk)
             } else {
-                any_lo_nan = true;
-            }
-            let vl = to_f64(src[last_off + i]);
-            hi_c[i] = vl;
-            if vl.is_finite() {
-                he_c[i] = 1;
-            } else {
-                any_hi_nan = true;
-            }
-        }
-        if any_lo_nan {
-            let mut still_any_nan = false;
-            for i in 0..n_inner {
-                if !lo_c[i].is_finite() {
-                    let (v, _) = first_finite_strided(src, p_base, i, n_half, n_inner, to_f64);
-                    lo_c[i] = v;
-                    still_any_nan |= !v.is_finite();
+                (t_idx, 0)
+            };
+            let p_base = o * n_half * n_inner;
+            let last_off = p_base + (n_half - 1) * n_inner;
+            let mut any_lo_nan = false;
+            let mut any_hi_nan = false;
+            for lj in 0..lo_c.len() {
+                let i = i_start + lj;
+                let v0 = src[p_base + i].to_f64();
+                lo_c[lj] = v0;
+                if v0.is_finite() {
+                    le_c[lj] = 1;
+                } else {
+                    any_lo_nan = true;
+                }
+                let vl = src[last_off + i].to_f64();
+                hi_c[lj] = vl;
+                if vl.is_finite() {
+                    he_c[lj] = 1;
+                } else {
+                    any_hi_nan = true;
                 }
             }
-            if still_any_nan {
-                lo_has_nan.store(true, Ordering::Relaxed);
-            }
-        }
-        if any_hi_nan {
-            let mut still_any_nan = false;
-            for i in 0..n_inner {
-                if !hi_c[i].is_finite() {
-                    let (v, _) = last_finite_strided(src, p_base, i, n_half, n_inner, to_f64);
-                    hi_c[i] = v;
-                    still_any_nan |= !v.is_finite();
+            if any_lo_nan {
+                let mut still_any_nan = false;
+                for lj in 0..lo_c.len() {
+                    if !lo_c[lj].is_finite() {
+                        let (v, _) =
+                            first_finite_strided(src, p_base, i_start + lj, n_half, n_inner);
+                        lo_c[lj] = v;
+                        still_any_nan |= !v.is_finite();
+                    }
+                }
+                if still_any_nan {
+                    lo_has_nan.store(true, Ordering::Relaxed);
                 }
             }
-            if still_any_nan {
-                hi_has_nan.store(true, Ordering::Relaxed);
+            if any_hi_nan {
+                let mut still_any_nan = false;
+                for lj in 0..hi_c.len() {
+                    if !hi_c[lj].is_finite() {
+                        let (v, _) =
+                            last_finite_strided(src, p_base, i_start + lj, n_half, n_inner);
+                        hi_c[lj] = v;
+                        still_any_nan |= !v.is_finite();
+                    }
+                }
+                if still_any_nan {
+                    hi_has_nan.store(true, Ordering::Relaxed);
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 /// Result of [`HalfPressureSeamTracker::validate_chunk`].
@@ -3084,13 +3106,13 @@ impl HalfPressureSpan {
     ) -> Self {
         if p_is_1d {
             let (lo_v, lo_edge) = match p_s {
-                FloatSlice::F32(s) if n_half > 0 => first_finite_1d(s, 0, n_half, f32_to_f64),
-                FloatSlice::F64(s) if n_half > 0 => first_finite_1d(s, 0, n_half, f64_id),
+                FloatSlice::F32(s) if n_half > 0 => first_finite_1d(s, 0, n_half),
+                FloatSlice::F64(s) if n_half > 0 => first_finite_1d(s, 0, n_half),
                 _ => (f64::NAN, false),
             };
             let (hi_v, hi_edge) = match p_s {
-                FloatSlice::F32(s) if n_half > 0 => last_finite_1d(s, 0, n_half, f32_to_f64),
-                FloatSlice::F64(s) if n_half > 0 => last_finite_1d(s, 0, n_half, f64_id),
+                FloatSlice::F32(s) if n_half > 0 => last_finite_1d(s, 0, n_half),
+                FloatSlice::F64(s) if n_half > 0 => last_finite_1d(s, 0, n_half),
                 _ => (f64::NAN, false),
             };
             return Self {
@@ -3145,7 +3167,6 @@ impl HalfPressureSpan {
                     &lo_has_nan,
                     &hi_has_nan,
                     parallelize,
-                    f32_to_f64,
                 ),
                 FloatSlice::F64(s) => fill_extracted_1d(
                     s,
@@ -3157,7 +3178,6 @@ impl HalfPressureSpan {
                     &lo_has_nan,
                     &hi_has_nan,
                     parallelize,
-                    f64_id,
                 ),
             }
         } else {
@@ -3165,6 +3185,7 @@ impl HalfPressureSpan {
                 FloatSlice::F32(s) => fill_extracted_strided(
                     s,
                     n_half,
+                    n_outer,
                     n_inner,
                     &mut lo_vec,
                     &mut lo_edge,
@@ -3173,11 +3194,11 @@ impl HalfPressureSpan {
                     &lo_has_nan,
                     &hi_has_nan,
                     parallelize,
-                    f32_to_f64,
                 ),
                 FloatSlice::F64(s) => fill_extracted_strided(
                     s,
                     n_half,
+                    n_outer,
                     n_inner,
                     &mut lo_vec,
                     &mut lo_edge,
@@ -3186,7 +3207,6 @@ impl HalfPressureSpan {
                     &lo_has_nan,
                     &hi_has_nan,
                     parallelize,
-                    f64_id,
                 ),
             }
         }
@@ -3360,291 +3380,339 @@ fn validate_right_neighbor(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_append_nd<T: Copy + Sync>(
+#[inline(always)]
+fn check_append_col<T: FullposFloat>(
     src: &[T],
-    prev_hi: &[f64],
-    prev_hi_edge: &[u8],
+    lv: f64,
+    le: bool,
     earlier: &[HalfPressureSpan],
     k_start: usize,
+    j: usize,
     n_half: usize,
-    n_outer: usize,
+    o: usize,
+    i: usize,
     n_inner: usize,
     reversed: bool,
-    parallelize: bool,
-    to_f64: fn(T) -> f64,
 ) -> Result<()> {
-    let ncol = prev_hi.len();
-    if n_inner == 1 {
-        let chunk = balanced_chunk_size(ncol, 64, 4_096);
-        try_par_for_each_range_dyn(ncol, chunk, parallelize, &|start, end| {
-            for j in start..end {
-                let lv = prev_hi[j];
-                let le = prev_hi_edge[j] != 0;
-                let base = j * n_half;
-                let v0 = to_f64(src[base]);
-                if le && (if !reversed { lv <= v0 } else { lv >= v0 }) {
-                    continue;
-                }
-                let (rv, re) = first_finite_1d(src, base, n_half, to_f64);
-                if !rv.is_finite() {
-                    continue;
-                }
-                if lv.is_finite() {
-                    check_half_seam_values(lv, rv, le && re, reversed, k_start, k_start)?;
-                } else if !earlier.is_empty() {
-                    if let Some((ev, estop)) = find_earlier_finite_hi(earlier, j) {
-                        check_half_seam_values(ev, rv, false, reversed, estop, k_start)?;
-                    }
-                }
-            }
-            Ok(())
-        })
+    let (rv, re) = if n_inner == 1 {
+        first_finite_1d(src, j * n_half, n_half)
     } else {
-        try_par_for_each_range_dyn(n_outer, 1, parallelize, &|o_start, o_end| {
-            for o in o_start..o_end {
-                let p_base = o * n_half * n_inner;
-                let c_base = o * n_inner;
-                for i in 0..n_inner {
-                    let j = c_base + i;
-                    let lv = prev_hi[j];
-                    let le = prev_hi_edge[j] != 0;
-                    let v0 = to_f64(src[p_base + i]);
-                    if le && (if !reversed { lv <= v0 } else { lv >= v0 }) {
-                        continue;
-                    }
-                    let (rv, re) = first_finite_strided(src, p_base, i, n_half, n_inner, to_f64);
-                    if !rv.is_finite() {
-                        continue;
-                    }
-                    if lv.is_finite() {
-                        check_half_seam_values(lv, rv, le && re, reversed, k_start, k_start)?;
-                    } else if !earlier.is_empty() {
-                        if let Some((ev, estop)) = find_earlier_finite_hi(earlier, j) {
-                            check_half_seam_values(ev, rv, false, reversed, estop, k_start)?;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })
+        first_finite_strided(src, o * n_half * n_inner, i, n_half, n_inner)
+    };
+    if !rv.is_finite() {
+        return Ok(());
+    }
+    if lv.is_finite() {
+        check_half_seam_values(lv, rv, le && re, reversed, k_start, k_start)
+    } else if !earlier.is_empty() {
+        if let Some((ev, estop)) = find_earlier_finite_hi(earlier, j) {
+            return check_half_seam_values(ev, rv, false, reversed, estop, k_start);
+        }
+        Ok(())
+    } else {
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn check_prepend_col<T: FullposFloat>(
+    src: &[T],
+    rv: f64,
+    re: bool,
+    later: &[HalfPressureSpan],
+    k_stop: usize,
+    j: usize,
+    n_half: usize,
+    o: usize,
+    i: usize,
+    n_inner: usize,
+    reversed: bool,
+) -> Result<()> {
+    let (lv, le) = if n_inner == 1 {
+        last_finite_1d(src, j * n_half, n_half)
+    } else {
+        last_finite_strided(src, o * n_half * n_inner, i, n_half, n_inner)
+    };
+    if !lv.is_finite() {
+        return Ok(());
+    }
+    if rv.is_finite() {
+        check_half_seam_values(lv, rv, le && re, reversed, k_stop, k_stop)
+    } else if !later.is_empty() {
+        if let Some((nv, nstart)) = find_later_finite_lo(later, j) {
+            return check_half_seam_values(lv, nv, false, reversed, k_stop, nstart);
+        }
+        Ok(())
+    } else {
+        Ok(())
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn validate_prepend_nd<T: Copy + Sync>(
+fn validate_neighbor_inplace_nd<T: FullposFloat>(
     src: &[T],
-    next_lo: &[f64],
-    next_lo_edge: &[u8],
-    later: &[HalfPressureSpan],
-    k_stop: usize,
+    neighbor_vals: &[f64],
+    neighbor_edge: &[u8],
+    fallback_spans: &[HalfPressureSpan],
+    seam_k: usize,
     n_half: usize,
     n_outer: usize,
     n_inner: usize,
     reversed: bool,
+    is_append: bool,
     parallelize: bool,
-    to_f64: fn(T) -> f64,
 ) -> Result<()> {
-    let ncol = next_lo.len();
-    if n_inner == 1 {
-        let chunk = balanced_chunk_size(ncol, 64, 4_096);
-        try_par_for_each_range_dyn(ncol, chunk, parallelize, &|start, end| {
+    let ncol = neighbor_vals.len();
+    let chunk = balanced_chunk_size(ncol, 64, 4_096);
+    try_par_for_each_range_dyn(ncol, chunk, parallelize, &|start, end| {
+        if n_inner == 1 {
+            if !reversed {
+                for j in start..end {
+                    let nb = neighbor_vals[j];
+                    let ne = neighbor_edge[j] != 0;
+                    let base = j * n_half;
+                    let v = if is_append {
+                        src[base].to_f64()
+                    } else {
+                        src[base + n_half - 1].to_f64()
+                    };
+                    if ne && v.is_finite() && (if is_append { nb <= v } else { v <= nb }) {
+                        continue;
+                    }
+                    if is_append {
+                        check_append_col(
+                            src,
+                            nb,
+                            ne,
+                            fallback_spans,
+                            seam_k,
+                            j,
+                            n_half,
+                            0,
+                            0,
+                            1,
+                            false,
+                        )?;
+                    } else {
+                        check_prepend_col(
+                            src,
+                            nb,
+                            ne,
+                            fallback_spans,
+                            seam_k,
+                            j,
+                            n_half,
+                            0,
+                            0,
+                            1,
+                            false,
+                        )?;
+                    }
+                }
+            } else {
+                for j in start..end {
+                    let nb = neighbor_vals[j];
+                    let ne = neighbor_edge[j] != 0;
+                    let base = j * n_half;
+                    let v = if is_append {
+                        src[base].to_f64()
+                    } else {
+                        src[base + n_half - 1].to_f64()
+                    };
+                    if ne && v.is_finite() && (if is_append { nb >= v } else { v >= nb }) {
+                        continue;
+                    }
+                    if is_append {
+                        check_append_col(
+                            src,
+                            nb,
+                            ne,
+                            fallback_spans,
+                            seam_k,
+                            j,
+                            n_half,
+                            0,
+                            0,
+                            1,
+                            true,
+                        )?;
+                    } else {
+                        check_prepend_col(
+                            src,
+                            nb,
+                            ne,
+                            fallback_spans,
+                            seam_k,
+                            j,
+                            n_half,
+                            0,
+                            0,
+                            1,
+                            true,
+                        )?;
+                    }
+                }
+            }
+        } else {
             for j in start..end {
-                let rv = next_lo[j];
-                let re = next_lo_edge[j] != 0;
-                let base = j * n_half;
-                let vl = to_f64(src[base + n_half - 1]);
-                if re && (if !reversed { vl <= rv } else { vl >= rv }) {
-                    continue;
-                }
-                let (lv, le) = last_finite_1d(src, base, n_half, to_f64);
-                if !lv.is_finite() {
-                    continue;
-                }
-                if rv.is_finite() {
-                    check_half_seam_values(lv, rv, le && re, reversed, k_stop, k_stop)?;
-                } else if !later.is_empty() {
-                    if let Some((nv, nstart)) = find_later_finite_lo(later, j) {
-                        check_half_seam_values(lv, nv, false, reversed, k_stop, nstart)?;
-                    }
-                }
-            }
-            Ok(())
-        })
-    } else {
-        try_par_for_each_range_dyn(n_outer, 1, parallelize, &|o_start, o_end| {
-            for o in o_start..o_end {
+                let (o, i) = if n_outer == 1 {
+                    (0, j)
+                } else {
+                    (j / n_inner, j % n_inner)
+                };
                 let p_base = o * n_half * n_inner;
-                let last_off = p_base + (n_half - 1) * n_inner;
-                let c_base = o * n_inner;
-                for i in 0..n_inner {
-                    let j = c_base + i;
-                    let rv = next_lo[j];
-                    let re = next_lo_edge[j] != 0;
-                    let vl = to_f64(src[last_off + i]);
-                    if re && (if !reversed { vl <= rv } else { vl >= rv }) {
-                        continue;
-                    }
-                    let (lv, le) = last_finite_strided(src, p_base, i, n_half, n_inner, to_f64);
-                    if !lv.is_finite() {
-                        continue;
-                    }
-                    if rv.is_finite() {
-                        check_half_seam_values(lv, rv, le && re, reversed, k_stop, k_stop)?;
-                    } else if !later.is_empty() {
-                        if let Some((nv, nstart)) = find_later_finite_lo(later, j) {
-                            check_half_seam_values(lv, nv, false, reversed, k_stop, nstart)?;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })
-    }
-}
-
-fn update_hi_inplace<T: Copy + Sync>(
-    src: &[T],
-    vals: &mut [f64],
-    at_edge: &mut [u8],
-    has_nan: &mut bool,
-    n_half: usize,
-    n_inner: usize,
-    parallelize: bool,
-    to_f64: fn(T) -> f64,
-) {
-    let any_nan = AtomicBool::new(false);
-    if n_inner == 1 {
-        let chunk = balanced_chunk_size(vals.len(), 64, 4_096);
-        par_chunks_mut_2(vals, at_edge, chunk, parallelize, |t_idx, vc, ec| {
-            let start = t_idx * chunk;
-            let mut local_nan = false;
-            for lj in 0..vc.len() {
-                let base = (start + lj) * n_half;
-                let (hv, he) = last_finite_1d(src, base, n_half, to_f64);
-                if hv.is_finite() {
-                    vc[lj] = hv;
-                    ec[lj] = u8::from(he);
+                let nb = neighbor_vals[j];
+                let ne = neighbor_edge[j] != 0;
+                let v = if is_append {
+                    src[p_base + i].to_f64()
                 } else {
-                    ec[lj] = 0;
-                    local_nan |= !vc[lj].is_finite();
-                }
-            }
-            if local_nan {
-                any_nan.store(true, Ordering::Relaxed);
-            }
-        });
-    } else {
-        par_chunks_mut_2(vals, at_edge, n_inner, parallelize, |o, vc, ec| {
-            let p_base = o * n_half * n_inner;
-            let last_off = p_base + (n_half - 1) * n_inner;
-            let mut local_nan = false;
-            for i in 0..n_inner {
-                let vl = to_f64(src[last_off + i]);
-                if vl.is_finite() {
-                    vc[i] = vl;
-                    ec[i] = 1;
-                } else {
-                    let (hv, _) = last_finite_strided(src, p_base, i, n_half, n_inner, to_f64);
-                    if hv.is_finite() {
-                        vc[i] = hv;
+                    src[p_base + (n_half - 1) * n_inner + i].to_f64()
+                };
+                let ok = if !reversed {
+                    if is_append {
+                        nb <= v
                     } else {
-                        local_nan |= !vc[i].is_finite();
+                        v <= nb
                     }
-                    ec[i] = 0;
+                } else if is_append {
+                    nb >= v
+                } else {
+                    v >= nb
+                };
+                if ne && v.is_finite() && ok {
+                    continue;
+                }
+                if is_append {
+                    check_append_col(
+                        src,
+                        nb,
+                        ne,
+                        fallback_spans,
+                        seam_k,
+                        j,
+                        n_half,
+                        o,
+                        i,
+                        n_inner,
+                        reversed,
+                    )?;
+                } else {
+                    check_prepend_col(
+                        src,
+                        nb,
+                        ne,
+                        fallback_spans,
+                        seam_k,
+                        j,
+                        n_half,
+                        o,
+                        i,
+                        n_inner,
+                        reversed,
+                    )?;
                 }
             }
-            if local_nan {
-                any_nan.store(true, Ordering::Relaxed);
-            }
-        });
-    }
-    *has_nan = any_nan.into_inner();
+        }
+        Ok(())
+    })
 }
 
-fn update_lo_inplace<T: Copy + Sync>(
+#[allow(clippy::too_many_arguments)]
+fn update_boundary_inplace<T: FullposFloat>(
     src: &[T],
     vals: &mut [f64],
     at_edge: &mut [u8],
     has_nan: &mut bool,
     n_half: usize,
-    n_inner: usize,
-    parallelize: bool,
-    to_f64: fn(T) -> f64,
-) {
-    let any_nan = AtomicBool::new(false);
-    if n_inner == 1 {
-        let chunk = balanced_chunk_size(vals.len(), 64, 4_096);
-        par_chunks_mut_2(vals, at_edge, chunk, parallelize, |t_idx, vc, ec| {
-            let start = t_idx * chunk;
-            let mut local_nan = false;
-            for lj in 0..vc.len() {
-                let base = (start + lj) * n_half;
-                let (lv, le) = first_finite_1d(src, base, n_half, to_f64);
-                if lv.is_finite() {
-                    vc[lj] = lv;
-                    ec[lj] = u8::from(le);
-                } else {
-                    ec[lj] = 0;
-                    local_nan |= !vc[lj].is_finite();
-                }
-            }
-            if local_nan {
-                any_nan.store(true, Ordering::Relaxed);
-            }
-        });
-    } else {
-        par_chunks_mut_2(vals, at_edge, n_inner, parallelize, |o, vc, ec| {
-            let p_base = o * n_half * n_inner;
-            let mut local_nan = false;
-            for i in 0..n_inner {
-                let v0 = to_f64(src[p_base + i]);
-                if v0.is_finite() {
-                    vc[i] = v0;
-                    ec[i] = 1;
-                } else {
-                    let (lv, _) = first_finite_strided(src, p_base, i, n_half, n_inner, to_f64);
-                    if lv.is_finite() {
-                        vc[i] = lv;
-                    } else {
-                        local_nan |= !vc[i].is_finite();
-                    }
-                    ec[i] = 0;
-                }
-            }
-            if local_nan {
-                any_nan.store(true, Ordering::Relaxed);
-            }
-        });
-    }
-    *has_nan = any_nan.into_inner();
-}
-
-fn fill_nan_fallback_inplace<T: Copy + Sync>(
-    src: &[T],
-    vals: &mut [f64],
-    at_edge: &mut [u8],
-    has_nan: &mut bool,
-    n_half: usize,
+    n_outer: usize,
     n_inner: usize,
     from_start: bool,
     parallelize: bool,
-    to_f64: fn(T) -> f64,
 ) {
     let any_nan = AtomicBool::new(false);
-    if n_inner == 1 {
-        let chunk = balanced_chunk_size(vals.len(), 64, 4_096);
-        par_chunks_mut_2(vals, at_edge, chunk, parallelize, |t_idx, vc, ec| {
+    let chunk = if n_inner == 1 || n_outer == 1 {
+        balanced_chunk_size(vals.len(), 64, 4_096)
+    } else {
+        n_inner
+    };
+    par_chunks_mut_2(vals, at_edge, chunk, parallelize, |t_idx, vc, ec| {
+        let mut local_nan = false;
+        if n_inner == 1 {
             let start = t_idx * chunk;
-            let mut local_nan = false;
+            for lj in 0..vc.len() {
+                let base = (start + lj) * n_half;
+                let (v, e) = boundary_finite_1d(src, base, n_half, from_start);
+                if v.is_finite() {
+                    vc[lj] = v;
+                    ec[lj] = u8::from(e);
+                } else {
+                    ec[lj] = 0;
+                    local_nan |= !vc[lj].is_finite();
+                }
+            }
+        } else {
+            let (o, i_start) = if n_outer == 1 {
+                (0, t_idx * chunk)
+            } else {
+                (t_idx, 0)
+            };
+            let p_base = o * n_half * n_inner;
+            let edge_off = if from_start {
+                p_base
+            } else {
+                p_base + (n_half - 1) * n_inner
+            };
+            for lj in 0..vc.len() {
+                let i = i_start + lj;
+                let v_edge = src[edge_off + i].to_f64();
+                if v_edge.is_finite() {
+                    vc[lj] = v_edge;
+                    ec[lj] = 1;
+                } else {
+                    let (v, _) =
+                        boundary_finite_strided(src, p_base, i, n_half, n_inner, from_start);
+                    if v.is_finite() {
+                        vc[lj] = v;
+                    } else {
+                        local_nan |= !vc[lj].is_finite();
+                    }
+                    ec[lj] = 0;
+                }
+            }
+        }
+        if local_nan {
+            any_nan.store(true, Ordering::Relaxed);
+        }
+    });
+    *has_nan = any_nan.into_inner();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_nan_fallback_inplace<T: FullposFloat>(
+    src: &[T],
+    vals: &mut [f64],
+    at_edge: &mut [u8],
+    has_nan: &mut bool,
+    n_half: usize,
+    n_outer: usize,
+    n_inner: usize,
+    from_start: bool,
+    parallelize: bool,
+) {
+    let any_nan = AtomicBool::new(false);
+    let chunk = if n_inner == 1 || n_outer == 1 {
+        balanced_chunk_size(vals.len(), 64, 4_096)
+    } else {
+        n_inner
+    };
+    par_chunks_mut_2(vals, at_edge, chunk, parallelize, |t_idx, vc, ec| {
+        let mut local_nan = false;
+        if n_inner == 1 {
+            let start = t_idx * chunk;
             for lj in 0..vc.len() {
                 if !vc[lj].is_finite() {
                     let base = (start + lj) * n_half;
-                    let (v, _) = if from_start {
-                        first_finite_1d(src, base, n_half, to_f64)
-                    } else {
-                        last_finite_1d(src, base, n_half, to_f64)
-                    };
+                    let (v, _) = boundary_finite_1d(src, base, n_half, from_start);
                     if v.is_finite() {
                         vc[lj] = v;
                         ec[lj] = 0;
@@ -3653,34 +3721,36 @@ fn fill_nan_fallback_inplace<T: Copy + Sync>(
                     }
                 }
             }
-            if local_nan {
-                any_nan.store(true, Ordering::Relaxed);
-            }
-        });
-    } else {
-        par_chunks_mut_2(vals, at_edge, n_inner, parallelize, |o, vc, ec| {
+        } else {
+            let (o, i_start) = if n_outer == 1 {
+                (0, t_idx * chunk)
+            } else {
+                (t_idx, 0)
+            };
             let p_base = o * n_half * n_inner;
-            let mut local_nan = false;
-            for i in 0..n_inner {
-                if !vc[i].is_finite() {
-                    let (v, _) = if from_start {
-                        first_finite_strided(src, p_base, i, n_half, n_inner, to_f64)
-                    } else {
-                        last_finite_strided(src, p_base, i, n_half, n_inner, to_f64)
-                    };
+            for lj in 0..vc.len() {
+                if !vc[lj].is_finite() {
+                    let (v, _) = boundary_finite_strided(
+                        src,
+                        p_base,
+                        i_start + lj,
+                        n_half,
+                        n_inner,
+                        from_start,
+                    );
                     if v.is_finite() {
-                        vc[i] = v;
-                        ec[i] = 0;
+                        vc[lj] = v;
+                        ec[lj] = 0;
                     } else {
                         local_nan = true;
                     }
                 }
             }
-            if local_nan {
-                any_nan.store(true, Ordering::Relaxed);
-            }
-        });
-    }
+        }
+        if local_nan {
+            any_nan.store(true, Ordering::Relaxed);
+        }
+    });
     *has_nan = any_nan.into_inner();
 }
 
@@ -3723,7 +3793,6 @@ impl HalfPressureSeamTracker {
         let ncol = n_outer.saturating_mul(n_inner);
         let parallelize = should_parallelize(ncol.saturating_mul(n_half));
 
-        // Zero-allocation sequential right-append fast path.
         if !p_is_1d && ncol > 0 && n_half > 0 {
             if let Some(last) = self.spans.last() {
                 if last.k_stop == k_start {
@@ -3733,40 +3802,41 @@ impl HalfPressureSeamTracker {
                         ..
                     } = last.hi
                     {
-                        let earlier = &self.spans[..self.spans.len() - 1];
-                        match p_s {
-                            FloatSlice::F32(s) => validate_append_nd(
-                                s,
-                                prev_hi,
-                                prev_hi_edge,
-                                earlier,
-                                k_start,
-                                n_half,
-                                n_outer,
-                                n_inner,
-                                self.reversed,
-                                parallelize,
-                                f32_to_f64,
-                            )?,
-                            FloatSlice::F64(s) => validate_append_nd(
-                                s,
-                                prev_hi,
-                                prev_hi_edge,
-                                earlier,
-                                k_start,
-                                n_half,
-                                n_outer,
-                                n_inner,
-                                self.reversed,
-                                parallelize,
-                                f64_id,
-                            )?,
+                        if prev_hi.len() == ncol {
+                            let earlier = &self.spans[..self.spans.len() - 1];
+                            match p_s {
+                                FloatSlice::F32(s) => validate_neighbor_inplace_nd(
+                                    s,
+                                    prev_hi,
+                                    prev_hi_edge,
+                                    earlier,
+                                    k_start,
+                                    n_half,
+                                    n_outer,
+                                    n_inner,
+                                    self.reversed,
+                                    true,
+                                    parallelize,
+                                )?,
+                                FloatSlice::F64(s) => validate_neighbor_inplace_nd(
+                                    s,
+                                    prev_hi,
+                                    prev_hi_edge,
+                                    earlier,
+                                    k_start,
+                                    n_half,
+                                    n_outer,
+                                    n_inner,
+                                    self.reversed,
+                                    true,
+                                    parallelize,
+                                )?,
+                            }
+                            return Ok(PendingHalfSpan::AppendInPlace);
                         }
-                        return Ok(PendingHalfSpan::AppendInPlace);
                     }
                 }
             }
-            // Zero-allocation sequential left-prepend fast path.
             if let Some(first) = self.spans.first() {
                 if first.k_start == k_stop {
                     if let SpanBoundary::PerCol {
@@ -3775,36 +3845,38 @@ impl HalfPressureSeamTracker {
                         ..
                     } = first.lo
                     {
-                        let later = &self.spans[1..];
-                        match p_s {
-                            FloatSlice::F32(s) => validate_prepend_nd(
-                                s,
-                                next_lo,
-                                next_lo_edge,
-                                later,
-                                k_stop,
-                                n_half,
-                                n_outer,
-                                n_inner,
-                                self.reversed,
-                                parallelize,
-                                f32_to_f64,
-                            )?,
-                            FloatSlice::F64(s) => validate_prepend_nd(
-                                s,
-                                next_lo,
-                                next_lo_edge,
-                                later,
-                                k_stop,
-                                n_half,
-                                n_outer,
-                                n_inner,
-                                self.reversed,
-                                parallelize,
-                                f64_id,
-                            )?,
+                        if next_lo.len() == ncol {
+                            let later = &self.spans[1..];
+                            match p_s {
+                                FloatSlice::F32(s) => validate_neighbor_inplace_nd(
+                                    s,
+                                    next_lo,
+                                    next_lo_edge,
+                                    later,
+                                    k_stop,
+                                    n_half,
+                                    n_outer,
+                                    n_inner,
+                                    self.reversed,
+                                    false,
+                                    parallelize,
+                                )?,
+                                FloatSlice::F64(s) => validate_neighbor_inplace_nd(
+                                    s,
+                                    next_lo,
+                                    next_lo_edge,
+                                    later,
+                                    k_stop,
+                                    n_half,
+                                    n_outer,
+                                    n_inner,
+                                    self.reversed,
+                                    false,
+                                    parallelize,
+                                )?,
+                            }
+                            return Ok(PendingHalfSpan::PrependInPlace);
                         }
-                        return Ok(PendingHalfSpan::PrependInPlace);
                     }
                 }
             }
@@ -3852,10 +3924,10 @@ impl HalfPressureSeamTracker {
                                 lo_edge,
                                 lo_nan,
                                 n_half,
+                                n_outer,
                                 n_inner,
                                 true,
                                 parallelize,
-                                f32_to_f64,
                             ),
                             FloatSlice::F64(s) => fill_nan_fallback_inplace(
                                 s,
@@ -3863,10 +3935,10 @@ impl HalfPressureSeamTracker {
                                 lo_edge,
                                 lo_nan,
                                 n_half,
+                                n_outer,
                                 n_inner,
                                 true,
                                 parallelize,
-                                f64_id,
                             ),
                         }
                     }
@@ -3878,25 +3950,27 @@ impl HalfPressureSeamTracker {
                 } = last.hi
                 {
                     match p_s {
-                        FloatSlice::F32(s) => update_hi_inplace(
+                        FloatSlice::F32(s) => update_boundary_inplace(
                             s,
                             hi_vals,
                             hi_edge,
                             hi_nan,
                             n_half,
+                            n_outer,
                             n_inner,
+                            false,
                             parallelize,
-                            f32_to_f64,
                         ),
-                        FloatSlice::F64(s) => update_hi_inplace(
+                        FloatSlice::F64(s) => update_boundary_inplace(
                             s,
                             hi_vals,
                             hi_edge,
                             hi_nan,
                             n_half,
+                            n_outer,
                             n_inner,
+                            false,
                             parallelize,
-                            f64_id,
                         ),
                     }
                 }
@@ -3922,10 +3996,10 @@ impl HalfPressureSeamTracker {
                                 hi_edge,
                                 hi_nan,
                                 n_half,
+                                n_outer,
                                 n_inner,
                                 false,
                                 parallelize,
-                                f32_to_f64,
                             ),
                             FloatSlice::F64(s) => fill_nan_fallback_inplace(
                                 s,
@@ -3933,10 +4007,10 @@ impl HalfPressureSeamTracker {
                                 hi_edge,
                                 hi_nan,
                                 n_half,
+                                n_outer,
                                 n_inner,
                                 false,
                                 parallelize,
-                                f64_id,
                             ),
                         }
                     }
@@ -3948,25 +4022,27 @@ impl HalfPressureSeamTracker {
                 } = first.lo
                 {
                     match p_s {
-                        FloatSlice::F32(s) => update_lo_inplace(
+                        FloatSlice::F32(s) => update_boundary_inplace(
                             s,
                             lo_vals,
                             lo_edge,
                             lo_nan,
                             n_half,
+                            n_outer,
                             n_inner,
+                            true,
                             parallelize,
-                            f32_to_f64,
                         ),
-                        FloatSlice::F64(s) => update_lo_inplace(
+                        FloatSlice::F64(s) => update_boundary_inplace(
                             s,
                             lo_vals,
                             lo_edge,
                             lo_nan,
                             n_half,
+                            n_outer,
                             n_inner,
+                            true,
                             parallelize,
-                            f64_id,
                         ),
                     }
                 }
@@ -4012,7 +4088,6 @@ impl HalfPressureSeamTracker {
     pub(crate) fn commit_span(&mut self, incoming: HalfPressureSpan) {
         let idx = self.spans.partition_point(|s| s.k_start < incoming.k_start);
         self.spans.insert(idx, incoming);
-        // Coalesce with right neighbor first (so `idx` stays valid), then left neighbor.
         if idx + 1 < self.spans.len() && self.spans[idx].k_stop == self.spans[idx + 1].k_start {
             let right = self.spans.remove(idx + 1);
             self.spans[idx].coalesce_right(right);
@@ -4039,7 +4114,6 @@ impl HalfPressureSeamTracker {
             return Ok(Some(other.spans.clone()));
         }
 
-        // Merge-sort references from both sorted span lists.
         let mut ordered: Vec<&HalfPressureSpan> =
             Vec::with_capacity(self.spans.len() + other.spans.len());
         let (mut i, mut j) = (0, 0);

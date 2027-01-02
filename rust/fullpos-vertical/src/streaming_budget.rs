@@ -26,7 +26,7 @@ use crate::constants::{
 use crate::pp_chain::should_parallelize;
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, FloatSlice, FloatSliceIn,
-    HalfPressureSeamTracker, HydrostaticStreamState, MergeableAccumulator, PendingHalfSpan, RowBuf,
+    HalfPressureSeamTracker, HydrostaticStreamState, MergeableAccumulator, RowBuf,
     StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::streaming_column::validate_chunked_half_pressures;
