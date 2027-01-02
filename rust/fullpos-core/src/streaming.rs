@@ -641,7 +641,7 @@ pub fn par_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
     let step = chunk_size.max(1);
     if !parallel {
         for (idx, chunk) in slice.chunks_mut(step).enumerate() {
-            f(idx * step, chunk);
+            f(idx.saturating_mul(step), chunk);
         }
         return;
     }
