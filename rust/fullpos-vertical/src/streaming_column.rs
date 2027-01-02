@@ -7444,4 +7444,328 @@ mod tests {
             assert!((v - 100_000.0 / tc.g).abs() < 1.0e-9);
         }
     }
+
+    #[test]
+    fn test_full_pressure_chunked_poisoned_nan_bound_and_1d_seam_tracking() {
+        let tc = ThermodynamicConstants::default();
+
+        // (a) skipna=false with nan0 != 0 from NaN value must still track pressure monotonicity
+        // across chunks and reject the 300 -> 250 seam inversion.
+        let mode_strict = StreamingColumnIntegralMode::Generic {
+            divide_by_g: true,
+            skipna: false,
+        };
+        let mut acc_vnan = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+            mode_strict,
+            1,
+            5,
+            StreamDirection::TopDown,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        acc_vnan
+            .update_scalar_chunk::<f64, f64>(
+                0,
+                3,
+                &[f64::NAN, 1.0, 1.0],
+                Some(&[100.0, 200.0, 300.0]),
+                false,
+                1,
+                1,
+            )
+            .unwrap();
+        let err = acc_vnan
+            .update_scalar_chunk::<f64, f64>(3, 5, &[1.0, 1.0], Some(&[250.0, 400.0]), false, 1, 1)
+            .unwrap_err();
+        assert!(matches!(err, FullposError::InvalidArgument(_)));
+        assert!(
+            err.to_string().contains("300 -> 250"),
+            "unexpected error: {err}"
+        );
+
+        // (b) skipna=false with leading NaN pressure must still track subsequent finite pressures.
+        let mut acc_pnan = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+            mode_strict,
+            1,
+            5,
+            StreamDirection::TopDown,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        acc_pnan
+            .update_scalar_chunk::<f64, f64>(
+                0,
+                3,
+                &[1.0, 1.0, 1.0],
+                Some(&[f64::NAN, 100.0, 200.0]),
+                false,
+                1,
+                1,
+            )
+            .unwrap();
+        let err = acc_pnan
+            .update_scalar_chunk::<f64, f64>(3, 5, &[1.0, 1.0], Some(&[50.0, 20.0]), false, 1, 1)
+            .unwrap_err();
+        assert!(matches!(err, FullposError::InvalidArgument(_)));
+        assert!(
+            err.to_string().contains("200 -> 50"),
+            "unexpected error: {err}"
+        );
+
+        // (c) Per-column NaN bound (bounds.weight == None) with skipna=true must still advance
+        // pressure seam state and reject inversions on that column.
+        let mode_skipna = StreamingColumnIntegralMode::Generic {
+            divide_by_g: true,
+            skipna: true,
+        };
+        let mut acc_bound = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+            mode_skipna,
+            2,
+            5,
+            StreamDirection::TopDown,
+            None,
+            None,
+            BoundSpec::PerColumn(&[f64::NAN, 50.0]),
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        acc_bound
+            .update_scalar_chunk::<f64, f64>(
+                0,
+                3,
+                &[1.0; 6],
+                Some(&[100.0, 200.0, 300.0, 100.0, 200.0, 300.0]),
+                false,
+                2,
+                1,
+            )
+            .unwrap();
+        let err = acc_bound
+            .update_scalar_chunk::<f64, f64>(
+                3,
+                5,
+                &[1.0; 4],
+                Some(&[250.0, 400.0, 350.0, 400.0]),
+                false,
+                2,
+                1,
+            )
+            .unwrap_err();
+        assert!(matches!(err, FullposError::InvalidArgument(_)));
+        assert!(
+            err.to_string().contains("300 -> 250"),
+            "unexpected error: {err}"
+        );
+
+        // (d) p_is_1d=true with ncol > 0 and poisoned col 0 must validate via 1D seam state
+        // and report accurate prev -> cur values.
+        let mut acc_1d = StreamingColumnIntegralAccumulator::new_full_pressure_chunked(
+            mode_strict,
+            2,
+            5,
+            StreamDirection::TopDown,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        acc_1d
+            .update_scalar_chunk::<f64, f64>(
+                0,
+                3,
+                &[f64::NAN, 1.0, 1.0, 1.0, 1.0, 1.0],
+                Some(&[100.0, 200.0, 300.0]),
+                true,
+                2,
+                1,
+            )
+            .unwrap();
+        let err = acc_1d
+            .update_scalar_chunk::<f64, f64>(3, 5, &[1.0; 4], Some(&[250.0, 400.0]), true, 2, 1)
+            .unwrap_err();
+        assert!(matches!(err, FullposError::InvalidArgument(_)));
+        assert!(
+            err.to_string().contains("300 -> 250"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_half_pressure_edge_provenance_distinct_interfaces_and_out_of_order() {
+        let tc = ThermodynamicConstants::default();
+        let mode = StreamingColumnIntegralMode::Generic {
+            divide_by_g: true,
+            skipna: true,
+        };
+        let make_half = |ncol: usize, nlev: usize, reversed: bool| {
+            StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                mode,
+                ncol,
+                nlev,
+                reversed,
+                None,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap()
+        };
+        let ones2 = [1.0_f64; 2];
+
+        // 1. Distinct-interface equal pressures must be rejected even on adjacent spans (1D, both directions).
+        for (reversed, p0, p1) in [
+            (false, [100.0, 200.0, f64::NAN], [200.0, 400.0, 500.0]),
+            (false, [100.0, 200.0, 300.0], [f64::NAN, 300.0, 500.0]),
+            (true, [500.0, 400.0, f64::NAN], [400.0, 200.0, 100.0]),
+            (true, [500.0, 400.0, 300.0], [f64::NAN, 300.0, 100.0]),
+        ] {
+            let mut acc = make_half(1, 4, reversed);
+            acc.update_scalar_chunk::<f64, f64>(0, 2, &ones2, Some(&p0), true, 1, 1)
+                .unwrap();
+            assert!(
+                matches!(
+                    acc.update_scalar_chunk::<f64, f64>(2, 4, &ones2, Some(&p1), true, 1, 1),
+                    Err(FullposError::InvalidArgument(_))
+                ),
+                "expected reject for reversed={reversed} p0={p0:?} p1={p1:?}"
+            );
+        }
+
+        // 2. Shared-interface equal pressures on adjacent spans must pass.
+        for (reversed, p0, p1) in [
+            (false, [100.0, 200.0, 300.0], [300.0, 400.0, 500.0]),
+            (true, [500.0, 400.0, 300.0], [300.0, 200.0, 100.0]),
+        ] {
+            let mut acc = make_half(1, 4, reversed);
+            acc.update_scalar_chunk::<f64, f64>(0, 2, &ones2, Some(&p0), true, 1, 1)
+                .unwrap();
+            acc.update_scalar_chunk::<f64, f64>(2, 4, &ones2, Some(&p1), true, 1, 1)
+                .unwrap();
+        }
+
+        // 3. N-D mixed column: col 0 shares interface 300==300, col 1 has distinct interface 200==200.
+        let mut acc_nd = make_half(2, 4, false);
+        acc_nd
+            .update_scalar_chunk::<f64, f64>(
+                0,
+                2,
+                &[1.0; 4],
+                Some(&[100.0, 200.0, 300.0, 100.0, 200.0, f64::NAN]),
+                false,
+                2,
+                1,
+            )
+            .unwrap();
+        assert!(matches!(
+            acc_nd.update_scalar_chunk::<f64, f64>(
+                2,
+                4,
+                &[1.0; 4],
+                Some(&[300.0, 400.0, 500.0, 200.0, 400.0, 500.0]),
+                false,
+                2,
+                1,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        // 4. All-NaN middle span [2,4) must reject equal pressures 300==300 regardless of ingestion order.
+        let p_nan = [f64::NAN; 3];
+        let p_a = [100.0, 200.0, 300.0];
+        let p_c_eq = [300.0, 400.0, 500.0];
+
+        // Sequential [0,2) -> [2,4) -> [4,6)
+        let mut acc_seq = make_half(1, 6, false);
+        acc_seq
+            .update_scalar_chunk::<f64, f64>(0, 2, &ones2, Some(&p_a), true, 1, 1)
+            .unwrap();
+        acc_seq
+            .update_scalar_chunk::<f64, f64>(2, 4, &ones2, Some(&p_nan), true, 1, 1)
+            .unwrap();
+        assert!(matches!(
+            acc_seq.update_scalar_chunk::<f64, f64>(4, 6, &ones2, Some(&p_c_eq), true, 1, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        // Reverse-coalesced [2,4) -> [0,2) -> [4,6)
+        let mut acc_rev = make_half(1, 6, false);
+        acc_rev
+            .update_scalar_chunk::<f64, f64>(2, 4, &ones2, Some(&p_nan), true, 1, 1)
+            .unwrap();
+        acc_rev
+            .update_scalar_chunk::<f64, f64>(0, 2, &ones2, Some(&p_a), true, 1, 1)
+            .unwrap();
+        assert!(matches!(
+            acc_rev.update_scalar_chunk::<f64, f64>(4, 6, &ones2, Some(&p_c_eq), true, 1, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        // Out-of-order [0,2) -> [4,6) -> [2,4)
+        let mut acc_ooo_eq = make_half(1, 6, false);
+        acc_ooo_eq
+            .update_scalar_chunk::<f64, f64>(0, 2, &ones2, Some(&p_a), true, 1, 1)
+            .unwrap();
+        assert!(matches!(
+            acc_ooo_eq.update_scalar_chunk::<f64, f64>(4, 6, &ones2, Some(&p_c_eq), true, 1, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        // Out-of-order [0,2) -> [4,6) -> [2,4) with interior-only middle span [NaN, 350, NaN] must reject 350==350.
+        let mut acc_ooo_mid = make_half(1, 6, false);
+        acc_ooo_mid
+            .update_scalar_chunk::<f64, f64>(0, 2, &ones2, Some(&p_a), true, 1, 1)
+            .unwrap();
+        acc_ooo_mid
+            .update_scalar_chunk::<f64, f64>(4, 6, &ones2, Some(&[350.0, 400.0, 500.0]), true, 1, 1)
+            .unwrap();
+        assert!(matches!(
+            acc_ooo_mid.update_scalar_chunk::<f64, f64>(
+                2,
+                4,
+                &ones2,
+                Some(&[f64::NAN, 350.0, f64::NAN]),
+                true,
+                1,
+                1,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        // Valid shared-interface middle chunk [300, 320, 350] succeeds.
+        acc_ooo_mid
+            .update_scalar_chunk::<f64, f64>(2, 4, &ones2, Some(&[300.0, 320.0, 350.0]), true, 1, 1)
+            .unwrap();
+        assert_eq!(acc_ooo_mid.levels_accumulated(), 6);
+
+        // 5. Merge of coalesced [0,4) (trailing all-NaN) with [4,6) starting at 300 must reject.
+        let mut left = make_half(1, 6, false);
+        left.update_scalar_chunk::<f64, f64>(0, 2, &ones2, Some(&p_a), true, 1, 1)
+            .unwrap();
+        left.update_scalar_chunk::<f64, f64>(2, 4, &ones2, Some(&p_nan), true, 1, 1)
+            .unwrap();
+        let mut right = make_half(1, 6, false);
+        right
+            .update_scalar_chunk::<f64, f64>(4, 6, &ones2, Some(&p_c_eq), true, 1, 1)
+            .unwrap();
+        assert!(matches!(
+            left.merge(&right),
+            Err(FullposError::InvalidArgument(_))
+        ));
+    }
 }

@@ -2637,90 +2637,118 @@ impl ChunkSeamMut<'_> {
 
 #[derive(Debug, Clone)]
 enum SpanBoundary {
-    Scalar(f64),
-    PerCol(Vec<f64>),
+    Scalar { val: f64, at_edge: bool },
+    PerCol { vals: Vec<f64>, at_edge: Vec<u8> },
 }
+
+const NAN_SPAN_BOUNDARY: SpanBoundary = SpanBoundary::Scalar {
+    val: f64::NAN,
+    at_edge: false,
+};
 
 impl SpanBoundary {
     #[inline]
-    fn get(&self, j: usize) -> f64 {
+    fn get_with_edge(&self, j: usize) -> (f64, bool) {
         match self {
-            Self::Scalar(v) => *v,
-            Self::PerCol(v) => v[j],
+            Self::Scalar { val, at_edge } => (*val, *at_edge),
+            Self::PerCol { vals, at_edge } => (vals[j], at_edge[j] != 0),
         }
     }
 
     #[inline]
     fn heap_bytes(&self) -> u64 {
         match self {
-            Self::Scalar(_) => 0,
-            Self::PerCol(v) => (v.len() as u64).saturating_mul(std::mem::size_of::<f64>() as u64),
+            Self::Scalar { .. } => 0,
+            Self::PerCol { vals, at_edge } => (vals.len() as u64)
+                .saturating_mul(std::mem::size_of::<f64>() as u64)
+                .saturating_add(at_edge.len() as u64),
         }
     }
 }
 
-fn merge_boundary_prefer_left(left: SpanBoundary, right: SpanBoundary) -> SpanBoundary {
-    match (left, right) {
-        (SpanBoundary::Scalar(l), SpanBoundary::Scalar(r)) => {
-            SpanBoundary::Scalar(if l.is_finite() { l } else { r })
-        }
-        (SpanBoundary::Scalar(l), SpanBoundary::PerCol(r)) => {
-            if l.is_finite() {
-                SpanBoundary::Scalar(l)
+/// Merge two boundaries when coalescing adjacent spans, preferring `primary`.
+///
+/// Any value taken from `primary` preserves its outer-edge provenance. Any
+/// value that must fall back to `fallback` lies strictly inside the coalesced
+/// span, so its outer-edge flag is cleared to `false`/`0`.
+fn merge_boundary(primary: SpanBoundary, fallback: SpanBoundary) -> SpanBoundary {
+    match (primary, fallback) {
+        (
+            SpanBoundary::Scalar {
+                val: p,
+                at_edge: pe,
+            },
+            SpanBoundary::Scalar { val: f, .. },
+        ) => {
+            if p.is_finite() {
+                SpanBoundary::Scalar {
+                    val: p,
+                    at_edge: pe,
+                }
             } else {
-                SpanBoundary::PerCol(r)
+                SpanBoundary::Scalar {
+                    val: f,
+                    at_edge: false,
+                }
             }
         }
-        (SpanBoundary::PerCol(mut l), SpanBoundary::Scalar(r)) => {
-            if r.is_finite() {
-                for v in &mut l {
-                    if !v.is_finite() {
-                        *v = r;
+        (
+            SpanBoundary::Scalar {
+                val: p,
+                at_edge: pe,
+            },
+            SpanBoundary::PerCol { vals: f, .. },
+        ) => {
+            if p.is_finite() {
+                SpanBoundary::Scalar {
+                    val: p,
+                    at_edge: pe,
+                }
+            } else {
+                let len = f.len();
+                SpanBoundary::PerCol {
+                    vals: f,
+                    at_edge: vec![0_u8; len],
+                }
+            }
+        }
+        (
+            SpanBoundary::PerCol {
+                vals: mut p,
+                at_edge: mut pe,
+            },
+            SpanBoundary::Scalar { val: f, .. },
+        ) => {
+            if f.is_finite() {
+                for (pv, flag) in p.iter_mut().zip(pe.iter_mut()) {
+                    if !pv.is_finite() {
+                        *pv = f;
+                        *flag = 0;
                     }
                 }
             }
-            SpanBoundary::PerCol(l)
+            SpanBoundary::PerCol {
+                vals: p,
+                at_edge: pe,
+            }
         }
-        (SpanBoundary::PerCol(mut l), SpanBoundary::PerCol(r)) => {
-            for (lv, &rv) in l.iter_mut().zip(r.iter()) {
-                if !lv.is_finite() {
-                    *lv = rv;
+        (
+            SpanBoundary::PerCol {
+                vals: mut p,
+                at_edge: mut pe,
+            },
+            SpanBoundary::PerCol { vals: f, .. },
+        ) => {
+            for ((pv, flag), &fv) in p.iter_mut().zip(pe.iter_mut()).zip(f.iter()) {
+                if !pv.is_finite() {
+                    *pv = fv;
+                    *flag = 0;
                 }
             }
-            SpanBoundary::PerCol(l)
-        }
-    }
-}
-
-fn merge_boundary_prefer_right(left: SpanBoundary, right: SpanBoundary) -> SpanBoundary {
-    match (left, right) {
-        (SpanBoundary::Scalar(l), SpanBoundary::Scalar(r)) => {
-            SpanBoundary::Scalar(if r.is_finite() { r } else { l })
-        }
-        (SpanBoundary::PerCol(l), SpanBoundary::Scalar(r)) => {
-            if r.is_finite() {
-                SpanBoundary::Scalar(r)
-            } else {
-                SpanBoundary::PerCol(l)
+            SpanBoundary::PerCol {
+                vals: p,
+                at_edge: pe,
             }
-        }
-        (SpanBoundary::Scalar(l), SpanBoundary::PerCol(mut r)) => {
-            if l.is_finite() {
-                for v in &mut r {
-                    if !v.is_finite() {
-                        *v = l;
-                    }
-                }
-            }
-            SpanBoundary::PerCol(r)
-        }
-        (SpanBoundary::PerCol(l), SpanBoundary::PerCol(mut r)) => {
-            for (&lv, rv) in l.iter().zip(r.iter_mut()) {
-                if !rv.is_finite() {
-                    *rv = lv;
-                }
-            }
-            SpanBoundary::PerCol(r)
         }
     }
 }
@@ -2729,7 +2757,7 @@ fn merge_boundary_prefer_right(left: SpanBoundary, right: SpanBoundary) -> SpanB
 fn check_half_seam_values(
     left_v: f64,
     right_v: f64,
-    adjacent: bool,
+    allow_equal: bool,
     reversed: bool,
     left_stop: usize,
     right_start: usize,
@@ -2738,12 +2766,12 @@ fn check_half_seam_values(
         return Ok(());
     }
     let bad = if !reversed {
-        if adjacent {
+        if allow_equal {
             left_v > right_v
         } else {
             left_v >= right_v
         }
-    } else if adjacent {
+    } else if allow_equal {
         left_v < right_v
     } else {
         left_v <= right_v
@@ -2767,6 +2795,10 @@ pub(crate) struct HalfPressureSpan {
 
 impl HalfPressureSpan {
     /// Extract the first and last finite half-level pressures for `[k_start, k_stop)`.
+    ///
+    /// Tracks whether each boundary value came directly from the span's outer
+    /// interface (`k_start` for `lo`, `k_stop` for `hi`) so equal pressures on
+    /// distinct interfaces are rejected even when spans are adjacent.
     pub(crate) fn extract(
         k_start: usize,
         k_stop: usize,
@@ -2778,26 +2810,36 @@ impl HalfPressureSpan {
     ) -> Self {
         if p_is_1d {
             let mut lo_v = f64::NAN;
+            let mut lo_edge = false;
             for k in 0..n_half {
                 let v = p_s.get_f64(k);
                 if v.is_finite() {
                     lo_v = v;
+                    lo_edge = k == 0;
                     break;
                 }
             }
             let mut hi_v = f64::NAN;
+            let mut hi_edge = false;
             for k in (0..n_half).rev() {
                 let v = p_s.get_f64(k);
                 if v.is_finite() {
                     hi_v = v;
+                    hi_edge = k == n_half - 1;
                     break;
                 }
             }
             return Self {
                 k_start,
                 k_stop,
-                lo: SpanBoundary::Scalar(lo_v),
-                hi: SpanBoundary::Scalar(hi_v),
+                lo: SpanBoundary::Scalar {
+                    val: lo_v,
+                    at_edge: lo_edge,
+                },
+                hi: SpanBoundary::Scalar {
+                    val: hi_v,
+                    at_edge: hi_edge,
+                },
             };
         }
 
@@ -2806,19 +2848,28 @@ impl HalfPressureSpan {
             return Self {
                 k_start,
                 k_stop,
-                lo: SpanBoundary::PerCol(Vec::new()),
-                hi: SpanBoundary::PerCol(Vec::new()),
+                lo: SpanBoundary::PerCol {
+                    vals: Vec::new(),
+                    at_edge: Vec::new(),
+                },
+                hi: SpanBoundary::PerCol {
+                    vals: Vec::new(),
+                    at_edge: Vec::new(),
+                },
             };
         }
 
         let mut lo_vec = vec![f64::NAN; ncol];
         let mut hi_vec = vec![f64::NAN; ncol];
+        let mut lo_edge = vec![0_u8; ncol];
+        let mut hi_edge = vec![0_u8; ncol];
         if n_inner == 1 {
             for j in 0..ncol {
                 let base = j * n_half;
                 let v0 = p_s.get_f64(base);
                 if v0.is_finite() {
                     lo_vec[j] = v0;
+                    lo_edge[j] = 1;
                 } else {
                     for k in 1..n_half {
                         let v = p_s.get_f64(base + k);
@@ -2831,6 +2882,7 @@ impl HalfPressureSpan {
                 let v_last = p_s.get_f64(base + n_half - 1);
                 if v_last.is_finite() {
                     hi_vec[j] = v_last;
+                    hi_edge[j] = 1;
                 } else {
                     for k in (0..n_half - 1).rev() {
                         let v = p_s.get_f64(base + k);
@@ -2851,10 +2903,18 @@ impl HalfPressureSpan {
                 for i in 0..n_inner {
                     let v0 = p_s.get_f64(p_base + i);
                     lo_vec[c_base + i] = v0;
-                    any_lo_nan |= !v0.is_finite();
+                    if v0.is_finite() {
+                        lo_edge[c_base + i] = 1;
+                    } else {
+                        any_lo_nan = true;
+                    }
                     let vl = p_s.get_f64(last_off + i);
                     hi_vec[c_base + i] = vl;
-                    any_hi_nan |= !vl.is_finite();
+                    if vl.is_finite() {
+                        hi_edge[c_base + i] = 1;
+                    } else {
+                        any_hi_nan = true;
+                    }
                 }
                 if any_lo_nan {
                     for k in 1..n_half {
@@ -2900,23 +2960,29 @@ impl HalfPressureSpan {
         Self {
             k_start,
             k_stop,
-            lo: SpanBoundary::PerCol(lo_vec),
-            hi: SpanBoundary::PerCol(hi_vec),
+            lo: SpanBoundary::PerCol {
+                vals: lo_vec,
+                at_edge: lo_edge,
+            },
+            hi: SpanBoundary::PerCol {
+                vals: hi_vec,
+                at_edge: hi_edge,
+            },
         }
     }
 
     fn coalesce_right(&mut self, right: Self) {
         self.k_stop = right.k_stop;
-        let old_lo = std::mem::replace(&mut self.lo, SpanBoundary::Scalar(f64::NAN));
-        let old_hi = std::mem::replace(&mut self.hi, SpanBoundary::Scalar(f64::NAN));
-        self.lo = merge_boundary_prefer_left(old_lo, right.lo);
-        self.hi = merge_boundary_prefer_right(old_hi, right.hi);
+        let old_lo = std::mem::replace(&mut self.lo, NAN_SPAN_BOUNDARY);
+        let old_hi = std::mem::replace(&mut self.hi, NAN_SPAN_BOUNDARY);
+        self.lo = merge_boundary(old_lo, right.lo);
+        self.hi = merge_boundary(right.hi, old_hi);
     }
 }
 
 fn find_earlier_finite_hi(earlier: &[&HalfPressureSpan], j: usize) -> Option<(f64, usize)> {
     for span in earlier.iter().rev() {
-        let v = span.hi.get(j);
+        let (v, _) = span.hi.get_with_edge(j);
         if v.is_finite() {
             return Some((v, span.k_stop));
         }
@@ -2926,7 +2992,7 @@ fn find_earlier_finite_hi(earlier: &[&HalfPressureSpan], j: usize) -> Option<(f6
 
 fn find_later_finite_lo(later: &[HalfPressureSpan], j: usize) -> Option<(f64, usize)> {
     for span in later {
-        let v = span.lo.get(j);
+        let (v, _) = span.lo.get_with_edge(j);
         if v.is_finite() {
             return Some((v, span.k_start));
         }
@@ -2943,9 +3009,19 @@ fn validate_left_neighbor(
 ) -> Result<()> {
     let adjacent = left.k_stop == right.k_start;
     match (&left.hi, &right.lo) {
-        (SpanBoundary::Scalar(lv), SpanBoundary::Scalar(rv)) => {
+        (
+            SpanBoundary::Scalar {
+                val: lv,
+                at_edge: le,
+            },
+            SpanBoundary::Scalar {
+                val: rv,
+                at_edge: re,
+            },
+        ) => {
             if lv.is_finite() {
-                check_half_seam_values(*lv, *rv, adjacent, reversed, left.k_stop, right.k_start)
+                let allow_equal = adjacent && *le && *re;
+                check_half_seam_values(*lv, *rv, allow_equal, reversed, left.k_stop, right.k_start)
             } else if rv.is_finite() {
                 if let Some((ev, estop)) = find_earlier_finite_hi(earlier, 0) {
                     check_half_seam_values(ev, *rv, false, reversed, estop, right.k_start)?;
@@ -2957,13 +3033,21 @@ fn validate_left_neighbor(
         }
         _ => {
             for j in 0..ncol {
-                let rv = right.lo.get(j);
+                let (rv, re) = right.lo.get_with_edge(j);
                 if !rv.is_finite() {
                     continue;
                 }
-                let lv = left.hi.get(j);
+                let (lv, le) = left.hi.get_with_edge(j);
                 if lv.is_finite() {
-                    check_half_seam_values(lv, rv, adjacent, reversed, left.k_stop, right.k_start)?;
+                    let allow_equal = adjacent && le && re;
+                    check_half_seam_values(
+                        lv,
+                        rv,
+                        allow_equal,
+                        reversed,
+                        left.k_stop,
+                        right.k_start,
+                    )?;
                 } else if let Some((ev, estop)) = find_earlier_finite_hi(earlier, j) {
                     check_half_seam_values(ev, rv, false, reversed, estop, right.k_start)?;
                 }
@@ -2982,9 +3066,19 @@ fn validate_right_neighbor(
 ) -> Result<()> {
     let adjacent = left.k_stop == right.k_start;
     match (&left.hi, &right.lo) {
-        (SpanBoundary::Scalar(lv), SpanBoundary::Scalar(rv)) => {
+        (
+            SpanBoundary::Scalar {
+                val: lv,
+                at_edge: le,
+            },
+            SpanBoundary::Scalar {
+                val: rv,
+                at_edge: re,
+            },
+        ) => {
             if rv.is_finite() {
-                check_half_seam_values(*lv, *rv, adjacent, reversed, left.k_stop, right.k_start)
+                let allow_equal = adjacent && *le && *re;
+                check_half_seam_values(*lv, *rv, allow_equal, reversed, left.k_stop, right.k_start)
             } else if lv.is_finite() {
                 if let Some((nv, nstart)) = find_later_finite_lo(later, 0) {
                     check_half_seam_values(*lv, nv, false, reversed, left.k_stop, nstart)?;
@@ -2996,13 +3090,21 @@ fn validate_right_neighbor(
         }
         _ => {
             for j in 0..ncol {
-                let lv = left.hi.get(j);
+                let (lv, le) = left.hi.get_with_edge(j);
                 if !lv.is_finite() {
                     continue;
                 }
-                let rv = right.lo.get(j);
+                let (rv, re) = right.lo.get_with_edge(j);
                 if rv.is_finite() {
-                    check_half_seam_values(lv, rv, adjacent, reversed, left.k_stop, right.k_start)?;
+                    let allow_equal = adjacent && le && re;
+                    check_half_seam_values(
+                        lv,
+                        rv,
+                        allow_equal,
+                        reversed,
+                        left.k_stop,
+                        right.k_start,
+                    )?;
                 } else if let Some((nv, nstart)) = find_later_finite_lo(later, j) {
                     check_half_seam_values(lv, nv, false, reversed, left.k_stop, nstart)?;
                 }
