@@ -1216,7 +1216,7 @@ impl SpectralPlan {
     /// Pooled wind `VDTUV` + `LEINV` + `ASRE1B` writing `[U, V]` into a flat `fourier_by_m` slab.
     fn vordiv_leinv_chunk_flat(
         &self,
-        vorticity: FloatSliceRef<'_>,
+        vorticity: Option<FloatSliceRef<'_>>,
         divergence: FloatSliceRef<'_>,
         cnt: usize,
         fourier_by_m: &mut SegmentPool<Complex64>,
@@ -1255,7 +1255,7 @@ impl SpectralPlan {
     fn scalar_wind_leinv_chunk_flat(
         &self,
         scalars: FloatSliceRef<'_>,
-        vorticity: FloatSliceRef<'_>,
+        vorticity: Option<FloatSliceRef<'_>>,
         divergence: FloatSliceRef<'_>,
         cnt: usize,
         fourier_by_m: &mut SegmentPool<Complex64>,
@@ -2914,15 +2914,9 @@ impl SpectralPlan {
         Ok(out)
     }
 
-    /// Pooled concrete-`f64` inverse wind synthesis from spectral `(vorticity, divergence)`
-    /// `(nvordiv, nspec2)` writing separate grid-point `(out_u, out_v)` buffers `(nvordiv, npoints)`.
-    ///
-    /// Executes `VDTUV` up to degree `trunc + 1` (coupling `n` and `n +/- 1`),
-    /// hemispheric `LEINV`, and fused `FSC` (`1 / (RA * cos(lat))`) + `FTINV` in
-    /// bounded field chunks reusing `ws`.
-    pub fn vordiv_synthesis_into_with_workspace(
+    pub(crate) fn vordiv_synthesis_opt_vor_into_with_workspace(
         &self,
-        vorticity: FloatSliceRef<'_>,
+        vorticity: Option<FloatSliceRef<'_>>,
         divergence: FloatSliceRef<'_>,
         nvordiv: usize,
         mut out_u: FloatSliceMut<'_>,
@@ -2943,19 +2937,26 @@ impl SpectralPlan {
             ))
         })?;
 
-        if !matches!(
-            (vorticity, divergence),
-            (FloatSliceRef::F32(_), FloatSliceRef::F32(_))
-                | (FloatSliceRef::F64(_), FloatSliceRef::F64(_))
-        ) {
-            return Err(FullposError::InvalidArgument(
-                "vorticity and divergence must share matching float precision".to_string(),
-            ));
-        }
-        if vorticity.len() != expected_spec || divergence.len() != expected_spec {
+        if let Some(vor) = vorticity {
+            if !matches!(
+                (vor, divergence),
+                (FloatSliceRef::F32(_), FloatSliceRef::F32(_))
+                    | (FloatSliceRef::F64(_), FloatSliceRef::F64(_))
+            ) {
+                return Err(FullposError::InvalidArgument(
+                    "vorticity and divergence must share matching float precision".to_string(),
+                ));
+            }
+            if vor.len() != expected_spec || divergence.len() != expected_spec {
+                return Err(FullposError::dim_mismatch(
+                    format!("{expected_spec} spectral values per vorticity/divergence"),
+                    format!("vor={}, div={}", vor.len(), divergence.len()),
+                ));
+            }
+        } else if divergence.len() != expected_spec {
             return Err(FullposError::dim_mismatch(
-                format!("{expected_spec} spectral values per vorticity/divergence"),
-                format!("vor={}, div={}", vorticity.len(), divergence.len()),
+                format!("{expected_spec} spectral values for divergence"),
+                format!("div={}", divergence.len()),
             ));
         }
         if out_u.len() != expected_uv_half || out_v.len() != expected_uv_half {
@@ -2974,7 +2975,7 @@ impl SpectralPlan {
             let p1 = (p0 + pair_chunk).min(nvordiv);
             let cnt = p1 - p0;
             self.vordiv_leinv_chunk_flat(
-                vorticity.subslice(p0 * nspec2, p1 * nspec2),
+                vorticity.map(|v| v.subslice(p0 * nspec2, p1 * nspec2)),
                 divergence.subslice(p0 * nspec2, p1 * nspec2),
                 cnt,
                 &mut ws.fourier_by_m,
@@ -3009,15 +3010,37 @@ impl SpectralPlan {
         Ok(())
     }
 
-    /// Fused pooled concrete-`f64` inverse transform synthesizing scalar fields and
-    /// `(vorticity, divergence) -> (u, v)` winds in a single wavenumber sweep and a single
-    /// multi-target inverse FFT pass.
+    /// Pooled concrete-`f64` inverse wind synthesis from spectral `(vorticity, divergence)`
+    /// `(nvordiv, nspec2)` writing separate grid-point `(out_u, out_v)` buffers `(nvordiv, npoints)`.
+    ///
+    /// Executes `VDTUV` up to degree `trunc + 1` (coupling `n` and `n +/- 1`),
+    /// hemispheric `LEINV`, and fused `FSC` (`1 / (RA * cos(lat))`) + `FTINV` in
+    /// bounded field chunks reusing `ws`.
+    pub fn vordiv_synthesis_into_with_workspace(
+        &self,
+        vorticity: FloatSliceRef<'_>,
+        divergence: FloatSliceRef<'_>,
+        nvordiv: usize,
+        out_u: FloatSliceMut<'_>,
+        out_v: FloatSliceMut<'_>,
+        ws: &mut SpectralWorkspace,
+    ) -> Result<()> {
+        self.vordiv_synthesis_opt_vor_into_with_workspace(
+            Some(vorticity),
+            divergence,
+            nvordiv,
+            out_u,
+            out_v,
+            ws,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn inv_trans_scalar_wind_into_with_workspace(
+    pub(crate) fn inv_trans_scalar_wind_opt_vor_into_with_workspace(
         &self,
         scalars: FloatSliceRef<'_>,
         n_scalars: usize,
-        vorticity: FloatSliceRef<'_>,
+        vorticity: Option<FloatSliceRef<'_>>,
         divergence: FloatSliceRef<'_>,
         n_winds: usize,
         mut out_scalars: FloatSliceMut<'_>,
@@ -3061,19 +3084,26 @@ impl SpectralPlan {
                 format!("{} scalar grid points", out_scalars.len()),
             ));
         }
-        if !matches!(
-            (vorticity, divergence),
-            (FloatSliceRef::F32(_), FloatSliceRef::F32(_))
-                | (FloatSliceRef::F64(_), FloatSliceRef::F64(_))
-        ) {
-            return Err(FullposError::InvalidArgument(
-                "vorticity and divergence must share matching float precision".to_string(),
-            ));
-        }
-        if vorticity.len() != expected_wind_spec || divergence.len() != expected_wind_spec {
+        if let Some(vor) = vorticity {
+            if !matches!(
+                (vor, divergence),
+                (FloatSliceRef::F32(_), FloatSliceRef::F32(_))
+                    | (FloatSliceRef::F64(_), FloatSliceRef::F64(_))
+            ) {
+                return Err(FullposError::InvalidArgument(
+                    "vorticity and divergence must share matching float precision".to_string(),
+                ));
+            }
+            if vor.len() != expected_wind_spec || divergence.len() != expected_wind_spec {
+                return Err(FullposError::dim_mismatch(
+                    format!("{expected_wind_spec} wind spectral values per component"),
+                    format!("vor={}, div={}", vor.len(), divergence.len()),
+                ));
+            }
+        } else if divergence.len() != expected_wind_spec {
             return Err(FullposError::dim_mismatch(
-                format!("{expected_wind_spec} wind spectral values per component"),
-                format!("vor={}, div={}", vorticity.len(), divergence.len()),
+                format!("{expected_wind_spec} wind spectral values for divergence"),
+                format!("div={}", divergence.len()),
             ));
         }
         if out_u.len() != expected_wind_gp || out_v.len() != expected_wind_gp {
@@ -3092,7 +3122,7 @@ impl SpectralPlan {
                 let cnt = p1 - p0;
                 self.scalar_wind_leinv_chunk_flat(
                     scalars.subslice(p0 * nspec2, p1 * nspec2),
-                    vorticity.subslice(p0 * nspec2, p1 * nspec2),
+                    vorticity.map(|v| v.subslice(p0 * nspec2, p1 * nspec2)),
                     divergence.subslice(p0 * nspec2, p1 * nspec2),
                     cnt,
                     &mut ws.fourier_by_m,
@@ -3142,8 +3172,8 @@ impl SpectralPlan {
             )?;
         }
         if n_winds > paired {
-            self.vordiv_synthesis_into_with_workspace(
-                vorticity.subslice(paired * nspec2, n_winds * nspec2),
+            self.vordiv_synthesis_opt_vor_into_with_workspace(
+                vorticity.map(|v| v.subslice(paired * nspec2, n_winds * nspec2)),
                 divergence.subslice(paired * nspec2, n_winds * nspec2),
                 n_winds - paired,
                 out_u.subslice_mut(paired * npoints, n_winds * npoints),
@@ -3152,6 +3182,35 @@ impl SpectralPlan {
             )?;
         }
         Ok(())
+    }
+
+    /// Fused pooled concrete-`f64` inverse transform synthesizing scalar fields and
+    /// `(vorticity, divergence) -> (u, v)` winds in a single wavenumber sweep and a single
+    /// multi-target inverse FFT pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inv_trans_scalar_wind_into_with_workspace(
+        &self,
+        scalars: FloatSliceRef<'_>,
+        n_scalars: usize,
+        vorticity: FloatSliceRef<'_>,
+        divergence: FloatSliceRef<'_>,
+        n_winds: usize,
+        out_scalars: FloatSliceMut<'_>,
+        out_u: FloatSliceMut<'_>,
+        out_v: FloatSliceMut<'_>,
+        ws: &mut SpectralWorkspace,
+    ) -> Result<()> {
+        self.inv_trans_scalar_wind_opt_vor_into_with_workspace(
+            scalars,
+            n_scalars,
+            Some(vorticity),
+            divergence,
+            n_winds,
+            out_scalars,
+            out_u,
+            out_v,
+            ws,
+        )
     }
 
     /// Concrete non-generic fused scalar+wind inverse transform allocating a transient

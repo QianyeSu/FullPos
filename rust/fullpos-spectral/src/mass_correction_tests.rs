@@ -396,3 +396,239 @@ fn gpmasscor_rejects_degenerate_weights_and_negative_pressure() {
     assert!(res_empty.ps_corrected.is_empty());
     assert!(res_empty.weights.as_ref().is_some_and(Vec::is_empty));
 }
+
+#[test]
+fn poisson_and_flux_divergence_chunked_workspace_and_fused_parity() {
+    let grid = GaussianGridSpec::regular(16, 32).unwrap();
+    let trunc = 10_usize;
+    let plan = SpectralPlan::build(grid, trunc).unwrap();
+    let npoints = plan.geometry.grid.npoints;
+    let nspec2 = plan.geometry.nspec2;
+    let nfld = 5_usize;
+    let constants = MassCorrectionConstants {
+        earth_radius_m: 6_371_000.0_f64,
+        ..MassCorrectionConstants::default()
+    };
+
+    let mut rhs = vec![0.0_f64; nfld * npoints];
+    let mut flux_u = vec![0.0_f64; nfld * npoints];
+    let mut flux_v = vec![0.0_f64; nfld * npoints];
+    for f in 0..nfld {
+        let phase = (f as f64 + 1.0) * 0.37;
+        for (jgl, &nlon) in plan.geometry.grid.nloen.iter().enumerate() {
+            let mu = plan.quadrature.mu[jgl];
+            let cos_lat = (1.0 - mu * mu).max(0.0).sqrt();
+            let row = plan.geometry.grid.row_offsets[jgl];
+            for jlon in 0..nlon {
+                let lon = std::f64::consts::TAU * (jlon as f64) / (nlon as f64);
+                let idx = f * npoints + row + jlon;
+                rhs[idx] = 0.4 * (f as f64 + 1.0)
+                    + (1.2 + 0.1 * f as f64) * mu
+                    + cos_lat * (2.0 * lon + phase).cos()
+                    + 0.5 * (3.0 * mu * mu - 1.0) * (lon - phase).sin();
+                flux_u[idx] = cos_lat * (lon + phase).sin() + 0.3 * mu * (2.0 * lon).cos();
+                flux_v[idx] = -0.7 * cos_lat * (2.0 * lon - phase).cos() + 0.2 * mu;
+            }
+        }
+    }
+
+    // nfld == 0 edge case for both routines.
+    let empty_p = plan
+        .solve_spherical_poisson::<f64>(&[], 0, true, &constants)
+        .unwrap();
+    assert_eq!(empty_p.nfld, 0);
+    assert!(empty_p.chi.as_ref().is_some_and(Vec::is_empty));
+    assert!(empty_p.grad_chi_u.is_empty());
+    assert!(empty_p.grad_chi_v.is_empty());
+    let empty_d = plan
+        .spectral_flux_divergence::<f64>(&[], &[], 0, &constants)
+        .unwrap();
+    assert!(empty_d.is_empty());
+
+    let run_poisson = |max_chunk: usize, include_chi: bool| {
+        crate::with_runtime_config(
+            |cfg| cfg.max_fields_per_chunk = max_chunk,
+            || {
+                plan.solve_spherical_poisson(&rhs, nfld, include_chi, &constants)
+                    .unwrap()
+            },
+        )
+    };
+    let ref_fused = run_poisson(16, true);
+    let chunked_fused = run_poisson(2, true);
+    let chunked_grad_only = run_poisson(2, false);
+    assert!(chunked_grad_only.chi.is_none());
+
+    let assert_close = |label: &str, a: &[f64], b: &[f64]| {
+        assert_eq!(a.len(), b.len(), "{label}: len mismatch");
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            let diff = (x - y).abs();
+            let tol = 1e-12_f64 + 1e-11_f64 * y.abs();
+            assert!(
+                diff <= tol,
+                "{label}[{i}]: got={x}, ref={y}, diff={diff:e}, tol={tol:e}"
+            );
+        }
+    };
+
+    assert_close(
+        "poisson chunked chi",
+        chunked_fused.chi.as_deref().unwrap(),
+        ref_fused.chi.as_deref().unwrap(),
+    );
+    assert_close(
+        "poisson chunked grad_u",
+        &chunked_fused.grad_chi_u,
+        &ref_fused.grad_chi_u,
+    );
+    assert_close(
+        "poisson chunked grad_v",
+        &chunked_fused.grad_chi_v,
+        &ref_fused.grad_chi_v,
+    );
+    assert_close(
+        "poisson fused vs grad-only u",
+        &chunked_grad_only.grad_chi_u,
+        &ref_fused.grad_chi_u,
+    );
+    assert_close(
+        "poisson fused vs grad-only v",
+        &chunked_grad_only.grad_chi_v,
+        &ref_fused.grad_chi_v,
+    );
+
+    // f32 fused vs grad-only parity.
+    let rhs_f32: Vec<f32> = rhs.iter().map(|&v| v as f32).collect();
+    let p_f32_fused = crate::with_runtime_config(
+        |cfg| cfg.max_fields_per_chunk = 2,
+        || {
+            plan.solve_spherical_poisson(&rhs_f32, nfld, true, &constants)
+                .unwrap()
+        },
+    );
+    let p_f32_grad = crate::with_runtime_config(
+        |cfg| cfg.max_fields_per_chunk = 2,
+        || {
+            plan.solve_spherical_poisson(&rhs_f32, nfld, false, &constants)
+                .unwrap()
+        },
+    );
+    for i in 0..nfld * npoints {
+        assert!((p_f32_fused.grad_chi_u[i] - p_f32_grad.grad_chi_u[i]).abs() <= 1e-5);
+        assert!((p_f32_fused.grad_chi_v[i] - p_f32_grad.grad_chi_v[i]).abs() <= 1e-5);
+    }
+
+    // Divergence-only spectral_flux_divergence vs full uv_to_vordiv + synthesis reference.
+    let mut ref_vor = vec![0.0_f64; nfld * nspec2];
+    let mut ref_div_spec = vec![0.0_f64; nfld * nspec2];
+    plan.uv_to_vordiv_spectral_into(
+        &flux_u,
+        &flux_v,
+        nfld,
+        MapFactor::Uniform,
+        &mut ref_vor,
+        &mut ref_div_spec,
+    )
+    .unwrap();
+    let inv_s = 1.0_f64 / constants.radius_scale();
+    for v in &mut ref_div_spec {
+        *v *= inv_s;
+    }
+    let mut ref_div_gp = vec![0.0_f64; nfld * npoints];
+    plan.synthesis_into(&ref_div_spec, nfld, &mut ref_div_gp)
+        .unwrap();
+
+    let chunked_div = crate::with_runtime_config(
+        |cfg| cfg.max_fields_per_chunk = 2,
+        || {
+            plan.spectral_flux_divergence(&flux_u, &flux_v, nfld, &constants)
+                .unwrap()
+        },
+    );
+    assert_close("flux_divergence chunked vs ref", &chunked_div, &ref_div_gp);
+}
+
+#[test]
+fn weighted_gpmasscor_single_field_parallel_matches_sequential() {
+    // npoints = 192 * 384 = 73_728 > CHUNK (65_536), exercising multi-chunk nfld == 1 parallelism.
+    let grid = GaussianGridSpec::regular(192, 384).unwrap();
+    let plan = SpectralPlan::build(grid, 31).unwrap();
+    let npoints = plan.geometry.grid.npoints;
+    assert!(npoints > 65_536);
+    let constants = MassCorrectionConstants::default();
+
+    let mut lnsp = vec![0.0_f64; npoints];
+    let mut orog = vec![0.0_f64; npoints];
+    for (jgl, &nlon) in plan.geometry.grid.nloen.iter().enumerate() {
+        let mu = plan.quadrature.mu[jgl];
+        let cos_lat = (1.0 - mu * mu).max(0.0).sqrt();
+        let row = plan.geometry.grid.row_offsets[jgl];
+        for jlon in 0..nlon {
+            let lon = std::f64::consts::TAU * (jlon as f64) / (nlon as f64);
+            let ps = 100_500.0 + 1_200.0 * mu + 800.0 * cos_lat * (2.0 * lon).cos();
+            lnsp[row + jlon] = ps.ln();
+            orog[row + jlon] = 9_800.0 * (0.5 + 0.5 * (3.0 * mu * mu - 1.0) * lon.sin());
+        }
+    }
+    let target_mass = 100_100.0_f64;
+
+    let run_weighted = |threads: usize, with_orog: bool| {
+        fullpos_core::thread_pool::run_with_threads(Some(threads), || {
+            plan.gpmasscor_surface_pressure(
+                &lnsp,
+                1,
+                if with_orog { Some(&orog) } else { None },
+                &[target_mass],
+                None,
+                GpmasscorMode::Weighted,
+                &constants,
+            )
+            .unwrap()
+        })
+    };
+
+    for with_orog in [true, false] {
+        let par_res = run_weighted(2, with_orog);
+        let seq_res = run_weighted(1, with_orog);
+        for i in 0..npoints {
+            assert!(
+                (par_res.lnsp_corrected[i] - seq_res.lnsp_corrected[i]).abs() <= 1e-12,
+                "with_orog={with_orog} lnsp mismatch at {i}"
+            );
+            assert!(
+                (par_res.ps_corrected[i] - seq_res.ps_corrected[i]).abs()
+                    <= 1e-12 + 1e-11 * seq_res.ps_corrected[i].abs(),
+                "with_orog={with_orog} ps mismatch at {i}"
+            );
+            assert!(
+                (par_res.delta_ps[i] - seq_res.delta_ps[i]).abs()
+                    <= 1e-12 + 1e-11 * seq_res.delta_ps[i].abs(),
+                "with_orog={with_orog} delta_ps mismatch at {i}"
+            );
+            let pw_par = par_res.weights.as_deref().unwrap()[i];
+            let pw_seq = seq_res.weights.as_deref().unwrap()[i];
+            assert!((pw_par - pw_seq).abs() <= 1e-12 + 1e-11 * pw_seq.abs());
+        }
+        assert!((par_res.max_diff_pct[0] - seq_res.max_diff_pct[0]).abs() <= 1e-11);
+        assert!((par_res.rms_diff_pct[0] - seq_res.rms_diff_pct[0]).abs() <= 1e-11);
+    }
+
+    // Verify exact error behavior on non-positive surface pressure when nfld == 1 is parallelized.
+    let err = fullpos_core::thread_pool::run_with_threads(Some(2), || {
+        plan.gpmasscor_surface_pressure(
+            &lnsp,
+            1,
+            Some(&orog),
+            &[1.0],
+            None,
+            GpmasscorMode::Weighted,
+            &constants,
+        )
+        .unwrap_err()
+    });
+    assert!(
+        err.to_string()
+            .contains("weighted GPMASSCOR produced non-positive surface pressure"),
+        "unexpected error: {err}"
+    );
+}
