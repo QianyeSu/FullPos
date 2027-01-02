@@ -17,6 +17,57 @@ use fullpos_core::{runtime_config, FullposError, FullposFloat, Result};
 
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{should_parallelize, validate_batch_and_mask};
+use crate::weights::{is_stable_renorm_wsum, RENORM_WSUM_REL_EPS};
+
+#[cold]
+#[inline(never)]
+fn is_stable_renorm_vector_uv<T: FullposFloat>(
+    wsum: f64,
+    u_src: &[T],
+    v_src: &[T],
+    mask: Option<&[bool]>,
+    cols: &[u32],
+    ws: &[f64],
+) -> bool {
+    if !wsum.is_finite() || wsum <= 0.0 {
+        return false;
+    }
+    let total_abs: f64 = ws.iter().map(|w| w.abs()).sum();
+    if total_abs.is_finite() && wsum > RENORM_WSUM_REL_EPS * total_abs {
+        return true;
+    }
+    let mut abs_wsum = 0.0_f64;
+    for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+        let c = c_u32 as usize;
+        if mask.is_none_or(|m| m[c])
+            && u_src[c].to_f64().is_finite()
+            && v_src[c].to_f64().is_finite()
+        {
+            abs_wsum += w.abs();
+        }
+    }
+    is_stable_renorm_wsum(wsum, abs_wsum)
+}
+
+#[cold]
+#[inline(never)]
+fn is_stable_renorm_vec3(wsum: f64, src_vec3: &[[f64; 3]], cols: &[u32], ws: &[f64]) -> bool {
+    if !wsum.is_finite() || wsum <= 0.0 {
+        return false;
+    }
+    let total_abs: f64 = ws.iter().map(|w| w.abs()).sum();
+    if total_abs.is_finite() && wsum > RENORM_WSUM_REL_EPS * total_abs {
+        return true;
+    }
+    let mut abs_wsum = 0.0_f64;
+    for (&c_u32, &w) in cols.iter().zip(ws.iter()) {
+        let v3 = src_vec3[c_u32 as usize];
+        if v3[0].is_finite() && v3[1].is_finite() && v3[2].is_finite() {
+            abs_wsum += w.abs();
+        }
+    }
+    is_stable_renorm_wsum(wsum, abs_wsum)
+}
 
 type TileSlices3<'a, T> = (
     usize,
@@ -864,7 +915,10 @@ fn eval_vector_csr_row_cold<T: FullposFloat>(
         let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
         return (T::from_f64(u_out), T::from_f64(v_out));
     }
-    if n_missing == cols.len() || (check_heaviest && heaviest_missing) || wsum.abs() <= 1.0e-15 {
+    if n_missing == cols.len()
+        || (check_heaviest && heaviest_missing)
+        || !is_stable_renorm_vector_uv(wsum, u_src, v_src, mask, cols, ws)
+    {
         (nan, nan)
     } else {
         let inv_w = 1.0 / wsum;
@@ -1267,7 +1321,10 @@ fn eval_vector_csr_row_cold_vec3<T: FullposFloat>(
         let v_out = acc_vx * t_basis[3] + acc_vy * t_basis[4] + acc_vz * t_basis[5];
         return (T::from_f64(u_out), T::from_f64(v_out));
     }
-    if n_missing == cols.len() || (check_heaviest && heaviest_missing) || wsum.abs() <= 1.0e-15 {
+    if n_missing == cols.len()
+        || (check_heaviest && heaviest_missing)
+        || !is_stable_renorm_vec3(wsum, src_vec3, cols, ws)
+    {
         (nan, nan)
     } else {
         let inv_w = 1.0 / wsum;
@@ -1991,5 +2048,107 @@ mod tests {
             curvilinear_rotation_angles(&lats_fwd, &lons_fwd, ny, 3, false).unwrap();
         assert!((ca_l[2 * nx + 2] - ca_ref_fwd[2 * 3]).abs() <= 1.0e-14);
         assert!((sa_l[2 * nx + 2] - sa_ref_fwd[2 * 3]).abs() <= 1.0e-14);
+    }
+
+    #[test]
+    fn vector_csr_renormalization_guards_negative_and_cancelled_wsum() {
+        // Row 0: negative remaining wsum when col 0 missing
+        // Row 1: severely cancelled positive remaining wsum when col 0 missing
+        // Row 2: well-conditioned slightly signed stencil when col 0 missing
+        // Row 3: non-negative stencil when col 0 missing
+        let row_ptr = vec![0_u64, 3, 6, 9, 11];
+        let col_idx = vec![0_u32, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1];
+        let weights = vec![
+            1.2,
+            0.1,
+            -0.3, // row 0 -> rem wsum = -0.2
+            0.5,
+            1.0,
+            -1.0 + 1.0e-12, // row 1 -> rem wsum = 1e-12, abs = 2.0
+            0.4,
+            0.8,
+            -0.2, // row 2 -> rem wsum = 0.6, abs = 1.0
+            0.4,
+            0.6, // row 3 -> rem wsum = 0.6 == abs
+        ];
+        let n_src = 3_usize;
+        let s_lats = vec![0.0_f64; n_src];
+        let s_lons = vec![0.0_f64; n_src];
+        let t_lats = vec![0.0_f64; 4];
+        let t_lons = vec![0.0_f64; 4];
+
+        // 1. Single-field unmasked NaN path (exercises eval_vector_csr_row_missing_vec3)
+        let u_nan = vec![f64::NAN, 10.0, 20.0];
+        let v_nan = vec![f64::NAN, -5.0, -15.0];
+        let (u_out_1, v_out_1) = apply_weights_csr_vector(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n_src,
+            &s_lats,
+            &s_lons,
+            &t_lats,
+            &t_lons,
+            &u_nan,
+            &v_nan,
+            1,
+            None,
+            MissingValueMode::Renormalize,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // 2. Masked path (exercises eval_vector_csr_row_missing)
+        let u_fin = vec![12.0, 10.0, 20.0];
+        let v_fin = vec![-7.0, -5.0, -15.0];
+        let mask = vec![false, true, true];
+        let (u_out_m, v_out_m) = apply_weights_csr_vector(
+            &row_ptr,
+            &col_idx,
+            &weights,
+            n_src,
+            &s_lats,
+            &s_lons,
+            &t_lats,
+            &t_lons,
+            &u_fin,
+            &v_fin,
+            1,
+            Some(&mask),
+            MissingValueMode::Renormalize,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let expected_u_signed = (0.8 * 10.0 - 0.2 * 20.0) / 0.6;
+        let expected_v_signed = (0.8 * (-5.0) - 0.2 * (-15.0)) / 0.6;
+        for (label, u_out, v_out) in [
+            ("unmasked_vec3", &u_out_1, &v_out_1),
+            ("masked", &u_out_m, &v_out_m),
+        ] {
+            assert!(
+                u_out[0].is_nan() && v_out[0].is_nan(),
+                "{label}: negative wsum must be NaN"
+            );
+            assert!(
+                u_out[1].is_nan() && v_out[1].is_nan(),
+                "{label}: cancelled wsum must be NaN"
+            );
+            assert!(
+                (u_out[2] - expected_u_signed).abs() < 1.0e-12
+                    && (v_out[2] - expected_v_signed).abs() < 1.0e-12,
+                "{label}: valid signed stencil mismatch: ({}, {})",
+                u_out[2],
+                v_out[2]
+            );
+            assert!(
+                (u_out[3] - 10.0).abs() < 1.0e-12 && (v_out[3] - (-5.0)).abs() < 1.0e-12,
+                "{label}: non-negative stencil mismatch: ({}, {})",
+                u_out[3],
+                v_out[3]
+            );
+        }
     }
 }
