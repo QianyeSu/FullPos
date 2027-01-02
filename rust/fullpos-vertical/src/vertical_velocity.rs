@@ -1738,16 +1738,9 @@ impl StreamingVerticalVelocityState {
             }
         }
 
-        let (ks, ke) = if self.cumsum.is_forward() {
-            let ks = k_start.unwrap_or_else(|| self.cumsum.steps_done());
-            let ke = k_stop.unwrap_or(ks + chunk_levels);
-            (ks, ke)
-        } else {
-            let ke = k_stop
-                .unwrap_or_else(|| self.cumsum.nlev().saturating_sub(self.cumsum.steps_done()));
-            let ks = k_start.unwrap_or_else(|| ke.saturating_sub(chunk_levels));
-            (ks, ke)
-        };
+        let (ks, ke) = self
+            .cumsum
+            .resolve_chunk_bounds(chunk_levels, k_start, k_stop)?;
         let is_first_chunk = self.cumsum.steps_done() == 0;
         let tile_w = fullpos_core::runtime_config::stream_tile_cols().max(1);
 
@@ -4755,6 +4748,240 @@ mod tests {
                     let (got2, dps2) = run_rev_chunks(&mut acc_rev, false);
                     assert_bits_eq(&got2, &got1);
                     assert_bits_eq(&dps2, &dps1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_streaming_vertical_velocity_rejects_invalid_chunk_bounds() {
+        let ak_asc = [0.0, 2000.0, 5000.0, 10_000.0, 8000.0, 2000.0, 0.0];
+        let bk_asc = [0.0, 0.0, 0.05, 0.2, 0.5, 0.8, 1.0];
+        let ak_rev: Vec<f64> = ak_asc.iter().copied().rev().collect();
+        let bk_rev: Vec<f64> = bk_asc.iter().copied().rev().collect();
+        let nlev = 6_usize;
+        let tc = ThermodynamicConstants::default();
+        let cfg = VerticalVelocityConfig {
+            output: VerticalVelocityOutput::Omega,
+            level_location: LevelLocation::Half,
+            skipna: false,
+        };
+
+        for (n_outer, n_inner) in [(4_usize, 1_usize), (2_usize, 3_usize)] {
+            let ncol = n_outer * n_inner;
+            let ps: Vec<f64> = (0..ncol).map(|j| 100_000.0 - 400.0 * (j as f64)).collect();
+            let gx: Vec<f64> = (0..ncol).map(|j| 1.0e-7 * ((j as f64) + 1.0)).collect();
+            let gy: Vec<f64> = (0..ncol).map(|j| -1.5e-7 * ((j as f64) + 0.5)).collect();
+            let div_full: Vec<f64> = (0..ncol * nlev)
+                .map(|i| 1.0e-5 * ((i as f64) * 0.37).sin())
+                .collect();
+            let u_full: Vec<f64> = (0..ncol * nlev)
+                .map(|i| 5.0 + 0.2 * ((i as f64) * 0.29).cos())
+                .collect();
+            let v_full: Vec<f64> = (0..ncol * nlev)
+                .map(|i| -3.0 + 0.3 * ((i as f64) * 0.41).sin())
+                .collect();
+            let mut ug_full = vec![0.0_f64; ncol * nlev];
+            for o in 0..n_outer {
+                for k in 0..nlev {
+                    for i in 0..n_inner {
+                        let idx = (o * nlev + k) * n_inner + i;
+                        let col = o * n_inner + i;
+                        ug_full[idx] = u_full[idx] * gx[col] + v_full[idx] * gy[col];
+                    }
+                }
+            }
+
+            let slice_chunk = |src: &[f64], ks: usize, ke: usize| -> Vec<f64> {
+                let cl = ke - ks;
+                let mut out = vec![0.0_f64; n_outer * cl * n_inner];
+                for o in 0..n_outer {
+                    let s_off = (o * nlev + ks) * n_inner;
+                    let d_off = o * cl * n_inner;
+                    out[d_off..d_off + cl * n_inner]
+                        .copy_from_slice(&src[s_off..s_off + cl * n_inner]);
+                }
+                out
+            };
+
+            for is_forward in [true, false] {
+                let (ak, bk) = if is_forward {
+                    (ak_asc.as_slice(), bk_asc.as_slice())
+                } else {
+                    (ak_rev.as_slice(), bk_rev.as_slice())
+                };
+
+                // Compute single-chunk reference surface pressure tendency.
+                let mut ref_state = StreamingVerticalVelocityState::new_hybrid(
+                    n_outer, nlev, n_inner, ak, bk, &ps, None, cfg, tc,
+                )
+                .unwrap();
+                let _ = ref_state
+                    .update_chunk(
+                        &div_full,
+                        Some(ug_full.as_slice()),
+                        None,
+                        None,
+                        nlev,
+                        Some(0),
+                        Some(nlev),
+                    )
+                    .unwrap();
+                let ref_dps = ref_state.finalize_surface_pressure_tendency().unwrap();
+
+                for use_fused in [false, true] {
+                    let mut state = StreamingVerticalVelocityState::new_hybrid(
+                        n_outer, nlev, n_inner, ak, bk, &ps, None, cfg, tc,
+                    )
+                    .unwrap();
+
+                    let call_chunk = |st: &mut StreamingVerticalVelocityState,
+                                      cl: usize,
+                                      ks: Option<usize>,
+                                      ke: Option<usize>,
+                                      div_c: &[f64],
+                                      ug_c: &[f64],
+                                      u_c: &[f64],
+                                      v_c: &[f64]|
+                     -> Result<Vec<f64>> {
+                        if use_fused {
+                            st.update_chunk_fused(
+                                div_c,
+                                FusedUGradLnps {
+                                    u: u_c,
+                                    v: v_c,
+                                    grad_lnps_x: &gx,
+                                    grad_lnps_y: &gy,
+                                },
+                                None,
+                                None,
+                                cl,
+                                ks,
+                                ke,
+                            )
+                        } else {
+                            st.update_chunk(div_c, Some(ug_c), None, None, cl, ks, ke)
+                        }
+                    };
+
+                    let div2 = slice_chunk(&div_full, 0, 2);
+                    let ug2 = slice_chunk(&ug_full, 0, 2);
+                    let u2 = slice_chunk(&u_full, 0, 2);
+                    let v2 = slice_chunk(&v_full, 0, 2);
+
+                    // Invalid initial chunks: k_start >= nlev, overflowing k_start, non-contiguous.
+                    let invalid_initial = [
+                        (Some(nlev), None),
+                        (Some(nlev), Some(nlev + 2)),
+                        (Some(nlev + 3), None),
+                        (Some(usize::MAX), None),
+                        (Some(usize::MAX - 1), None),
+                        (Some(usize::MAX), Some(2)),
+                        (Some(1), Some(3)),
+                    ];
+                    for (ks, ke) in invalid_initial {
+                        let err =
+                            call_chunk(&mut state, 2, ks, ke, &div2, &ug2, &u2, &v2).unwrap_err();
+                        assert!(
+                            matches!(err, FullposError::InvalidArgument(_)),
+                            "expected InvalidArgument for initial bounds ({ks:?}, {ke:?}), forward={is_forward}, fused={use_fused}, n_inner={n_inner}, got {err:?}"
+                        );
+                    }
+
+                    // Oversized chunk (ks + chunk_levels > nlev) before any progress.
+                    let div7 = vec![0.0_f64; ncol * (nlev + 1)];
+                    let ug7 = vec![0.0_f64; ncol * (nlev + 1)];
+                    let u7 = vec![0.0_f64; ncol * (nlev + 1)];
+                    let v7 = vec![0.0_f64; ncol * (nlev + 1)];
+                    let err_oversized =
+                        call_chunk(&mut state, nlev + 1, None, None, &div7, &ug7, &u7, &v7)
+                            .unwrap_err();
+                    assert!(matches!(err_oversized, FullposError::InvalidArgument(_)));
+
+                    // Feed first valid chunk [0, 2) (forward) or [4, 6) (reverse).
+                    let (first_ks, first_ke) = if is_forward { (0, 2) } else { (4, 6) };
+                    let d0 = slice_chunk(&div_full, first_ks, first_ke);
+                    let g0 = slice_chunk(&ug_full, first_ks, first_ke);
+                    let u0 = slice_chunk(&u_full, first_ks, first_ke);
+                    let v0 = slice_chunk(&v_full, first_ks, first_ke);
+                    let _ = call_chunk(
+                        &mut state,
+                        2,
+                        Some(first_ks),
+                        Some(first_ke),
+                        &d0,
+                        &g0,
+                        &u0,
+                        &v0,
+                    )
+                    .unwrap();
+
+                    // Mid-stream invalid chunks: oversized remaining (5 > 4), non-contiguous gap/overlap, overflowing k_start.
+                    let div5 = vec![0.0_f64; ncol * 5];
+                    let ug5 = vec![0.0_f64; ncol * 5];
+                    let u5 = vec![0.0_f64; ncol * 5];
+                    let v5 = vec![0.0_f64; ncol * 5];
+                    let err_mid_oversized =
+                        call_chunk(&mut state, 5, None, None, &div5, &ug5, &u5, &v5).unwrap_err();
+                    assert!(matches!(
+                        err_mid_oversized,
+                        FullposError::InvalidArgument(_)
+                    ));
+
+                    let mid_invalid = [
+                        (Some(first_ks), Some(first_ke)),
+                        (Some(3), Some(5)),
+                        (Some(nlev), None),
+                        (Some(usize::MAX), None),
+                    ];
+                    for (ks, ke) in mid_invalid {
+                        let err =
+                            call_chunk(&mut state, 2, ks, ke, &div2, &ug2, &u2, &v2).unwrap_err();
+                        assert!(
+                            matches!(err, FullposError::InvalidArgument(_)),
+                            "expected InvalidArgument for mid-stream bounds ({ks:?}, {ke:?}), got {err:?}"
+                        );
+                    }
+
+                    // Complete remaining valid chunks; state must be uncorrupted by rejected chunks.
+                    let rest_ranges = if is_forward {
+                        [(2, 4), (4, 6)]
+                    } else {
+                        [(2, 4), (0, 2)]
+                    };
+                    for (rks, rke) in rest_ranges {
+                        let dc = slice_chunk(&div_full, rks, rke);
+                        let gc = slice_chunk(&ug_full, rks, rke);
+                        let uc = slice_chunk(&u_full, rks, rke);
+                        let vc = slice_chunk(&v_full, rks, rke);
+                        let _ = call_chunk(&mut state, 2, Some(rks), Some(rke), &dc, &gc, &uc, &vc)
+                            .unwrap();
+                    }
+
+                    // Extra chunks after all nlev levels have been consumed (omitted and explicit bounds).
+                    for (ks, ke) in [
+                        (None, None),
+                        (Some(nlev), None),
+                        (Some(nlev), Some(nlev + 2)),
+                        (Some(0), Some(2)),
+                        (Some(usize::MAX), None),
+                    ] {
+                        let err =
+                            call_chunk(&mut state, 2, ks, ke, &div2, &ug2, &u2, &v2).unwrap_err();
+                        assert!(
+                            matches!(err, FullposError::InvalidArgument(_)),
+                            "expected InvalidArgument for extra chunk ({ks:?}, {ke:?}), got {err:?}"
+                        );
+                    }
+
+                    // Finalized result must still match reference exactly.
+                    let dps = state.finalize_surface_pressure_tendency().unwrap();
+                    for (idx, (&got, &expected)) in dps.iter().zip(ref_dps.iter()).enumerate() {
+                        assert!(
+                            (got - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+                            "dps mismatch after rejected chunks at idx={idx}: {got} vs {expected}"
+                        );
+                    }
                 }
             }
         }
