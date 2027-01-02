@@ -8,15 +8,14 @@ use std::sync::{Mutex, OnceLock};
 use fullpos_core::constants::RA;
 use fullpos_core::{HealpixGridSpec, HealpixOrder};
 use fullpos_horizontal::{global_nabla_cache, FeMesh, NablaGrid, NablaOptions};
-use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::ffi::{
-    borrow_1d, borrow_nd_c, borrow_nonneg_usize_1d, borrow_optional_bool_mask_batch,
-    coerce_contiguous, dispatch_f32_f64, extract_opt_f64, extract_req_nonneg_usize,
-    into_pyarray_1d_or_2d, is_f32_ndarray, BufBoolMask, FfiFloat,
+    borrow_1d, borrow_2d_c, borrow_nd_c, borrow_nonneg_usize_1d, borrow_optional_bool_mask_batch,
+    dispatch_f32_f64, extract_opt_f64, extract_req_nonneg_usize, into_pyarray_1d_or_2d,
+    is_f32_ndarray, Buf2D, BufBoolMask, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -63,15 +62,18 @@ fn extract_u32_2d(
     expected_cols: usize,
     name: &str,
 ) -> PyResult<Vec<u32>> {
-    let coerced = coerce_contiguous(py, obj, "uint32", false)?;
-    let arr = coerced.extract::<PyReadonlyArray2<'_, u32>>()?;
-    let shape = arr.shape();
-    if shape[1] != expected_cols {
-        return Err(PyValueError::new_err(format!(
-            "{name} must have shape (n_cells, {expected_cols}), got {shape:?}"
+    let buf = borrow_2d_c::<u32>(py, obj, name, "uint32")?;
+    let shape = buf.shape();
+    if shape.1 != expected_cols {
+        return Err(crate::dimension_err(format!(
+            "{name} must have shape (n_cells, {expected_cols}), got [{}, {}]",
+            shape.0, shape.1
         )));
     }
-    Ok(arr.as_slice()?.to_vec())
+    Ok(match buf {
+        Buf2D::Owned { data, .. } => data,
+        other => other.as_slice().to_vec(),
+    })
 }
 
 fn parse_nabla_grid(py: Python<'_>, spec: &Bound<'_, PyDict>) -> PyResult<NablaGrid> {
