@@ -354,6 +354,17 @@ impl HydroGapState {
         pending: false,
     };
 
+    /// Record a finite temperature from an underground (`lo >= ps`) layer that does not advance
+    /// hydrostatic geopotential, so a subsequent `NaN` gap above it can interpolate against this
+    /// lower neighbour.
+    #[inline]
+    pub(crate) fn record_below(&mut self, tk: f64, p_mid: f64) {
+        if !self.pending {
+            self.t_below = tk;
+            self.p_below = p_mid;
+        }
+    }
+
     /// Geopotential increment owed by the pending gap once the finite layer above is known.
     #[cold]
     #[inline(never)]
@@ -1349,7 +1360,7 @@ impl StreamingBudgetAccumulator {
                         let (lp, al) = eval_gphpre_layer_fast(
                             pt,
                             pb,
-                            is_top,
+                            is_top || pt <= 1.0e-12,
                             pt <= top_pressure,
                             top_pressure,
                         );
@@ -2350,7 +2361,13 @@ fn eval_pressure_layer_geom(
     if has_phi || !pt.is_finite() || !pb.is_finite() {
         (dp, 0.0, 0.0, 0.0)
     } else {
-        let (lp, al) = eval_gphpre_layer_fast(pt, pb, is_top, pt <= top_pressure, top_pressure);
+        let (lp, al) = eval_gphpre_layer_fast(
+            pt,
+            pb,
+            is_top || pt <= 1.0e-12,
+            pt <= top_pressure,
+            top_pressure,
+        );
         let pm = if skipna { 0.5 * (pt + pb) } else { 0.0 };
         (dp, lp, al, pm)
     }
@@ -3923,6 +3940,228 @@ mod tests {
             for &md in &got.m_dry {
                 assert!((md - (1.0 - 0.005) * 100_000.0 / tc.g).abs() < 1.0e-6);
             }
+        }
+    }
+
+    #[test]
+    fn test_budget_zero_pressure_top_after_nan_interface_parity() {
+        let tc = ThermodynamicConstants::default();
+        let cfg = BudgetConfig {
+            skipna: true,
+            ..BudgetConfig::default()
+        };
+        let ncol = 2_usize;
+        let nlev_masked = 4_usize;
+        let nlev_ref = 3_usize;
+        let phis = [1_200.0_f64, 500.0];
+
+        let p_masked_fwd = [f64::NAN, 0.0, 25_000.0, 60_000.0, 100_000.0];
+        let p_ref_fwd = [0.0, 25_000.0, 60_000.0, 100_000.0];
+        let u_c0 = [18.0, 14.0, 9.0, 4.0];
+        let u_c1 = [15.0, 11.0, 7.0, 3.0];
+        let v_c0 = [5.0, 4.0, 3.0, 1.0];
+        let v_c1 = [4.0, 3.0, 2.0, 0.5];
+        let q_c0 = [1e-5, 5e-4, 4e-3, 1.1e-2];
+        let q_c1 = [2e-5, 7e-4, 5e-3, 1.3e-2];
+        let t_c0 = [210.0, 225.0, 255.0, 288.0];
+        let t_c1 = [215.0, 232.0, 260.0, 292.0];
+
+        let build = |c0: &[f64], c1: &[f64], reversed: bool, n_inner: usize| -> Vec<f64> {
+            let n = c0.len();
+            let mut out = vec![0.0_f64; ncol * n];
+            for k in 0..n {
+                let src = if reversed { n - 1 - k } else { k };
+                if n_inner == 1 {
+                    out[k] = c0[src];
+                    out[n + k] = c1[src];
+                } else {
+                    out[k * ncol] = c0[src];
+                    out[k * ncol + 1] = c1[src];
+                }
+            }
+            out
+        };
+
+        let assert_rel = |got: &[f64], expected: &[f64], rtol: f64, label: &str| {
+            for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                let diff = (g - e).abs();
+                let tol = rtol * e.abs().max(1.0);
+                assert!(
+                    diff <= tol,
+                    "{label}[{i}]: got={g}, expected={e}, diff={diff}, tol={tol}"
+                );
+            }
+        };
+
+        for reversed in [false, true] {
+            // Reference 3-level column without the masked NaN top interface.
+            let p_ref_1d: Vec<f64> = if reversed {
+                p_ref_fwd.iter().copied().rev().collect()
+            } else {
+                p_ref_fwd.to_vec()
+            };
+            let u_ref = build(&u_c0[1..], &u_c1[1..], reversed, 1);
+            let v_ref = build(&v_c0[1..], &v_c1[1..], reversed, 1);
+            let q_ref = build(&q_c0[1..], &q_c1[1..], reversed, 1);
+            let t_ref = build(&t_c0[1..], &t_c1[1..], reversed, 1);
+            let mut acc_ref = StreamingBudgetAccumulator::new_pressure(
+                ncol,
+                nlev_ref,
+                reversed,
+                Some(&phis),
+                tc,
+                cfg,
+            )
+            .unwrap();
+            acc_ref
+                .update_pressure_chunk::<f64, f64, f64>(
+                    0, nlev_ref, &u_ref, &v_ref, &q_ref, &t_ref, &p_ref_1d, true, None, ncol, 1,
+                )
+                .unwrap();
+            let expected = acc_ref.finalize().unwrap();
+
+            let p_1d: Vec<f64> = if reversed {
+                p_masked_fwd.iter().copied().rev().collect()
+            } else {
+                p_masked_fwd.to_vec()
+            };
+
+            // Test 1D (n_inner=1) and strided (n_inner=2), both p_is_1d=true/false, in f64.
+            for (n_outer, n_inner) in [(ncol, 1_usize), (1_usize, ncol)] {
+                let u_all = build(&u_c0, &u_c1, reversed, n_inner);
+                let v_all = build(&v_c0, &v_c1, reversed, n_inner);
+                let q_all = build(&q_c0, &q_c1, reversed, n_inner);
+                let t_all = build(&t_c0, &t_c1, reversed, n_inner);
+                let p_nd = build(&p_masked_fwd, &p_masked_fwd, reversed, n_inner);
+
+                for p_is_1d in [true, false] {
+                    let mut acc = StreamingBudgetAccumulator::new_pressure(
+                        ncol,
+                        nlev_masked,
+                        reversed,
+                        Some(&phis),
+                        tc,
+                        cfg,
+                    )
+                    .unwrap();
+                    let chunks: [(usize, usize); 2] = if !reversed {
+                        [(2, 4), (0, 2)]
+                    } else {
+                        [(0, 2), (2, 4)]
+                    };
+                    for (ks, ke) in chunks {
+                        let cl = ke - ks;
+                        let slice_var = |arr: &[f64]| -> Vec<f64> {
+                            if n_inner == 1 {
+                                let mut out = Vec::with_capacity(ncol * cl);
+                                for j in 0..ncol {
+                                    out.extend_from_slice(
+                                        &arr[j * nlev_masked + ks..j * nlev_masked + ke],
+                                    );
+                                }
+                                out
+                            } else {
+                                arr[ks * n_inner..ke * n_inner].to_vec()
+                            }
+                        };
+                        let p_chunk: Vec<f64> = if p_is_1d {
+                            p_1d[ks..=ke].to_vec()
+                        } else if n_inner == 1 {
+                            let mut out = Vec::with_capacity(ncol * (cl + 1));
+                            for j in 0..ncol {
+                                out.extend_from_slice(
+                                    &p_nd[j * (nlev_masked + 1) + ks..=j * (nlev_masked + 1) + ke],
+                                );
+                            }
+                            out
+                        } else {
+                            p_nd[ks * n_inner..(ke + 1) * n_inner].to_vec()
+                        };
+                        acc.update_pressure_chunk::<f64, f64, f64>(
+                            ks,
+                            ke,
+                            &slice_var(&u_all),
+                            &slice_var(&v_all),
+                            &slice_var(&q_all),
+                            &slice_var(&t_all),
+                            &p_chunk,
+                            p_is_1d,
+                            None,
+                            n_outer,
+                            n_inner,
+                        )
+                        .unwrap();
+                    }
+                    let got = acc.finalize().unwrap();
+                    assert_rel(&got.m_dry, &expected.m_dry, 1e-12, "m_dry");
+                    assert_rel(&got.m_q, &expected.m_q, 1e-12, "m_q");
+                    assert_rel(&got.m_h, &expected.m_h, 1e-12, "m_h");
+                    assert_rel(
+                        &got.m_h_storage,
+                        &expected.m_h_storage,
+                        1e-12,
+                        "m_h_storage",
+                    );
+                    assert_rel(&got.f_dry_u, &expected.f_dry_u, 1e-12, "f_dry_u");
+                    assert_rel(&got.f_h_u, &expected.f_h_u, 1e-12, "f_h_u");
+                    assert_rel(&got.f_h_v, &expected.f_h_v, 1e-12, "f_h_v");
+                }
+            }
+
+            // Also cover the homogeneous strided f32 fast path (n_outer=1, n_inner=2).
+            let u_f32: Vec<f32> = build(&u_c0, &u_c1, reversed, ncol)
+                .into_iter()
+                .map(|x| x as f32)
+                .collect();
+            let v_f32: Vec<f32> = build(&v_c0, &v_c1, reversed, ncol)
+                .into_iter()
+                .map(|x| x as f32)
+                .collect();
+            let q_f32: Vec<f32> = build(&q_c0, &q_c1, reversed, ncol)
+                .into_iter()
+                .map(|x| x as f32)
+                .collect();
+            let t_f32: Vec<f32> = build(&t_c0, &t_c1, reversed, ncol)
+                .into_iter()
+                .map(|x| x as f32)
+                .collect();
+            let p_f32: Vec<f32> = build(&p_masked_fwd, &p_masked_fwd, reversed, ncol)
+                .into_iter()
+                .map(|x| x as f32)
+                .collect();
+            let mut acc_f32 = StreamingBudgetAccumulator::new_pressure(
+                ncol,
+                nlev_masked,
+                reversed,
+                Some(&phis),
+                tc,
+                cfg,
+            )
+            .unwrap();
+            acc_f32
+                .update_pressure_chunk::<f32, f32, f32>(
+                    0,
+                    nlev_masked,
+                    &u_f32,
+                    &v_f32,
+                    &q_f32,
+                    &t_f32,
+                    &p_f32,
+                    false,
+                    None,
+                    1,
+                    ncol,
+                )
+                .unwrap();
+            let got_f32 = acc_f32.finalize().unwrap();
+            assert_rel(&got_f32.m_dry, &expected.m_dry, 1e-5, "f32 m_dry");
+            assert_rel(&got_f32.m_h, &expected.m_h, 1e-5, "f32 m_h");
+            assert_rel(
+                &got_f32.m_h_storage,
+                &expected.m_h_storage,
+                1e-5,
+                "f32 m_h_storage",
+            );
         }
     }
 }
