@@ -102,6 +102,7 @@ def test_pure_python_pr_runs_l1_on_fast_linux_matrix() -> None:
             "numpy-spec": "numpy>=1.26,<2",
         },
         {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+        {"os": "ubuntu-24.04-arm", "python-version": "3.12", "numpy-spec": "numpy>=2"},
         {"os": "windows-latest", "python-version": "3.12", "numpy-spec": "numpy>=2"},
     )
 
@@ -135,7 +136,7 @@ def test_single_crate_rust_pr_selects_only_touched_crate(
     assert plan.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
     assert plan.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm")
     assert plan.python_matrix == fast_verify.FAST_PYTHON_MATRIX
-    assert len(plan.python_matrix) == 3
+    assert len(plan.python_matrix) == 4
 
 
 def test_core_crate_pr_expands_transitively_to_all_pure_rust_crates() -> None:
@@ -356,6 +357,7 @@ def test_ci_plan_cli_writes_all_expected_github_outputs(
             "numpy-spec": "numpy>=1.26,<2",
         },
         {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+        {"os": "ubuntu-24.04-arm", "python-version": "3.12", "numpy-spec": "numpy>=2"},
         {"os": "windows-latest", "python-version": "3.12", "numpy-spec": "numpy>=2"},
     ]
 
@@ -935,7 +937,7 @@ def test_windows_backslash_paths_normalize_for_docs_l1_and_single_crate_l2() -> 
     assert rust_plan.python_test
 
 
-def test_ci_requirements_change_triggers_type_check_and_python_test() -> None:
+def test_type_check_requirements_triggers_only_type_check() -> None:
     plan = fast_verify.build_verification_plan(
         [".github/requirements/type-check.txt"],
         event_name="pull_request",
@@ -943,9 +945,144 @@ def test_ci_requirements_change_triggers_type_check_and_python_test() -> None:
         input_full_matrix=False,
         pr_has_full_ci_label=False,
     )
+    assert plan.tier == "L1"
+    assert plan.type_check
+    assert not plan.python_test
+    assert not plan.rust_quality
+    assert not plan.rust_test
+    assert not plan.smoke_requirements
+    assert plan.rust_crates == ()
+
+
+def test_test_constraints_requirements_triggers_only_python_test() -> None:
+    plan = fast_verify.build_verification_plan(
+        [".github/requirements/test-constraints.txt"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.tier == "L1"
+    assert not plan.type_check
+    assert plan.python_test
+    assert not plan.rust_quality
+    assert not plan.rust_test
+    assert not plan.smoke_requirements
+    assert plan.rust_crates == ()
+
+
+@pytest.mark.parametrize(
+    "changed_path",
+    [
+        ".github/requirements/smoke-test-numpy1.txt",
+        ".github/requirements/smoke-test-numpy2.txt",
+    ],
+)
+def test_smoke_requirements_files_trigger_only_smoke_check(changed_path: str) -> None:
+    plan = fast_verify.build_verification_plan(
+        [changed_path],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.tier == "docs"
+    assert plan.smoke_requirements
+    assert not plan.type_check
+    assert not plan.python_test
+    assert not plan.rust_quality
+    assert not plan.rust_test
+    assert plan.rust_crates == ()
+
+
+@pytest.mark.parametrize(
+    "changed_path",
+    [
+        "docker/Dockerfile.manylinux2014_x86_64",
+        "docker/Dockerfile.manylinux2014_aarch64",
+        "docker/requirements-build.txt",
+    ],
+)
+def test_docker_files_route_to_docs_tier_without_unrelated_ci_jobs(
+    changed_path: str,
+) -> None:
+    plan = fast_verify.build_verification_plan(
+        [changed_path],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.tier == "docs"
+    assert not plan.rust_quality
+    assert not plan.rust_test
+    assert not plan.type_check
+    assert not plan.python_test
+    assert not plan.smoke_requirements
+    assert plan.rust_crates == ()
+
+
+def test_ci_workflow_triggers_full_l2_and_smoke_requirements() -> None:
+    plan = fast_verify.build_verification_plan(
+        [".github/workflows/ci.yml"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.tier == "L2"
+    assert plan.rust_quality
+    assert plan.rust_test
+    assert plan.type_check
+    assert plan.python_test
+    assert plan.smoke_requirements
+    assert plan.rust_crates == tuple(sorted(fast_verify.PURE_RUST_CRATES))
+
+
+def test_unknown_requirements_file_falls_back_to_full_l2() -> None:
+    plan = fast_verify.build_verification_plan(
+        [".github/requirements/unknown-tool.txt"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.tier == "L2"
+    assert plan.rust_quality
+    assert plan.rust_test
     assert plan.type_check
     assert plan.python_test
     assert not plan.smoke_requirements
+    assert plan.rust_crates == tuple(sorted(fast_verify.PURE_RUST_CRATES))
+
+
+@pytest.mark.parametrize(
+    "changed_path",
+    [
+        "docker/Dockerfile.manylinux2014_x86_64",
+        ".github/requirements/type-check.txt",
+        ".github/requirements/test-constraints.txt",
+        ".github/requirements/smoke-test-numpy1.txt",
+    ],
+)
+def test_full_ci_label_promotes_docker_and_requirements_to_l2(
+    changed_path: str,
+) -> None:
+    plan = fast_verify.build_verification_plan(
+        [changed_path],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=True,
+    )
+    assert plan.tier == "L2"
+    assert plan.full_ci
+    assert plan.rust_quality
+    assert plan.rust_test
+    assert plan.type_check
+    assert plan.python_test
+    assert plan.smoke_requirements
+    assert plan.rust_crates == tuple(sorted(fast_verify.PURE_RUST_CRATES))
 
 
 @pytest.mark.parametrize(

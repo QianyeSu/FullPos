@@ -68,8 +68,6 @@ GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     "pyproject.toml",
     ".cargo/*",
     ".cargo/**",
-    ".github/requirements/*",
-    ".github/requirements/**",
     ".github/workflows/ci.yml",
 )
 
@@ -102,6 +100,7 @@ FULL_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
 FAST_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
     {"os": "ubuntu-24.04", "python-version": "3.10", "numpy-spec": "numpy>=1.26,<2"},
     {"os": "ubuntu-24.04", "python-version": "3.12", "numpy-spec": "numpy>=2"},
+    {"os": "ubuntu-24.04-arm", "python-version": "3.12", "numpy-spec": "numpy>=2"},
     {"os": "windows-latest", "python-version": "3.12", "numpy-spec": "numpy>=2"},
 )
 PRIVATE_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
@@ -268,6 +267,20 @@ def build_verification_plan(
             rust_test = True
             type_check = True
             python_test = True
+            continue
+
+        if fnmatch.fnmatch(path, ".github/requirements/smoke-test*.txt"):
+            continue
+
+        if path == ".github/requirements/type-check.txt":
+            type_check = True
+            continue
+
+        if path == ".github/requirements/test-constraints.txt":
+            python_test = True
+            continue
+
+        if path.startswith("docker/"):
             continue
 
         if path.startswith("rust/"):

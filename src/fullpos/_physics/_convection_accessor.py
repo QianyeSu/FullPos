@@ -2,13 +2,96 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from .._accessor_signature import ForwardedAccessorMethod
+
 if TYPE_CHECKING:
+    from typing import TypedDict
+
+    from typing_extensions import Unpack
+
     from .._resource_budget import ResourceBudget
     from .._vertical.constants import ThermodynamicConstantsLike
     from .convection import ConvectionConstantsLike, NjktLevelsLike
+
+    class _ConvectiveAscentKwargs(TypedDict, total=False):
+        ptsphy: float
+        ldtdkmf: bool
+        ldphylin: bool
+        njkt7: int | None
+        vertical_dim: str | None
+        half_level_dim: str | None
+        axis: int
+        chunks: Any
+        constants: ThermodynamicConstantsLike
+        conv_constants: ConvectionConstantsLike
+        budget: ResourceBudget | None
+        max_mem: int | float | str | None
+        clamp_low_ram: bool | None
+        num_threads: int | None
+        keep_attrs: bool
+
+
+_ASCENT_POS_ARGS = (
+    "q_enh",
+    "t_en",
+    "q_en",
+    "q_sen",
+    "litot",
+    "geom",
+    "geom_h",
+    "p",
+    "p_h",
+    "vervel",
+    "t_u",
+    "q_u",
+    "l_u",
+    "klab",
+    "w_ubase",
+    "mfub",
+    "ldcum",
+    "ktype",
+    "kcbot",
+    "kdpl",
+)
+_ASCENT_POS_SET = frozenset(_ASCENT_POS_ARGS)
+
+
+def _resolve_convective_ascent() -> Callable[..., Any]:
+    from .convection import diagnose_convective_ascent
+
+    return diagnose_convective_ascent
+
+
+def _dispatch_convective_ascent(
+    instance: Any, vals: dict[str, Any], _extra: dict[str, Any]
+) -> Any:
+    pos_args = [vals[name] for name in _ASCENT_POS_ARGS]
+    kw_args = {
+        name: value for name, value in vals.items() if name not in _ASCENT_POS_SET
+    }
+    return instance._call_physics(
+        "diagnose_convective_ascent", instance._obj, *pos_args, **kw_args
+    )
+
+
+_ASCENT_EXTRA_KW = (
+    inspect.Parameter(
+        "max_mem",
+        inspect.Parameter.KEYWORD_ONLY,
+        default=None,
+        annotation="int | float | str | None",
+    ),
+    inspect.Parameter(
+        "clamp_low_ram",
+        inspect.Parameter.KEYWORD_ONLY,
+        default=None,
+        annotation="bool | None",
+    ),
+)
 
 
 class _ConvectionDataArrayMixin:
@@ -272,84 +355,38 @@ class _ConvectionDataArrayMixin:
             keep_attrs=keep_attrs,
         )
 
-    def diagnose_convective_ascent(
-        self,
-        q_enh: Any,
-        t_en: Any,
-        q_en: Any,
-        q_sen: Any,
-        litot: Any,
-        geom: Any,
-        geom_h: Any,
-        p: Any,
-        p_h: Any,
-        vervel: Any,
-        t_u: Any,
-        q_u: Any,
-        l_u: Any,
-        klab: Any,
-        w_ubase: Any,
-        mfub: Any,
-        ldcum: Any,
-        ktype: Any,
-        kcbot: Any,
-        kdpl: Any,
-        *,
-        ptsphy: float = 900.0,
-        ldtdkmf: bool = True,
-        ldphylin: bool = False,
-        njkt7: int | None = None,
-        vertical_dim: str | None = None,
-        half_level_dim: str | None = None,
-        axis: int = -1,
-        chunks: Any = None,
-        constants: ThermodynamicConstantsLike = None,
-        conv_constants: ConvectionConstantsLike = None,
-        budget: ResourceBudget | None = None,
-        max_mem: int | float | str | None = None,
-        clamp_low_ram: bool | None = None,
-        num_threads: int | None = None,
-        keep_attrs: bool = True,
-    ) -> dict[str, Any]:
-        """Diagnose CY49R1 ``CUASCN`` convective updraft ascent via :func:`fullpos.physics.diagnose_convective_ascent`."""
-        return self._call_physics(
-            "diagnose_convective_ascent",
-            self._obj,
-            q_enh,
-            t_en,
-            q_en,
-            q_sen,
-            litot,
-            geom,
-            geom_h,
-            p,
-            p_h,
-            vervel,
-            t_u,
-            q_u,
-            l_u,
-            klab,
-            w_ubase,
-            mfub,
-            ldcum,
-            ktype,
-            kcbot,
-            kdpl,
-            ptsphy=ptsphy,
-            ldtdkmf=ldtdkmf,
-            ldphylin=ldphylin,
-            njkt7=njkt7,
-            vertical_dim=vertical_dim,
-            half_level_dim=half_level_dim,
-            axis=axis,
-            chunks=chunks,
-            constants=constants,
-            conv_constants=conv_constants,
-            budget=budget,
-            max_mem=max_mem,
-            clamp_low_ram=clamp_low_ram,
-            num_threads=num_threads,
-            keep_attrs=keep_attrs,
+    if TYPE_CHECKING:
+
+        def diagnose_convective_ascent(
+            self,
+            q_enh: Any,
+            t_en: Any,
+            q_en: Any,
+            q_sen: Any,
+            litot: Any,
+            geom: Any,
+            geom_h: Any,
+            p: Any,
+            p_h: Any,
+            vervel: Any,
+            t_u: Any,
+            q_u: Any,
+            l_u: Any,
+            klab: Any,
+            w_ubase: Any,
+            mfub: Any,
+            ldcum: Any,
+            ktype: Any,
+            kcbot: Any,
+            kdpl: Any,
+            **kwargs: Unpack[_ConvectiveAscentKwargs],
+        ) -> dict[str, Any]: ...
+    else:
+        diagnose_convective_ascent = ForwardedAccessorMethod(
+            _resolve_convective_ascent,
+            _dispatch_convective_ascent,
+            doc="Diagnose CY49R1 ``CUASCN`` convective updraft ascent via :func:`fullpos.physics.diagnose_convective_ascent`.",
+            insert_kw_before={"num_threads": _ASCENT_EXTRA_KW},
         )
 
     def diagnose_convective_cloud_diag(
