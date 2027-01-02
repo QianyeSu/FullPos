@@ -124,6 +124,17 @@ def test_spectral_pooled_workspace_reuse_and_nan_isolation(
     pl = _pl_for_grid("F64")
     npts = int(pl.sum())
     sequence = [(64, 1, 1), (85, 3, 3), (64, 2, 1), (85, 1, 2)]
+    unequal_cases: list[
+        tuple[
+            int,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+        ]
+    ] = []
 
     with fp.scoped_threads(4):
         for step, (trunc, ns, nw) in enumerate(sequence):
@@ -137,9 +148,34 @@ def test_spectral_pooled_workspace_reuse_and_nan_isolation(
             rs.inv_trans_scalar_wind_into(scalars, vor, div, pl, trunc, sf, uf, vf)
             rs.synthesis_into(scalars, pl, trunc, sr)
             rs.vordiv_synthesis_into(vor, div, pl, trunc, ur, vr)
-            np.testing.assert_array_equal(sf, sr)
-            np.testing.assert_array_equal(uf, ur)
-            np.testing.assert_array_equal(vf, vr)
+            paired = min(ns, nw)
+            # Unequal (ns, nw) batches split at min(ns, nw), so the larger side runs
+            # with a smaller cnt and faer GEMM column width than the standalone call
+            # (matching rust/fullpos-spectral/src/helmholtz.rs 1e-13 tolerance).
+            if dtype is np.float64 and ns > paired:
+                np.testing.assert_allclose(sf, sr, rtol=1e-13, atol=1e-13)
+            else:
+                np.testing.assert_array_equal(sf, sr)
+            if dtype is np.float64 and nw > paired:
+                np.testing.assert_allclose(uf, ur, rtol=1e-13, atol=1e-13)
+                np.testing.assert_allclose(vf, vr, rtol=1e-13, atol=1e-13)
+            else:
+                np.testing.assert_array_equal(uf, ur)
+                np.testing.assert_array_equal(vf, vr)
+            if ns != nw:
+                unequal_cases.append((trunc, scalars, vor, div, sf, uf, vf))
+
+    with fp.scoped_threads(1):
+        for trunc, scalars, vor, div, sf, uf, vf in unequal_cases:
+            s_1t = np.empty_like(sf)
+            u_1t = np.empty_like(uf)
+            v_1t = np.empty_like(vf)
+            rs.inv_trans_scalar_wind_into(
+                scalars, vor, div, pl, trunc, s_1t, u_1t, v_1t
+            )
+            np.testing.assert_array_equal(s_1t, sf)
+            np.testing.assert_array_equal(u_1t, uf)
+            np.testing.assert_array_equal(v_1t, vf)
 
     trunc_nan = 64
     scalars = _make_spectral_batch(trunc_nan, 2, dtype, 1001, is_wind=False)
