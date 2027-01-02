@@ -2803,7 +2803,7 @@ fn half_seam_inversion_err(
 }
 
 #[inline(always)]
-pub(crate) fn check_half_seam_values(
+fn check_half_seam_values(
     left_v: f64,
     right_v: f64,
     allow_equal: bool,
@@ -3241,19 +3241,6 @@ impl HalfPressureSpan {
     }
 }
 
-pub(crate) fn find_earlier_finite_hi(
-    earlier: &[HalfPressureSpan],
-    j: usize,
-) -> Option<(f64, usize)> {
-    for span in earlier.iter().rev() {
-        let (v, _) = span.hi.get_with_edge(j);
-        if v.is_finite() {
-            return Some((v, span.k_stop));
-        }
-    }
-    None
-}
-
 fn find_earlier_finite_hi_refs(earlier: &[&HalfPressureSpan], j: usize) -> Option<(f64, usize)> {
     for span in earlier.iter().rev() {
         let (v, _) = span.hi.get_with_edge(j);
@@ -3264,7 +3251,7 @@ fn find_earlier_finite_hi_refs(earlier: &[&HalfPressureSpan], j: usize) -> Optio
     None
 }
 
-pub(crate) fn find_later_finite_lo(later: &[HalfPressureSpan], j: usize) -> Option<(f64, usize)> {
+fn find_later_finite_lo(later: &[HalfPressureSpan], j: usize) -> Option<(f64, usize)> {
     for span in later {
         let (v, _) = span.lo.get_with_edge(j);
         if v.is_finite() {
