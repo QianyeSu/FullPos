@@ -29,7 +29,7 @@ import math
 import re
 import warnings
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
@@ -490,6 +490,52 @@ def _parse_regular_latlon_str(spec: str) -> RegularLatLonGrid:
     return regular_latlon_grid(resolution=resolution)
 
 
+def _apply_regular_latlon_overrides(
+    grid: RegularLatLonGrid,
+    spec: Mapping[str, Any],
+) -> RegularLatLonGrid:
+    if grid.kind != "regular_ll":
+        return grid
+    raw_include_poles = spec.get("include_poles")
+    raw_lon_start = spec.get("lon_start")
+    raw_name = spec.get("name")
+    if raw_include_poles is None and raw_lon_start is None and raw_name is None:
+        return grid
+    eff_name = grid.name if raw_name is None else str(raw_name)
+    if raw_include_poles is None and raw_lon_start is None:
+        return replace(grid, name=eff_name)
+    lats, lons = _regular_latlon_axes_ro(grid)
+    existing_include_poles = bool(
+        lats.size >= 2
+        and np.isclose(abs(float(lats[0])), 90.0, rtol=0.0, atol=1.0e-10)
+        and np.isclose(abs(float(lats[-1])), 90.0, rtol=0.0, atol=1.0e-10)
+    )
+    existing_lon_start = float(lons[0]) if lons.size > 0 else 0.0
+    lat_step = (
+        float(grid.lat_step)
+        if grid.lat_step is not None
+        else float(abs(lats[1] - lats[0]))
+    )
+    lon_step = (
+        float(grid.lon_step)
+        if grid.lon_step is not None
+        else float(abs(lons[1] - lons[0]))
+    )
+    return regular_latlon_grid(
+        lat_step=lat_step,
+        lon_step=lon_step,
+        include_poles=(
+            existing_include_poles
+            if raw_include_poles is None
+            else bool(raw_include_poles)
+        ),
+        lon_start=(
+            existing_lon_start if raw_lon_start is None else float(raw_lon_start)
+        ),
+        name=eff_name,
+    )
+
+
 def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
     """Parse an ``LL`` grid string (e.g. ``'LL1.0'``, ``'LL0.25x0.5'``) or mapping descriptor.
 
@@ -545,7 +591,8 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
             )
         grid_inc = spec.get("grid")
         if isinstance(grid_inc, str):
-            return parse_regular_latlon_grid(grid_inc)
+            parsed_ll = parse_regular_latlon_grid(grid_inc)
+            return _apply_regular_latlon_overrides(parsed_ll, spec)
         if isinstance(grid_inc, (list, tuple)):
             if len(grid_inc) == 2:
                 lon_step_inc, lat_step_inc = grid_inc[0], grid_inc[1]
@@ -2784,6 +2831,22 @@ def _parse_healpix_str(spec: str) -> HealpixGrid:
     return HealpixGrid(nside=int(digits), order=order)
 
 
+def _apply_healpix_overrides(
+    grid: HealpixGrid,
+    spec: Mapping[str, Any],
+) -> HealpixGrid:
+    order_override = _string_attr(
+        spec,
+        "order",
+        "orderingConvention",
+        "GRIB_orderingConvention",
+        "ordering",
+    )
+    if order_override is not None:
+        return HealpixGrid(nside=grid.nside, order=order_override)
+    return grid
+
+
 def parse_healpix_grid(spec: str | HealpixGrid | Mapping) -> HealpixGrid:
     """Parse ``H<N>``, ``HR<N>``, ``H<N>R`` (ring), ``HN<N>``, ``H<N>N`` (nested),
     or a mapping with ``nside`` and optional ``order`` / ``orderingConvention``."""
@@ -2803,16 +2866,7 @@ def parse_healpix_grid(spec: str | HealpixGrid | Mapping) -> HealpixGrid:
         grid_shorthand = spec.get("grid")
         if isinstance(grid_shorthand, str):
             parsed_hp = parse_healpix_grid(grid_shorthand)
-            order_override = _string_attr(
-                spec,
-                "order",
-                "orderingConvention",
-                "GRIB_orderingConvention",
-                "ordering",
-            )
-            if order_override is not None:
-                return HealpixGrid(nside=parsed_hp.nside, order=order_override)
-            return parsed_hp
+            return _apply_healpix_overrides(parsed_hp, spec)
         nside = _int_attr(spec, "nside", "Nside", "GRIB_Nside", "GRIB_nside")
         if nside is None:
             raise ValueError("HEALPix mapping specification requires 'nside'")
@@ -4453,13 +4507,21 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
         return _from_gribx_grid_spec(spec)
 
     if isinstance(spec.get("grid"), str):
-        return named_grid(
+        parsed_named = named_grid(
             str(spec["grid"]),
             equatorial_latitude=spec.get("equatorial_latitude"),
             target_north_pole=spec.get("target_north_pole"),
             target_south_pole=spec.get("target_south_pole"),
             target_null_island=spec.get("target_null_island"),
         )
+        if isinstance(parsed_named, HealpixGrid):
+            return _apply_healpix_overrides(parsed_named, spec)
+        if (
+            isinstance(parsed_named, RegularLatLonGrid)
+            and parsed_named.kind == "regular_ll"
+        ):
+            return _apply_regular_latlon_overrides(parsed_named, spec)
+        return parsed_named
 
     raw_type = (
         str(spec.get("type", spec.get("grid_type", spec.get("gridType", ""))))
