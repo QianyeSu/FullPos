@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import numpy as np
 
@@ -68,9 +68,57 @@ from ..metadata import (
 )
 
 if TYPE_CHECKING:
+    from typing import TypedDict
+
     import xarray as xr
+    from typing_extensions import Unpack
 
     from .regridder import Regridder
+
+    class _StreamRegridKwargs(TypedDict, total=False):
+        target_grid: Any
+        regridder: Regridder | None
+        source_grid: Any
+        method: str
+        ntrunc: int | None
+        chunk_size: int | Literal["auto"] | None
+        missing_policy: str
+        nonlinear: str | None
+        polar_mode: str
+        missing_value: Any
+        chunks: Any
+        batch_size: int | str | None
+        max_mem: int | float | str | None
+        variables: Sequence[str] | None
+        vector_pairs: Any
+        vertical_fn: Any
+        zarr_format: int | None
+        mode: str
+        overwrite: bool
+        consolidated: bool | None
+        commit_message: str | None
+        keep_attrs: bool
+        skip_non_horizontal: bool
+        rotate_from_grid: bool
+        rotate_to_grid: bool
+        src_mask: Any
+        group: str | None
+        source_group: str | None
+        target_group: str | None
+        encoding: Mapping[str, Any] | None
+        temp_store: Any
+        num_workers: int | None
+        num_threads: int | None
+        extra_private_bytes: int | None
+        shared_mmap_bytes: int | None
+        total_levels: int | None
+        per_level_bytes: int | None
+        storage_chunk_levels: int | None
+        prefetch_buffers: int | None
+        clamp_low_ram: bool | None
+        memory_estimate: Any
+        accumulator: Any
+        policy: Any
 
 
 _DEFAULT_STREAM_BATCH_SIZE = 64
@@ -5165,6 +5213,42 @@ def plan_stream_regrid(
                 exec_kwargs=exec_kwargs,
             )
         return plan
+
+
+@overload
+def stream_regrid(
+    source: xr.DataArray,
+    *,
+    output_store: None = None,
+    **kwargs: Unpack[_StreamRegridKwargs],
+) -> xr.DataArray: ...
+
+
+@overload
+def stream_regrid(
+    source: xr.DataArray,
+    *,
+    output_store: str | os.PathLike[str] | Mapping[Any, Any],
+    **kwargs: Unpack[_StreamRegridKwargs],
+) -> xr.Dataset: ...
+
+
+@overload
+def stream_regrid(
+    source: xr.Dataset | str | os.PathLike[str] | Mapping[Any, Any],
+    *,
+    output_store: Any = None,
+    **kwargs: Unpack[_StreamRegridKwargs],
+) -> xr.Dataset: ...
+
+
+@overload
+def stream_regrid(
+    source: Any,
+    *,
+    output_store: Any = None,
+    **kwargs: Unpack[_StreamRegridKwargs],
+) -> xr.DataArray | xr.Dataset: ...
 
 
 def stream_regrid(
