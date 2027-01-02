@@ -56,13 +56,10 @@ use crate::plan::{
 
 pub use crate::nonlinear::MissingValueMode;
 use crate::spatial::{
-    approx_eq_d2, chord_m_to_unit_chord2, latlon_to_unit_xyz, unit_chord2_to_chord_m, KdScratch,
-    SphereKdTree, EARTH_RADIUS_M,
+    approx_eq_d2, chord_m_to_unit_chord2_with_radius, latlon_to_unit_xyz,
+    unit_chord2_to_chord_m_with_radius, KdScratch, SphereKdTree, EARTH_RADIUS_M,
 };
 use crate::weights::{eval_csr_row_missing, eval_csr_row_missing_is_stable, RENORM_WSUM_REL_EPS};
-
-/// Earth radius squared [m^2] for exact MIR `Point3::distance2` scaling.
-const EARTH_RADIUS_M2: f64 = EARTH_RADIUS_M * EARTH_RADIUS_M;
 
 /// Default `MIR` `lsm-weight-adjustment` (`DefaultParametrisation`).
 pub const DEFAULT_LSM_WEIGHT_ADJUSTMENT: f64 = 0.2;
@@ -215,6 +212,9 @@ pub struct KnnOptions {
     /// Weight pruning and single-weight `1.0` snapping tolerance (`None` uses
     /// `RuntimeConfig::weight_prune_epsilon`).
     pub weight_prune_epsilon: Option<f64>,
+    /// Planet / sphere radius \[m\] used for distance cutoffs, metric weights, and tie tolerances
+    /// (default [`EARTH_RADIUS_M`]).
+    pub radius_m: f64,
 }
 
 impl Default for KnnOptions {
@@ -223,12 +223,19 @@ impl Default for KnnOptions {
             distance_tolerance_m: None,
             stable_ties: true,
             weight_prune_epsilon: None,
+            radius_m: EARTH_RADIUS_M,
         }
     }
 }
 
 impl KnnOptions {
-    fn resolve(self) -> Result<(f64, bool, f64)> {
+    fn resolve(self) -> Result<(f64, bool, f64, f64)> {
+        if !self.radius_m.is_finite() || self.radius_m <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "KnnOptions radius_m must be finite and > 0, got {}",
+                self.radius_m
+            )));
+        }
         let tol_m = match self.distance_tolerance_m {
             Some(v) => {
                 if !v.is_finite() || v < 0.0 {
@@ -251,7 +258,7 @@ impl KnnOptions {
             }
             None => runtime_config::weight_prune_epsilon(),
         };
-        Ok((tol_m, self.stable_ties, prune_eps))
+        Ok((tol_m, self.stable_ties, prune_eps, self.radius_m))
     }
 }
 
@@ -737,11 +744,12 @@ fn pick_n_closest_or_nearest(
     k: usize,
     tol_m: f64,
     stable_ties: bool,
+    planet_radius_m: f64,
     scratch: &mut KdScratch,
     out: &mut Vec<(u32, f64)>,
 ) {
     if stable_ties {
-        tree.k_nearest_stable(q, k, tol_m, scratch, out);
+        tree.k_nearest_stable_with_radius(q, k, tol_m, planet_radius_m, scratch, out);
         return;
     }
     let n_query = if k == 1 { 2 } else { k };
@@ -750,18 +758,19 @@ fn pick_n_closest_or_nearest(
         let last = out.len() - 1;
         let d0_sq = out[0].1.max(0.0);
         let d1_sq = out[last].1.max(0.0);
-        let tol_u = tol_m / EARTH_RADIUS_M;
+        let tol_u = tol_m / planet_radius_m;
         let tol_eff = tol_u + 1.0e-11 * (1.0 + tol_u);
         let tol2 = tol_eff * tol_eff;
         let delta = (d1_sq - d0_sq) - tol2;
         let maybe_tie = (tol_m >= 0.0 && (delta <= 0.0 || delta * delta <= 4.0 * tol2 * d0_sq))
             || approx_eq_d2(out[0].1, out[last].1);
         if maybe_tie {
-            let d_near_m = unit_chord2_to_chord_m(out[0].1);
-            let d_far_m = unit_chord2_to_chord_m(out[last].1);
+            let d_near_m = unit_chord2_to_chord_m_with_radius(out[0].1, planet_radius_m);
+            let d_far_m = unit_chord2_to_chord_m_with_radius(out[last].1, planet_radius_m);
             if (d_far_m - d_near_m).abs() <= tol_m || approx_eq_d2(out[0].1, out[last].1) {
                 let radius_m = d_near_m + tol_m;
-                let rad_c2 = chord_m_to_unit_chord2(radius_m).max(out[last].1);
+                let rad_c2 =
+                    chord_m_to_unit_chord2_with_radius(radius_m, planet_radius_m).max(out[last].1);
                 tree.within_chord2(q, rad_c2, scratch, out);
                 return;
             }
@@ -781,15 +790,21 @@ fn pick_sample_neighbours(
     k: usize,
     tol_m: f64,
     stable_ties: bool,
+    planet_radius_m: f64,
     preserve_order: bool,
     scratch: &mut KdScratch,
     sample_buf: &mut Vec<(u32, f64)>,
     out: &mut Vec<(u32, f64)>,
 ) {
     if stable_ties {
-        tree.within_radius_stable(q, radius_m, tol_m, scratch, out);
+        tree.within_radius_stable_with_radius(q, radius_m, tol_m, planet_radius_m, scratch, out);
     } else {
-        tree.within_chord2(q, chord_m_to_unit_chord2(radius_m), scratch, out);
+        tree.within_chord2(
+            q,
+            chord_m_to_unit_chord2_with_radius(radius_m, planet_radius_m),
+            scratch,
+            out,
+        );
     }
     if preserve_order {
         if out.len() > k {
@@ -816,6 +831,7 @@ fn pick_neighbours(
     pick: KnnPick,
     tol_m: f64,
     stable_ties: bool,
+    planet_radius_m: f64,
     scratch: &mut KdScratch,
     sample_buf: &mut Vec<(u32, f64)>,
     out: &mut Vec<(u32, f64)>,
@@ -826,14 +842,14 @@ fn pick_neighbours(
                 if k == 1 {
                     out.clear();
                     if let Some(h) = if tol_m > 0.0 {
-                        tree.nearest_stable(q, tol_m, scratch)
+                        tree.nearest_stable_with_radius(q, tol_m, planet_radius_m, scratch)
                     } else {
                         tree.nearest(q, scratch)
                     } {
                         out.push(h);
                     }
                 } else {
-                    tree.k_nearest_stable(q, k, tol_m, scratch, out);
+                    tree.k_nearest_stable_with_radius(q, k, tol_m, planet_radius_m, scratch, out);
                     out.truncate(k);
                 }
             } else {
@@ -842,21 +858,28 @@ fn pick_neighbours(
         }
         KnnPick::Distance { radius_m } => {
             if stable_ties {
-                tree.within_radius_stable(q, radius_m, tol_m, scratch, out);
+                tree.within_radius_stable_with_radius(
+                    q,
+                    radius_m,
+                    tol_m,
+                    planet_radius_m,
+                    scratch,
+                    out,
+                );
             } else {
-                let max_c2 = chord_m_to_unit_chord2(radius_m);
+                let max_c2 = chord_m_to_unit_chord2_with_radius(radius_m, planet_radius_m);
                 tree.within_chord2(q, max_c2, scratch, out);
             }
         }
         KnnPick::DistanceAndNClosest { radius_m, k } => {
-            let base_r2 = chord_m_to_unit_chord2(radius_m);
+            let base_r2 = chord_m_to_unit_chord2_with_radius(radius_m, planet_radius_m);
             if stable_ties {
-                tree.k_nearest_stable(q, k, tol_m, scratch, out);
+                tree.k_nearest_stable_with_radius(q, k, tol_m, planet_radius_m, scratch, out);
                 out.retain(|&(_, d2)| {
                     if tol_m == 0.0 {
                         d2 <= base_r2 || approx_eq_d2(d2, base_r2)
                     } else {
-                        unit_chord2_to_chord_m(d2) - radius_m <= tol_m
+                        unit_chord2_to_chord_m_with_radius(d2, planet_radius_m) - radius_m <= tol_m
                     }
                 });
                 out.truncate(k);
@@ -869,13 +892,20 @@ fn pick_neighbours(
         }
         KnnPick::DistanceOrNClosest { radius_m, k } => {
             if stable_ties {
-                tree.within_radius_stable(q, radius_m, tol_m, scratch, out);
+                tree.within_radius_stable_with_radius(
+                    q,
+                    radius_m,
+                    tol_m,
+                    planet_radius_m,
+                    scratch,
+                    out,
+                );
                 if out.len() < k {
-                    tree.k_nearest_stable(q, k, tol_m, scratch, out);
+                    tree.k_nearest_stable_with_radius(q, k, tol_m, planet_radius_m, scratch, out);
                     out.truncate(k);
                 }
             } else {
-                let max_c2 = chord_m_to_unit_chord2(radius_m);
+                let max_c2 = chord_m_to_unit_chord2_with_radius(radius_m, planet_radius_m);
                 tree.within_chord2(q, max_c2, scratch, out);
                 if out.len() < k {
                     tree.k_nearest(q, k, scratch, out);
@@ -883,12 +913,21 @@ fn pick_neighbours(
             }
         }
         KnnPick::NClosestOrNearest(k) => {
-            pick_n_closest_or_nearest(tree, q, k, tol_m, stable_ties, scratch, out);
+            pick_n_closest_or_nearest(
+                tree,
+                q,
+                k,
+                tol_m,
+                stable_ties,
+                planet_radius_m,
+                scratch,
+                out,
+            );
         }
         KnnPick::NearestLowestIndex => {
             out.clear();
             let hit = if stable_ties && tol_m > 0.0 {
-                tree.nearest_stable(q, tol_m, scratch)
+                tree.nearest_stable_with_radius(q, tol_m, planet_radius_m, scratch)
             } else {
                 tree.nearest(q, scratch)
             };
@@ -904,6 +943,7 @@ fn pick_neighbours(
                 k,
                 tol_m,
                 stable_ties,
+                planet_radius_m,
                 false,
                 scratch,
                 sample_buf,
@@ -918,6 +958,7 @@ fn pick_neighbours(
                 k,
                 tol_m,
                 stable_ties,
+                planet_radius_m,
                 true,
                 scratch,
                 sample_buf,
@@ -938,6 +979,7 @@ fn compute_row_weights(
     tol_m: f64,
     stable_ties: bool,
     prune_eps: f64,
+    planet_radius_m: f64,
     closest: &[(u32, f64)],
     pl_deltas: &mut Vec<[f64; 3]>,
     out: &mut Vec<(u32, f64)>,
@@ -946,6 +988,7 @@ fn compute_row_weights(
     if closest.is_empty() {
         return;
     }
+    let planet_r2 = planet_radius_m * planet_radius_m;
 
     match (weighting, lsm) {
         (DistanceWeighting::NearestNeighbour, _) => {
@@ -972,7 +1015,7 @@ fn compute_row_weights(
             // Exact MIR `InverseDistanceWeightingSquared.cc`: `w = 1 / (1 + d_m^2)`
             let mut sum = 0.0_f64;
             for &(idx, d2_unit) in closest {
-                let d2_m2 = EARTH_RADIUS_M2 * d2_unit;
+                let d2_m2 = planet_r2 * d2_unit;
                 let w = 1.0 / (1.0 + d2_m2);
                 out.push((idx, w));
                 sum += w;
@@ -1040,7 +1083,7 @@ fn compute_row_weights(
             let exp_factor = -1.0 / (2.0 * sigma_m * sigma_m);
             let mut sum = 0.0_f64;
             for &(idx, d2_unit) in closest {
-                let d2_m2 = EARTH_RADIUS_M2 * d2_unit;
+                let d2_m2 = planet_r2 * d2_unit;
                 let w = (d2_m2 * exp_factor).exp();
                 out.push((idx, w));
                 sum += w;
@@ -1059,7 +1102,7 @@ fn compute_row_weights(
                 out.clear();
                 let mut s2 = 0.0_f64;
                 for &(idx, d2_unit) in closest {
-                    let dd_m2 = EARTH_RADIUS_M2 * (d2_unit - d2_min).max(0.0);
+                    let dd_m2 = planet_r2 * (d2_unit - d2_min).max(0.0);
                     let w = (dd_m2 * exp_factor).exp();
                     out.push((idx, w));
                     s2 += w;
@@ -1081,7 +1124,7 @@ fn compute_row_weights(
             let r2 = radius_m * radius_m;
             let mut sum = 0.0_f64;
             for &(idx, d2_unit) in closest {
-                let d2_m2 = EARTH_RADIUS_M2 * d2_unit;
+                let d2_m2 = planet_r2 * d2_unit;
                 if d2_m2 < r2 {
                     let ratio = (r2 - d2_m2) / (r2 + d2_m2);
                     let w = if power == 1.0 {
@@ -1120,7 +1163,7 @@ fn compute_row_weights(
             let inv_delta = FRAC_PI_2 / delta_m;
             let mut sum = 0.0_f64;
             for &(idx, d2_unit) in closest {
-                let r = EARTH_RADIUS_M * d2_unit.max(0.0).sqrt();
+                let r = planet_radius_m * d2_unit.max(0.0).sqrt();
                 let h = if r < lo_edge {
                     1.0
                 } else if hi_edge < r {
@@ -1182,7 +1225,7 @@ fn compute_row_weights(
             }
             let use_tol = stable_ties && tol_m > 0.0;
             let min_m = if use_tol {
-                unit_chord2_to_chord_m(min_d2)
+                unit_chord2_to_chord_m_with_radius(min_d2, planet_radius_m)
             } else {
                 0.0
             };
@@ -1192,7 +1235,8 @@ fn compute_row_weights(
                     continue;
                 }
                 let tied = if use_tol {
-                    d2 == min_d2 || unit_chord2_to_chord_m(d2) - min_m <= tol_m
+                    d2 == min_d2
+                        || unit_chord2_to_chord_m_with_radius(d2, planet_radius_m) - min_m <= tol_m
                 } else {
                     approx_eq_d2(d2, min_d2)
                 };
@@ -1506,7 +1550,7 @@ impl KnnPlan {
         if let Some(cfg) = lsm_weight {
             cfg.validate(n_src, n_tgt)?;
         }
-        let (tol_m, stable_ties, prune_eps) = options.resolve()?;
+        let (tol_m, stable_ties, prune_eps, planet_radius_m) = options.resolve()?;
 
         if n_tgt == 0 || n_src == 0 {
             return Ok(Self {
@@ -1533,7 +1577,7 @@ impl KnnPlan {
                     && !weighting.is_direct_lsm_selector()
                 {
                     return if stable_ties && tol_m > 0.0 {
-                        tree.nearest_stable(q, tol_m, &mut scratch.kd)
+                        tree.nearest_stable_with_radius(q, tol_m, planet_radius_m, &mut scratch.kd)
                     } else {
                         tree.nearest(q, &mut scratch.kd)
                     }
@@ -1545,6 +1589,7 @@ impl KnnPlan {
                     pick,
                     tol_m,
                     stable_ties,
+                    planet_radius_m,
                     &mut scratch.kd,
                     &mut scratch.sample_buf,
                     &mut scratch.closest,
@@ -1561,6 +1606,7 @@ impl KnnPlan {
                     tol_m,
                     stable_ties,
                     prune_eps,
+                    planet_radius_m,
                     &scratch.closest,
                     &mut scratch.pl_deltas,
                     &mut scratch.row_entries,
@@ -1645,7 +1691,14 @@ impl KnnPlan {
                                   closest: &mut Vec<(u32, f64)>| {
                     let q = latlon_to_unit_xyz(tgt_lats_rad[t], tgt_lons_rad[t]);
                     if stable_ties {
-                        tree.k_nearest_stable(q, k_eff, tol_m, kd, closest);
+                        tree.k_nearest_stable_with_radius(
+                            q,
+                            k_eff,
+                            tol_m,
+                            planet_radius_m,
+                            kd,
+                            closest,
+                        );
                         closest.truncate(k_eff);
                     } else {
                         tree.k_nearest(q, k_eff, kd, closest);
@@ -1706,6 +1759,7 @@ impl KnnPlan {
                         pick,
                         tol_m,
                         stable_ties,
+                        planet_radius_m,
                         &mut kd,
                         &mut sample_buf,
                         &mut closest,
@@ -1813,6 +1867,7 @@ impl KnnPlan {
                     pick,
                     tol_m,
                     stable_ties,
+                    planet_radius_m,
                     &mut scratch.kd,
                     &mut scratch.sample_buf,
                     &mut scratch.closest,
@@ -1826,6 +1881,7 @@ impl KnnPlan {
                     tol_m,
                     stable_ties,
                     prune_eps,
+                    planet_radius_m,
                     &scratch.closest,
                     &mut scratch.pl_deltas,
                     &mut scratch.row_entries,
@@ -2397,8 +2453,33 @@ impl RestructurePlan {
         tgt_lons_rad: &[f64],
         max_distance_m: Option<f64>,
     ) -> Result<Self> {
+        Self::build_with_radius(
+            src_lats_rad,
+            src_lons_rad,
+            tgt_lats_rad,
+            tgt_lons_rad,
+            max_distance_m,
+            EARTH_RADIUS_M,
+        )
+    }
+
+    /// Build a reusable [`RestructurePlan`] with an explicit sphere radius `planet_radius_m` \[m\].
+    pub fn build_with_radius(
+        src_lats_rad: &[f64],
+        src_lons_rad: &[f64],
+        tgt_lats_rad: &[f64],
+        tgt_lons_rad: &[f64],
+        max_distance_m: Option<f64>,
+        planet_radius_m: f64,
+    ) -> Result<Self> {
         let tgt_tree = SphereKdTree::build(tgt_lats_rad, tgt_lons_rad)?;
-        Self::build_with_target_tree(src_lats_rad, src_lons_rad, &tgt_tree, max_distance_m)
+        Self::build_with_target_tree_and_radius(
+            src_lats_rad,
+            src_lons_rad,
+            &tgt_tree,
+            max_distance_m,
+            planet_radius_m,
+        )
     }
 
     /// Build a reusable [`RestructurePlan`] reusing an existing [`SphereKdTree`] on target points.
@@ -2408,6 +2489,29 @@ impl RestructurePlan {
         tgt_tree: &SphereKdTree,
         max_distance_m: Option<f64>,
     ) -> Result<Self> {
+        Self::build_with_target_tree_and_radius(
+            src_lats_rad,
+            src_lons_rad,
+            tgt_tree,
+            max_distance_m,
+            EARTH_RADIUS_M,
+        )
+    }
+
+    /// Build a reusable [`RestructurePlan`] reusing an existing [`SphereKdTree`] with an explicit
+    /// sphere radius `planet_radius_m` \[m\].
+    pub fn build_with_target_tree_and_radius(
+        src_lats_rad: &[f64],
+        src_lons_rad: &[f64],
+        tgt_tree: &SphereKdTree,
+        max_distance_m: Option<f64>,
+        planet_radius_m: f64,
+    ) -> Result<Self> {
+        if !planet_radius_m.is_finite() || planet_radius_m <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "RestructurePlan planet_radius_m must be finite and > 0, got {planet_radius_m}"
+            )));
+        }
         if src_lats_rad.len() != src_lons_rad.len() {
             return Err(FullposError::dim_mismatch(
                 format!("{} source latitudes", src_lats_rad.len()),
@@ -2432,7 +2536,9 @@ impl RestructurePlan {
         }
         let max_c2 = match max_distance_m {
             None => None,
-            Some(r) if r.is_finite() && r >= 0.0 => Some(chord_m_to_unit_chord2(r)),
+            Some(r) if r.is_finite() && r >= 0.0 => {
+                Some(chord_m_to_unit_chord2_with_radius(r, planet_radius_m))
+            }
             Some(r) => {
                 return Err(FullposError::InvalidArgument(format!(
                     "RestructurePlan max_distance_m must be finite and >= 0, got {r}"
@@ -2683,6 +2789,7 @@ struct KnnCacheKey {
     tol_m_bits: u64,
     stable_ties: bool,
     prune_eps_bits: u64,
+    planet_radius_bits: u64,
 }
 
 impl PartialEq for KnnCacheKey {
@@ -2694,6 +2801,7 @@ impl PartialEq for KnnCacheKey {
             && self.tol_m_bits == other.tol_m_bits
             && self.stable_ties == other.stable_ties
             && self.prune_eps_bits == other.prune_eps_bits
+            && self.planet_radius_bits == other.planet_radius_bits
             && self.pick.exact_eq(other.pick)
             && self.weighting.exact_eq(other.weighting)
     }
@@ -2758,7 +2866,7 @@ impl KnnPlanCache {
         lsm_weight: Option<&LsmWeightConfig>,
         options: KnnOptions,
     ) -> Result<Arc<KnnPlan>> {
-        let (tol_m, stable_ties, prune_eps) = options.resolve()?;
+        let (tol_m, stable_ties, prune_eps, planet_radius_m) = options.resolve()?;
         let mut digest = Digest256::new(0x713b_01d0_a2b3_c4d5);
         digest.mix_f64_pair_slice(src_lats_rad, src_lons_rad);
         digest.mix_f64_pair_slice(tgt_lats_rad, tgt_lons_rad);
@@ -2770,9 +2878,11 @@ impl KnnPlanCache {
         } else {
             prune_eps.to_bits()
         };
+        let planet_radius_bits = planet_radius_m.to_bits();
         digest.mix_u64(tol_m_bits);
         digest.mix_u64(u64::from(stable_ties));
         digest.mix_u64(prune_eps_bits);
+        digest.mix_u64(planet_radius_bits);
         let lsm_adj_bits = if let Some(cfg) = lsm_weight {
             digest.mix_u64(1);
             cfg.mix_digest(&mut digest);
@@ -2791,6 +2901,7 @@ impl KnnPlanCache {
             tol_m_bits,
             stable_ties,
             prune_eps_bits,
+            planet_radius_bits,
         };
         self.cache.get_or_build_with_bytes(
             key,
@@ -2879,6 +2990,7 @@ struct RestructureCacheKey {
     n_src: usize,
     n_tgt: usize,
     max_distance_bits: Option<u64>,
+    planet_radius_bits: u64,
 }
 
 /// Thread-safe bounded-LRU cache for [`RestructurePlan`] instances (`MAX_CACHED_PLANS = 8`, compact ~80 B keys).
@@ -2912,7 +3024,33 @@ impl RestructurePlanCache {
         tgt_lons_rad: &[f64],
         max_distance_m: Option<f64>,
     ) -> Result<Arc<RestructurePlan>> {
+        self.get_or_build_with_radius(
+            src_lats_rad,
+            src_lons_rad,
+            tgt_lats_rad,
+            tgt_lons_rad,
+            max_distance_m,
+            EARTH_RADIUS_M,
+        )
+    }
+
+    /// Retrieve a cached [`RestructurePlan`] or build and insert a new one using `planet_radius_m`.
+    pub fn get_or_build_with_radius(
+        &self,
+        src_lats_rad: &[f64],
+        src_lons_rad: &[f64],
+        tgt_lats_rad: &[f64],
+        tgt_lons_rad: &[f64],
+        max_distance_m: Option<f64>,
+        planet_radius_m: f64,
+    ) -> Result<Arc<RestructurePlan>> {
+        if !planet_radius_m.is_finite() || planet_radius_m <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "RestructurePlan planet_radius_m must be finite and > 0, got {planet_radius_m}"
+            )));
+        }
         let max_distance_bits = max_distance_m.map(f64::to_bits);
+        let planet_radius_bits = planet_radius_m.to_bits();
         let mut digest = Digest256::new(0x4a2c_8f91_3b7e_105d);
         digest.mix_f64_pair_slice(src_lats_rad, src_lons_rad);
         digest.mix_f64_pair_slice(tgt_lats_rad, tgt_lons_rad);
@@ -2923,21 +3061,24 @@ impl RestructurePlanCache {
             }
             None => digest.mix_u64(0),
         }
+        digest.mix_u64(planet_radius_bits);
         let key = RestructureCacheKey {
             digest,
             n_src: src_lats_rad.len(),
             n_tgt: tgt_lats_rad.len(),
             max_distance_bits,
+            planet_radius_bits,
         };
         self.cache.get_or_build_with_bytes(
             key,
             || {
-                RestructurePlan::build(
+                RestructurePlan::build_with_radius(
                     src_lats_rad,
                     src_lons_rad,
                     tgt_lats_rad,
                     tgt_lons_rad,
                     max_distance_m,
+                    planet_radius_m,
                 )
             },
             RestructurePlan::estimated_bytes,
@@ -3113,12 +3254,39 @@ pub fn apply_restructure_single<T: FullposFloat>(
     src_mask: Option<&[bool]>,
     fill_value: f64,
 ) -> Result<Vec<T>> {
-    let plan = global_restructure_cache().get_or_build(
+    apply_restructure_single_with_radius(
+        values,
         src_lats_rad,
         src_lons_rad,
         tgt_lats_rad,
         tgt_lons_rad,
         max_distance_m,
+        src_mask,
+        fill_value,
+        EARTH_RADIUS_M,
+    )
+}
+
+/// High-level single-field `MIR#102` `Restructure` with an explicit sphere radius `planet_radius_m` \[m\].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_restructure_single_with_radius<T: FullposFloat>(
+    values: &[T],
+    src_lats_rad: &[f64],
+    src_lons_rad: &[f64],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    max_distance_m: Option<f64>,
+    src_mask: Option<&[bool]>,
+    fill_value: f64,
+    planet_radius_m: f64,
+) -> Result<Vec<T>> {
+    let plan = global_restructure_cache().get_or_build_with_radius(
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        max_distance_m,
+        planet_radius_m,
     )?;
     plan.apply_single(values, src_mask, fill_value)
 }
@@ -3136,12 +3304,42 @@ pub fn apply_restructure_batch<T: FullposFloat>(
     src_mask: Option<&[bool]>,
     fill_value: f64,
 ) -> Result<Vec<T>> {
-    let plan = global_restructure_cache().get_or_build(
+    apply_restructure_batch_with_radius(
+        values,
+        nfields,
         src_lats_rad,
         src_lons_rad,
         tgt_lats_rad,
         tgt_lons_rad,
         max_distance_m,
+        src_mask,
+        fill_value,
+        EARTH_RADIUS_M,
+    )
+}
+
+/// High-level batched `MIR#102` `Restructure` `(nfields, n_src) -> (nfields, n_tgt)` with an
+/// explicit sphere radius `planet_radius_m` \[m\].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_restructure_batch_with_radius<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    src_lats_rad: &[f64],
+    src_lons_rad: &[f64],
+    tgt_lats_rad: &[f64],
+    tgt_lons_rad: &[f64],
+    max_distance_m: Option<f64>,
+    src_mask: Option<&[bool]>,
+    fill_value: f64,
+    planet_radius_m: f64,
+) -> Result<Vec<T>> {
+    let plan = global_restructure_cache().get_or_build_with_radius(
+        src_lats_rad,
+        src_lons_rad,
+        tgt_lats_rad,
+        tgt_lons_rad,
+        max_distance_m,
+        planet_radius_m,
     )?;
     plan.apply_batch(values, nfields, src_mask, fill_value)
 }
@@ -3167,7 +3365,10 @@ mod tests {
         let d2_u: Vec<f64> = (0..4)
             .map(|i| dist2_xyz(q, latlon_to_unit_xyz(src_lats[i], src_lons[i])))
             .collect();
-        let d2_m2: Vec<f64> = d2_u.iter().map(|&x| x * EARTH_RADIUS_M2).collect();
+        let d2_m2: Vec<f64> = d2_u
+            .iter()
+            .map(|&x| x * (EARTH_RADIUS_M * EARTH_RADIUS_M))
+            .collect();
         let d_m: Vec<f64> = d2_m2.iter().map(|&x| x.sqrt()).collect();
 
         // 1. NearestNeighbour & NearestLowestIndex (uses zero-weight NearestMap fast path!)
@@ -4483,6 +4684,7 @@ mod tests {
                     distance_tolerance_m: Some(1.0),
                     stable_ties: true,
                     weight_prune_epsilon: None,
+                    ..KnnOptions::default()
                 },
             )
             .unwrap();
@@ -4499,6 +4701,7 @@ mod tests {
                     distance_tolerance_m: Some(1.0),
                     stable_ties: false,
                     weight_prune_epsilon: None,
+                    ..KnnOptions::default()
                 },
             )
             .unwrap();
@@ -4575,6 +4778,7 @@ mod tests {
                 distance_tolerance_m: Some(1.0),
                 stable_ties: true,
                 weight_prune_epsilon: None,
+                ..KnnOptions::default()
             },
         )
         .unwrap();
@@ -4593,6 +4797,7 @@ mod tests {
                 distance_tolerance_m: Some(0.5),
                 stable_ties: true,
                 weight_prune_epsilon: None,
+                ..KnnOptions::default()
             },
         )
         .unwrap();
@@ -4615,6 +4820,7 @@ mod tests {
                 distance_tolerance_m: Some(0.0),
                 stable_ties: true,
                 weight_prune_epsilon: None,
+                ..KnnOptions::default()
             },
         )
         .unwrap();
@@ -4653,6 +4859,7 @@ mod tests {
             distance_tolerance_m: Some(1.0),
             stable_ties: true,
             weight_prune_epsilon: None,
+            ..KnnOptions::default()
         };
         let p_k1 = KnnPlan::build_with_options(
             &s_lats,
@@ -4714,6 +4921,7 @@ mod tests {
                     distance_tolerance_m: Some(1.0),
                     stable_ties: true,
                     weight_prune_epsilon: Some(prune_eps),
+                    ..KnnOptions::default()
                 };
                 for pick in [
                     KnnPick::NClosest(4),
@@ -4776,6 +4984,7 @@ mod tests {
                 distance_tolerance_m: Some(1.0),
                 stable_ties: stable,
                 weight_prune_epsilon: None,
+                ..KnnOptions::default()
             };
             let p_lsm = KnnPlan::build_with_options(
                 &s_lats,
@@ -4837,6 +5046,7 @@ mod tests {
                 0.0,
                 false,
                 0.0,
+                EARTH_RADIUS_M,
                 c,
                 &mut deltas,
                 &mut out,
@@ -4902,6 +5112,7 @@ mod tests {
                 distance_tolerance_m: Some(1.0),
                 stable_ties: true,
                 weight_prune_epsilon: None,
+                ..KnnOptions::default()
             },
         )
         .unwrap();
@@ -4920,11 +5131,164 @@ mod tests {
                 distance_tolerance_m: Some(1.0),
                 stable_ties: true,
                 weight_prune_epsilon: None,
+                ..KnnOptions::default()
             },
         )
         .unwrap();
         assert_eq!(p_n1.engine_name(), "nearest_map");
         assert_eq!(p_n1.to_csr().unwrap().col_idx, vec![0]);
+    }
+
+    #[test]
+    fn custom_planet_radius_knn_weightings_cache_and_restructure() {
+        const MARS_RADIUS_M: f64 = 3_389_500.0;
+        let half_deg = 0.5_f64.to_radians(); // ~29.6 km on Mars, ~55.6 km on Earth
+
+        // 1. Mars mesh with 29.6 km source-to-target distance (0.5 deg) and 40 km cutoff:
+        //    4/4 finite on Mars (~29.6 km < 40 km), 0/4 on Earth (~55.6 km > 40 km).
+        let one_deg = 1.0_f64.to_radians();
+        let src_lats = [0.0, 0.0, one_deg, one_deg];
+        let src_lons = [0.0, one_deg, 0.0, one_deg];
+        let tgt_lats = [0.0, half_deg, half_deg, one_deg];
+        let tgt_lons = [half_deg, 0.0, one_deg, half_deg];
+        let vals = [10.0_f64, 20.0, 30.0, 40.0];
+
+        let cache = KnnPlanCache::new();
+        let earth_plan = cache
+            .get_or_build_with_options(
+                &src_lats,
+                &src_lons,
+                &tgt_lats,
+                &tgt_lons,
+                KnnPick::Distance { radius_m: 40_000.0 },
+                DistanceWeighting::InverseDistance,
+                None,
+                KnnOptions::default(),
+            )
+            .unwrap();
+        let mars_plan = cache
+            .get_or_build_with_options(
+                &src_lats,
+                &src_lons,
+                &tgt_lats,
+                &tgt_lons,
+                KnnPick::Distance { radius_m: 40_000.0 },
+                DistanceWeighting::InverseDistance,
+                None,
+                KnnOptions {
+                    radius_m: MARS_RADIUS_M,
+                    ..KnnOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            cache.len(),
+            2,
+            "Earth and Mars plans must not collide in cache"
+        );
+
+        let out_earth = earth_plan
+            .apply_single(&vals, None, MissingValueMode::MissingIfHeaviest)
+            .unwrap();
+        let out_mars = mars_plan
+            .apply_single(&vals, None, MissingValueMode::MissingIfHeaviest)
+            .unwrap();
+        assert_eq!(out_earth.iter().filter(|v| v.is_finite()).count(), 0);
+        assert_eq!(out_mars.iter().filter(|v| v.is_finite()).count(), 4);
+
+        // 2. Metric weightings (Gaussian / Cressman / ClimateFilter) scale with planet radius.
+        let s_lats = [0.0, 0.0];
+        let s_lons = [0.2_f64.to_radians(), 0.6_f64.to_radians()];
+        let t_lats = [0.0];
+        let t_lons = [0.0];
+        let w_earth = KnnPlan::build_with_options(
+            &s_lats,
+            &s_lons,
+            &t_lats,
+            &t_lons,
+            KnnPick::NClosest(2),
+            DistanceWeighting::Gaussian { sigma_m: 30_000.0 },
+            None,
+            KnnOptions::default(),
+        )
+        .unwrap()
+        .to_csr()
+        .unwrap()
+        .weights;
+        let w_mars = KnnPlan::build_with_options(
+            &s_lats,
+            &s_lons,
+            &t_lats,
+            &t_lons,
+            KnnPick::NClosest(2),
+            DistanceWeighting::Gaussian { sigma_m: 30_000.0 },
+            None,
+            KnnOptions {
+                radius_m: MARS_RADIUS_M,
+                ..KnnOptions::default()
+            },
+        )
+        .unwrap()
+        .to_csr()
+        .unwrap()
+        .weights;
+        assert!(
+            (w_earth[0] - w_mars[0]).abs() > 1.0e-2,
+            "Gaussian weights must reflect planet radius"
+        );
+
+        // 3. RestructurePlan::build_with_radius respects planet radius for max_distance_m.
+        let r_cache = RestructurePlanCache::new();
+        let r_earth = r_cache
+            .get_or_build_with_radius(
+                &[0.0],
+                &[0.0],
+                &[0.0],
+                &[half_deg],
+                Some(40_000.0),
+                EARTH_RADIUS_M,
+            )
+            .unwrap();
+        let r_mars = r_cache
+            .get_or_build_with_radius(
+                &[0.0],
+                &[0.0],
+                &[0.0],
+                &[half_deg],
+                Some(40_000.0),
+                MARS_RADIUS_M,
+            )
+            .unwrap();
+        assert_eq!(r_cache.len(), 2);
+        assert_eq!(r_earth.hit_count(), 0);
+        assert_eq!(r_mars.hit_count(), 1);
+
+        // 4. Invalid radius_m rejected by both KnnOptions and RestructurePlan.
+        for bad_r in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+            assert!(KnnPlan::build_with_options(
+                &[0.0],
+                &[0.0],
+                &[0.0],
+                &[0.0],
+                KnnPick::NearestLowestIndex,
+                DistanceWeighting::NoWeighting,
+                None,
+                KnnOptions {
+                    radius_m: bad_r,
+                    ..KnnOptions::default()
+                },
+            )
+            .is_err());
+            assert!(RestructurePlan::build_with_radius(
+                &[0.0],
+                &[0.0],
+                &[0.0],
+                &[0.0],
+                None,
+                bad_r
+            )
+            .is_err());
+        }
     }
 
     #[test]
