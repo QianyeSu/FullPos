@@ -19,6 +19,7 @@ from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
 from ..native import get_native_module, load_native_fn
 from ._common import (
+    align_shared_1d_coords,
     normalize_surface_pressure_to_pa,
     pressure_to_pa_obj,
     pressure_unit_scale_to_pa,
@@ -289,99 +290,6 @@ def _resolve_da_hybrid(
     return ak, bk, np.asarray(sp_obj)
 
 
-def _coords_equal_1d(tv: np.ndarray, av: np.ndarray) -> bool:
-    if tv.shape != av.shape:
-        return False
-    if tv.dtype.kind in ("f", "c") and av.dtype.kind in ("f", "c"):
-        return bool(np.array_equal(tv, av, equal_nan=True))
-    return bool(np.array_equal(tv, av))
-
-
-def _align_shared_1d_coords(
-    val: Any,
-    template: Any,
-    shared_dims: tuple[str, ...],
-) -> Any:
-    """Validate and lazily align shared 1D coordinates of ``val`` to ``template``."""
-    t_sizes = template.sizes
-    v_sizes = val.sizes
-    t_coords = template.coords
-    v_coords = val.coords
-    t_vars = t_coords.variables
-    v_vars = v_coords.variables
-
-    slice_indexers: dict[str, slice] = {}
-    perm_indexers: list[tuple[str, list[int]]] = []
-
-    for d in shared_dims:
-        t_size = t_sizes.get(d)
-        v_size = v_sizes[d]
-        if (
-            isinstance(t_size, (int, np.integer))
-            and isinstance(v_size, (int, np.integer))
-            and int(v_size) != int(t_size)
-        ):
-            raise ValueError(
-                f"auxiliary DataArray dim {d!r} has length {int(v_size)}, "
-                f"expected {int(t_size)} to match template"
-            )
-        if d not in t_coords or d not in v_coords:
-            continue
-        tc = t_coords[d]
-        vc = v_coords[d]
-        if tuple(str(x) for x in tc.dims) != (d,) or tuple(str(x) for x in vc.dims) != (
-            d,
-        ):
-            continue
-        t_var = t_vars.get(d)
-        v_var = v_vars.get(d)
-        if t_var is not None and v_var is not None and t_var._data is v_var._data:
-            continue
-        tv = np.asarray(tc.values)
-        av = np.asarray(vc.values)
-        if tv.shape != av.shape:
-            raise ValueError(
-                f"auxiliary DataArray coordinate {d!r} has shape {av.shape!r}, "
-                f"expected {tv.shape!r} to match template"
-            )
-        if _coords_equal_1d(tv, av):
-            continue
-        if _coords_equal_1d(tv, av[::-1]):
-            slice_indexers[d] = slice(None, None, -1)
-            continue
-
-        pos: dict[Any, int] = {}
-        for idx, key in enumerate(av.tolist()):
-            try:
-                if key in pos:
-                    raise ValueError(
-                        f"auxiliary DataArray coordinate {d!r} contains duplicate "
-                        f"labels and cannot be aligned to template"
-                    )
-                pos[key] = idx
-            except TypeError as exc:
-                raise ValueError(
-                    f"auxiliary DataArray coordinate {d!r} labels do not match template"
-                ) from exc
-        try:
-            perm = [pos[key] for key in tv.tolist()]
-        except (KeyError, TypeError) as exc:
-            raise ValueError(
-                f"auxiliary DataArray coordinate {d!r} labels do not match template"
-            ) from exc
-        if len(set(perm)) != len(tv):
-            raise ValueError(
-                f"auxiliary DataArray coordinate {d!r} labels do not match template"
-            )
-        perm_indexers.append((d, perm))
-
-    if slice_indexers:
-        val = val.isel(slice_indexers)
-    for d, perm in perm_indexers:
-        val = val.isel({d: perm})
-    return val
-
-
 def _align_labeled_obj(
     val: Any,
     template_dims: tuple[str, ...],
@@ -404,7 +312,7 @@ def _align_labeled_obj(
         if val_dims != ordered:
             val = val.transpose(*ordered)
         if template is not None and is_dataarray(template) and ordered:
-            val = _align_shared_1d_coords(val, template, ordered)
+            val = align_shared_1d_coords(val, template, ordered)
         return val
     return np.asarray(val)
 

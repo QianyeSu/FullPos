@@ -38,6 +38,7 @@ from ..metadata import (
 from ..native import add_native_runtime_dir
 from ._common import (
     align_nd_da_canonical,
+    align_shared_1d_coords,
     align_surface_da_canonical,
     normalize_pressure_input,
     normalize_surface_pressure_to_pa,
@@ -153,66 +154,6 @@ def _extract_ref_da_dims(
     )
 
 
-def _align_da_coords_to_ref(
-    da: Any,
-    ref_da: Any,
-    dims: Sequence[str],
-    *,
-    label: str,
-) -> Any:
-    """Reindex shared 1D coordinates on ``da`` to match ``ref_da`` order, raising on mismatch."""
-    for dim in dims:
-        if dim not in ref_da.coords or dim not in da.coords:
-            continue
-        ref_coord = ref_da.coords[dim]
-        da_coord = da.coords[dim]
-        if ref_coord.dims != (dim,) or da_coord.dims != (dim,):
-            continue
-        if dim in ref_da.indexes and dim in da.indexes:
-            ref_idx = ref_da.indexes[dim]
-            da_idx = da.indexes[dim]
-            if ref_idx.equals(da_idx):
-                continue
-            if len(da_idx) != len(ref_idx):
-                raise ValueError(
-                    f"{label} coordinate {dim!r} length {len(da_idx)} must match t coordinate length {len(ref_idx)}"
-                )
-            if not da_idx.is_unique or not ref_idx.is_unique:
-                raise ValueError(
-                    f"{label} coordinate {dim!r} contains duplicate labels and cannot be aligned to t"
-                )
-            indexer = da_idx.get_indexer(ref_idx)
-            if (indexer < 0).any():
-                raise ValueError(
-                    f"{label} coordinate {dim!r} labels do not match t coordinate labels"
-                )
-            da = da.isel({dim: indexer})
-        else:
-            ref_vals = np.asarray(ref_coord.values)
-            da_vals = np.asarray(da_coord.values)
-            if ref_vals.shape == da_vals.shape and np.array_equal(ref_vals, da_vals):
-                continue
-            if da_vals.size != ref_vals.size:
-                raise ValueError(
-                    f"{label} coordinate {dim!r} length {da_vals.size} must match t coordinate length {ref_vals.size}"
-                )
-            pos: dict[Any, int] = {}
-            for idx_pos, item in enumerate(da_vals.tolist()):
-                if item in pos:
-                    raise ValueError(
-                        f"{label} coordinate {dim!r} contains duplicate labels and cannot be aligned to t"
-                    )
-                pos[item] = idx_pos
-            try:
-                raw_indexer = [pos[item] for item in ref_vals.tolist()]
-            except KeyError as exc:
-                raise ValueError(
-                    f"{label} coordinate {dim!r} labels do not match t coordinate labels"
-                ) from exc
-            da = da.isel({dim: raw_indexer})
-    return da
-
-
 def _align_nd_field_to_ref(
     val: Any,
     ref_da: Any,
@@ -228,7 +169,7 @@ def _align_nd_field_to_ref(
         raise ValueError(f"{label} dims {val.dims} must match t dims {t_dims}")
     if val_dims != t_dims:
         val = val.transpose(*t_dims)
-    return _align_da_coords_to_ref(val, ref_da, t_dims, label=label)
+    return align_shared_1d_coords(val, ref_da, t_dims, label=label, ref_label="t")
 
 
 def _align_surface_field_to_ref(
@@ -245,7 +186,9 @@ def _align_surface_field_to_ref(
     val_dims = tuple(str(d) for d in val.dims)
     if len(val_dims) == 1 and len(non_v_dims) > 1:
         if val.size == ncol and val_dims[0] in non_v_dims:
-            return _align_da_coords_to_ref(val, ref_da, val_dims, label=label)
+            return align_shared_1d_coords(
+                val, ref_da, val_dims, label=label, ref_label="t"
+            )
         return val
     if len(val_dims) != len(non_v_dims) or set(val_dims) != set(non_v_dims):
         raise ValueError(
@@ -253,7 +196,7 @@ def _align_surface_field_to_ref(
         )
     if val_dims != non_v_dims:
         val = val.transpose(*non_v_dims)
-    return _align_da_coords_to_ref(val, ref_da, non_v_dims, label=label)
+    return align_shared_1d_coords(val, ref_da, non_v_dims, label=label, ref_label="t")
 
 
 def _align_targets_to_ref(
@@ -282,7 +225,7 @@ def _align_targets_to_ref(
     target_order = (*outer_dims, tgt_v_dim, *inner_dims)
     if val_dims != target_order:
         val = val.transpose(*target_order)
-    return _align_da_coords_to_ref(val, ref_da, non_v_dims, label=label)
+    return align_shared_1d_coords(val, ref_da, non_v_dims, label=label, ref_label="t")
 
 
 def _extract_hybrid_ab(
@@ -858,7 +801,7 @@ def apache_pressure_interpolate(
                         targets_si,
                         other_shape=other_shape_pre,
                         norm_axis=norm_axis_pre,
-                        expected_v_size=targets_si.shape[norm_axis_pre],
+                        expected_v_size=None,
                     )
 
     u_arr = None if u_aligned is None else np.asarray(u_aligned)

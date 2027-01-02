@@ -1995,3 +1995,85 @@ def test_apache_pressure_interpolate_dataarray_mismatch_and_legacy_2d() -> None:
     )
     for a, r in zip(got_mixed, ref_np, strict=True):
         np.testing.assert_allclose(a, r, rtol=1e-13, atol=1e-13)
+
+    # Raw NumPy t (5, 4, 6) with transposed 3D targets ("lon", "lat", "plev") shape (6, 4, 3)
+    # where n_out (3) differs from both nlat (4) and nlon (6)
+    nlat_asym, nlon_asym, n_out_asym = 4, 6, 3
+    t_asym = np.linspace(220.0, 290.0, 5 * nlat_asym * nlon_asym).reshape(
+        5, nlat_asym, nlon_asym
+    )
+    u_asym = np.ones_like(t_asym) * 2.0
+    v_asym = np.ones_like(t_asym) * -1.0
+    q_asym = np.full_like(t_asym, 1e-3)
+    ps_asym = np.full((nlat_asym, nlon_asym), 100000.0)
+    tgt_asym_vals = np.broadcast_to(
+        np.array([30000.0, 50000.0, 85000.0])[:, None, None],
+        (n_out_asym, nlat_asym, nlon_asym),
+    ).copy()
+    tgt_asym_da = xr.DataArray(
+        tgt_asym_vals,
+        dims=("plev", "lat", "lon"),
+        coords={
+            "plev": [30000.0, 50000.0, 85000.0],
+            "lat": np.linspace(60.0, -60.0, nlat_asym),
+            "lon": np.linspace(0.0, 300.0, nlon_asym),
+        },
+    )
+    ref_asym = apache_pressure_interpolate(
+        t_asym, u_asym, v_asym, q_asym, ak, bk, ps_asym, tgt_asym_vals, axis=0
+    )
+    got_asym = apache_pressure_interpolate(
+        t_asym,
+        u_asym,
+        v_asym,
+        q_asym,
+        ak,
+        bk,
+        ps_asym,
+        tgt_asym_da.transpose("lon", "lat", "plev"),
+        axis=0,
+    )
+    for a, r in zip(got_asym, ref_asym, strict=True):
+        np.testing.assert_allclose(a, r, rtol=1e-13, atol=1e-13)
+
+    # Unindexed duplicate labels in reference DataArray (with unique aux coords) must raise ValueError
+    dup_ref = xr.DataArray(
+        t_da.values,
+        dims=("level", "lat", "lon"),
+        coords={"level": [0, 1, 2, 3, 4], "lat": [10.0, 10.0, 20.0, 30.0, 40.0]},
+    )
+    dup_ref = dup_ref.drop_indexes("lat")
+    u_other = xr.DataArray(
+        u_da.values,
+        dims=("level", "lat", "lon"),
+        coords={"level": [0, 1, 2, 3, 4], "lat": [10.0, 20.0, 30.0, 40.0, 50.0]},
+    )
+    u_other = u_other.drop_indexes("lat")
+    with pytest.raises(ValueError, match="duplicate|do not match"):
+        apache_pressure_interpolate(
+            dup_ref,
+            u_other,
+            u_other,
+            None,
+            ak,
+            bk,
+            ps1_da.values,
+            tgt_3d_da.values,
+            axis=0,
+        )
+
+    # Coordless t shape (5, 1, 5) with 1D ps dims=("lat",) length 5 (size == ncol != t.sizes["lat"])
+    t_coordless = xr.DataArray(np.full((5, 1, 5), 260.0), dims=("level", "lat", "lon"))
+    ps_bad_1d = xr.DataArray(np.full(5, 100000.0), dims=("lat",))
+    with pytest.raises(ValueError, match="length 5"):
+        apache_pressure_interpolate(
+            t_coordless,
+            None,
+            None,
+            None,
+            ak,
+            bk,
+            ps_bad_1d,
+            np.array([50000.0, 85000.0]),
+            axis=0,
+        )
