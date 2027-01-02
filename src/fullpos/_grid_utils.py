@@ -763,6 +763,73 @@ def _apply_regular_grid_orient(arr: Any, orient: RegularGridOrient) -> Any:
     return _apply_regular_orient_block(np.asarray(arr), orient=orient)
 
 
+def _apply_regular_orient_inverse_block(
+    block: np.ndarray,
+    *,
+    orient: RegularGridOrient,
+) -> np.ndarray:
+    """Invert a :class:`RegularGridOrient` transform on one eager ndarray block."""
+    return orient.from_canonical(np.asarray(block))
+
+
+def _restore_regular_grid_orient(arr: Any, orient: RegularGridOrient) -> Any:
+    """Restore caller ``(..., lat, lon)`` orientation eagerly (NumPy) or lazily (Dask)."""
+    if orient.is_identity:
+        return arr
+
+    from ._xarray_compat import is_dask_array
+
+    if is_dask_array(arr):
+        from ._resource_budget import map_blocks_with_context
+
+        horiz_start = arr.ndim - 2
+        rechunk_spec = {
+            ax: -1 for ax in range(horiz_start, arr.ndim) if len(arr.chunks[ax]) > 1
+        }
+        d_in = arr.rechunk(rechunk_spec) if rechunk_spec else arr
+        nlat_out = int(d_in.shape[-2])
+        nlon_out = int(d_in.shape[-1]) + (1 if orient.drop_seam else 0)
+        out_chunks = d_in.chunks[:horiz_start] + ((nlat_out,), (nlon_out,))
+        return map_blocks_with_context(
+            _apply_regular_orient_inverse_block,
+            d_in,
+            orient=orient,
+            dtype=d_in.dtype,
+            chunks=out_chunks,
+            meta=np.empty((), dtype=d_in.dtype),
+        )
+
+    return _apply_regular_orient_inverse_block(np.asarray(arr), orient=orient)
+
+
+def _extract_oriented_regular_da_data(
+    da: Any,
+    horizontal_dims: tuple[str, ...],
+    grid: Any,
+    *,
+    keep_lazy: bool = False,
+) -> tuple[Any, RegularGridOrient]:
+    """Extract canonical-oriented array data from a transposed regular-grid ``DataArray``.
+
+    Preserves lazy Dask arrays when ``keep_lazy=True`` and returns a zero-copy
+    view when ``orient.is_identity`` is ``True``.
+    """
+    parsed_grid = parse_grid(grid) if isinstance(grid, str) else grid
+    orient = (
+        _resolve_regular_grid_orient(da, horizontal_dims, parsed_grid)
+        if (parsed_grid is not None and len(horizontal_dims) == 2)
+        else _IDENTITY_ORIENT
+    )
+    from ._xarray_compat import is_dask_array
+
+    raw_data: Any = (
+        da.data if (keep_lazy and is_dask_array(da.data)) else np.asarray(da.values)
+    )
+    if not orient.is_identity:
+        raw_data = _apply_regular_grid_orient(raw_data, orient)
+    return raw_data, orient
+
+
 def _apply_regular_grid_orient_to_mask(
     mask: Any,
     orient: RegularGridOrient,

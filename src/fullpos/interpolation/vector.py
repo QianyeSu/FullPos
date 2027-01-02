@@ -32,13 +32,18 @@ from typing import TYPE_CHECKING, Any, overload
 import numpy as np
 
 from .._grid_utils import (
+    _IDENTITY_ORIENT,
+    RegularGridOrient,
     _effective_dataset_var_source_grid,
+    _extract_oriented_regular_da_data,
     _grid_name,
     _horizontal_shape,
     _infer_dataset_source_grid_fallback,
     _move_horizontal_to_end_inv_perm,
     _resolve_horizontal_axes,
     _resolve_input_horiz_shape,
+    _restore_regular_grid_orient,
+    _validate_regular_coord_alignment,
 )
 from .._resource_budget import (
     _validate_chunk_size_arg,
@@ -289,8 +294,15 @@ def _prepare_da_vector_inputs(
     axis: int | tuple[int, ...],
     chunks: Mapping[str, int] | None,
     names: str,
+    component_labels: tuple[str, ...],
 ) -> tuple[
-    tuple[Any, ...], tuple[str, ...], Any, GridLike | None, int | tuple[int, ...]
+    tuple[Any, ...],
+    tuple[Any, ...],
+    RegularGridOrient,
+    tuple[str, ...],
+    Any,
+    GridLike | None,
+    int | tuple[int, ...],
 ]:
     from .regridder import _extract_da_horiz_dims
 
@@ -301,6 +313,7 @@ def _prepare_da_vector_inputs(
     for other in da_list[1:]:
         if set(other.dims) != set(primary.dims):
             raise ValueError(f"{names} DataArrays must have matching dimensions")
+    hdims: tuple[str, ...] = ()
     if parsed is not None:
         hdims, leading_dims = _extract_da_horiz_dims(primary, parsed)
         target_order = (*leading_dims, *hdims)
@@ -324,7 +337,31 @@ def _prepare_da_vector_inputs(
         raise ValueError(f"{names} shapes must match: {[d.shape for d in aligned]}")
     dims_tuple = tuple(str(d) for d in aligned[0].dims)
     _validate_named_chunks(chunks, dims_tuple)
-    return aligned, dims_tuple, parsed, eff_grid, eff_axis
+    orient = _IDENTITY_ORIENT
+    if parsed is not None and len(hdims) == 2:
+        for idx, other in enumerate(aligned[1:], start=1):
+            _validate_regular_coord_alignment(
+                aligned[0],
+                other,
+                hdims,
+                ref_label=component_labels[0],
+                other_label=component_labels[idx],
+                grid=parsed,
+            )
+        extracted: list[Any] = []
+        for idx, da_item in enumerate(aligned):
+            arr_data, item_orient = _extract_oriented_regular_da_data(
+                da_item, hdims, parsed, keep_lazy=True
+            )
+            if idx == 0:
+                orient = item_orient
+            extracted.append(arr_data)
+        oriented_arrays: tuple[Any, ...] = tuple(extracted)
+    else:
+        oriented_arrays = tuple(
+            d.data if is_dask_xarray(d) else np.asarray(d.data) for d in aligned
+        )
+    return aligned, oriented_arrays, orient, dims_tuple, parsed, eff_grid, eff_axis
 
 
 _VECTOR_DERIVED_DROP_ATTRS: frozenset[str] = _VAR_IDENTITY_GRIB_ATTRS | frozenset(
@@ -528,7 +565,15 @@ def uv_to_cartesian_3d(
             raise TypeError(
                 "u and v must both be xarray.DataArray or both be NumPy arrays"
             )
-        (u_t, v_t), dims_tuple, parsed, eff_grid, eff_axis = _prepare_da_vector_inputs(
+        (
+            (u_t, v_t),
+            (u_raw, v_raw),
+            orient,
+            dims_tuple,
+            parsed,
+            eff_grid,
+            eff_axis,
+        ) = _prepare_da_vector_inputs(
             (u, v),
             grid=grid,
             lats=lats,
@@ -536,9 +581,8 @@ def uv_to_cartesian_3d(
             axis=axis,
             chunks=chunks,
             names="u and v",
+            component_labels=("u", "v"),
         )
-        u_raw = u_t.data if is_dask_xarray(u_t) else np.asarray(u_t.data)
-        v_raw = v_t.data if is_dask_xarray(v_t) else np.asarray(v_t.data)
         vx, vy, vz = _uv_to_cartesian_3d_array(
             u_raw,
             v_raw,
@@ -552,6 +596,10 @@ def uv_to_cartesian_3d(
             dims=dims_tuple,
             num_threads=num_threads,
         )
+        if not orient.is_identity:
+            vx = _restore_regular_grid_orient(vx, orient)
+            vy = _restore_regular_grid_orient(vy, orient)
+            vz = _restore_regular_grid_orient(vz, orient)
         hist_parts = ["fullpos uv_to_cartesian_3d"]
         if parsed is not None:
             hist_parts.append(f"grid={_grid_name(parsed)}")
@@ -847,21 +895,28 @@ def cartesian_3d_to_uv(
             raise TypeError(
                 "vx, vy, vz must all be xarray.DataArray or all be NumPy arrays"
             )
-        (vx_t, vy_t, vz_t), dims_tuple, parsed, eff_grid, eff_axis = (
-            _prepare_da_vector_inputs(
-                (vx, vy, vz),
-                grid=grid,
-                lats=lats,
-                lons=lons,
-                axis=axis,
-                chunks=chunks,
-                names="vx, vy, vz",
-            )
+        (
+            (vx_t, vy_t, vz_t),
+            (vx_raw, vy_raw, vz_raw),
+            orient,
+            dims_tuple,
+            parsed,
+            eff_grid,
+            eff_axis,
+        ) = _prepare_da_vector_inputs(
+            (vx, vy, vz),
+            grid=grid,
+            lats=lats,
+            lons=lons,
+            axis=axis,
+            chunks=chunks,
+            names="vx, vy, vz",
+            component_labels=("vx", "vy", "vz"),
         )
         u, v = _cartesian_3d_to_uv_array(
-            vx_t.data if is_dask_xarray(vx_t) else np.asarray(vx_t.data),
-            vy_t.data if is_dask_xarray(vy_t) else np.asarray(vy_t.data),
-            vz_t.data if is_dask_xarray(vz_t) else np.asarray(vz_t.data),
+            vx_raw,
+            vy_raw,
+            vz_raw,
             grid=eff_grid,
             lats=lats if parsed is None else None,
             lons=lons if parsed is None else None,
@@ -872,6 +927,9 @@ def cartesian_3d_to_uv(
             dims=dims_tuple,
             num_threads=num_threads,
         )
+        if not orient.is_identity:
+            u = _restore_regular_grid_orient(u, orient)
+            v = _restore_regular_grid_orient(v, orient)
         hist_parts = ["fullpos cartesian_3d_to_uv"]
         if parsed is not None:
             hist_parts.append(f"grid={_grid_name(parsed)}")

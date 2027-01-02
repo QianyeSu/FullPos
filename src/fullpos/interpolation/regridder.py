@@ -5025,10 +5025,18 @@ def _extract_unstructured_csr(
         if eff_method in {"nearest_lsm", "nearest_lsm_lowest_index"}:
             weighting = kw.get("weighting", eff_method)
         s_lsm = _prepare_bool_1d_lsm(
-            kw.get("src_lsm"), expected_shape=src_shape, npoints=src_n, name="src_lsm"
+            kw.get("src_lsm"),
+            expected_shape=src_shape,
+            npoints=src_n,
+            name="src_lsm",
+            grid=src,
         )
         t_lsm = _prepare_bool_1d_lsm(
-            kw.get("tgt_lsm"), expected_shape=tgt_shape, npoints=tgt_n, name="tgt_lsm"
+            kw.get("tgt_lsm"),
+            expected_shape=tgt_shape,
+            npoints=tgt_n,
+            name="tgt_lsm",
+            grid=tgt,
         )
         eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
         eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
@@ -5089,10 +5097,18 @@ def _extract_unstructured_csr(
                 "use stat=None, 'mean', or 'weighted_mean'"
             )
         s_lsm = _prepare_bool_1d_lsm(
-            kw.get("src_lsm"), expected_shape=src_shape, npoints=src_n, name="src_lsm"
+            kw.get("src_lsm"),
+            expected_shape=src_shape,
+            npoints=src_n,
+            name="src_lsm",
+            grid=src,
         )
         t_lsm = _prepare_bool_1d_lsm(
-            kw.get("tgt_lsm"), expected_shape=tgt_shape, npoints=tgt_n, name="tgt_lsm"
+            kw.get("tgt_lsm"),
+            expected_shape=tgt_shape,
+            npoints=tgt_n,
+            name="tgt_lsm",
+            grid=tgt,
         )
         src_areas = kw.get("src_areas")
         src_weights = kw.get("src_weights")
@@ -5110,10 +5126,18 @@ def _extract_unstructured_csr(
         ):
             src_areas = src.cell_areas()
         s_areas = _prepare_1d_f64_weights(
-            src_areas, expected_shape=src_shape, npoints=src_n, name="src_areas"
+            src_areas,
+            expected_shape=src_shape,
+            npoints=src_n,
+            name="src_areas",
+            grid=src,
         )
         s_weights = _prepare_1d_f64_weights(
-            src_weights, expected_shape=src_shape, npoints=src_n, name="src_weights"
+            src_weights,
+            expected_shape=src_shape,
+            npoints=src_n,
+            name="src_weights",
+            grid=src,
         )
         eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
         eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
@@ -5175,10 +5199,18 @@ def _extract_unstructured_csr(
             tripolar_north=kw.get("tripolar_north"),
         )
         s_lsm = _prepare_bool_1d_lsm(
-            kw.get("src_lsm"), expected_shape=src_shape, npoints=src_n, name="src_lsm"
+            kw.get("src_lsm"),
+            expected_shape=src_shape,
+            npoints=src_n,
+            name="src_lsm",
+            grid=src,
         )
         t_lsm = _prepare_bool_1d_lsm(
-            kw.get("tgt_lsm"), expected_shape=tgt_shape, npoints=tgt_n, name="tgt_lsm"
+            kw.get("tgt_lsm"),
+            expected_shape=tgt_shape,
+            npoints=tgt_n,
+            name="tgt_lsm",
+            grid=tgt,
         )
         eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
         eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]

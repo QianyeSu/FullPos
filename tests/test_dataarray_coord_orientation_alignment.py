@@ -2513,3 +2513,544 @@ def test_target_mask_and_target_orography_orientation_normalized() -> None:
         atol=1e-9,
         equal_nan=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("ascending_lat", "lon_neg180", "cyclic_seam", "transpose_hl", "use_dask"),
+    [
+        (True, False, False, False, False),
+        (False, True, False, False, False),
+        (True, True, False, False, False),
+        (True, True, False, True, False),
+        (False, False, True, False, False),
+        (True, True, True, False, False),
+        (True, True, False, False, True),
+        (True, False, True, False, True),
+    ],
+)
+def test_vector_cartesian_transforms_regular_grid_orientations(
+    ascending_lat: bool,
+    lon_neg180: bool,
+    cyclic_seam: bool,
+    transpose_hl: bool,
+    use_dask: bool,
+) -> None:
+    """uv_to_cartesian_3d and cartesian_3d_to_uv normalize orientation and preserve caller coords."""
+    grid = parse_grid("F8")
+    lats = _gaussian_latitudes_ecmwf_ro(2 * grid.n)
+    lons = regular_longitudes(4 * grid.n)
+    lat2, lon2 = np.meshgrid(lats, lons, indexing="ij")
+    u_canon = np.stack(
+        [
+            8.0 * np.cos(np.deg2rad(lat2)) * np.sin(np.deg2rad(lon2)) + 2.0,
+            -5.0 * np.sin(np.deg2rad(lat2)) + 3.0 * np.cos(np.deg2rad(lon2)),
+        ],
+        axis=0,
+    )
+    v_canon = np.stack(
+        [
+            4.0 * np.sin(np.deg2rad(lat2)) * np.cos(np.deg2rad(lon2)) - 1.5,
+            6.0 * np.cos(np.deg2rad(lat2)) - 2.0 * np.sin(np.deg2rad(lon2)),
+        ],
+        axis=0,
+    )
+
+    u_ref_da = _make_oriented_da(u_canon, lats, lons, leading_dims=("time",), name="u")
+    v_ref_da = _make_oriented_da(v_canon, lats, lons, leading_dims=("time",), name="v")
+    vx_ref, vy_ref, vz_ref = fp.uv_to_cartesian_3d(u_ref_da, v_ref_da, grid=grid)
+
+    def _orient_da(vals: np.ndarray, name: str) -> xr.DataArray:
+        da_obj = _make_oriented_da(
+            vals,
+            lats,
+            lons,
+            ascending_lat=ascending_lat,
+            lon_neg180=lon_neg180,
+            leading_dims=("time",),
+            name=name,
+        )
+        if cyclic_seam:
+            seam_lon = float(da_obj.coords["longitude"].values[0]) + 360.0
+            seam_lons = np.concatenate(
+                [da_obj.coords["longitude"].values, np.array([seam_lon])]
+            )
+            seam_vals = np.concatenate([da_obj.values, da_obj.values[..., :1]], axis=-1)
+            da_obj = xr.DataArray(
+                seam_vals,
+                dims=da_obj.dims,
+                coords={
+                    "time": da_obj.coords["time"].values,
+                    "latitude": da_obj.coords["latitude"].values,
+                    "longitude": seam_lons,
+                },
+                name=name,
+            )
+        if transpose_hl:
+            da_obj = da_obj.transpose("time", "longitude", "latitude")
+        if use_dask:
+            da_obj = da_obj.chunk({"time": 1})
+        return da_obj
+
+    u_nc = _orient_da(u_canon, "u")
+    v_nc = _orient_da(v_canon, "v")
+    vx_got, vy_got, vz_got = fp.uv_to_cartesian_3d(u_nc, v_nc, grid=grid)
+
+    expected_vx = _orient_da(vx_ref.values, "vx")
+    expected_vy = _orient_da(vy_ref.values, "vy")
+    expected_vz = _orient_da(vz_ref.values, "vz")
+
+    for got, exp in (
+        (vx_got, expected_vx),
+        (vy_got, expected_vy),
+        (vz_got, expected_vz),
+    ):
+        assert got.dims == u_nc.dims
+        np.testing.assert_allclose(
+            got.coords["latitude"].values, u_nc.coords["latitude"].values
+        )
+        np.testing.assert_allclose(
+            got.coords["longitude"].values, u_nc.coords["longitude"].values
+        )
+        if use_dask:
+            assert isinstance(got.data, da.Array)
+        np.testing.assert_allclose(
+            np.asarray(got.values), np.asarray(exp.values), rtol=1e-12, atol=1e-12
+        )
+
+    u_rt, v_rt = fp.cartesian_3d_to_uv(vx_got, vy_got, vz_got, grid=grid)
+    for got, exp in ((u_rt, u_nc), (v_rt, v_nc)):
+        assert got.dims == u_nc.dims
+        np.testing.assert_allclose(
+            got.coords["latitude"].values, u_nc.coords["latitude"].values
+        )
+        np.testing.assert_allclose(
+            got.coords["longitude"].values, u_nc.coords["longitude"].values
+        )
+        if use_dask:
+            assert isinstance(got.data, da.Array)
+        np.testing.assert_allclose(
+            np.asarray(got.values), np.asarray(exp.values), rtol=1e-12, atol=1e-12
+        )
+
+
+def test_vector_cartesian_transforms_reject_conflicting_component_orientations() -> (
+    None
+):
+    """Conflicting regular-grid orientations across vector components raise ValueError."""
+    grid = regular_latlon_grid(resolution=30.0)
+    lats = grid.lat_values()
+    lons = grid.lon_values()
+    arr = np.ones((grid.nlat, grid.nlon), dtype=np.float64)
+
+    u_canon = _make_oriented_da(arr, lats, lons, name="u")
+    v_asc = _make_oriented_da(arr, lats, lons, ascending_lat=True, name="v")
+    v_shift = _make_oriented_da(arr, lats, lons, lon_neg180=True, name="v")
+
+    with pytest.raises(ValueError, match="mismatched"):
+        fp.uv_to_cartesian_3d(u_canon, v_asc, grid=grid)
+    with pytest.raises(ValueError, match="mismatched"):
+        fp.uv_to_cartesian_3d(u_canon, v_shift, grid=grid)
+
+    vx_canon = _make_oriented_da(arr, lats, lons, name="vx")
+    vy_canon = _make_oriented_da(arr, lats, lons, name="vy")
+    vz_asc = _make_oriented_da(arr, lats, lons, ascending_lat=True, name="vz")
+    vz_shift = _make_oriented_da(arr, lats, lons, lon_neg180=True, name="vz")
+
+    with pytest.raises(ValueError, match="mismatched"):
+        fp.cartesian_3d_to_uv(vx_canon, vy_canon, vz_asc, grid=grid)
+    with pytest.raises(ValueError, match="mismatched"):
+        fp.cartesian_3d_to_uv(vx_canon, vy_canon, vz_shift, grid=grid)
+
+
+@pytest.mark.parametrize("use_dask", [False, True])
+def test_target_mask_orientation_alignment_numpy_and_dask(use_dask: bool) -> None:
+    """_extract_target_mask_array and _apply_target_mask_to_output align regular-grid masks."""
+    from fullpos.interpolation.horizontal import (
+        _apply_target_mask_to_output,
+        _extract_target_mask_array,
+    )
+
+    src_grid = parse_grid("F16")
+    tgt_grid = parse_grid("F8")
+    src_lats = _gaussian_latitudes_ecmwf_ro(2 * src_grid.n)
+    src_lons = regular_longitudes(4 * src_grid.n)
+    tgt_lats = _gaussian_latitudes_ecmwf_ro(2 * tgt_grid.n)
+    tgt_lons = regular_longitudes(4 * tgt_grid.n)
+
+    lat2_s, lon2_s = np.meshgrid(src_lats, src_lons, indexing="ij")
+    field_vals = 285.0 + 0.3 * lat2_s + 5.0 * np.cos(np.deg2rad(lon2_s))
+    field_da = _make_oriented_da(field_vals, src_lats, src_lons, name="t2m")
+    if use_dask:
+        field_da = field_da.chunk({"latitude": 16, "longitude": 32})
+
+    lat2_t, lon2_t = np.meshgrid(tgt_lats, tgt_lons, indexing="ij")
+    mask_canon_np = (lat2_t > 10.0) & (lon2_t < 180.0)
+
+    mask_canon_da = xr.DataArray(
+        mask_canon_np,
+        dims=("latitude", "longitude"),
+        coords={"latitude": tgt_lats, "longitude": tgt_lons},
+    )
+    shift = tgt_lons.size // 2
+    mask_nc_vals = np.roll(mask_canon_np[::-1, :], shift, axis=-1)
+    lons_neg180 = np.where(
+        np.roll(tgt_lons, shift) >= 180.0,
+        np.roll(tgt_lons, shift) - 360.0,
+        np.roll(tgt_lons, shift),
+    )
+    mask_nc_da = xr.DataArray(
+        mask_nc_vals,
+        dims=("latitude", "longitude"),
+        coords={"latitude": tgt_lats[::-1].copy(), "longitude": lons_neg180},
+    )
+    if use_dask:
+        mask_canon_da = mask_canon_da.chunk({"latitude": 8, "longitude": 16})
+        mask_nc_da = mask_nc_da.chunk({"latitude": 8, "longitude": 16})
+
+    ext_ref = _extract_target_mask_array(
+        mask_canon_da,
+        (2 * tgt_grid.n, 4 * tgt_grid.n),
+        target_grid=tgt_grid,
+        keep_lazy=use_dask,
+    )
+    ext_nc = _extract_target_mask_array(
+        mask_nc_da,
+        (2 * tgt_grid.n, 4 * tgt_grid.n),
+        target_grid=tgt_grid,
+        keep_lazy=use_dask,
+    )
+    if use_dask:
+        assert isinstance(ext_nc, da.Array)
+    np.testing.assert_array_equal(np.asarray(ext_nc), np.asarray(ext_ref))
+
+    out_ref = fp.horizontal_interpolate(
+        field_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        method="bilinear",
+        target_mask=mask_canon_da,
+    )
+    out_nc = fp.horizontal_interpolate(
+        field_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        method="bilinear",
+        target_mask=mask_nc_da,
+    )
+    if use_dask:
+        assert isinstance(out_nc.data, da.Array)
+    np.testing.assert_allclose(
+        np.asarray(out_nc.values),
+        np.asarray(out_ref.values),
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
+
+    base_out = fp.horizontal_interpolate(
+        field_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        method="bilinear",
+    )
+    applied_ref = _apply_target_mask_to_output(
+        base_out,
+        target_mask=mask_canon_da,
+        target_grid=tgt_grid,
+        input_obj=field_da,
+        source_grid=src_grid,
+        is_xarray_mode=True,
+    )
+    applied_nc = _apply_target_mask_to_output(
+        base_out,
+        target_mask=mask_nc_da,
+        target_grid=tgt_grid,
+        input_obj=field_da,
+        source_grid=src_grid,
+        is_xarray_mode=True,
+    )
+    if use_dask:
+        assert isinstance(applied_nc.data, da.Array)
+    np.testing.assert_allclose(
+        np.asarray(applied_nc.values),
+        np.asarray(applied_ref.values),
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
+
+
+def test_unstructured_lsm_and_weights_regular_grid_orientation_alignment() -> None:
+    """knn, fe, voronoi, and Regridder normalize regular-grid DataArray LSMs and weights."""
+    src_grid = regular_latlon_grid(resolution=30.0)
+    tgt_grid = regular_latlon_grid(resolution=45.0)
+    s_lats = src_grid.lat_values()
+    s_lons = src_grid.lon_values()
+    t_lats = tgt_grid.lat_values()
+    t_lons = tgt_grid.lon_values()
+
+    slat2, slon2 = np.meshgrid(s_lats, s_lons, indexing="ij")
+    tlat2, tlon2 = np.meshgrid(t_lats, t_lons, indexing="ij")
+
+    field_vals = 290.0 + 0.4 * slat2 + 6.0 * np.sin(np.deg2rad(slon2))
+    field_da = _make_oriented_da(field_vals, s_lats, s_lons, name="field")
+
+    src_lsm_np = ((slat2 > 0.0) & (slon2 < 180.0)).astype(np.float64)
+    tgt_lsm_np = ((tlat2 > 0.0) & (tlon2 < 180.0)).astype(np.float64)
+    src_weights_np = 1.0 + 0.5 * (slat2 > 0.0) + 0.25 * (slon2 < 180.0)
+    src_areas_np = 1.0e10 * (
+        1.0 + 0.3 * np.cos(np.deg2rad(slat2)) + 0.2 * (slon2 < 180.0)
+    )
+
+    src_lsm_canon = _make_oriented_da(src_lsm_np, s_lats, s_lons, name="src_lsm")
+    src_lsm_nc = _make_oriented_da(
+        src_lsm_np, s_lats, s_lons, ascending_lat=True, lon_neg180=True, name="src_lsm"
+    )
+    tgt_lsm_canon = _make_oriented_da(tgt_lsm_np, t_lats, t_lons, name="tgt_lsm")
+    tgt_lsm_nc = _make_oriented_da(
+        tgt_lsm_np, t_lats, t_lons, ascending_lat=True, lon_neg180=True, name="tgt_lsm"
+    )
+    src_w_canon = _make_oriented_da(src_weights_np, s_lats, s_lons, name="src_weights")
+    src_w_nc = _make_oriented_da(
+        src_weights_np,
+        s_lats,
+        s_lons,
+        ascending_lat=True,
+        lon_neg180=True,
+        name="src_weights",
+    )
+    src_a_canon = _make_oriented_da(src_areas_np, s_lats, s_lons, name="src_areas")
+    src_a_nc = _make_oriented_da(
+        src_areas_np,
+        s_lats,
+        s_lons,
+        ascending_lat=True,
+        lon_neg180=True,
+        name="src_areas",
+    )
+
+    knn_ref = fp.knn_interpolate(
+        field_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        k=4,
+        src_lsm=src_lsm_canon,
+        tgt_lsm=tgt_lsm_canon,
+    )
+    knn_nc = fp.knn_interpolate(
+        field_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        k=4,
+        src_lsm=src_lsm_nc,
+        tgt_lsm=tgt_lsm_nc,
+    )
+    np.testing.assert_allclose(knn_nc.values, knn_ref.values, rtol=1e-12, atol=1e-12)
+
+    vor_w_ref = fp.voronoi_interpolate(
+        field_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        src_lsm=src_lsm_canon,
+        tgt_lsm=tgt_lsm_canon,
+        src_weights=src_w_canon,
+    )
+    vor_w_nc = fp.voronoi_interpolate(
+        field_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        src_lsm=src_lsm_nc,
+        tgt_lsm=tgt_lsm_nc,
+        src_weights=src_w_nc,
+    )
+    np.testing.assert_allclose(
+        vor_w_nc.values, vor_w_ref.values, rtol=1e-12, atol=1e-12
+    )
+
+    vor_a_ref = fp.voronoi_interpolate(
+        field_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        src_lsm=src_lsm_canon,
+        tgt_lsm=tgt_lsm_canon,
+        src_areas=src_a_canon,
+    )
+    vor_a_nc = fp.voronoi_interpolate(
+        field_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        src_lsm=src_lsm_nc,
+        tgt_lsm=tgt_lsm_nc,
+        src_areas=src_a_nc,
+    )
+    np.testing.assert_allclose(
+        vor_a_nc.values, vor_a_ref.values, rtol=1e-12, atol=1e-12
+    )
+
+    fe_ref = fp.fe_interpolate(
+        field_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        src_lsm=src_lsm_canon,
+        tgt_lsm=tgt_lsm_canon,
+    )
+    fe_nc = fp.fe_interpolate(
+        field_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        src_lsm=src_lsm_nc,
+        tgt_lsm=tgt_lsm_nc,
+    )
+    np.testing.assert_allclose(fe_nc.values, fe_ref.values, rtol=1e-12, atol=1e-12)
+
+    for method_name, extra_canon, extra_nc in (
+        (
+            "knn",
+            {"k": 4, "src_lsm": src_lsm_canon, "tgt_lsm": tgt_lsm_canon},
+            {"k": 4, "src_lsm": src_lsm_nc, "tgt_lsm": tgt_lsm_nc},
+        ),
+        (
+            "voronoi",
+            {
+                "src_lsm": src_lsm_canon,
+                "tgt_lsm": tgt_lsm_canon,
+                "src_weights": src_w_canon,
+            },
+            {
+                "src_lsm": src_lsm_nc,
+                "tgt_lsm": tgt_lsm_nc,
+                "src_weights": src_w_nc,
+            },
+        ),
+        (
+            "voronoi",
+            {
+                "src_lsm": src_lsm_canon,
+                "tgt_lsm": tgt_lsm_canon,
+                "src_areas": src_a_canon,
+            },
+            {
+                "src_lsm": src_lsm_nc,
+                "tgt_lsm": tgt_lsm_nc,
+                "src_areas": src_a_nc,
+            },
+        ),
+        (
+            "fe",
+            {"src_lsm": src_lsm_canon, "tgt_lsm": tgt_lsm_canon},
+            {"src_lsm": src_lsm_nc, "tgt_lsm": tgt_lsm_nc},
+        ),
+    ):
+        reg_ref = fp.Regridder(src_grid, tgt_grid, method=method_name, **extra_canon)
+        reg_nc = fp.Regridder(src_grid, tgt_grid, method=method_name, **extra_nc)
+        rp_r, ci_r, ws_r, sh_r = reg_ref.weights_csr()
+        rp_n, ci_n, ws_n, sh_n = reg_nc.weights_csr()
+        assert sh_n == sh_r
+        np.testing.assert_array_equal(rp_n, rp_r)
+        np.testing.assert_array_equal(ci_n, ci_r)
+        np.testing.assert_allclose(ws_n, ws_r, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            reg_nc(field_da).values,
+            reg_ref(field_da).values,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+
+def test_regular_grid_da_extraction_ast_regression_guard() -> None:
+    """Static AST guard ensuring regular-grid DataArray extraction paths normalize orientation."""
+    import ast
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    def _parse_func(rel_path: str, func_name: str) -> ast.FunctionDef:
+        tree = ast.parse((repo_root / rel_path).read_text(encoding="utf-8"))
+        matches = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef)
+            and node.name == func_name
+            and not any(
+                (isinstance(dec, ast.Name) and dec.id == "overload")
+                or (isinstance(dec, ast.Attribute) and dec.attr == "overload")
+                for dec in node.decorator_list
+            )
+        ]
+        if not matches:
+            raise AssertionError(f"function {func_name!r} not found in {rel_path}")
+        return matches[-1]
+
+    def _called_names(node: ast.AST) -> set[str]:
+        names: set[str] = set()
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call):
+                if isinstance(child.func, ast.Name):
+                    names.add(child.func.id)
+                elif isinstance(child.func, ast.Attribute):
+                    names.add(child.func.attr)
+        return names
+
+    vec_prep = _parse_func(
+        "src/fullpos/interpolation/vector.py", "_prepare_da_vector_inputs"
+    )
+    vec_prep_calls = _called_names(vec_prep)
+    assert "_extract_oriented_regular_da_data" in vec_prep_calls
+    assert "_validate_regular_coord_alignment" in vec_prep_calls
+
+    for fn_name in ("uv_to_cartesian_3d", "cartesian_3d_to_uv"):
+        fn_node = _parse_func("src/fullpos/interpolation/vector.py", fn_name)
+        assert "_restore_regular_grid_orient" in _called_names(fn_node)
+
+    horiz_mask = _parse_func(
+        "src/fullpos/interpolation/horizontal.py", "_extract_target_mask_array"
+    )
+    assert "_extract_oriented_regular_da_data" in _called_names(horiz_mask)
+    for child in ast.walk(horiz_mask):
+        if (
+            isinstance(child, ast.Attribute)
+            and isinstance(child.value, ast.Name)
+            and child.value.id == "aligned_da"
+            and child.attr in {"values", "data"}
+        ):
+            raise AssertionError(
+                f"_extract_target_mask_array accesses unnormalized aligned_da.{child.attr}"
+            )
+
+    aux_fn = _parse_func(
+        "src/fullpos/interpolation/_grid_utils.py", "_prepare_horiz_aux_or_mask"
+    )
+    assert "_extract_oriented_regular_da_data" in _called_names(aux_fn)
+
+    surf_mask = _parse_func("src/fullpos/surface.py", "_align_target_mask_da")
+    assert "_extract_oriented_regular_da_data" in _called_names(surf_mask)
+
+    regridder_tree = ast.parse(
+        (repo_root / "src/fullpos/interpolation/regridder.py").read_text(
+            encoding="utf-8"
+        )
+    )
+    for node in ast.walk(regridder_tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"_prepare_bool_1d_lsm", "_prepare_1d_f64_weights"}
+        ):
+            kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+            assert "grid" in kw_names, (
+                f"{node.func.id} call at regridder.py:{node.lineno} missing grid= kwarg"
+            )
+
+    cgrid_tree = ast.parse(
+        (repo_root / "src/fullpos/ocean_cgrid.py").read_text(encoding="utf-8")
+    )
+    for node in ast.walk(cgrid_tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_extract_target_mask_array"
+        ):
+            kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+            assert "target_grid" in kw_names, (
+                f"_extract_target_mask_array call at ocean_cgrid.py:{node.lineno} missing target_grid= kwarg"
+            )

@@ -205,23 +205,16 @@ def _align_target_mask_da(
     tm_dims = tuple(str(d) for d in target_mask.dims)
     for expected_dims in (("latitude", "longitude"), ("lat", "lon")):
         if set(tm_dims) == set(expected_dims) and target_mask.ndim == 2:
-            from ._grid_utils import (
-                _apply_regular_grid_orient,
-                _resolve_regular_grid_orient,
-            )
+            from ._grid_utils import _extract_oriented_regular_da_data
 
             if tm_dims != expected_dims:
                 target_mask = target_mask.transpose(*expected_dims)
-            tm_orient = _resolve_regular_grid_orient(
-                target_mask, expected_dims, tgt_grid
+            tm_data, _ = _extract_oriented_regular_da_data(
+                target_mask,
+                expected_dims,
+                tgt_grid,
+                keep_lazy=keep_lazy,
             )
-            tm_data: Any = (
-                target_mask.data
-                if (keep_lazy and is_dask_array(target_mask.data))
-                else target_mask.values
-            )
-            if not tm_orient.is_identity:
-                tm_data = _apply_regular_grid_orient(tm_data, tm_orient)
             tm_shape = tuple(int(s) for s in tm_data.shape)
             if tm_shape != tgt_shape:
                 raise ValueError(
