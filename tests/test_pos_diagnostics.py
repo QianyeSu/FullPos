@@ -755,3 +755,212 @@ def test_vertical_interpolate_derived_validation_errors():
             surface_pressure=sp,
             hybrid_coefficients=coeffs,
         )
+
+
+def test_derived_column_pressure_ppgeop_preserves_float32_and_f64_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fullpos.native import get_native_module
+
+    ds_f64, sp, orog, coeffs = _make_sample_dataset(nlev=12, nt=2, nlat=3, nlon=4)
+    # Inject a NaN column to verify equal_nan=True parity across all paths
+    ds_f64["t"].values[0, 3, 0, 0] = np.nan
+    ds_f64["q"].values[0, 3, 0, 0] = np.nan
+
+    ds_f32 = xr.Dataset(
+        {k: v.astype(np.float32) for k, v in ds_f64.data_vars.items()},
+        coords=ds_f64.coords,
+    )
+    ds_f32_no_q = ds_f32.drop_vars("q")
+
+    native = get_native_module()
+    orig_col_ppgeop = native.column_pressure_ppgeop
+    seen_dtypes: list[tuple[np.dtype, np.dtype | None]] = []
+
+    def _spy_col_ppgeop(t_arr, ak, bk, ps_arr, orog_arr, tp, q_arr, *args, **kwargs):
+        seen_dtypes.append(
+            (
+                np.asarray(t_arr).dtype,
+                None if q_arr is None else np.asarray(q_arr).dtype,
+            )
+        )
+        return orig_col_ppgeop(
+            t_arr, ak, bk, ps_arr, orog_arr, tp, q_arr, *args, **kwargs
+        )
+
+    monkeypatch.setattr(native, "column_pressure_ppgeop", _spy_col_ppgeop)
+
+    # 1. Eager, streaming, and lazy Dask preserve float32 (with q and q=None, z and gh)
+    for target, extra_kwargs in (
+        ("model_level", {}),
+        ("height_above_sea", {"levels": [1000.0, 4000.0]}),
+    ):
+        for src_ds, expected_q_dtype in (
+            (ds_f32, np.dtype(np.float32)),
+            (ds_f32_no_q, None),
+        ):
+            seen_dtypes.clear()
+            out_eager = vertical_interpolate(
+                src_ds,
+                target=target,
+                variables=["z", "gh"],
+                surface_pressure=sp,
+                orography_geopotential=orog,
+                hybrid_coefficients=coeffs,
+                auto_stream=False,
+                **extra_kwargs,
+            )
+            assert seen_dtypes == [
+                (np.dtype(np.float32), expected_q_dtype),
+                (np.dtype(np.float32), expected_q_dtype),
+            ]
+            for name in ("z", "gh"):
+                assert out_eager[name].dtype == np.float32
+
+            out_stream = vertical_interpolate(
+                src_ds,
+                target=target,
+                variables=["z", "gh"],
+                surface_pressure=sp,
+                orography_geopotential=orog,
+                hybrid_coefficients=coeffs,
+                chunks={"time": 1},
+                auto_stream=True,
+                **extra_kwargs,
+            )
+            for name in ("z", "gh"):
+                assert out_stream[name].dtype == np.float32
+                np.testing.assert_allclose(
+                    out_stream[name].values,
+                    out_eager[name].values,
+                    rtol=1e-6,
+                    atol=1e-4,
+                    equal_nan=True,
+                )
+
+            seen_dtypes.clear()
+            out_lazy = vertical_interpolate(
+                src_ds.chunk({"time": 1}),
+                target=target,
+                variables=["z", "gh"],
+                surface_pressure=sp,
+                orography_geopotential=orog,
+                hybrid_coefficients=coeffs,
+                **extra_kwargs,
+            )
+            for name in ("z", "gh"):
+                assert out_lazy[name].dtype == np.float32
+                assert out_lazy[name].data._meta.dtype == np.float32
+            computed = out_lazy.compute()
+            assert seen_dtypes
+            assert all(
+                pair == (np.dtype(np.float32), expected_q_dtype) for pair in seen_dtypes
+            )
+            for name in ("z", "gh"):
+                assert computed[name].dtype == np.float32
+                np.testing.assert_allclose(
+                    computed[name].values,
+                    out_eager[name].values,
+                    rtol=1e-6,
+                    atol=1e-4,
+                    equal_nan=True,
+                )
+
+    # 2. float64, mixed f32/f64, and f16 promote to float64 with exact f64 parity
+    mixed_cases = [
+        ("f64", ds_f64["t"], ds_f64["q"]),
+        ("t32_q64", ds_f32["t"], ds_f64["q"]),
+        ("t64_q32", ds_f64["t"], ds_f32["q"]),
+        ("f16", ds_f64["t"].astype(np.float16), ds_f64["q"].astype(np.float16)),
+    ]
+    for _label, t_in, q_in in mixed_cases:
+        ds_case = xr.Dataset({"t": t_in, "q": q_in}, coords=ds_f64.coords)
+        ds_ref = xr.Dataset(
+            {"t": t_in.astype(np.float64), "q": q_in.astype(np.float64)},
+            coords=ds_f64.coords,
+        )
+        ref = vertical_interpolate(
+            ds_ref,
+            target="height_above_sea",
+            levels=[1000.0, 4000.0],
+            variables=["z", "gh"],
+            surface_pressure=sp,
+            orography_geopotential=orog,
+            hybrid_coefficients=coeffs,
+            auto_stream=False,
+        )
+        seen_dtypes.clear()
+        got_eager = vertical_interpolate(
+            ds_case,
+            target="height_above_sea",
+            levels=[1000.0, 4000.0],
+            variables=["z", "gh"],
+            surface_pressure=sp,
+            orography_geopotential=orog,
+            hybrid_coefficients=coeffs,
+            auto_stream=False,
+        )
+        assert seen_dtypes == [
+            (np.dtype(np.float64), np.dtype(np.float64)),
+            (np.dtype(np.float64), np.dtype(np.float64)),
+        ]
+        got_lazy = vertical_interpolate(
+            ds_case.chunk({"time": 1}),
+            target="height_above_sea",
+            levels=[1000.0, 4000.0],
+            variables=["z", "gh"],
+            surface_pressure=sp,
+            orography_geopotential=orog,
+            hybrid_coefficients=coeffs,
+        )
+        for name in ("z", "gh"):
+            assert got_eager[name].dtype == np.float64
+            assert got_lazy[name].dtype == np.float64
+            assert got_lazy[name].data._meta.dtype == np.float64
+            np.testing.assert_allclose(
+                got_eager[name].values,
+                ref[name].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
+            )
+            got_lazy_val = got_lazy[name].compute()
+            assert got_lazy_val.dtype == np.float64
+            np.testing.assert_allclose(
+                got_lazy_val.values,
+                ref[name].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
+            )
+
+    # 3. Empty chunks (eager and lazy Dask) preserve expected dtype and Dask meta
+    for src_ds, expected_dtype in (
+        (ds_f32, np.dtype(np.float32)),
+        (ds_f32_no_q, np.dtype(np.float32)),
+        (ds_f64, np.dtype(np.float64)),
+    ):
+        empty_ds = src_ds.isel(time=slice(0, 0))
+        out_empty_eager = vertical_interpolate(
+            empty_ds,
+            target="model_level",
+            variables=["z", "gh"],
+            surface_pressure=sp,
+            orography_geopotential=orog,
+            hybrid_coefficients=coeffs,
+        )
+        out_empty_lazy = vertical_interpolate(
+            empty_ds.chunk({"time": 1}),
+            target="model_level",
+            variables=["z", "gh"],
+            surface_pressure=sp,
+            orography_geopotential=orog,
+            hybrid_coefficients=coeffs,
+        )
+        for name in ("z", "gh"):
+            assert out_empty_eager[name].dtype == expected_dtype
+            assert out_empty_lazy[name].dtype == expected_dtype
+            assert out_empty_lazy[name].data._meta.dtype == expected_dtype
+            comp = out_empty_lazy[name].compute()
+            assert comp.dtype == expected_dtype
+            assert comp.shape == out_empty_eager[name].shape

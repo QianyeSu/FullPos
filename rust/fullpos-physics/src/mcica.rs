@@ -11,7 +11,7 @@
 
 use fullpos_core::constants::RDAY;
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
-use fullpos_core::streaming::par_for_each_vec_with_scratch;
+use fullpos_core::streaming::try_par_for_each_vec_with_scratch;
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo::clamp_min_nan;
 use fullpos_core::thermo_constants::{
@@ -25,7 +25,9 @@ use fullpos_core::{
 use fullpos_core::validate_const_fields;
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
-use crate::execution::{validate_top_down_field, VerticalOrder};
+use crate::execution::{
+    validate_top_down_field, validate_top_down_tile, TopDownOrderField, VerticalOrder,
+};
 use crate::meteofrance_diag::{check_finite, check_nonneg};
 
 // ---------------------------------------------------------------------------
@@ -1131,7 +1133,6 @@ fn run_mcica_tiled<T: FullposFloat>(
                 ],
                 expected_2d,
             )?;
-            validate_top_down_field(caller, "pap", pap, nlev, ncol, VerticalOrder::Pressure)?;
         }
     }
     verify_len("pglat", pglat, ncol)?;
@@ -1149,6 +1150,11 @@ fn run_mcica_tiled<T: FullposFloat>(
     }
 
     if ncol == 0 || nx_loc == 0 {
+        if ncol > 0 {
+            if let McicaInputMode::Clouds { pap, .. } = &mode {
+                validate_top_down_field(caller, "pap", pap, nlev, ncol, VerticalOrder::Pressure)?;
+            }
+        }
         return Ok(McicaBatch {
             kncldy: vec![0; ncol],
             pliqwcin_s: vec![T::ZERO; expected_3d],
@@ -1221,9 +1227,23 @@ fn run_mcica_tiled<T: FullposFloat>(
         })
         .collect();
 
-    let run_tile = |scratch: &mut ColScratch, mut tile: McicaTile<'_, T>| {
+    let run_tile = |scratch: &mut ColScratch, mut tile: McicaTile<'_, T>| -> Result<()> {
         let start = tile.liq.col_start();
         let width = tile.liq.width();
+        if let McicaInputMode::Clouds { pap, .. } = &mode {
+            validate_top_down_tile(
+                caller,
+                ncol,
+                start,
+                width,
+                &[TopDownOrderField {
+                    name: "pap",
+                    slice: pap,
+                    nlev,
+                    order: VerticalOrder::Pressure,
+                }],
+            )?;
+        }
         for lj in 0..width {
             let j = start + lj;
             let mut has_nonfinite = false;
@@ -1332,13 +1352,14 @@ fn run_mcica_tiled<T: FullposFloat>(
             }
             mcica_column_core(lj, lat, lon, has_nonfinite, scratch, &params, &mut tile);
         }
+        Ok(())
     };
-    par_for_each_vec_with_scratch(
+    try_par_for_each_vec_with_scratch(
         tiles,
         par,
         || ColScratch::new(nlev),
         |tile, scratch| run_tile(scratch, tile),
-    );
+    )?;
 
     Ok(McicaBatch {
         kncldy,

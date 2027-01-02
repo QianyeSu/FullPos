@@ -7,7 +7,7 @@
 
 use fullpos_core::constants::RLMLT;
 use fullpos_core::fast_math::fast_exp_f64;
-use fullpos_core::streaming::par_for_each_vec_with_scratch;
+use fullpos_core::streaming::try_par_for_each_vec_with_scratch;
 use fullpos_core::thermo::foealfa_with_span;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
@@ -21,7 +21,7 @@ use super::{
     adaptive_tile_plan, njkt_from_half_pressure, verify_all_lens, verify_len, verify_nlev_min,
     ConvectionConstants, ResolvedConvectionConstants, NO_LEVEL_U32,
 };
-use crate::execution::{validate_top_down_fields, VerticalOrder};
+use crate::execution::{validate_top_down_tile, TopDownOrderField, VerticalOrder};
 use crate::moist_thermo::{
     cuadjtq_conv_point, foealfcu_with_span, foeewm_with_tc, CuadjtqMode, MoistThermoSource, ZQMAX,
 };
@@ -331,15 +331,6 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
         kctop,
         nlev,
     )?;
-    validate_top_down_fields(
-        "diagnose_convective_lfs_batch_with_constants",
-        ncol,
-        &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
-        ],
-    )?;
 
     let tc = resolve_custom_thermo(constants)?;
     let cc = conv_constants.copied().unwrap_or_default();
@@ -418,9 +409,35 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |sc: &mut LfsScratch, mut tile: LfsTile<'_, T>| {
+    let run_tile = |sc: &mut LfsScratch, mut tile: LfsTile<'_, T>| -> Result<()> {
         let j0 = tile.t_d.col_start();
         let width = tile.t_d.width();
+        validate_top_down_tile(
+            "diagnose_convective_lfs_batch_with_constants",
+            ncol,
+            j0,
+            width,
+            &[
+                TopDownOrderField {
+                    name: "p_h",
+                    slice: p_h,
+                    nlev: nlev + 1,
+                    order: VerticalOrder::HalfLevelPressure,
+                },
+                TopDownOrderField {
+                    name: "geom",
+                    slice: geom,
+                    nlev,
+                    order: VerticalOrder::Geopotential,
+                },
+                TopDownOrderField {
+                    name: "geom_h",
+                    slice: geom_h,
+                    nlev: nlev + 1,
+                    order: VerticalOrder::Geopotential,
+                },
+            ],
+        )?;
         for lj in 0..width {
             let j = j0 + lj;
             copy_col_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
@@ -457,13 +474,14 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
             tile.kdtop[lj] = kdtop_out;
             tile.lddraf[lj] = lddraf_out;
         }
+        Ok(())
     };
-    par_for_each_vec_with_scratch(
+    try_par_for_each_vec_with_scratch(
         tiles,
         par,
         || LfsScratch::new(nlev),
         |tile, sc| run_tile(sc, tile),
-    );
+    )?;
 
     Ok(out)
 }
@@ -760,15 +778,6 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
             )));
         }
     }
-    validate_top_down_fields(
-        "diagnose_convective_downdraft_batch_with_constants",
-        ncol,
-        &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
-        ],
-    )?;
 
     let tc = resolve_custom_thermo(constants)?;
     let cc = conv_constants.copied().unwrap_or_default();
@@ -853,9 +862,35 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |sc: &mut DowndraftScratch, mut tile: DowndraftTile<'_, T>| {
+    let run_tile = |sc: &mut DowndraftScratch, mut tile: DowndraftTile<'_, T>| -> Result<()> {
         let j0 = tile.t_d.col_start();
         let width = tile.t_d.width();
+        validate_top_down_tile(
+            "diagnose_convective_downdraft_batch_with_constants",
+            ncol,
+            j0,
+            width,
+            &[
+                TopDownOrderField {
+                    name: "p_h",
+                    slice: p_h,
+                    nlev: nlev + 1,
+                    order: VerticalOrder::HalfLevelPressure,
+                },
+                TopDownOrderField {
+                    name: "geom",
+                    slice: geom,
+                    nlev,
+                    order: VerticalOrder::Geopotential,
+                },
+                TopDownOrderField {
+                    name: "geom_h",
+                    slice: geom_h,
+                    nlev: nlev + 1,
+                    order: VerticalOrder::Geopotential,
+                },
+            ],
+        )?;
         for lj in 0..width {
             let j = j0 + lj;
             copy_col_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
@@ -901,13 +936,14 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
             tile.kine_d.write_col_f64(lj, &sc.kine_d);
             tile.prfl[lj] = T::from_f64(prfl_out);
         }
+        Ok(())
     };
-    par_for_each_vec_with_scratch(
+    try_par_for_each_vec_with_scratch(
         tiles,
         par,
         || DowndraftScratch::new(nlev),
         |tile, sc| run_tile(sc, tile),
-    );
+    )?;
 
     Ok(out)
 }
@@ -1313,15 +1349,6 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             )?;
         }
     }
-    validate_top_down_fields(
-        "diagnose_simplified_updraft_batch_with_constants",
-        ncol,
-        &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
-        ],
-    )?;
 
     let eff_jkstart = opts.k_jkstart.unwrap_or(nlev - 2);
     if eff_jkstart < 1 || eff_jkstart > nlev - 2 {
@@ -1470,9 +1497,35 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |sc: &mut CupdraScratch, mut tile: CupdraTile<'_, T>| {
+    let run_tile = |sc: &mut CupdraScratch, mut tile: CupdraTile<'_, T>| -> Result<()> {
         let j0 = tile.t_u.col_start();
         let width = tile.t_u.width();
+        validate_top_down_tile(
+            "diagnose_simplified_updraft_batch_with_constants",
+            ncol,
+            j0,
+            width,
+            &[
+                TopDownOrderField {
+                    name: "p_h",
+                    slice: p_h,
+                    nlev: nlev + 1,
+                    order: VerticalOrder::HalfLevelPressure,
+                },
+                TopDownOrderField {
+                    name: "geom",
+                    slice: geom,
+                    nlev,
+                    order: VerticalOrder::Geopotential,
+                },
+                TopDownOrderField {
+                    name: "geom_h",
+                    slice: geom_h,
+                    nlev: nlev + 1,
+                    order: VerticalOrder::Geopotential,
+                },
+            ],
+        )?;
         for lj in 0..width {
             let j = j0 + lj;
             copy_col_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);
@@ -1548,13 +1601,14 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             tile.kctop[lj] = st_out.kctop;
             tile.kstup[lj] = st_out.kstup;
         }
+        Ok(())
     };
-    par_for_each_vec_with_scratch(
+    try_par_for_each_vec_with_scratch(
         tiles,
         par,
         || CupdraScratch::new(nlev),
         |tile, sc| run_tile(sc, tile),
-    );
+    )?;
 
     Ok(out)
 }

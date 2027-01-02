@@ -23,8 +23,8 @@ use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, Thermodyna
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
 
 use crate::execution::{
-    validate_and_update_bottom_up_chunks, validate_top_down_fields, BottomUpOrderField,
-    VerticalOrder,
+    validate_and_update_bottom_up_chunks, validate_top_down_tile, BottomUpOrderField,
+    TopDownOrderField, VerticalOrder,
 };
 use crate::moist_thermo::foealfcu_with_span;
 
@@ -1244,9 +1244,35 @@ fn run_culinox_kernel<T: FullposFloat>(
         .zip(out_2d.chunks_mut(tile_cols))
         .collect();
 
-    let run_tile = |(mut tile_3d, slice_2d): (ColTileMut<'_, T>, &mut [T])| {
+    let run_tile = |(mut tile_3d, slice_2d): (ColTileMut<'_, T>, &mut [T])| -> Result<()> {
         let j0 = tile_3d.col_start();
         let width = tile_3d.width();
+        validate_top_down_tile(
+            "diagnose_lightning_nox_batch_with_constants",
+            ncol,
+            j0,
+            width,
+            &[
+                TopDownOrderField {
+                    name: "p_half",
+                    slice: p_half,
+                    nlev: nlev + 1,
+                    order: VerticalOrder::HalfLevelPressure,
+                },
+                TopDownOrderField {
+                    name: "geoh",
+                    slice: geoh,
+                    nlev: nlev + 1,
+                    order: VerticalOrder::Geopotential,
+                },
+                TopDownOrderField {
+                    name: "geof",
+                    slice: geof,
+                    nlev,
+                    order: VerticalOrder::Geopotential,
+                },
+            ],
+        )?;
         let nan = T::from_f64(f64::NAN);
         for lj in 0..width {
             let j = j0 + lj;
@@ -1382,8 +1408,9 @@ fn run_culinox_kernel<T: FullposFloat>(
                 }
             }
         }
+        Ok(())
     };
-    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+    fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
     Ok(())
 }
 
@@ -1425,15 +1452,6 @@ pub fn diagnose_lightning_nox_batch_with_constants<T: FullposFloat>(
         None,
         kctop,
         nlev,
-    )?;
-    validate_top_down_fields(
-        "diagnose_lightning_nox_batch_with_constants",
-        ncol,
-        &[
-            ("p_half", p_half, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geoh", geoh, nlev + 1, VerticalOrder::Geopotential),
-            ("geof", geof, nlev, VerticalOrder::Geopotential),
-        ],
     )?;
 
     if conv_constants.is_some_and(|c| c.ligh_cshape) {

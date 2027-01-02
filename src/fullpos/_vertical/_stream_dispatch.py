@@ -57,10 +57,14 @@ from ._hybrid import (
     validate_hybrid_ab_tolerant,
 )
 from ._lazy_blocks import (
+    SHAREABLE_LAZY_TP_KINDS,
     TargetPressureSpec,
     has_lazy_input,
+    infer_lazy_non_v_chunks,
+    lazy_target_pressure_spec_key,
     map_lazy_geopotential_interp,
     map_lazy_scalar_interp,
+    map_lazy_target_pressures,
     map_lazy_wind_pair_interp,
 )
 from ._shape_utils import (
@@ -1167,16 +1171,45 @@ def is_temperature_name(name: str, obj: xr.DataArray) -> bool:
 
 
 class TargetPressureCache:
-    """Bounded per-Dataset cache mapping chunk selection slices to target pressures."""
+    """Bounded per-Dataset cache mapping chunk selection slices and lazy grids to target pressures."""
 
-    __slots__ = ("_entries", "_max_bytes", "_nbytes")
+    __slots__ = ("_entries", "_lazy_entries", "_max_bytes", "_nbytes", "_share_lazy_tp")
 
-    def __init__(self, max_bytes: int | Callable[[], int] | None = None) -> None:
+    def __init__(
+        self,
+        max_bytes: int | Callable[[], int] | None = None,
+        *,
+        share_lazy_tp: bool = False,
+    ) -> None:
         self._entries: dict[
             tuple[tuple[str, int | None, int | None, int | None], ...], np.ndarray
         ] = {}
+        self._lazy_entries: dict[Any, Any] = {}
         self._max_bytes: int | Callable[[], int] | None = max_bytes
         self._nbytes: int = 0
+        self._share_lazy_tp: bool = bool(share_lazy_tp)
+
+    @property
+    def share_lazy_tp(self) -> bool:
+        """Whether lazy Dask dispatchers should share one target-pressure graph."""
+        return self._share_lazy_tp
+
+    def set_lazy_sharing(self, enabled: bool) -> None:
+        """Enable or disable shared lazy Dask target-pressure caching on this cache."""
+        self._share_lazy_tp = bool(enabled)
+
+    def get_or_build_lazy(
+        self,
+        key: Any,
+        build_fn: Callable[[], Any],
+    ) -> Any:
+        """Return cached lazy Dask target-pressure array for ``key``, or build and cache it."""
+        cached = self._lazy_entries.get(key)
+        if cached is not None:
+            return cached
+        arr = build_fn()
+        self._lazy_entries[key] = arr
+        return arr
 
     def get_or_compute(
         self,
@@ -1492,6 +1525,63 @@ def _validate_empty_hybrid_dispatch_block(
         validate_hybrid_ab_tolerant(lazy_spec.target_ak, lazy_spec.target_bk, ps_flat)
 
 
+def _resolve_shared_lazy_target_pressures(
+    reference_obj: xr.DataArray,
+    *,
+    v_axis: int,
+    surface_pressure: xr.DataArray,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    nout: int,
+    spec: TargetPressureSpec,
+    aux_items: Sequence[tuple[Any, bool]],
+    tp_cache: TargetPressureCache | None,
+    lazy_target_pressures: Any = None,
+) -> Any | None:
+    """Resolve or build a shared lazy Dask target-pressure array when caching is active."""
+    if lazy_target_pressures is not None:
+        return lazy_target_pressures
+    if (
+        tp_cache is None
+        or not tp_cache.share_lazy_tp
+        or spec.kind not in SHAREABLE_LAZY_TP_KINDS
+    ):
+        return None
+    non_v_chunks = infer_lazy_non_v_chunks(
+        reference_obj,
+        v_axis,
+        ((surface_pressure, False), *aux_items),
+    )
+    if non_v_chunks is None:
+        return None
+    ak_arr = np.ascontiguousarray(ak)
+    bk_arr = np.ascontiguousarray(bk)
+    key = (
+        int(v_axis),
+        tuple(str(d) for d in reference_obj.dims),
+        non_v_chunks,
+        int(nout),
+        lazy_target_pressure_spec_key(spec),
+        (ak_arr.shape, str(ak_arr.dtype), ak_arr.tobytes()),
+        (bk_arr.shape, str(bk_arr.dtype), bk_arr.tobytes()),
+        id(surface_pressure),
+        tuple((id(item), bool(has_v)) for item, has_v in aux_items),
+    )
+    return tp_cache.get_or_build_lazy(
+        key,
+        lambda: map_lazy_target_pressures(
+            reference_obj=reference_obj,
+            v_axis=v_axis,
+            surface_pressure=surface_pressure,
+            ak=ak,
+            bk=bk,
+            nout=nout,
+            spec=spec,
+            aux_items=aux_items,
+        ),
+    )
+
+
 def dispatch_scalar_interp(
     obj: xr.DataArray,
     *,
@@ -1520,6 +1610,8 @@ def dispatch_scalar_interp(
     lazy_aux: Sequence[tuple[Any, bool]] = (),
     lazy_kernel_name: str | None = None,
     lazy_constants: Any = None,
+    tp_cache: TargetPressureCache | None = None,
+    lazy_target_pressures: Any = None,
 ) -> Any:
     """Shared scalar vertical-interpolation dispatcher (monolithic, streaming, or lazy Dask)."""
     work_dtype = (
@@ -1528,12 +1620,25 @@ def dispatch_scalar_interp(
     if lazy_spec is not None and has_lazy_input(
         obj, surface_pressure, *(item for item, _ in lazy_aux)
     ):
+        v_axis = obj.dims.index(hybrid_dim)
+        shared_tp = _resolve_shared_lazy_target_pressures(
+            obj,
+            v_axis=v_axis,
+            surface_pressure=surface_pressure,
+            ak=ak,
+            bk=bk,
+            nout=nout,
+            spec=lazy_spec,
+            aux_items=lazy_aux,
+            tp_cache=tp_cache,
+            lazy_target_pressures=lazy_target_pressures,
+        )
         k_name = lazy_kernel_name or (
             "column_pressure_ppt" if mode == "ppt" else "column_pressure_ppq"
         )
         return map_lazy_scalar_interp(
             obj,
-            v_axis=obj.dims.index(hybrid_dim),
+            v_axis=v_axis,
             surface_pressure=surface_pressure,
             ak=ak,
             bk=bk,
@@ -1543,6 +1648,7 @@ def dispatch_scalar_interp(
             spec=lazy_spec,
             aux_items=lazy_aux,
             constants=lazy_constants,
+            target_pressures=shared_tp,
         )
     plan = resolve_interp_streaming_plan(
         obj,
@@ -1651,6 +1757,8 @@ def dispatch_wind_pair_interp(
     lazy_spec: TargetPressureSpec | None = None,
     lazy_aux: Sequence[tuple[Any, bool]] = (),
     lazy_kernel_name: str | None = None,
+    tp_cache: TargetPressureCache | None = None,
+    lazy_target_pressures: Any = None,
 ) -> tuple[Any, Any]:
     """Shared wind-pair ``PPUV`` dispatcher (monolithic, streaming, or lazy Dask)."""
     work_dtype = (
@@ -1661,10 +1769,23 @@ def dispatch_wind_pair_interp(
     if lazy_spec is not None and has_lazy_input(
         u, v, surface_pressure, *(item for item, _ in lazy_aux)
     ):
+        v_axis = u.dims.index(hybrid_dim)
+        shared_tp = _resolve_shared_lazy_target_pressures(
+            u,
+            v_axis=v_axis,
+            surface_pressure=surface_pressure,
+            ak=ak,
+            bk=bk,
+            nout=nout,
+            spec=lazy_spec,
+            aux_items=lazy_aux,
+            tp_cache=tp_cache,
+            lazy_target_pressures=lazy_target_pressures,
+        )
         return map_lazy_wind_pair_interp(
             u,
             v,
-            v_axis=u.dims.index(hybrid_dim),
+            v_axis=v_axis,
             surface_pressure=surface_pressure,
             ak=ak,
             bk=bk,
@@ -1673,6 +1794,7 @@ def dispatch_wind_pair_interp(
             kernel_name=lazy_kernel_name or "column_pressure_ppuv",
             spec=lazy_spec,
             aux_items=lazy_aux,
+            target_pressures=shared_tp,
         )
     plan = resolve_interp_streaming_plan(
         u,
@@ -1793,6 +1915,8 @@ def dispatch_geopotential_interp(
     lazy_spec: TargetPressureSpec | None = None,
     lazy_aux: Sequence[tuple[Any, bool]] = (),
     lazy_kernel_name: str = "column_pressure_ppgeop",
+    tp_cache: TargetPressureCache | None = None,
+    lazy_target_pressures: Any = None,
 ) -> Any:
     """Shared ``PPGEOP`` dispatcher (monolithic, streaming, or lazy Dask)."""
     if lazy_spec is not None and has_lazy_input(
@@ -1802,12 +1926,25 @@ def dispatch_geopotential_interp(
         orography_geopotential,
         *(item for item, _ in lazy_aux),
     ):
+        v_axis = temperature.dims.index(hybrid_dim)
+        shared_tp = _resolve_shared_lazy_target_pressures(
+            temperature,
+            v_axis=v_axis,
+            surface_pressure=surface_pressure,
+            ak=ak,
+            bk=bk,
+            nout=nout,
+            spec=lazy_spec,
+            aux_items=lazy_aux,
+            tp_cache=tp_cache,
+            lazy_target_pressures=lazy_target_pressures,
+        )
         return map_lazy_geopotential_interp(
             temperature,
             specific_humidity=specific_humidity,
             surface_pressure=surface_pressure,
             orography_geopotential=orography_geopotential,
-            v_axis=temperature.dims.index(hybrid_dim),
+            v_axis=v_axis,
             ak=ak,
             bk=bk,
             nout=nout,
@@ -1818,6 +1955,7 @@ def dispatch_geopotential_interp(
             aux_items=lazy_aux,
             constants=constants,
             extrap_config=extrap_config,
+            target_pressures=shared_tp,
         )
     from .constants import gravity_for_constants
 
@@ -2078,6 +2216,7 @@ def apply_column_pressure_scalar(
             else (ppt_kernel_name if eff_temp else ppq_kernel_name)
         ),
         lazy_constants=constants if eff_temp else None,
+        tp_cache=tp_cache,
     )
     return wrap_vertical_target_output(
         obj,
@@ -2213,6 +2352,7 @@ def apply_column_pressure_wind_pair(
         lazy_kernel_name=lazy_kernel_name
         if lazy_kernel_name is not None
         else ppuv_kernel_name,
+        tp_cache=tp_cache,
     )
     return (
         wrap_vertical_target_output(
@@ -2304,6 +2444,21 @@ def dispatch_vertical_target_dataset(
                 used.add(name)
 
     wind_pair = _find_wind_pair_names(source_selected, used=used)
+    wind_names = set(wind_pair) if wind_pair is not None else set()
+    chain_count = 1 if wind_pair is not None else 0
+    has_rh_chain = False
+    for name in selected:
+        if name in used or name in wind_names:
+            continue
+        if name in derived and name not in {"z", "gh"}:
+            if not has_rh_chain:
+                has_rh_chain = True
+                chain_count += 1
+        else:
+            chain_count += 1
+    if chain_count > 1:
+        cache.set_lazy_sharing(True)
+
     if wind_pair is not None:
         u_cand, v_cand = wind_pair
         u_out, v_out = interpolate_wind_pair(values[u_cand], values[v_cand], cache)

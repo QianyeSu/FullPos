@@ -586,20 +586,54 @@ pub(crate) fn extract_opt_f64(
     extract_req_f64(val, field).map(Some)
 }
 
-/// Return `true` if `val` exposes a NumPy-like `dtype.kind == "b"`.
-#[inline(never)]
-pub(crate) fn has_bool_dtype(val: &Bound<'_, PyAny>) -> PyResult<bool> {
+const MAX_OBJECT_SCALAR_UNWRAP_DEPTH: usize = 8;
+
+fn has_bool_dtype_bounded(val: &Bound<'_, PyAny>, remaining_depth: usize) -> PyResult<bool> {
     if let Some(dt) = val.getattr_opt("dtype")? {
-        return Ok(dt
+        let kind = dt
             .getattr_opt("kind")?
-            .and_then(|k| k.extract::<String>().ok())
-            .is_some_and(|k| k == "b"));
+            .and_then(|k| k.extract::<String>().ok());
+        if kind.as_deref() == Some("b") {
+            return Ok(true);
+        }
+        if kind.as_deref() == Some("O") {
+            let is_zero_d = val
+                .getattr_opt("ndim")?
+                .and_then(|n| n.extract::<usize>().ok())
+                == Some(0);
+            if is_zero_d {
+                if let Ok(inner) = val.call_method0("item") {
+                    if inner.is_instance_of::<PyBool>() {
+                        return Ok(true);
+                    }
+                    if inner.is_instance_of::<PyFloat>() || inner.is_instance_of::<PyInt>() {
+                        return Ok(false);
+                    }
+                    if inner.is(val) || remaining_depth == 0 {
+                        return Err(crate::type_err(String::from(
+                            "nested 0-D object scalar exceeds maximum unwrapping depth",
+                        )));
+                    }
+                    return has_bool_dtype_bounded(&inner, remaining_depth - 1);
+                }
+            }
+        }
     }
     Ok(false)
 }
 
-/// Reject Python `bool` and objects with `dtype.kind == "b"` (e.g. `numpy.bool_`)
-/// for strict PyO3 numeric parameters.
+/// Return `true` if `val` exposes a NumPy-like `dtype.kind == "b"`, or is a 0-D
+/// `dtype.kind == "O"` scalar wrapper (such as `np.array(True, dtype=object)` or
+/// `xr.DataArray(np.array(True, dtype=object))`) whose unwrapped `.item()` is
+/// boolean-typed.
+#[inline(never)]
+pub(crate) fn has_bool_dtype(val: &Bound<'_, PyAny>) -> PyResult<bool> {
+    has_bool_dtype_bounded(val, MAX_OBJECT_SCALAR_UNWRAP_DEPTH)
+}
+
+/// Reject Python `bool`, objects with `dtype.kind == "b"` (e.g. `numpy.bool_`),
+/// and 0-D `dtype.kind == "O"` wrappers containing booleans for strict PyO3
+/// numeric parameters.
 #[inline(never)]
 fn reject_strict_bool(obj: &Bound<'_, PyAny>, expected: &str) -> PyResult<()> {
     if obj.is_instance_of::<PyBool>() {
@@ -713,7 +747,8 @@ pub(crate) fn extract_dict_bool_or(
 }
 
 /// Return `true` for Python `bool`, `np.bool_`, boolean `ndarray`/`DataArray` (`dtype.kind == "b"`),
-/// or `list`/`tuple` containing any bool-like element.
+/// 0-D `object`-dtype scalar wrappers containing booleans, or `list`/`tuple` containing any
+/// bool-like element.
 #[inline(never)]
 pub(crate) fn is_bool_like(val: &Bound<'_, PyAny>) -> PyResult<bool> {
     if val.is_instance_of::<PyBool>() {
@@ -736,7 +771,8 @@ pub(crate) fn is_bool_like(val: &Bound<'_, PyAny>) -> PyResult<bool> {
 }
 
 /// Reject Python `bool`, `np.bool_`, boolean `ndarray`, boolean `DataArray`
-/// (anything exposing `dtype.kind == "b"`), and `list`/`tuple` of bools with `TypeError`.
+/// (anything exposing `dtype.kind == "b"`), 0-D `object`-dtype boolean wrappers,
+/// and `list`/`tuple` of bools with `TypeError`.
 #[inline(never)]
 pub(crate) fn reject_bool_like(val: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
     if is_bool_like(val)? {
@@ -753,7 +789,7 @@ pub(crate) fn try_extract_scalar_f64(val: &Bound<'_, PyAny>) -> Option<f64> {
         return None;
     }
     if !(val.is_instance_of::<PyFloat>() || val.is_instance_of::<PyInt>()) {
-        if has_bool_dtype(val).unwrap_or(false) {
+        if has_bool_dtype(val).unwrap_or(true) {
             return None;
         }
         // ndarray, DataArray and other array-likes with ndim > 0 are never scalars,

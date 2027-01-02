@@ -30,7 +30,7 @@ use crate::aerosol::{
 };
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
 use crate::execution::{
-    adaptive_tile_plan, eval_pointwise_tiled, validate_top_down_field, validate_top_down_fields,
+    adaptive_tile_plan, eval_pointwise_tiled, validate_top_down_tile, TopDownOrderField,
     VerticalOrder,
 };
 use crate::moist_thermo::satur_qsat_with_moist_opt;
@@ -1018,14 +1018,6 @@ pub fn diagnose_liquid_effective_radius_batch_with_constants<T: FullposFloat>(
     let c = resolve_liq_constants(liq_constants)?;
     let tc: CustomThermo = resolve_custom_thermo(constants)?;
     let rd = tc.rd();
-    validate_top_down_field(
-        "diagnose_liquid_effective_radius_batch_with_constants",
-        "pressure",
-        pressure,
-        nlev,
-        ncol,
-        VerticalOrder::Pressure,
-    )?;
     if ncol == 0 {
         return Ok(Vec::new());
     }
@@ -1034,10 +1026,22 @@ pub fn diagnose_liquid_effective_radius_batch_with_constants<T: FullposFloat>(
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
     let tiles = split_col_tiles(&mut out, nlev, ncol, tile_cols)?;
 
-    let run_tile = |mut tile: ColTileMut<'_, T>| {
+    let run_tile = |mut tile: ColTileMut<'_, T>| -> Result<()> {
         let col_start = tile.col_start();
         let col_end = tile.col_end();
         let len = tile.width();
+        validate_top_down_tile(
+            "diagnose_liquid_effective_radius_batch_with_constants",
+            ncol,
+            col_start,
+            len,
+            &[TopDownOrderField {
+                name: "pressure",
+                slice: pressure,
+                nlev,
+                order: VerticalOrder::Pressure,
+            }],
+        )?;
         let mut p_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut t_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut cc_buf = [0.0_f64; STREAM_TILE_COLS];
@@ -1110,8 +1114,9 @@ pub fn diagnose_liquid_effective_radius_batch_with_constants<T: FullposFloat>(
             );
             store_tile(&mut tile, k, &out_buf, len);
         }
+        Ok(())
     };
-    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+    fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
 
     Ok(out)
 }
@@ -1305,14 +1310,6 @@ pub fn diagnose_ice_effective_radius_batch_with_constants<T: FullposFloat>(
     let tc: CustomThermo = resolve_custom_thermo(constants)?;
     let rd = tc.rd();
     let rtt = tc.t_ref();
-    validate_top_down_field(
-        "diagnose_ice_effective_radius_batch_with_constants",
-        "pressure",
-        pressure,
-        nlev,
-        ncol,
-        VerticalOrder::Pressure,
-    )?;
     if ncol == 0 {
         return Ok(Vec::new());
     }
@@ -1321,10 +1318,22 @@ pub fn diagnose_ice_effective_radius_batch_with_constants<T: FullposFloat>(
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
     let tiles = split_col_tiles(&mut out, nlev, ncol, tile_cols)?;
 
-    let run_tile = |mut tile: ColTileMut<'_, T>| {
+    let run_tile = |mut tile: ColTileMut<'_, T>| -> Result<()> {
         let col_start = tile.col_start();
         let col_end = tile.col_end();
         let len = tile.width();
+        validate_top_down_tile(
+            "diagnose_ice_effective_radius_batch_with_constants",
+            ncol,
+            col_start,
+            len,
+            &[TopDownOrderField {
+                name: "pressure",
+                slice: pressure,
+                nlev,
+                order: VerticalOrder::Pressure,
+            }],
+        )?;
         let mut p_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut t_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut cc_buf = [0.0_f64; STREAM_TILE_COLS];
@@ -1388,8 +1397,9 @@ pub fn diagnose_ice_effective_radius_batch_with_constants<T: FullposFloat>(
             );
             store_tile(&mut tile, k, &out_buf, len);
         }
+        Ok(())
     };
-    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+    fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
 
     Ok(out)
 }
@@ -1861,14 +1871,6 @@ pub fn diagnose_cdnc_activation_batch_with_constants<T: FullposFloat>(
     )?;
     let c = resolve_cdnc_constants(cdnc_constants)?;
     let tc: CustomThermo = resolve_custom_thermo(constants)?;
-    validate_top_down_field(
-        "diagnose_cdnc_activation_batch_with_constants",
-        "pap",
-        pap,
-        nlev,
-        ncol,
-        VerticalOrder::Pressure,
-    )?;
     if ncol == 0 {
         return Ok(CdncActivationBatch::default());
     }
@@ -1877,9 +1879,21 @@ pub fn diagnose_cdnc_activation_batch_with_constants<T: FullposFloat>(
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
     let tiles = split_cdnc_tiles(&mut batch, nlev, ncol, tile_cols)?;
 
-    let run_tile = |mut tile: CdncOutputTiles<'_, T>| {
+    let run_tile = |mut tile: CdncOutputTiles<'_, T>| -> Result<()> {
         let col_start = tile.plcrit.col_start();
         let len = tile.plcrit.width();
+        validate_top_down_tile(
+            "diagnose_cdnc_activation_batch_with_constants",
+            ncol,
+            col_start,
+            len,
+            &[TopDownOrderField {
+                name: "pap",
+                slice: pap,
+                nlev,
+                order: VerticalOrder::Pressure,
+            }],
+        )?;
         let mut ss_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut om_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut bc_buf = [0.0_f64; STREAM_TILE_COLS];
@@ -1931,8 +1945,9 @@ pub fn diagnose_cdnc_activation_batch_with_constants<T: FullposFloat>(
             );
             store_cdnc_tile(&mut tile, k, &out, len, warm_phase, ice_phase);
         }
+        Ok(())
     };
-    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+    fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
 
     Ok(batch)
 }
@@ -2011,14 +2026,6 @@ pub fn diagnose_cdnc_activation_climatology_batch_with_constants<T: FullposFloat
     }
     let c = resolve_cdnc_constants(cdnc_constants)?;
     let tc: CustomThermo = resolve_custom_thermo(constants)?;
-    validate_top_down_fields(
-        "diagnose_cdnc_activation_climatology_batch_with_constants",
-        ncol,
-        &[
-            ("paph", paph, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("pap", pap, nlev, VerticalOrder::Pressure),
-        ],
-    )?;
     if ncol == 0 {
         return Ok(CdncActivationBatch::default());
     }
@@ -2027,9 +2034,29 @@ pub fn diagnose_cdnc_activation_climatology_batch_with_constants<T: FullposFloat
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
     let tiles = split_cdnc_tiles(&mut batch, nlev, ncol, tile_cols)?;
 
-    let run_tile = |mut tile: CdncOutputTiles<'_, T>| {
+    let run_tile = |mut tile: CdncOutputTiles<'_, T>| -> Result<()> {
         let col_start = tile.plcrit.col_start();
         let len = tile.plcrit.width();
+        validate_top_down_tile(
+            "diagnose_cdnc_activation_climatology_batch_with_constants",
+            ncol,
+            col_start,
+            len,
+            &[
+                TopDownOrderField {
+                    name: "paph",
+                    slice: paph,
+                    nlev: nlev + 1,
+                    order: VerticalOrder::HalfLevelPressure,
+                },
+                TopDownOrderField {
+                    name: "pap",
+                    slice: pap,
+                    nlev,
+                    order: VerticalOrder::Pressure,
+                },
+            ],
+        )?;
         let mut qsu_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut qss_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut qdd_buf = [0.0_f64; STREAM_TILE_COLS];
@@ -2094,8 +2121,9 @@ pub fn diagnose_cdnc_activation_climatology_batch_with_constants<T: FullposFloat
             );
             store_cdnc_tile(&mut tile, k, &out, len, warm_phase, ice_phase);
         }
+        Ok(())
     };
-    fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+    fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
 
     Ok(batch)
 }

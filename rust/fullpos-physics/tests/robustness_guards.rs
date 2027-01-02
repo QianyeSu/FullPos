@@ -223,3 +223,149 @@ fn geoschem_gas_drydep_accepts_ocean_zero_vegetation_types() {
     );
     assert!(r.is_ok(), "{r:?}");
 }
+
+#[test]
+fn multi_tile_top_down_validation_rejects_inverted_later_tile_column() {
+    use fullpos_core::FullposError;
+    use fullpos_physics::cloud_optics::{
+        diagnose_ac_cloud_model_batch_with_constants, AcranebCloudOpticsConstants,
+    };
+    use fullpos_physics::radiation_microphysics::{
+        diagnose_ice_effective_radius_batch, diagnose_liquid_effective_radius_batch,
+        IceEffectiveRadiusScheme, LiquidEffectiveRadiusScheme,
+    };
+    use fullpos_physics::surface_blending::{
+        diagnose_blending_wind_batch, diagnose_height_wind_batch, HeightTarget,
+    };
+
+    fn assert_top_down_err<T: std::fmt::Debug>(res: fullpos_core::Result<T>, field: &str) {
+        let err = res.expect_err("expected inverted later-tile column to fail");
+        match err {
+            FullposError::InvalidArgument(msg) => {
+                assert!(
+                    msg.contains("expected top-down") && msg.contains(field),
+                    "unexpected error message for {field}: {msg}"
+                );
+            }
+            other => panic!("expected InvalidArgument for {field}, got {other:?}"),
+        }
+    }
+
+    let nlev = 4;
+    let ncol = 160; // Spans multiple STREAM_TILE_COLS (64) tiles.
+    let bad_col = 137;
+    let total = nlev * ncol;
+
+    let mut geom = vec![0.0_f64; total];
+    let mut p = vec![0.0_f64; total];
+    let mut p_h = vec![0.0_f64; (nlev + 1) * ncol];
+    for k in 0..nlev {
+        for j in 0..ncol {
+            geom[k * ncol + j] = ((nlev - k) as f64) * 1000.0;
+            p[k * ncol + j] = 20_000.0 + (k as f64) * 20_000.0;
+        }
+    }
+    for k in 0..=nlev {
+        for j in 0..ncol {
+            p_h[k * ncol + j] = 10_000.0 + (k as f64) * 20_000.0;
+        }
+    }
+    // Invert vertical ordering only in a column in the 3rd tile.
+    geom[2 * ncol + bad_col] = geom[1 * ncol + bad_col] + 500.0;
+    p[2 * ncol + bad_col] = p[1 * ncol + bad_col] - 5000.0;
+
+    let ones = vec![1.0_f64; total];
+    let temps = vec![280.0_f64; total];
+    let q = vec![0.005_f64; total];
+    let zeros = vec![0.0_f64; total];
+    let ones_col = vec![0.5_f64; ncol];
+
+    assert_top_down_err(
+        diagnose_layer_richardson_batch(&ones, &ones, &temps, &q, &geom, nlev, ncol, None),
+        "geom",
+    );
+    assert_top_down_err(
+        diagnose_height_wind_batch(
+            &ones,
+            &ones,
+            &geom,
+            HeightTarget::Scalar(100.0),
+            nlev,
+            ncol,
+            None,
+        ),
+        "geopotential",
+    );
+    assert_top_down_err(
+        diagnose_blending_wind_batch(
+            &ones,
+            &ones,
+            &geom,
+            HeightTarget::Scalar(100.0),
+            None,
+            None,
+            nlev,
+            ncol,
+            None,
+        ),
+        "geopotential",
+    );
+    assert_top_down_err(
+        diagnose_liquid_effective_radius_batch(
+            &p,
+            &temps,
+            &zeros,
+            &zeros,
+            &zeros,
+            &ones_col,
+            None,
+            None,
+            None,
+            nlev,
+            ncol,
+            LiquidEffectiveRadiusScheme::Martin,
+        ),
+        "pressure",
+    );
+    assert_top_down_err(
+        diagnose_ice_effective_radius_batch(
+            &p,
+            &temps,
+            &zeros,
+            &zeros,
+            &zeros,
+            &ones_col,
+            None,
+            nlev,
+            ncol,
+            IceEffectiveRadiusScheme::SunRikus,
+        ),
+        "pressure",
+    );
+    let mut optics_cfg = AcranebCloudOpticsConstants::default();
+    optics_cfg.lclsatur = false;
+    assert_top_down_err(
+        diagnose_ac_cloud_model_batch_with_constants(
+            &ones,
+            &zeros,
+            &zeros,
+            &zeros,
+            &ones,
+            &p,
+            &temps,
+            1.0e-6,
+            nlev,
+            ncol,
+            None,
+            Some(&optics_cfg),
+        ),
+        "paprsf",
+    );
+    assert_top_down_err(
+        diagnose_cloud_satadj_batch(
+            &p, &p_h, &temps, &q, &zeros, &zeros, &zeros, None, None, None, None, None, None, None,
+            None, None, None, None, None, nlev, ncol, 60.0, 0, None,
+        ),
+        "p",
+    );
+}

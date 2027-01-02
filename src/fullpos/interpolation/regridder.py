@@ -41,6 +41,7 @@ from .._grid_utils import (
     resolve_grid_radius,
 )
 from .._mask_validation import coerce_bool_mask, coerce_lazy_bool_mask
+from .._option_coercion import get_opt_bool, get_opt_float, get_opt_int, get_opt_str
 from .._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
@@ -2489,13 +2490,13 @@ class Regridder:
             return False
         if self.method in {"masked", "cubic_qm", "weno", "conservative_2nd"}:
             return False
-        if self.method == "quadratic12" and bool(
-            self.method_kwargs.get("shape_preserving", False)
+        if self.method == "quadratic12" and get_opt_bool(
+            self.method_kwargs, "shape_preserving", False
         ):
             return False
         if (
             self.method == "conservative"
-            and int(self.method_kwargs.get("order", 1)) == 2
+            and get_opt_int(self.method_kwargs, "order", 1) == 2
         ):
             return False
         if self.method == "conservative" and (
@@ -4896,13 +4897,13 @@ def _extract_csr_for_regridder(
         raise ValueError(
             f"method={method!r} is non-linear (data-dependent limiting/weights) and cannot be represented as a static CSR weight matrix"
         )
-    if method == "quadratic12" and bool(kw.get("shape_preserving", False)):
+    if method == "quadratic12" and get_opt_bool(kw, "shape_preserving", False):
         raise ValueError(
             "method='quadratic12' with shape_preserving/monotonic=True is non-linear (data-dependent clamping) "
             "and cannot be represented as a static CSR weight matrix"
         )
     if method == "conservative_2nd" or (
-        method == "conservative" and int(kw.get("order", 1)) == 2
+        method == "conservative" and get_opt_int(kw, "order", 1) == 2
     ):
         raise ValueError(
             "method='conservative_2nd' (order=2) uses gradient reconstruction/slope limiting; "
@@ -4999,7 +5000,6 @@ def _extract_unstructured_csr(
     kw: dict[str, Any],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
     from .unstructured import (
-        _float_no_bool,
         _prepare_1d_f64_weights,
         _prepare_bool_1d_lsm,
     )
@@ -5053,7 +5053,7 @@ def _extract_unstructured_csr(
             t_lats_rad,
             t_lons_rad,
             pick=kw.get("pick", "n_closest"),
-            k=int(kw.get("k", 4)),
+            k=get_opt_int(kw, "k", 4),
             radius_m=kw.get("radius_m"),
             weighting=weighting,
             weight_radius_m=kw.get("weight_radius_m"),
@@ -5062,11 +5062,11 @@ def _extract_unstructured_csr(
             delta_m=kw.get("delta_m"),
             src_lsm=eff_s_lsm,
             tgt_lsm=t_lsm,
-            lsm_adjustment=_float_no_bool(
-                kw.get("lsm_adjustment", 0.2), "lsm_adjustment"
+            lsm_adjustment=get_opt_float(kw, "lsm_adjustment", 0.2, reject_bool=True),
+            cressman_fallback_nearest=get_opt_bool(
+                kw, "cressman_fallback_nearest", True
             ),
-            cressman_fallback_nearest=bool(kw.get("cressman_fallback_nearest", True)),
-            stable_ties=bool(kw.get("stable_ties", True)),
+            stable_ties=get_opt_bool(kw, "stable_ties", True),
             distance_tolerance_m=kw.get("distance_tolerance_m"),
             weight_prune_epsilon=kw.get("weight_prune_epsilon"),
             planet_radius_m=eff_planet_radius,
@@ -5248,13 +5248,13 @@ def _extract_unstructured_csr(
             tripolar_north=bool(conn["tripolar_north"]),
             src_lsm=eff_s_lsm,
             tgt_lsm=t_lsm,
-            quad_mode=str(kw.get("quad_mode", "isoparametric")),
-            projection_fail=str(kw.get("projection_fail", "missing_value")),
-            missing_mode=str(kw.get("missing_mode", "missing_if_heaviest")),
-            lsm_weight_adjustment=_float_no_bool(
-                kw.get("lsm_weight_adjustment", 0.0), "lsm_weight_adjustment"
+            quad_mode=get_opt_str(kw, "quad_mode", "isoparametric"),
+            projection_fail=get_opt_str(kw, "projection_fail", "missing_value"),
+            missing_mode=get_opt_str(kw, "missing_mode", "missing_if_heaviest"),
+            lsm_weight_adjustment=get_opt_float(
+                kw, "lsm_weight_adjustment", 0.0, reject_bool=True
             ),
-            validate_mesh=bool(kw.get("validate_mesh", False)),
+            validate_mesh=get_opt_bool(kw, "validate_mesh", False),
             epsilon=kw.get("epsilon"),
             max_epsilon_attempts=kw.get("max_epsilon_attempts"),
             quad_newton_max_iters=kw.get("quad_newton_max_iters"),
@@ -5382,7 +5382,7 @@ def _extract_regular_or_halo_csr(
             polar_mode=eff_polar,
         )
     else:
-        kslwide = int(kw.get("average_radius", 1)) if eff_method == "average" else 1
+        kslwide = get_opt_int(kw, "average_radius", 1) if eff_method == "average" else 1
         row_ptr, col_idx, weights, shape = _load_rs_fn("csr_extract_halo")(
             nloen,
             s_lats_rad,

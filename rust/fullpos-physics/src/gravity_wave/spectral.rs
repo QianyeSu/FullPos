@@ -11,12 +11,14 @@ use fullpos_core::constants::{
     RZSTPO, RZSTR2, RZSTRA, RZTROP,
 };
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
-use fullpos_core::streaming::par_for_each_vec_with_scratch;
+use fullpos_core::streaming::try_par_for_each_vec_with_scratch;
 use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
 
 use crate::convection::adaptive_tile_plan;
-use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
+use crate::execution::{
+    validate_top_down_field, validate_top_down_tile, TopDownOrderField, VerticalOrder,
+};
 
 use super::{
     column_has_finite_levels, column_has_finite_scalars, dispatch_gwd,
@@ -760,15 +762,6 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
             )));
         }
     }
-    validate_top_down_fields(
-        caller,
-        ncol,
-        &[
-            ("p", p, nlev, VerticalOrder::Pressure),
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-        ],
-    )?;
     if let Some((stpreh, stphi, _)) = std_atm {
         validate_top_down_field(
             caller,
@@ -825,49 +818,77 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
         let levels_opt = levels.map(|lv| lv.clamp_for_nlev(nlev));
         let g = tc.g();
 
-        let run_tile = |sc: &mut SpectralTileScratch, mut tile: SpectralTile<'_, T>| {
-            let j0 = tile.tenu.col_start();
-            let width = tile.tenu.width();
-            for lj in 0..width {
-                let j = j0 + lj;
-                let lv =
-                    levels_opt.unwrap_or_else(|| gwd_levels_from_strided(p, nlev, ncol, j, gc));
-                let Some(max_kl) = run_wms_column::<INCDIM, IS_SIMPLIFIED, T>(
-                    t, u, v, p, p_h, geom, lat, gaw, precip, std_atm, nlev, ncol, j, lv, klaunch,
-                    tc, gc, &tables, sc,
-                ) else {
-                    let nan = T::from_f64(f64::NAN);
-                    tile.tenu.fill_col(lj, nan);
-                    tile.tenv.fill_col(lj, nan);
-                    tile.flux_u.fill_col(lj, nan);
-                    tile.flux_v.fill_col(lj, nan);
-                    continue;
-                };
-                if max_kl == 0 {
-                    continue;
-                }
-                for k in 1..=max_kl {
-                    tile.flux_u.set_local(k, lj, T::from_f64(sc.flux_u[k]));
-                    tile.flux_v.set_local(k, lj, T::from_f64(sc.flux_v[k]));
-                }
-                for k in 0..=max_kl {
-                    let dp_h = p_h[(k + 1) * ncol + j].to_f64() - p_h[k * ncol + j].to_f64();
-                    if dp_h != 0.0 {
-                        let zdelp = g / dp_h;
-                        let tu = (sc.flux_u[k + 1] - sc.flux_u[k]) * zdelp;
-                        let tv = (sc.flux_v[k + 1] - sc.flux_v[k]) * zdelp;
-                        tile.tenu.set_local(k, lj, T::from_f64(tu));
-                        tile.tenv.set_local(k, lj, T::from_f64(tv));
+        let run_tile =
+            |sc: &mut SpectralTileScratch, mut tile: SpectralTile<'_, T>| -> Result<()> {
+                let j0 = tile.tenu.col_start();
+                let width = tile.tenu.width();
+                validate_top_down_tile(
+                    caller,
+                    ncol,
+                    j0,
+                    width,
+                    &[
+                        TopDownOrderField {
+                            name: "p",
+                            slice: p,
+                            nlev,
+                            order: VerticalOrder::Pressure,
+                        },
+                        TopDownOrderField {
+                            name: "p_h",
+                            slice: p_h,
+                            nlev: nlev + 1,
+                            order: VerticalOrder::HalfLevelPressure,
+                        },
+                        TopDownOrderField {
+                            name: "geom",
+                            slice: geom,
+                            nlev,
+                            order: VerticalOrder::Geopotential,
+                        },
+                    ],
+                )?;
+                for lj in 0..width {
+                    let j = j0 + lj;
+                    let lv =
+                        levels_opt.unwrap_or_else(|| gwd_levels_from_strided(p, nlev, ncol, j, gc));
+                    let Some(max_kl) = run_wms_column::<INCDIM, IS_SIMPLIFIED, T>(
+                        t, u, v, p, p_h, geom, lat, gaw, precip, std_atm, nlev, ncol, j, lv,
+                        klaunch, tc, gc, &tables, sc,
+                    ) else {
+                        let nan = T::from_f64(f64::NAN);
+                        tile.tenu.fill_col(lj, nan);
+                        tile.tenv.fill_col(lj, nan);
+                        tile.flux_u.fill_col(lj, nan);
+                        tile.flux_v.fill_col(lj, nan);
+                        continue;
+                    };
+                    if max_kl == 0 {
+                        continue;
+                    }
+                    for k in 1..=max_kl {
+                        tile.flux_u.set_local(k, lj, T::from_f64(sc.flux_u[k]));
+                        tile.flux_v.set_local(k, lj, T::from_f64(sc.flux_v[k]));
+                    }
+                    for k in 0..=max_kl {
+                        let dp_h = p_h[(k + 1) * ncol + j].to_f64() - p_h[k * ncol + j].to_f64();
+                        if dp_h != 0.0 {
+                            let zdelp = g / dp_h;
+                            let tu = (sc.flux_u[k + 1] - sc.flux_u[k]) * zdelp;
+                            let tv = (sc.flux_v[k + 1] - sc.flux_v[k]) * zdelp;
+                            tile.tenu.set_local(k, lj, T::from_f64(tu));
+                            tile.tenv.set_local(k, lj, T::from_f64(tv));
+                        }
                     }
                 }
-            }
-        };
-        par_for_each_vec_with_scratch(
+                Ok(())
+            };
+        try_par_for_each_vec_with_scratch(
             tiles,
             par,
             || SpectralTileScratch::new(nlev),
             |tile, sc| run_tile(sc, tile),
-        );
+        )?;
         Ok(out)
     })
 }

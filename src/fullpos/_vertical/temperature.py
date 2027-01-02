@@ -152,6 +152,7 @@ def interpolate_to_temperature(
                 constants=tc,
                 lazy_spec=lazy_spec,
                 lazy_aux=lazy_aux,
+                tp_cache=cache,
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:

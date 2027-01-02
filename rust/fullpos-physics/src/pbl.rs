@@ -33,8 +33,8 @@ use fullpos_core::{
 };
 
 use crate::execution::{
-    adaptive_tile_plan, validate_and_update_bottom_up_chunks, validate_top_down_field,
-    BottomUpOrderField, VerticalOrder,
+    adaptive_tile_plan, validate_and_update_bottom_up_chunks, validate_top_down_tile,
+    BottomUpOrderField, TopDownOrderField, VerticalOrder,
 };
 use crate::moist_thermo::{resolve_liquid_tetens, satur_qsat_with_moist_opt, MoistThermoConstants};
 
@@ -2241,9 +2241,21 @@ impl<T: FullposFloat> PblDispatch for LayerRiKernel<'_, T> {
         let t = self.t;
         let q = self.q;
         let geom = self.geom;
-        let run_tile = |mut tile: ColTileMut<'_, T>| {
+        let run_tile = |mut tile: ColTileMut<'_, T>| -> Result<()> {
             let start = tile.col_start();
             let width = tile.width();
+            validate_top_down_tile(
+                "diagnose_layer_richardson_batch_with_constants",
+                ncol,
+                start,
+                width,
+                &[TopDownOrderField {
+                    name: "geom",
+                    slice: geom,
+                    nlev,
+                    order: VerticalOrder::Geopotential,
+                }],
+            )?;
             for k in 0..(nlev - 1) {
                 let row0 = k * ncol + start;
                 let row1 = (k + 1) * ncol + start;
@@ -2268,8 +2280,9 @@ impl<T: FullposFloat> PblDispatch for LayerRiKernel<'_, T> {
                     dst[lj] = T::from_f64(dz * zdroro / zdu2);
                 }
             }
+            Ok(())
         };
-        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+        fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
         Ok(())
     }
 }
@@ -2293,14 +2306,6 @@ pub fn diagnose_layer_richardson_batch_with_constants<T: FullposFloat>(
     check_lens(
         &[("u", u), ("v", v), ("t", t), ("q", q), ("geom", geom)],
         n_total,
-    )?;
-    validate_top_down_field(
-        "diagnose_layer_richardson_batch_with_constants",
-        "geom",
-        geom,
-        nlev,
-        ncol,
-        VerticalOrder::Geopotential,
     )?;
     let mut pri = vec![T::ZERO; n_total];
     let kernel = LayerRiKernel {
@@ -2426,79 +2431,99 @@ impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
         let k_top = self.k_top;
         let gwd_opt = self.gwd;
 
-        let run_tile = |(mut cat_tile, mut mwt_tile): (ColTileMut<'_, T>, ColTileMut<'_, T>)| {
-            let start = cat_tile.col_start();
-            let tile_w = cat_tile.width();
-            let mut zheat = [0.0_f64; STREAM_TILE_COLS];
-            if let Some(gwd) = gwd_opt {
-                for k in (gwd.k_heat_top..=gwd.k_heat_bot).rev() {
-                    let row = k * ncol;
-                    let row1 = (k + 1) * ncol;
-                    for (lj, heat_val) in zheat[..tile_w].iter_mut().enumerate() {
-                        let j = start + lj;
-                        if gwd.k_type[j] == 1 {
-                            let dp = gwd.paph[row1 + j].to_f64() - gwd.paph[row + j].to_f64();
-                            *heat_val += gwd.tend_t[row + j].to_f64() * dp * cp_over_g;
+        let run_tile =
+            |(mut cat_tile, mut mwt_tile): (ColTileMut<'_, T>, ColTileMut<'_, T>)| -> Result<()> {
+                let start = cat_tile.col_start();
+                let tile_w = cat_tile.width();
+                if let Some(gwd) = gwd_opt {
+                    validate_top_down_tile(
+                        "diagnose_turbulence_edr_batch_with_constants",
+                        ncol,
+                        start,
+                        tile_w,
+                        &[TopDownOrderField {
+                            name: "paph",
+                            slice: gwd.paph,
+                            nlev: nlev + 1,
+                            order: VerticalOrder::HalfLevelPressure,
+                        }],
+                    )?;
+                }
+                let mut zheat = [0.0_f64; STREAM_TILE_COLS];
+                if let Some(gwd) = gwd_opt {
+                    for k in (gwd.k_heat_top..=gwd.k_heat_bot).rev() {
+                        let row = k * ncol;
+                        let row1 = (k + 1) * ncol;
+                        for (lj, heat_val) in zheat[..tile_w].iter_mut().enumerate() {
+                            let j = start + lj;
+                            if gwd.k_type[j] == 1 {
+                                let dp = gwd.paph[row1 + j].to_f64() - gwd.paph[row + j].to_f64();
+                                *heat_val += gwd.tend_t[row + j].to_f64() * dp * cp_over_g;
+                            }
                         }
                     }
                 }
-            }
 
-            for k in (k_top..nlev).rev() {
-                let row = k * ncol;
-                let r_cat = cat_tile.level_mut(k);
-                let r_mwt = mwt_tile.level_mut(k);
-                for (lj, &heat_val) in zheat[..tile_w].iter().enumerate() {
-                    let idx = row + start + lj;
-                    let uk = u[idx].to_f64();
-                    let vk = v[idx].to_f64();
-                    let tud = tend_udif[idx].to_f64();
-                    let tvd = tend_vdif[idx].to_f64();
-                    let ugw = tenogw_u[idx].to_f64();
-                    let vgw = tenogw_v[idx].to_f64();
-                    let dcu = disscu[idx].to_f64();
-                    let wind_gwd_bad =
-                        !uk.is_finite() || !vk.is_finite() || !ugw.is_finite() || !vgw.is_finite();
-                    let t_diff = (uk * tud + vk * tvd).abs();
-                    let t_gw = (uk * ugw + vk * vgw).abs();
-                    let ztdiss =
-                        pow_pos_fast(t_diff, diss_exp) + pow_pos_fast(t_gw, diss_exp) + dcu;
-                    let mapped = zea[4] * pow_pos_fast(ztdiss, zb[4]);
-                    let mut cat =
-                        if wind_gwd_bad || !tud.is_finite() || !tvd.is_finite() || !dcu.is_finite()
+                for k in (k_top..nlev).rev() {
+                    let row = k * ncol;
+                    let r_cat = cat_tile.level_mut(k);
+                    let r_mwt = mwt_tile.level_mut(k);
+                    for (lj, &heat_val) in zheat[..tile_w].iter().enumerate() {
+                        let idx = row + start + lj;
+                        let uk = u[idx].to_f64();
+                        let vk = v[idx].to_f64();
+                        let tud = tend_udif[idx].to_f64();
+                        let tvd = tend_vdif[idx].to_f64();
+                        let ugw = tenogw_u[idx].to_f64();
+                        let vgw = tenogw_v[idx].to_f64();
+                        let dcu = disscu[idx].to_f64();
+                        let wind_gwd_bad = !uk.is_finite()
+                            || !vk.is_finite()
+                            || !ugw.is_finite()
+                            || !vgw.is_finite();
+                        let t_diff = (uk * tud + vk * tvd).abs();
+                        let t_gw = (uk * ugw + vk * vgw).abs();
+                        let ztdiss =
+                            pow_pos_fast(t_diff, diss_exp) + pow_pos_fast(t_gw, diss_exp) + dcu;
+                        let mapped = zea[4] * pow_pos_fast(ztdiss, zb[4]);
+                        let mut cat = if wind_gwd_bad
+                            || !tud.is_finite()
+                            || !tvd.is_finite()
+                            || !dcu.is_finite()
                         {
                             f64::NAN
                         } else {
                             cat_scale * clamp_max_nan(mapped, 1.0)
                         };
-                    let mut mwt = if wind_gwd_bad { f64::NAN } else { 0.0_f64 };
+                        let mut mwt = if wind_gwd_bad { f64::NAN } else { 0.0_f64 };
 
-                    if let Some(gwd) = gwd_opt {
-                        // Upstream `diag_turb.F90:383-387`: activate for ZHEAT > 2.0, cap ZTKE at 1e5.
-                        if k < nlev - 1 && k <= gwd.k_launch {
-                            if !heat_val.is_finite() {
-                                cat = f64::NAN;
-                                mwt = f64::NAN;
-                            } else if heat_val > 2.0 {
-                                let ztke = clamp_max_nan(
-                                    (ugw * uk + vgw * vk).abs()
-                                        * clamp_min_nan(heat_val - 1.0, 0.0),
-                                    1.0e5,
-                                );
-                                let zcgwd = zea[3]
-                                    * pow_pos_fast(pow_pos_fast(c_eps * ztke, cgwd_exp), zb[3]);
-                                cat = clamp_max_nan(cat + zcgwd, 1.0);
-                                mwt = clamp_max_nan(mwt + zcgwd, 1.0);
+                        if let Some(gwd) = gwd_opt {
+                            // Upstream `diag_turb.F90:383-387`: activate for ZHEAT > 2.0, cap ZTKE at 1e5.
+                            if k < nlev - 1 && k <= gwd.k_launch {
+                                if !heat_val.is_finite() {
+                                    cat = f64::NAN;
+                                    mwt = f64::NAN;
+                                } else if heat_val > 2.0 {
+                                    let ztke = clamp_max_nan(
+                                        (ugw * uk + vgw * vk).abs()
+                                            * clamp_min_nan(heat_val - 1.0, 0.0),
+                                        1.0e5,
+                                    );
+                                    let zcgwd = zea[3]
+                                        * pow_pos_fast(pow_pos_fast(c_eps * ztke, cgwd_exp), zb[3]);
+                                    cat = clamp_max_nan(cat + zcgwd, 1.0);
+                                    mwt = clamp_max_nan(mwt + zcgwd, 1.0);
+                                }
                             }
                         }
-                    }
 
-                    r_cat[lj] = T::from_f64(cat);
-                    r_mwt[lj] = T::from_f64(mwt);
+                        r_cat[lj] = T::from_f64(cat);
+                        r_mwt[lj] = T::from_f64(mwt);
+                    }
                 }
-            }
-        };
-        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+                Ok(())
+            };
+        fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
         Ok(())
     }
 }
@@ -2556,14 +2581,6 @@ pub fn diagnose_turbulence_edr_batch_with_constants<T: FullposFloat>(
         check_len("k_type", g.k_type, ncol)?;
         check_len("tend_t", g.tend_t, n_total)?;
         check_len("paph", g.paph, (nlev + 1) * ncol)?;
-        validate_top_down_field(
-            "diagnose_turbulence_edr_batch_with_constants",
-            "paph",
-            g.paph,
-            nlev + 1,
-            ncol,
-            VerticalOrder::HalfLevelPressure,
-        )?;
     }
     let mut edr_cat = vec![T::ZERO; n_total];
     let mut edr_mwt = vec![T::ZERO; n_total];
@@ -2700,9 +2717,29 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
         let orog_std_opt = self.orog_std;
         let uv_low_opt = self.uv_low;
 
-        let run_tile = |mut tile: EllrodTile<'_, T>| {
+        let run_tile = |mut tile: EllrodTile<'_, T>| -> Result<()> {
             let start = tile.shear.col_start();
             let tile_w = tile.shear.width();
+            validate_top_down_tile(
+                "diagnose_cat_ellrod_batch_with_constants",
+                ncol,
+                start,
+                tile_w,
+                &[
+                    TopDownOrderField {
+                        name: "p",
+                        slice: p,
+                        nlev,
+                        order: VerticalOrder::Pressure,
+                    },
+                    TopDownOrderField {
+                        name: "geom",
+                        slice: geom,
+                        nlev,
+                        order: VerticalOrder::Geopotential,
+                    },
+                ],
+            )?;
             let mut theta_prev = [0.0_f64; STREAM_TILE_COLS];
             let mut zsmw = [0.0_f64; STREAM_TILE_COLS];
             let ik_init = k_start - 1;
@@ -2813,8 +2850,9 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
                     }
                 }
             }
+            Ok(())
         };
-        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+        fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
         Ok(())
     }
 }
@@ -2882,22 +2920,6 @@ pub fn diagnose_cat_ellrod_batch_with_constants<T: FullposFloat>(
     check_opt_lens(
         &[("orog", orog), ("orog_std", orog_std), ("uv_low", uv_low)],
         ncol,
-    )?;
-    validate_top_down_field(
-        "diagnose_cat_ellrod_batch_with_constants",
-        "p",
-        p,
-        nlev,
-        ncol,
-        VerticalOrder::Pressure,
-    )?;
-    validate_top_down_field(
-        "diagnose_cat_ellrod_batch_with_constants",
-        "geom",
-        geom,
-        nlev,
-        ncol,
-        VerticalOrder::Geopotential,
     )?;
 
     let mut shear = vec![T::ZERO; n_total];

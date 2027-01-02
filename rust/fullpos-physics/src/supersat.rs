@@ -18,7 +18,7 @@ use fullpos_core::thermo_constants::{
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
 
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_nlev_min};
-use crate::execution::{validate_top_down_fields, VerticalOrder};
+use crate::execution::{validate_top_down_tile, TopDownOrderField, VerticalOrder};
 use crate::moist_thermo::{
     clamp_t_safe, default_custom_moist, foedem_from_alpha, foeldcpm_from_alpha,
     mixed_alpha_from_span, resolve_moist_with_thermo, zew_from_alpha, CustomMoist,
@@ -848,14 +848,6 @@ pub fn diagnose_supsat_batch_with_constants<T: FullposFloat>(
         .ok_or_else(|| FullposError::InvalidArgument("(nlev + 1) * ncol overflows usize".into()))?;
     verify_all_lens(&[("t", t), ("q", q), ("a", a), ("p", p)], n_full)?;
     verify_all_lens(&[("p_h", p_h)], n_half)?;
-    validate_top_down_fields(
-        "diagnose_supsat",
-        ncol,
-        &[
-            ("p", p, nlev, VerticalOrder::Pressure),
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-        ],
-    )?;
     validate_opt_slices(
         &[
             ("pcen_t", pcen_t),
@@ -915,9 +907,29 @@ pub fn diagnose_supsat_batch_with_constants<T: FullposFloat>(
     }
 
     dispatch_supersat_env!(constants, moist_constants, cloud_constants, |env| {
-        let run_tile = |mut tile: SupsatTile<'_, T>| {
+        let run_tile = |mut tile: SupsatTile<'_, T>| -> Result<()> {
             let j0 = tile.ptent.col_start();
             let width = tile.ptent.width();
+            validate_top_down_tile(
+                "diagnose_supsat",
+                ncol,
+                j0,
+                width,
+                &[
+                    TopDownOrderField {
+                        name: "p",
+                        slice: p,
+                        nlev,
+                        order: VerticalOrder::Pressure,
+                    },
+                    TopDownOrderField {
+                        name: "p_h",
+                        slice: p_h,
+                        nlev: nlev + 1,
+                        order: VerticalOrder::HalfLevelPressure,
+                    },
+                ],
+            )?;
             for lj in 0..width {
                 let j = j0 + lj;
                 let ps = p_h[nlev * ncol + j].to_f64();
@@ -983,8 +995,9 @@ pub fn diagnose_supsat_batch_with_constants<T: FullposFloat>(
                     tile.ptenqi.set_local(k, lj, T::from_f64(oi));
                 }
             }
+            Ok(())
         };
-        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+        fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
         Ok(out)
     })
 }
@@ -1347,14 +1360,6 @@ pub fn diagnose_cloud_satadj_batch_with_constants<T: FullposFloat>(
         n_full,
     )?;
     verify_all_lens(&[("p_h", p_h)], n_half)?;
-    validate_top_down_fields(
-        "diagnose_cloud_satadj",
-        ncol,
-        &[
-            ("p", p, nlev, VerticalOrder::Pressure),
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-        ],
-    )?;
     validate_opt_slices(
         &[
             ("cml_t", cml_t),
@@ -1423,9 +1428,29 @@ pub fn diagnose_cloud_satadj_batch_with_constants<T: FullposFloat>(
     }
 
     dispatch_supersat_env!(constants, moist_constants, cloud_constants, |env| {
-        let run_tile = |mut tile: SatAdjTile<'_, T>| {
+        let run_tile = |mut tile: SatAdjTile<'_, T>| -> Result<()> {
             let j0 = tile.ptend_loc_t.col_start();
             let width = tile.ptend_loc_t.width();
+            validate_top_down_tile(
+                "diagnose_cloud_satadj",
+                ncol,
+                j0,
+                width,
+                &[
+                    TopDownOrderField {
+                        name: "p",
+                        slice: p,
+                        nlev,
+                        order: VerticalOrder::Pressure,
+                    },
+                    TopDownOrderField {
+                        name: "p_h",
+                        slice: p_h,
+                        nlev: nlev + 1,
+                        order: VerticalOrder::HalfLevelPressure,
+                    },
+                ],
+            )?;
             for lj in 0..width {
                 let j = j0 + lj;
                 let ps = p_h[nlev * ncol + j].to_f64();
@@ -1465,8 +1490,9 @@ pub fn diagnose_cloud_satadj_batch_with_constants<T: FullposFloat>(
                     tile.ptend_loc_i.set_local(k, lj, T::from_f64(oi));
                 }
             }
+            Ok(())
         };
-        fullpos_core::streaming::par_for_each_vec(tiles, par, run_tile);
+        fullpos_core::streaming::try_par_for_each_vec(tiles, par, run_tile)?;
         Ok(out)
     })
 }

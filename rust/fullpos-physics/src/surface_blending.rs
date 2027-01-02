@@ -5,14 +5,16 @@
 //! - `vdffblend.F90`: blending-height wind speed with optional ocean surface currents
 //!   (`diagnose_blending_wind_*`)
 
-use fullpos_core::streaming::{par_chunks_mut, par_chunks_mut_2};
+use fullpos_core::streaming::{try_par_chunks_mut, try_par_chunks_mut_2};
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len, verify_nlev_min};
-use crate::execution::{validate_top_down_field, VerticalOrder};
+use crate::execution::{
+    validate_top_down_field, validate_top_down_tile, TopDownOrderField, VerticalOrder,
+};
 
 /// Default small-planet gravity scaling factor (`YOMDYNCORE::RPLRG`).
 pub const DEFAULT_RPLRG: f64 = 1.0;
@@ -324,14 +326,6 @@ pub fn diagnose_height_wind_batch_with_constants<T: FullposFloat>(
     if let HeightTarget::Column(h_col) = height {
         verify_len("height_m", h_col, ncol)?;
     }
-    validate_top_down_field(
-        "diagnose_height_wind",
-        "geopotential",
-        geopotential,
-        nlev,
-        ncol,
-        VerticalOrder::Geopotential,
-    )?;
 
     let mut out = HeightWindBatch {
         u_z: vec![T::ZERO; ncol],
@@ -343,22 +337,36 @@ pub fn diagnose_height_wind_batch_with_constants<T: FullposFloat>(
             return Ok(out);
         }
         let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
-        let run_tile = |(tile_idx, (uz_tile, vz_tile)): (usize, (&mut [T], &mut [T]))| {
-            let start = tile_idx * tile_cols;
-            for lj in 0..uz_tile.len() {
-                let j = start + lj;
-                let h_val = match height {
-                    HeightTarget::Scalar(s) => s,
-                    HeightTarget::Column(h_col) => h_col[j].to_f64(),
-                };
-                let (uz, vz) = vdfvint_col(u, v, geopotential, h_val, nlev, ncol, j, tc, bc);
-                uz_tile[lj] = T::from_f64(uz);
-                vz_tile[lj] = T::from_f64(vz);
-            }
-        };
-        par_chunks_mut_2(&mut out.u_z, &mut out.v_z, tile_cols, par, |start, u, v| {
+        let run_tile =
+            |(tile_idx, (uz_tile, vz_tile)): (usize, (&mut [T], &mut [T]))| -> Result<()> {
+                let start = tile_idx * tile_cols;
+                validate_top_down_tile(
+                    "diagnose_height_wind",
+                    ncol,
+                    start,
+                    uz_tile.len(),
+                    &[TopDownOrderField {
+                        name: "geopotential",
+                        slice: geopotential,
+                        nlev,
+                        order: VerticalOrder::Geopotential,
+                    }],
+                )?;
+                for lj in 0..uz_tile.len() {
+                    let j = start + lj;
+                    let h_val = match height {
+                        HeightTarget::Scalar(s) => s,
+                        HeightTarget::Column(h_col) => h_col[j].to_f64(),
+                    };
+                    let (uz, vz) = vdfvint_col(u, v, geopotential, h_val, nlev, ncol, j, tc, bc);
+                    uz_tile[lj] = T::from_f64(uz);
+                    vz_tile[lj] = T::from_f64(vz);
+                }
+                Ok(())
+            };
+        try_par_chunks_mut_2(&mut out.u_z, &mut out.v_z, tile_cols, par, |start, u, v| {
             run_tile((start / tile_cols, (u, v)))
-        });
+        })?;
         Ok(out)
     })
 }
@@ -489,14 +497,6 @@ pub fn diagnose_blending_wind_batch_with_constants<T: FullposFloat>(
     if let Some(vc) = v_curr {
         verify_len("v_curr", vc, ncol)?;
     }
-    validate_top_down_field(
-        "diagnose_blending_wind",
-        "geopotential",
-        geopotential,
-        nlev,
-        ncol,
-        VerticalOrder::Geopotential,
-    )?;
 
     let mut out = vec![T::ZERO; ncol];
     dispatch_blending!(constants, blending_constants, |tc, _bc| {
@@ -504,8 +504,20 @@ pub fn diagnose_blending_wind_batch_with_constants<T: FullposFloat>(
             return Ok(out);
         }
         let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
-        let run_tile = |(tile_idx, out_tile): (usize, &mut [T])| {
+        let run_tile = |(tile_idx, out_tile): (usize, &mut [T])| -> Result<()> {
             let start = tile_idx * tile_cols;
+            validate_top_down_tile(
+                "diagnose_blending_wind",
+                ncol,
+                start,
+                out_tile.len(),
+                &[TopDownOrderField {
+                    name: "geopotential",
+                    slice: geopotential,
+                    nlev,
+                    order: VerticalOrder::Geopotential,
+                }],
+            )?;
             for (lj, dst) in out_tile.iter_mut().enumerate() {
                 let j = start + lj;
                 let b_val = match blending_height {
@@ -517,10 +529,11 @@ pub fn diagnose_blending_wind_batch_with_constants<T: FullposFloat>(
                 let fblend = vdffblend_col(u, v, geopotential, b_val, uc, vc, nlev, ncol, j, tc);
                 *dst = T::from_f64(fblend);
             }
+            Ok(())
         };
-        par_chunks_mut(&mut out, tile_cols, par, |start, chunk| {
-            run_tile((start / tile_cols, chunk));
-        });
+        try_par_chunks_mut(&mut out, tile_cols, par, |start, chunk| {
+            run_tile((start / tile_cols, chunk))
+        })?;
         Ok(out)
     })
 }

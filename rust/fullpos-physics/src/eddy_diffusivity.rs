@@ -8,7 +8,7 @@
 //!   Lagrangian-type long-tail and Monin-Obukhov short-tail stratospheric blending
 //!   (`diagnose_eddy_diffusivity_batch*`)
 
-use fullpos_core::streaming::par_for_each_vec_with_scratch;
+use fullpos_core::streaming::try_par_for_each_vec_with_scratch;
 use fullpos_core::thermo::troplev_stability_col_checked;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
@@ -19,7 +19,9 @@ use fullpos_core::{
 };
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, NO_LEVEL_U32};
-use crate::execution::{adaptive_tile_plan, validate_top_down_fields, VerticalOrder};
+use crate::execution::{
+    adaptive_tile_plan, validate_top_down_tile, TopDownOrderField, VerticalOrder,
+};
 use crate::surface_layer::{
     phi_h_stable_raw, phi_h_unstable_raw, phi_m_stable_raw, phi_m_unstable_raw,
     SurfaceLayerConstants, RCDHALF, RCHETA, RCHETB, REPDU2, REPUST, RKAP,
@@ -983,9 +985,41 @@ fn run_vdfexcu_with_tc<T: FullposFloat>(
 
     let max_micro_cap = ncol.min(tile_cols).min(EXCU_MICRO_TILE_COLS);
     let nh = nlev + 1;
-    let run_tile = |mt: &mut ExcuMicroTileScratch, mut tile: VdfexcuTile<'_, T>| {
+    let run_tile = |mt: &mut ExcuMicroTileScratch, mut tile: VdfexcuTile<'_, T>| -> Result<()> {
         let start = tile.km.col_start();
         let width = tile.km.width();
+        validate_top_down_tile(
+            "diagnose_eddy_diffusivity_batch_with_constants",
+            ncol,
+            start,
+            width,
+            &[
+                TopDownOrderField {
+                    name: "p_full",
+                    slice: p_full,
+                    nlev,
+                    order: VerticalOrder::Pressure,
+                },
+                TopDownOrderField {
+                    name: "p_half",
+                    slice: p_half,
+                    nlev: nh,
+                    order: VerticalOrder::HalfLevelPressure,
+                },
+                TopDownOrderField {
+                    name: "geom_full",
+                    slice: geom_full,
+                    nlev,
+                    order: VerticalOrder::Geopotential,
+                },
+                TopDownOrderField {
+                    name: "geom_half",
+                    slice: geom_half,
+                    nlev: nh,
+                    order: VerticalOrder::Geopotential,
+                },
+            ],
+        )?;
         let micro_cap = width.min(max_micro_cap);
         let mut sub_off = 0usize;
         while sub_off < width {
@@ -1055,8 +1089,9 @@ fn run_vdfexcu_with_tc<T: FullposFloat>(
             tile.cfm.scatter_tile_f64(sub_off, sub_w, &mt.cfm);
             sub_off += sub_w;
         }
+        Ok(())
     };
-    par_for_each_vec_with_scratch(
+    try_par_for_each_vec_with_scratch(
         tiles,
         par,
         || {
@@ -1069,7 +1104,7 @@ fn run_vdfexcu_with_tc<T: FullposFloat>(
             )
         },
         |tile, mt| run_tile(mt, tile),
-    );
+    )?;
 
     Ok(out)
 }
@@ -1152,21 +1187,6 @@ pub fn diagnose_eddy_diffusivity_batch_with_constants<T: FullposFloat>(
         ncol,
     )?;
     verify_len("pbl_type", pbl_type, ncol)?;
-    validate_top_down_fields(
-        "diagnose_eddy_diffusivity_batch_with_constants",
-        ncol,
-        &[
-            ("p_full", p_full, nlev, VerticalOrder::Pressure),
-            ("p_half", p_half, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geom_full", geom_full, nlev, VerticalOrder::Geopotential),
-            (
-                "geom_half",
-                geom_half,
-                nlev + 1,
-                VerticalOrder::Geopotential,
-            ),
-        ],
-    )?;
 
     let ed = eddy_constants.copied().unwrap_or_default();
     ed.validate()?;

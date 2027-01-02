@@ -7,6 +7,7 @@ import re
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from fullpos import FullposTypeError, _fullpos_rs as rs
 
@@ -996,3 +997,123 @@ def test_circulation_grid_spec_flags_accept_valid_bools_and_defaults() -> None:
                 rs.mesh_cell_areas_sr(_curvilinear_spec(**{flag: v_true})),
                 areas_true,
             )
+
+
+def _object_bool_wrappers() -> list[object]:
+    nested_bool = np.empty((), dtype=object)
+    nested_bool[()] = np.bool_(True)
+    return [
+        np.array(True, dtype=object),
+        np.array(False, dtype=object),
+        np.array(np.bool_(True), dtype=object),
+        nested_bool,
+        xr.DataArray(np.array(True, dtype=object)),
+    ]
+
+
+@pytest.mark.parametrize("bad", _object_bool_wrappers())
+def test_0d_object_dtype_bool_wrappers_rejected_across_float_extractors(
+    bad: object,
+) -> None:
+    pl = np.array([4, 4], dtype=np.int64)
+    lam_field = np.ones((4, 4), dtype=np.float64)
+
+    # StrictF64
+    with pytest.raises(FullposTypeError):
+        rs.stretched_map_factor(pl, bad)  # type: ignore[arg-type]
+
+    # Option<StrictF64>
+    with pytest.raises(FullposTypeError):
+        rs.lam_extend_ezone(lam_field, ey=2, ex=2, boyd_scale=bad)  # type: ignore[arg-type]
+
+    # extract_strict_f64
+    with pytest.raises(FullposTypeError):
+        rs.cesaro_filter_profile(8, k=bad)  # type: ignore[arg-type]
+
+    # extract_opt_f64 keyword options
+    with pytest.raises(FullposTypeError):
+        rs.projected_grid_scale_factors("lambert", 4, 4, dx=bad)  # type: ignore[arg-type]
+    with pytest.raises(FullposTypeError):
+        rs.MoistThermoConstants(r3les=bad)  # type: ignore[arg-type]
+
+    # extract_opt_f64 dictionary options
+    with pytest.raises(FullposTypeError):
+        rs.csr_extract_cubed_sphere_conservative(
+            {"kind": "cubed_sphere", "n": 2, "earth_radius": bad},
+            {"kind": "healpix", "nside": 2},
+        )
+    with pytest.raises(FullposTypeError):
+        rs.MoistThermoConstants.from_mapping({"r3les": bad})
+
+    # list and tuple float sequences
+    with pytest.raises(FullposTypeError):
+        rs.AerosolConstants(dust_bin_weights=[0.5, 0.3, bad])  # type: ignore[arg-type]
+    with pytest.raises(FullposTypeError):
+        rs.AerosolConstants(dust_bin_weights=(0.5, 0.3, bad))  # type: ignore[arg-type]
+    with pytest.raises(FullposTypeError):
+        rs.CamsHygroscopicExtinction(species_fractions=[0.1] * 10 + [bad])
+
+
+def test_0d_object_dtype_numeric_scalars_still_extract_as_floats() -> None:
+    two_arr = np.array(2.0, dtype=object)
+    two_da = xr.DataArray(np.array(2.0, dtype=object))
+
+    for val in (two_arr, two_da):
+        # extract_strict_f64
+        prof = rs.cesaro_filter_profile(8, k=val)  # type: ignore[arg-type]
+        np.testing.assert_allclose(prof, rs.cesaro_filter_profile(8, k=2.0))
+
+        # StrictF64
+        pl = np.array([4, 4], dtype=np.int64)
+        mf = rs.stretched_map_factor(pl, val)  # type: ignore[arg-type]
+        np.testing.assert_allclose(mf, rs.stretched_map_factor(pl, 2.0))
+
+        # Option<StrictF64>
+        lam_field = np.ones((4, 4), dtype=np.float64)
+        ext = rs.lam_extend_ezone(lam_field, ey=2, ex=2, boyd_scale=val)  # type: ignore[arg-type]
+        np.testing.assert_allclose(
+            ext, rs.lam_extend_ezone(lam_field, ey=2, ex=2, boyd_scale=2.0)
+        )
+
+        # extract_opt_f64 keyword and dict options
+        const_kw = rs.MoistThermoConstants(r3les=np.array(17.5, dtype=object))  # type: ignore[arg-type]
+        assert const_kw.r3les == pytest.approx(17.5)
+        const_map = rs.MoistThermoConstants.from_mapping(
+            {"r3les": np.array(17.5, dtype=object)}
+        )
+        assert const_map.r3les == pytest.approx(17.5)
+
+        # list and tuple float sequences
+        ac_list = rs.AerosolConstants(dust_bin_weights=[val, 0.3, 0.2])  # type: ignore[arg-type]
+        assert ac_list.dust_bin_weights == pytest.approx((2.0, 0.3, 0.2))
+        ac_tuple = rs.AerosolConstants(dust_bin_weights=(val, 0.3, 0.2))  # type: ignore[arg-type]
+        assert ac_tuple.dust_bin_weights == pytest.approx((2.0, 0.3, 0.2))
+
+
+def test_self_referential_0d_object_array_terminates_without_recursion_error() -> None:
+    self_ref = np.empty((), dtype=object)
+    self_ref[()] = self_ref
+
+    pair_a = np.empty((), dtype=object)
+    pair_b = np.empty((), dtype=object)
+    pair_a[()] = pair_b
+    pair_b[()] = pair_a
+
+    pl = np.array([4, 4], dtype=np.int64)
+    lam_field = np.ones((4, 4), dtype=np.float64)
+
+    for cyc in (self_ref, pair_a):
+        with pytest.raises(FullposTypeError):
+            rs.cesaro_filter_profile(8, k=cyc)  # type: ignore[arg-type]
+        with pytest.raises(FullposTypeError):
+            rs.stretched_map_factor(pl, cyc)  # type: ignore[arg-type]
+        with pytest.raises(FullposTypeError):
+            rs.lam_extend_ezone(lam_field, ey=2, ex=2, boyd_scale=cyc)  # type: ignore[arg-type]
+        with pytest.raises(FullposTypeError):
+            rs.MoistThermoConstants(r3les=cyc)  # type: ignore[arg-type]
+        with pytest.raises(FullposTypeError):
+            rs.AerosolConstants(dust_bin_weights=[0.5, 0.3, cyc])  # type: ignore[arg-type]
+
+    # Multi-element object-dtype arrays still hit existing dtype validation errors
+    with pytest.raises(FullposTypeError, match="dtype object"):
+        rs.lam_extend_ezone(np.ones((4, 4), dtype=object), ey=2, ex=2)
