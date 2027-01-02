@@ -977,3 +977,91 @@ leaked = sorted({"xarray", "pandas"} & set(sys.modules))
 assert not leaked, f"pure-NumPy fast paths imported heavy deps: {leaked}"
 """
     _run_clean_subprocess(code)
+
+
+def test_unstructured_method_aliases_csr_and_fpw_parity(tmp_path: Path):
+    """Every UNSTRUCTURED_METHOD_ALIASES entry extracts identical CSR/.fpw weights as its canonical method."""
+    from fullpos import Regridder
+    from fullpos.grids import parse_grid
+    from fullpos.interpolation.regridder import _extract_unstructured_csr
+    from fullpos.interpolation.unstructured import UNSTRUCTURED_METHOD_ALIASES
+
+    src_ll = parse_grid("LL10")
+    lats = np.deg2rad(src_ll.lat_values())[:, None]
+    lons = np.deg2rad(src_ll.lon_values())[None, :]
+    field = (280.0 + 10.0 * np.cos(lats) + 5.0 * np.sin(lons)).astype(np.float64)
+    field[5, 10] = np.nan
+
+    orca = _make_synthetic_orca_grid(ny=10, nx=20)
+    orca_field = (
+        285.0
+        + 8.0 * np.cos(np.deg2rad(orca.lats_2d))
+        + 4.0 * np.sin(np.deg2rad(orca.lons_2d))
+    ).astype(np.float64)
+    orca_field[2, 5] = np.nan
+
+    canonical_cache: dict[str, tuple[tuple[np.ndarray, ...], np.ndarray]] = {}
+    for alias, canon in UNSTRUCTURED_METHOD_ALIASES.items():
+        if canon == "fe":
+            src_grid, tgt_grid, sample = orca, "LL30.0", orca_field
+            extra_kw: dict[str, object] = {"projection_fail": "nearest_valid"}
+        elif canon == "restructure":
+            src_grid, tgt_grid, sample = "LL10", "LL5", field
+            extra_kw = {"max_distance_m": 5_000_000.0}
+        else:
+            src_grid, tgt_grid, sample = "LL10", "LL5", field
+            extra_kw = {}
+
+        if canon not in canonical_cache:
+            rg_c = Regridder(src_grid, tgt_grid, method=canon, **extra_kw)
+            csr_c = rg_c.to_csr_buffers()
+            canonical_cache[canon] = (csr_c[:3], rg_c(sample))
+
+        ref_csr, ref_out = canonical_cache[canon]
+
+        for variant in (alias, alias.replace("_", "-")):
+            rg_a = Regridder(src_grid, tgt_grid, method=variant, **extra_kw)
+            assert rg_a.method == canon
+            csr_a = rg_a.to_csr_buffers()
+            for arr_a, arr_r in zip(csr_a[:3], ref_csr, strict=True):
+                np.testing.assert_array_equal(arr_a, arr_r)
+
+            live = rg_a(sample)
+            np.testing.assert_allclose(
+                live, ref_out, rtol=1e-12, atol=1e-12, equal_nan=True
+            )
+
+            fpw = tmp_path / f"{alias}_{variant}.fpw"
+            rg_a.save_weights(fpw)
+            rg_loaded = Regridder.from_weights(fpw, mmap=False)
+            assert rg_loaded.method == canon
+            loaded = rg_loaded(sample)
+            np.testing.assert_allclose(
+                loaded, live, rtol=1e-12, atol=1e-12, equal_nan=True
+            )
+
+    # All Voronoi aliases must reject non-linear stat="max" identically
+    for vor_alias in (
+        "voronoi",
+        "voronoi_method",
+        "voronoi_stats",
+        "voronoi_statistics",
+        "voronoi-method",
+    ):
+        rg_max = Regridder("LL10", "LL5", method=vor_alias, stat="max")
+        assert rg_max.method == "voronoi"
+        assert not rg_max._is_csr_vector_supported()
+        with pytest.raises(ValueError, match="non-linear reduction"):
+            rg_max.to_csr_buffers()
+
+    # Legacy uncanonicalized method string must still resolve the right CSR missing mode
+    rg_legacy = Regridder("LL10", "LL5", method="voronoi")
+    object.__setattr__(rg_legacy, "method", "voronoi_method")
+    assert rg_legacy._effective_csr_missing_mode() == "missing_if_all_missing"
+    rg_legacy_lsm = Regridder("LL10", "LL5", method="nearest_lsm_lowest_index")
+    object.__setattr__(rg_legacy_lsm, "method", "nearest_lsm_with_lowest_index")
+    assert rg_legacy_lsm._effective_csr_missing_mode() == "missing_if_heaviest_missing"
+
+    # Unknown method must raise explicitly instead of falling through to csr_extract_fe
+    with pytest.raises(ValueError, match="unsupported unstructured method"):
+        _extract_unstructured_csr(parse_grid("LL10"), parse_grid("LL5"), "bogus", {})
