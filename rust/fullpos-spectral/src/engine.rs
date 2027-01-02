@@ -26,8 +26,7 @@ use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
 use fullpos_core::streaming::{
     par_chunks_mut, par_for_each_vec_with_scratch, try_par_chunks_mut_with_scratch,
-    try_par_for_each_item_with_pool, try_par_for_each_vec_with_scratch,
-    try_par_map_collect_with_scratch,
+    try_par_for_each_vec_with_scratch, try_par_map_collect_with_scratch,
 };
 use fullpos_core::{
     FloatSliceMut, FloatSliceRef, FullposError, FullposFloat, GaussianGridSpec, Result,
@@ -35,9 +34,8 @@ use fullpos_core::{
 use num_complex::Complex64;
 
 use crate::workspace::{
-    dispatch_pooled_ftinv, fill_wavenumbers_pooled, leinv_scalar_m, vordiv_leinv_m, FlatSlab,
-    FourierByLat, FourierByM, FtdirWorkerScratch, FtinvTargetBuf, FtinvTileScratch,
-    SpectralWorkspace,
+    dispatch_pooled_ftinv, fill_segments_pooled, leinv_scalar_m, vordiv_leinv_m, FourierByM,
+    FtdirWorkerScratch, FtinvTargetBuf, FtinvTileScratch, SegmentPool, SpectralWorkspace,
 };
 
 use crate::fft::RingFftTable;
@@ -810,64 +808,6 @@ impl SpectralPlan {
         );
     }
 
-    /// Fold N/S scalar Fourier modes from a flat slab with quadrature weights (`PRFI2B` + `LDFOU2`).
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn pack_scalar_fourier_flat_to_sym_asym(
-        &self,
-        fourier_by_lat: FourierByLat<'_>,
-        m: usize,
-        nfld: usize,
-        idglu: usize,
-        isl: usize,
-        n_asym: usize,
-        b_sym: &mut ScratchMat,
-        b_asym: &mut ScratchMat,
-    ) {
-        let FourierByLat::Flat { data, offsets } = fourier_by_lat;
-        let nlat = self.geometry.grid.nlat;
-        let kifc = if m == 0 { nfld } else { 2 * nfld };
-        let mut b_sym_t = b_sym.as_mut_sub(kifc, idglu);
-        let mut b_asym_t = if n_asym > 0 {
-            Some(b_asym.as_mut_sub(kifc, idglu))
-        } else {
-            None
-        };
-        let m_base = m * nfld;
-
-        for j in 0..idglu {
-            let jgl_n = isl + j;
-            let jgl_s = nlat - 1 - jgl_n;
-            let w = self.quadrature.weights[jgl_n];
-            let fn_off = offsets[jgl_n] + m_base;
-            let fs_off = offsets[jgl_s] + m_base;
-            let fn_m = &data[fn_off..fn_off + nfld];
-            let fs_m = &data[fs_off..fs_off + nfld];
-
-            if m == 0 {
-                for f in 0..nfld {
-                    let fn_r = fn_m[f].re;
-                    let fs_r = fs_m[f].re;
-                    b_sym_t[(f, j)] = (fn_r + fs_r) * w;
-                    if let Some(ba) = b_asym_t.as_mut() {
-                        ba[(f, j)] = (fn_r - fs_r) * w;
-                    }
-                }
-            } else {
-                for f in 0..nfld {
-                    let fn_c = fn_m[f];
-                    let fs_c = fs_m[f];
-                    b_sym_t[(2 * f, j)] = (fn_c.re + fs_c.re) * w;
-                    b_sym_t[(2 * f + 1, j)] = (fn_c.im + fs_c.im) * w;
-                    if let Some(ba) = b_asym_t.as_mut() {
-                        ba[(2 * f, j)] = (fn_c.re - fs_c.re) * w;
-                        ba[(2 * f + 1, j)] = (fn_c.im - fs_c.im) * w;
-                    }
-                }
-            }
-        }
-    }
-
     /// Direct zonal FFT (`FTDIR`) writing ring `jgl` modes directly into `lat_modes`
     /// with precision matching hoisted outside the inner loop.
     #[allow(clippy::too_many_arguments)]
@@ -957,7 +897,7 @@ impl SpectralPlan {
         values: FloatSliceRef<'_>,
         chunk_nfld: usize,
         gm: MapFactor<'_>,
-        fourier_by_lat: &mut FlatSlab<Complex64>,
+        fourier_by_lat: &mut SegmentPool<Complex64>,
         pool: &mut Vec<FtdirWorkerScratch>,
     ) -> Result<()> {
         let grid = &self.geometry.grid;
@@ -975,22 +915,12 @@ impl SpectralPlan {
             })?;
             lens.push(ring_len);
         }
-        fourier_by_lat.prepare_checked(lens)?;
-
-        let mut slots = fourier_by_lat.split_all_mut(nlat);
-        let n_workers = if use_par {
-            fullpos_core::active_rayon_threads().max(1).min(nlat)
-        } else {
-            1
-        };
-        if pool.len() < n_workers {
-            pool.resize_with(n_workers, FtdirWorkerScratch::default);
-        }
-        try_par_for_each_item_with_pool(
-            &mut slots,
-            &mut pool[..n_workers],
+        fill_segments_pooled(
+            fourier_by_lat,
+            &lens,
             use_par,
-            |jgl, lat_modes, scratch| {
+            pool,
+            |scratch, jgl, lat_modes| {
                 self.ftdir_single_lat_into(values, chunk_nfld, gm, jgl, scratch, lat_modes)
             },
         )
@@ -1124,9 +1054,9 @@ impl SpectralPlan {
     #[allow(clippy::too_many_arguments)]
     fn ledir_scalar_chunk_flat(
         &self,
-        fourier_by_lat: FourierByLat<'_>,
+        fourier_by_lat: &[Vec<Complex64>],
         chunk_nfld: usize,
-        spec_by_m: &mut FlatSlab<f64>,
+        spec_by_m: &mut SegmentPool<f64>,
         pool: &mut Vec<LedirScalarScratch>,
         mut out_spec: FloatSliceMut<'_>,
     ) -> Result<()> {
@@ -1151,21 +1081,19 @@ impl SpectralPlan {
                 })?;
             lens.push(len);
         }
-        spec_by_m.prepare_checked(lens)?;
-
-        fill_wavenumbers_pooled(spec_by_m, trunc, use_par, pool, |s, m, spec_m| {
+        fill_segments_pooled(spec_by_m, &lens, use_par, pool, |s, m, spec_m| {
             let n_deg = trunc + 1 - m;
             let idglu = self.geometry.ndglu[m];
             if idglu == 0 {
                 spec_m.fill(0.0_f64);
-                return;
+                return Ok(());
             }
             let isl = self.geometry.lat_starts[m];
             let n_sym = self.legendre.n_sym_scalar(m);
             let n_asym = self.legendre.n_asym_scalar(m);
             let kifc = if m == 0 { chunk_nfld } else { 2 * chunk_nfld };
 
-            self.pack_scalar_fourier_flat_to_sym_asym(
+            self.pack_scalar_fourier_to_sym_asym(
                 fourier_by_lat,
                 m,
                 chunk_nfld,
@@ -1194,9 +1122,10 @@ impl SpectralPlan {
                 None
             };
             unpack_sym_asym_to_spec_m(m, chunk_nfld, n_deg, n_sym, n_asym, c_sym, c_asym, spec_m);
-        });
+            Ok(())
+        })?;
 
-        let (spec_data, spec_offsets) = spec_by_m.as_parts();
+        let spec_segs = spec_by_m.segments();
         let scatter_par = use_par && chunk_nfld > 1;
         match &mut out_spec {
             FloatSliceMut::F32(dst) => {
@@ -1205,8 +1134,8 @@ impl SpectralPlan {
                     for m in 0..=trunc {
                         let n_deg = trunc + 1 - m;
                         let dst_off = self.geometry.m_offsets[m];
-                        let src_off = spec_offsets[m] + f * 2 * n_deg;
-                        let src_slice = &spec_data[src_off..src_off + 2 * n_deg];
+                        let src_off = f * 2 * n_deg;
+                        let src_slice = &spec_segs[m][src_off..src_off + 2 * n_deg];
                         let dst_slice = &mut out_field[dst_off..dst_off + 2 * n_deg];
                         for (d, &v) in dst_slice.iter_mut().zip(src_slice) {
                             *d = v as f32;
@@ -1220,8 +1149,8 @@ impl SpectralPlan {
                     for m in 0..=trunc {
                         let n_deg = trunc + 1 - m;
                         let dst_off = self.geometry.m_offsets[m];
-                        let src_off = spec_offsets[m] + f * 2 * n_deg;
-                        let src_slice = &spec_data[src_off..src_off + 2 * n_deg];
+                        let src_off = f * 2 * n_deg;
+                        let src_slice = &spec_segs[m][src_off..src_off + 2 * n_deg];
                         out_field[dst_off..dst_off + 2 * n_deg].copy_from_slice(src_slice);
                     }
                 });
@@ -1236,7 +1165,7 @@ impl SpectralPlan {
         &self,
         coeffs: FloatSliceRef<'_>,
         chunk_nfld: usize,
-        fourier_by_m: &mut FlatSlab<Complex64>,
+        fourier_by_m: &mut SegmentPool<Complex64>,
         pool: &mut Vec<LeinvScalarScratch>,
     ) -> Result<()> {
         let trunc = self.geometry.trunc;
@@ -1259,9 +1188,7 @@ impl SpectralPlan {
                 })?;
             lens.push(len);
         }
-        fourier_by_m.prepare_checked(lens)?;
-
-        fill_wavenumbers_pooled(fourier_by_m, trunc, use_par, pool, |s, m, dst| {
+        fill_segments_pooled(fourier_by_m, &lens, use_par, pool, |s, m, dst| {
             leinv_scalar_m(
                 self,
                 coeffs,
@@ -1273,8 +1200,8 @@ impl SpectralPlan {
                 &mut s.c_asym,
                 dst,
             );
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Pooled wind `VDTUV` + `LEINV` + `ASRE1B` writing `[U, V]` into a flat `fourier_by_m` slab.
@@ -1283,7 +1210,7 @@ impl SpectralPlan {
         vorticity: FloatSliceRef<'_>,
         divergence: FloatSliceRef<'_>,
         cnt: usize,
-        fourier_by_m: &mut FlatSlab<Complex64>,
+        fourier_by_m: &mut SegmentPool<Complex64>,
         pool: &mut Vec<VordivSynthScratch>,
     ) -> Result<()> {
         let trunc = self.geometry.trunc;
@@ -1307,12 +1234,10 @@ impl SpectralPlan {
                 })?;
             lens.push(len);
         }
-        fourier_by_m.prepare_checked(lens)?;
-
-        fill_wavenumbers_pooled(fourier_by_m, trunc, use_par, pool, |s, m, dst| {
+        fill_segments_pooled(fourier_by_m, &lens, use_par, pool, |s, m, dst| {
             vordiv_leinv_m(self, vorticity, divergence, cnt, m, s, dst);
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Fused pooled scalar `LEINV` + wind `VDTUV`/`LEINV` writing `[scalar, U, V]` into one
@@ -1324,7 +1249,7 @@ impl SpectralPlan {
         vorticity: FloatSliceRef<'_>,
         divergence: FloatSliceRef<'_>,
         cnt: usize,
-        fourier_by_m: &mut FlatSlab<Complex64>,
+        fourier_by_m: &mut SegmentPool<Complex64>,
         pool: &mut Vec<VordivSynthScratch>,
     ) -> Result<()> {
         let trunc = self.geometry.trunc;
@@ -1350,12 +1275,10 @@ impl SpectralPlan {
                 })?;
             lens.push(len);
         }
-        fourier_by_m.prepare_checked(lens)?;
-
-        fill_wavenumbers_pooled(fourier_by_m, trunc, use_par, pool, |s, m, dst| {
+        fill_segments_pooled(fourier_by_m, &lens, use_par, pool, |s, m, dst| {
             let idglu = self.geometry.ndglu[m];
             if idglu == 0 {
-                return;
+                return Ok(());
             }
             let (dst_scalar, dst_uv) = dst.split_at_mut(cnt * 2 * idglu);
             leinv_scalar_m(
@@ -1370,8 +1293,8 @@ impl SpectralPlan {
                 dst_scalar,
             );
             vordiv_leinv_m(self, vorticity, divergence, cnt, m, s, dst_uv);
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Execute `FTINV` for a tile of `k` consecutive same-hemisphere latitude
@@ -1415,164 +1338,151 @@ impl SpectralPlan {
             }
         }
 
-        // Gather `0..common_fill` and reduced-grid tails using a concrete flat/nested match
-        // hoisted outside the `m` loop (zero closure double-monomorphization).
-        macro_rules! gather_source {
-            ($get_m:expr) => {{
-                if k == 4 {
-                    let [s0_buf, s1_buf, s2_buf, s3_buf, ..] = spec_bufs else {
-                        unreachable!();
-                    };
-                    let s0 = &mut s0_buf[..spec_lens[0]];
-                    let s1 = &mut s1_buf[..spec_lens[1]];
-                    let s2 = &mut s2_buf[..spec_lens[2]];
-                    let s3 = &mut s3_buf[..spec_lens[3]];
-                    let r0 = self.quadrature.racthe[j0];
-                    let r1 = self.quadrature.racthe[j0 + 1];
-                    let r2 = self.quadrature.racthe[j0 + 2];
-                    let r3 = self.quadrature.racthe[j0 + 3];
+        {
+            if k == 4 {
+                let [s0_buf, s1_buf, s2_buf, s3_buf, ..] = spec_bufs else {
+                    unreachable!();
+                };
+                let s0 = &mut s0_buf[..spec_lens[0]];
+                let s1 = &mut s1_buf[..spec_lens[1]];
+                let s2 = &mut s2_buf[..spec_lens[2]];
+                let s3 = &mut s3_buf[..spec_lens[3]];
+                let r0 = self.quadrature.racthe[j0];
+                let r1 = self.quadrature.racthe[j0 + 1];
+                let r2 = self.quadrature.racthe[j0 + 2];
+                let r3 = self.quadrature.racthe[j0 + 3];
 
-                    if !is_south {
-                        match fsc_mode {
-                            FscMode::None => {
-                                for m in 0..common_fill {
-                                    let idglu = self.geometry.ndglu[m];
-                                    let isl = self.geometry.lat_starts[m];
-                                    let base = src_f * 2 * idglu + (j0 - isl);
-                                    let src = &$get_m(m)[base..base + 4];
-                                    s0[m] = src[0];
-                                    s1[m] = src[1];
-                                    s2[m] = src[2];
-                                    s3[m] = src[3];
-                                }
-                            }
-                            FscMode::ScaleRacthe => {
-                                for m in 0..common_fill {
-                                    let idglu = self.geometry.ndglu[m];
-                                    let isl = self.geometry.lat_starts[m];
-                                    let base = src_f * 2 * idglu + (j0 - isl);
-                                    let src = &$get_m(m)[base..base + 4];
-                                    s0[m] = Complex64::new(src[0].re * r0, src[0].im * r0);
-                                    s1[m] = Complex64::new(src[1].re * r1, src[1].im * r1);
-                                    s2[m] = Complex64::new(src[2].re * r2, src[2].im * r2);
-                                    s3[m] = Complex64::new(src[3].re * r3, src[3].im * r3);
-                                }
-                            }
-                            FscMode::EwDerivative => {
-                                for m in 0..common_fill {
-                                    let idglu = self.geometry.ndglu[m];
-                                    let isl = self.geometry.lat_starts[m];
-                                    let base = src_f * 2 * idglu + (j0 - isl);
-                                    let src = &$get_m(m)[base..base + 4];
-                                    let mf = m as f64;
-                                    let z0 = r0 * mf;
-                                    let z1 = r1 * mf;
-                                    let z2 = r2 * mf;
-                                    let z3 = r3 * mf;
-                                    s0[m] = Complex64::new(-src[0].im * z0, src[0].re * z0);
-                                    s1[m] = Complex64::new(-src[1].im * z1, src[1].re * z1);
-                                    s2[m] = Complex64::new(-src[2].im * z2, src[2].re * z2);
-                                    s3[m] = Complex64::new(-src[3].im * z3, src[3].re * z3);
-                                }
+                if !is_south {
+                    match fsc_mode {
+                        FscMode::None => {
+                            for m in 0..common_fill {
+                                let idglu = self.geometry.ndglu[m];
+                                let isl = self.geometry.lat_starts[m];
+                                let base = src_f * 2 * idglu + (j0 - isl);
+                                let src = &source[m][base..base + 4];
+                                s0[m] = src[0];
+                                s1[m] = src[1];
+                                s2[m] = src[2];
+                                s3[m] = src[3];
                             }
                         }
-                    } else {
-                        let nh_last = nlat - 1 - (j0 + 3);
-                        match fsc_mode {
-                            FscMode::None => {
-                                for m in 0..common_fill {
-                                    let idglu = self.geometry.ndglu[m];
-                                    let isl = self.geometry.lat_starts[m];
-                                    let base = src_f * 2 * idglu + idglu + (nh_last - isl);
-                                    let src = &$get_m(m)[base..base + 4];
-                                    s0[m] = src[3];
-                                    s1[m] = src[2];
-                                    s2[m] = src[1];
-                                    s3[m] = src[0];
-                                }
+                        FscMode::ScaleRacthe => {
+                            for m in 0..common_fill {
+                                let idglu = self.geometry.ndglu[m];
+                                let isl = self.geometry.lat_starts[m];
+                                let base = src_f * 2 * idglu + (j0 - isl);
+                                let src = &source[m][base..base + 4];
+                                s0[m] = Complex64::new(src[0].re * r0, src[0].im * r0);
+                                s1[m] = Complex64::new(src[1].re * r1, src[1].im * r1);
+                                s2[m] = Complex64::new(src[2].re * r2, src[2].im * r2);
+                                s3[m] = Complex64::new(src[3].re * r3, src[3].im * r3);
                             }
-                            FscMode::ScaleRacthe => {
-                                for m in 0..common_fill {
-                                    let idglu = self.geometry.ndglu[m];
-                                    let isl = self.geometry.lat_starts[m];
-                                    let base = src_f * 2 * idglu + idglu + (nh_last - isl);
-                                    let src = &$get_m(m)[base..base + 4];
-                                    s0[m] = Complex64::new(src[3].re * r0, src[3].im * r0);
-                                    s1[m] = Complex64::new(src[2].re * r1, src[2].im * r1);
-                                    s2[m] = Complex64::new(src[1].re * r2, src[1].im * r2);
-                                    s3[m] = Complex64::new(src[0].re * r3, src[0].im * r3);
-                                }
-                            }
-                            FscMode::EwDerivative => {
-                                for m in 0..common_fill {
-                                    let idglu = self.geometry.ndglu[m];
-                                    let isl = self.geometry.lat_starts[m];
-                                    let base = src_f * 2 * idglu + idglu + (nh_last - isl);
-                                    let src = &$get_m(m)[base..base + 4];
-                                    let mf = m as f64;
-                                    let z0 = r0 * mf;
-                                    let z1 = r1 * mf;
-                                    let z2 = r2 * mf;
-                                    let z3 = r3 * mf;
-                                    s0[m] = Complex64::new(-src[3].im * z0, src[3].re * z0);
-                                    s1[m] = Complex64::new(-src[2].im * z1, src[2].re * z1);
-                                    s2[m] = Complex64::new(-src[1].im * z2, src[1].re * z2);
-                                    s3[m] = Complex64::new(-src[0].im * z3, src[0].re * z3);
-                                }
+                        }
+                        FscMode::EwDerivative => {
+                            for m in 0..common_fill {
+                                let idglu = self.geometry.ndglu[m];
+                                let isl = self.geometry.lat_starts[m];
+                                let base = src_f * 2 * idglu + (j0 - isl);
+                                let src = &source[m][base..base + 4];
+                                let mf = m as f64;
+                                let z0 = r0 * mf;
+                                let z1 = r1 * mf;
+                                let z2 = r2 * mf;
+                                let z3 = r3 * mf;
+                                s0[m] = Complex64::new(-src[0].im * z0, src[0].re * z0);
+                                s1[m] = Complex64::new(-src[1].im * z1, src[1].re * z1);
+                                s2[m] = Complex64::new(-src[2].im * z2, src[2].re * z2);
+                                s3[m] = Complex64::new(-src[3].im * z3, src[3].re * z3);
                             }
                         }
                     }
                 } else {
-                    for m in 0..common_fill {
-                        let idglu = self.geometry.ndglu[m];
-                        let isl = self.geometry.lat_starts[m];
-                        let fm = $get_m(m);
-                        if !is_south {
-                            let base = src_f * 2 * idglu + (j0 - isl);
-                            let src = &fm[base..base + k];
-                            for (i, &val) in src.iter().enumerate() {
-                                let racthe = self.quadrature.racthe[j0 + i];
-                                spec_bufs[i][m] = match fsc_mode {
-                                    FscMode::None => val,
-                                    FscMode::ScaleRacthe => {
-                                        Complex64::new(val.re * racthe, val.im * racthe)
-                                    }
-                                    FscMode::EwDerivative => {
-                                        let zmul = racthe * (m as f64);
-                                        Complex64::new(-val.im * zmul, val.re * zmul)
-                                    }
-                                };
+                    let nh_last = nlat - 1 - (j0 + 3);
+                    match fsc_mode {
+                        FscMode::None => {
+                            for m in 0..common_fill {
+                                let idglu = self.geometry.ndglu[m];
+                                let isl = self.geometry.lat_starts[m];
+                                let base = src_f * 2 * idglu + idglu + (nh_last - isl);
+                                let src = &source[m][base..base + 4];
+                                s0[m] = src[3];
+                                s1[m] = src[2];
+                                s2[m] = src[1];
+                                s3[m] = src[0];
                             }
-                        } else {
-                            let nh_last = nlat - 1 - (j0 + k - 1);
-                            let base = src_f * 2 * idglu + idglu + (nh_last - isl);
-                            let src = &fm[base..base + k];
-                            for i in 0..k {
-                                let val = src[k - 1 - i];
-                                let racthe = self.quadrature.racthe[j0 + i];
-                                spec_bufs[i][m] = match fsc_mode {
-                                    FscMode::None => val,
-                                    FscMode::ScaleRacthe => {
-                                        Complex64::new(val.re * racthe, val.im * racthe)
-                                    }
-                                    FscMode::EwDerivative => {
-                                        let zmul = racthe * (m as f64);
-                                        Complex64::new(-val.im * zmul, val.re * zmul)
-                                    }
-                                };
+                        }
+                        FscMode::ScaleRacthe => {
+                            for m in 0..common_fill {
+                                let idglu = self.geometry.ndglu[m];
+                                let isl = self.geometry.lat_starts[m];
+                                let base = src_f * 2 * idglu + idglu + (nh_last - isl);
+                                let src = &source[m][base..base + 4];
+                                s0[m] = Complex64::new(src[3].re * r0, src[3].im * r0);
+                                s1[m] = Complex64::new(src[2].re * r1, src[2].im * r1);
+                                s2[m] = Complex64::new(src[1].re * r2, src[1].im * r2);
+                                s3[m] = Complex64::new(src[0].re * r3, src[0].im * r3);
+                            }
+                        }
+                        FscMode::EwDerivative => {
+                            for m in 0..common_fill {
+                                let idglu = self.geometry.ndglu[m];
+                                let isl = self.geometry.lat_starts[m];
+                                let base = src_f * 2 * idglu + idglu + (nh_last - isl);
+                                let src = &source[m][base..base + 4];
+                                let mf = m as f64;
+                                let z0 = r0 * mf;
+                                let z1 = r1 * mf;
+                                let z2 = r2 * mf;
+                                let z3 = r3 * mf;
+                                s0[m] = Complex64::new(-src[3].im * z0, src[3].re * z0);
+                                s1[m] = Complex64::new(-src[2].im * z1, src[2].re * z1);
+                                s2[m] = Complex64::new(-src[1].im * z2, src[1].re * z2);
+                                s3[m] = Complex64::new(-src[0].im * z3, src[0].re * z3);
                             }
                         }
                     }
                 }
-            }};
-        }
-
-        match source {
-            FourierByM::Flat { data, offsets } => {
-                gather_source!(|m: usize| &data[offsets[m]..offsets[m + 1]]);
-            }
-            FourierByM::Nested(v) => {
-                gather_source!(|m: usize| v[m].as_slice());
+            } else {
+                for m in 0..common_fill {
+                    let idglu = self.geometry.ndglu[m];
+                    let isl = self.geometry.lat_starts[m];
+                    let fm = &source[m];
+                    if !is_south {
+                        let base = src_f * 2 * idglu + (j0 - isl);
+                        let src = &fm[base..base + k];
+                        for (i, &val) in src.iter().enumerate() {
+                            let racthe = self.quadrature.racthe[j0 + i];
+                            spec_bufs[i][m] = match fsc_mode {
+                                FscMode::None => val,
+                                FscMode::ScaleRacthe => {
+                                    Complex64::new(val.re * racthe, val.im * racthe)
+                                }
+                                FscMode::EwDerivative => {
+                                    let zmul = racthe * (m as f64);
+                                    Complex64::new(-val.im * zmul, val.re * zmul)
+                                }
+                            };
+                        }
+                    } else {
+                        let nh_last = nlat - 1 - (j0 + k - 1);
+                        let base = src_f * 2 * idglu + idglu + (nh_last - isl);
+                        let src = &fm[base..base + k];
+                        for i in 0..k {
+                            let val = src[k - 1 - i];
+                            let racthe = self.quadrature.racthe[j0 + i];
+                            spec_bufs[i][m] = match fsc_mode {
+                                FscMode::None => val,
+                                FscMode::ScaleRacthe => {
+                                    Complex64::new(val.re * racthe, val.im * racthe)
+                                }
+                                FscMode::EwDerivative => {
+                                    let zmul = racthe * (m as f64);
+                                    Complex64::new(-val.im * zmul, val.re * zmul)
+                                }
+                            };
+                        }
+                    }
+                }
             }
         }
 
@@ -1595,12 +1505,7 @@ impl SpectralPlan {
                     let isl = self.geometry.lat_starts[m];
                     let j_local = nh_idx - isl;
                     let row = if is_south { idglu + j_local } else { j_local };
-                    let val = match source {
-                        FourierByM::Flat { data, offsets } => {
-                            data[offsets[m] + src_f * 2 * idglu + row]
-                        }
-                        FourierByM::Nested(v) => v[m][src_f * 2 * idglu + row],
-                    };
+                    let val = source[m][src_f * 2 * idglu + row];
                     *slot = match fsc_mode {
                         FscMode::None => val,
                         FscMode::ScaleRacthe => Complex64::new(val.re * racthe, val.im * racthe),
@@ -1733,7 +1638,7 @@ impl SpectralPlan {
         let mut buf_targets = Vec::with_capacity(targets.len());
         for t in targets.iter_mut() {
             buf_targets.push(FtinvTargetBuf {
-                source: FourierByM::Nested(t.fourier_by_m),
+                source: t.fourier_by_m,
                 field_offset: t.field_offset,
                 fsc_mode: t.fsc_mode,
                 gm_power: t.gm_power,
@@ -1812,12 +1717,8 @@ impl SpectralPlan {
                 &mut ws.fourier_by_lat,
                 &mut ws.ftdir_pool,
             )?;
-            let (lat_data, lat_offsets) = ws.fourier_by_lat.as_parts();
             self.ledir_scalar_chunk_flat(
-                FourierByLat::Flat {
-                    data: lat_data,
-                    offsets: lat_offsets,
-                },
+                ws.fourier_by_lat.segments(),
                 cnt,
                 &mut ws.spec_by_m,
                 &mut ws.ledir_pool,
@@ -1910,9 +1811,8 @@ impl SpectralPlan {
                 &mut ws.fourier_by_m,
                 &mut ws.leinv_pool,
             )?;
-            let (data, offsets) = ws.fourier_by_m.as_parts();
             let mut targets = [FtinvTargetBuf {
-                source: FourierByM::Flat { data, offsets },
+                source: ws.fourier_by_m.segments(),
                 field_offset: 0,
                 fsc_mode: FscMode::None,
                 gm_power: 0,
@@ -3071,8 +2971,7 @@ impl SpectralPlan {
                 &mut ws.fourier_by_m,
                 &mut ws.vordiv_pool,
             )?;
-            let (data, offsets) = ws.fourier_by_m.as_parts();
-            let source = FourierByM::Flat { data, offsets };
+            let source: FourierByM<'_> = ws.fourier_by_m.segments();
             let mut targets = [
                 FtinvTargetBuf {
                     source,
@@ -3190,8 +3089,7 @@ impl SpectralPlan {
                     &mut ws.fourier_by_m,
                     &mut ws.vordiv_pool,
                 )?;
-                let (data, offsets) = ws.fourier_by_m.as_parts();
-                let source = FourierByM::Flat { data, offsets };
+                let source: FourierByM<'_> = ws.fourier_by_m.segments();
                 let mut targets = [
                     FtinvTargetBuf {
                         source,

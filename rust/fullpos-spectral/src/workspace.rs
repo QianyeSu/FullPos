@@ -9,8 +9,8 @@
 
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Par};
-use fullpos_core::streaming::{par_for_each_item_with_pool, try_par_for_each_item_with_pool};
-use fullpos_core::{FloatSliceMut, FloatSliceRef, FullposError, Result};
+use fullpos_core::streaming::try_par_for_each_item_with_pool;
+use fullpos_core::{FloatSliceMut, FloatSliceRef, Result};
 use num_complex::Complex64;
 
 use crate::engine::{
@@ -20,99 +20,45 @@ use crate::engine::{
 use crate::geometry::vdtuv_m;
 use crate::helmholtz::MapFactor;
 
-/// Contiguous segment-indexed slab replacing per-wavenumber and per-latitude `Vec<Vec<T>>`.
-pub(crate) struct FlatSlab<T> {
-    data: Vec<T>,
-    offsets: Vec<usize>,
+/// Pooled per-segment buffers replacing per-call `Vec<Vec<T>>` allocations.
+///
+/// Each segment (one zonal wavenumber or one latitude ring) owns an independent heap buffer that
+/// is sized and first-touched by the worker that fills it, so page faults and zero-fill stay
+/// parallel and cache-local, while buffers persist across chunks and repeated calls on a reused
+/// [`SpectralWorkspace`].
+pub(crate) struct SegmentPool<T> {
+    segs: Vec<Vec<T>>,
 }
 
-impl<T> Default for FlatSlab<T> {
+impl<T> Default for SegmentPool<T> {
     fn default() -> Self {
-        Self {
-            data: Vec::new(),
-            offsets: Vec::new(),
-        }
+        Self { segs: Vec::new() }
     }
 }
 
-impl<T: Default + Copy> FlatSlab<T> {
-    /// Prepare segment boundaries from an iterator of segment lengths, checking for overflow.
-    pub(crate) fn prepare_checked<I>(&mut self, lens: I) -> Result<usize>
-    where
-        I: IntoIterator<Item = usize>,
-    {
-        self.offsets.clear();
-        self.offsets.push(0);
-        let mut total = 0_usize;
-        for len in lens {
-            total = total.checked_add(len).ok_or_else(|| {
-                FullposError::InvalidArgument("flat spectral slab length overflows usize".into())
-            })?;
-            self.offsets.push(total);
-        }
-        if self.data.len() < total {
-            self.data.resize(total, T::default());
-        }
-        Ok(total)
-    }
-
+impl<T> SegmentPool<T> {
+    /// Read-only view over all retained segments (indices beyond the last fill are stale).
     #[inline]
-    pub(crate) fn segment_count(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
-    }
-
-    #[inline]
-    pub(crate) fn as_parts(&self) -> (&[T], &[usize]) {
-        (&self.data, &self.offsets)
-    }
-
-    /// Split the first `count` segments into disjoint mutable slices in segment order.
-    #[inline]
-    pub(crate) fn split_all_mut(&mut self, count: usize) -> Vec<&mut [T]> {
-        debug_assert!(count <= self.segment_count());
-        let total = self.offsets[count];
-        let mut rest = &mut self.data[..total];
-        let mut parts = Vec::with_capacity(count);
-        for i in 0..count {
-            let len = self.offsets[i + 1] - self.offsets[i];
-            let (head, tail) = rest.split_at_mut(len);
-            parts.push(head);
-            rest = tail;
-        }
-        parts
+    pub(crate) fn segments(&self) -> &[Vec<T>] {
+        &self.segs
     }
 
     #[inline]
     pub(crate) fn estimated_bytes(&self) -> usize {
-        self.data
-            .capacity()
-            .saturating_mul(std::mem::size_of::<T>())
-            .saturating_add(
-                self.offsets
+        self.segs
+            .iter()
+            .map(|v| v.capacity().saturating_mul(std::mem::size_of::<T>()))
+            .fold(
+                self.segs
                     .capacity()
-                    .saturating_mul(std::mem::size_of::<usize>()),
+                    .saturating_mul(std::mem::size_of::<Vec<T>>()),
+                usize::saturating_add,
             )
     }
 }
 
-/// Borrowed read-only view over either a flat contiguous Fourier slab or legacy nested vectors.
-#[derive(Clone, Copy)]
-pub(crate) enum FourierByM<'a> {
-    Nested(&'a [Vec<Complex64>]),
-    Flat {
-        data: &'a [Complex64],
-        offsets: &'a [usize],
-    },
-}
-
-/// Borrowed read-only view over per-latitude Fourier buffers for direct Legendre transforms.
-#[derive(Clone, Copy)]
-pub(crate) enum FourierByLat<'a> {
-    Flat {
-        data: &'a [Complex64],
-        offsets: &'a [usize],
-    },
-}
+/// Borrowed read-only per-wavenumber (or per-latitude) Fourier buffers `[idx][...]`.
+pub(crate) type FourierByM<'a> = &'a [Vec<Complex64>];
 
 /// Per-worker reusable scratch for direct zonal FFT (`FTDIR`).
 #[derive(Default)]
@@ -223,9 +169,9 @@ pub(crate) struct FtinvTargetBuf<'a> {
 /// mutating shared [`SpectralPlan`] cache entries.
 #[derive(Default)]
 pub struct SpectralWorkspace {
-    pub(crate) fourier_by_m: FlatSlab<Complex64>,
-    pub(crate) fourier_by_lat: FlatSlab<Complex64>,
-    pub(crate) spec_by_m: FlatSlab<f64>,
+    pub(crate) fourier_by_m: SegmentPool<Complex64>,
+    pub(crate) fourier_by_lat: SegmentPool<Complex64>,
+    pub(crate) spec_by_m: SegmentPool<f64>,
     pub(crate) ftdir_pool: Vec<FtdirWorkerScratch>,
     pub(crate) leinv_pool: Vec<LeinvScalarScratch>,
     pub(crate) ledir_pool: Vec<LedirScalarScratch>,
@@ -248,36 +194,49 @@ impl SpectralWorkspace {
     }
 }
 
-/// Fill per-wavenumber slab segments `0..=trunc` dynamically using lock-free
+/// Size and fill segment `idx` of `slab` for `idx in 0..lens.len()` dynamically using lock-free
 /// `AtomicUsize::fetch_add(1)` work-stealing over a pre-allocated worker-slot pool.
 ///
-/// Segments are indexed in ascending wavenumber order (`m = 0` largest work first),
-/// giving near-optimal LPT load balance on both regular (`F*`) and reduced (`O*`/`N*`)
-/// grids with zero static chunk skew.
-pub(crate) fn fill_wavenumbers_pooled<T, S, F>(
-    slab: &mut FlatSlab<T>,
-    trunc: usize,
+/// Each worker resizes its own segment (`lens[idx]` elements, new tail zero-filled) immediately
+/// before `f(scratch, idx, segment)` runs, so first-touch stays in the filling worker's cache.
+/// Segments are dispatched in ascending index order (`m = 0` largest work first), giving
+/// near-optimal LPT balance on regular (`F*`) and reduced (`O*`/`N*`) grids without static
+/// chunk skew. Retained segment capacity is reused across calls.
+pub(crate) fn fill_segments_pooled<T, S, F>(
+    slab: &mut SegmentPool<T>,
+    lens: &[usize],
     use_par: bool,
     pool: &mut Vec<S>,
     f: F,
-) where
+) -> Result<()>
+where
     T: Default + Copy + Send,
     S: Default + Send,
-    F: Fn(&mut S, usize, &mut [T]) + Sync,
+    F: Fn(&mut S, usize, &mut [T]) -> Result<()> + Sync,
 {
-    let count = trunc + 1;
-    let mut slots = slab.split_all_mut(count);
+    let count = lens.len();
+    if slab.segs.len() < count {
+        slab.segs.resize_with(count, Vec::new);
+    }
     let n_workers = if use_par {
-        fullpos_core::active_rayon_threads().max(1).min(count)
+        fullpos_core::active_rayon_threads()
+            .max(1)
+            .min(count.max(1))
     } else {
         1
     };
     if pool.len() < n_workers {
         pool.resize_with(n_workers, S::default);
     }
-    par_for_each_item_with_pool(&mut slots, &mut pool[..n_workers], use_par, |m, slot, s| {
-        f(s, m, slot);
-    });
+    try_par_for_each_item_with_pool(
+        &mut slab.segs[..count],
+        &mut pool[..n_workers],
+        use_par,
+        |idx, seg, s| {
+            seg.resize(lens[idx], T::default());
+            f(s, idx, seg.as_mut_slice())
+        },
+    )
 }
 
 /// Ensure `pool` holds at least `n_workers` [`FtinvTileScratch`] entries able to hold `lat_tile`.
