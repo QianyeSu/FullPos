@@ -987,8 +987,13 @@ def test_unstructured_method_aliases_csr_and_fpw_parity(tmp_path: Path):
     from fullpos.interpolation.unstructured import UNSTRUCTURED_METHOD_ALIASES
 
     src_ll = parse_grid("LL10")
+    tgt_ll = parse_grid("LL5")
     lats = np.deg2rad(src_ll.lat_values())[:, None]
     lons = np.deg2rad(src_ll.lon_values())[None, :]
+    t_lats = np.deg2rad(tgt_ll.lat_values())[:, None]
+    t_lons = np.deg2rad(tgt_ll.lon_values())[None, :]
+    src_lsm = np.sin(lons) + 0.3 * np.cos(lats) >= 0.0
+    tgt_lsm = np.sin(t_lons) + 0.3 * np.cos(t_lats) >= 0.0
     field = (280.0 + 10.0 * np.cos(lats) + 5.0 * np.sin(lons)).astype(np.float64)
     field[5, 10] = np.nan
 
@@ -1008,6 +1013,9 @@ def test_unstructured_method_aliases_csr_and_fpw_parity(tmp_path: Path):
         elif canon == "restructure":
             src_grid, tgt_grid, sample = "LL10", "LL5", field
             extra_kw = {"max_distance_m": 5_000_000.0}
+        elif canon in {"nearest_lsm", "nearest_lsm_lowest_index"}:
+            src_grid, tgt_grid, sample = "LL10", "LL5", field
+            extra_kw = {"src_lsm": src_lsm, "tgt_lsm": tgt_lsm}
         else:
             src_grid, tgt_grid, sample = "LL10", "LL5", field
             extra_kw = {}
