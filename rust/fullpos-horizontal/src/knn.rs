@@ -1995,48 +1995,12 @@ impl KnnPlan {
                     let m_slice = &map[base..base + out_slice.len()];
                     match (*has_unmapped, src_mask) {
                         (false, None) => {
-                            let mut dst_chunks = out_slice.chunks_exact_mut(4);
-                            let mut m_chunks = m_slice.chunks_exact(4);
-                            for (dc, mc) in (&mut dst_chunks).zip(&mut m_chunks) {
-                                let v0 = src[mc[0] as usize];
-                                let v1 = src[mc[1] as usize];
-                                let v2 = src[mc[2] as usize];
-                                let v3 = src[mc[3] as usize];
-                                dc[0] = v0.finite_or_nan();
-                                dc[1] = v1.finite_or_nan();
-                                dc[2] = v2.finite_or_nan();
-                                dc[3] = v3.finite_or_nan();
-                            }
-                            for (dst, &s_u32) in dst_chunks
-                                .into_remainder()
-                                .iter_mut()
-                                .zip(m_chunks.remainder().iter())
-                            {
+                            for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
                                 *dst = src[s_u32 as usize].finite_or_nan();
                             }
                         }
                         (false, Some(mask)) => {
-                            let mut dst_chunks = out_slice.chunks_exact_mut(4);
-                            let mut m_chunks = m_slice.chunks_exact(4);
-                            for (dc, mc) in (&mut dst_chunks).zip(&mut m_chunks) {
-                                let s0 = mc[0] as usize;
-                                let s1 = mc[1] as usize;
-                                let s2 = mc[2] as usize;
-                                let s3 = mc[3] as usize;
-                                let v0 = if mask[s0] { src[s0] } else { nan };
-                                let v1 = if mask[s1] { src[s1] } else { nan };
-                                let v2 = if mask[s2] { src[s2] } else { nan };
-                                let v3 = if mask[s3] { src[s3] } else { nan };
-                                dc[0] = v0.finite_or_nan();
-                                dc[1] = v1.finite_or_nan();
-                                dc[2] = v2.finite_or_nan();
-                                dc[3] = v3.finite_or_nan();
-                            }
-                            for (dst, &s_u32) in dst_chunks
-                                .into_remainder()
-                                .iter_mut()
-                                .zip(m_chunks.remainder().iter())
-                            {
+                            for (dst, &s_u32) in out_slice.iter_mut().zip(m_slice.iter()) {
                                 let s = s_u32 as usize;
                                 let v = if mask[s] { src[s] } else { nan };
                                 *dst = v.finite_or_nan();
