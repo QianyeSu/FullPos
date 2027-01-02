@@ -702,17 +702,18 @@ def test_regridder_4d_oriented_data_array_flattened_per_field_mask(
     mask_canon[1, 2, 5, 8] = False
 
     n_src = nlat * nlon
+    mask_caller = orient.from_canonical(mask_canon)
     mask_flat = (
-        mask_canon.reshape((2, 3, n_src))
+        mask_caller.reshape((2, 3, n_src))
         if mask_layout == "leading_flat"
-        else mask_canon.reshape((6, n_src))
+        else mask_caller.reshape((6, n_src))
     )
     da_ref = _make_da(
         vals_canon, src_grid, RegularGridOrient(), lead_dims=("time", "level")
     )
     da_in = _make_da(vals_canon, src_grid, orient, lead_dims=("time", "level"))
 
-    rg_ref = Regridder(src_grid, tgt_grid, method="bilinear", source_mask=mask_flat)
+    rg_ref = Regridder(src_grid, tgt_grid, method="bilinear", source_mask=mask_canon)
     rg_got = Regridder(src_grid, tgt_grid, method="bilinear", source_mask=mask_flat)
     ref = rg_ref.regrid_data_array(da_ref, chunk_size=2)
     got = rg_got.regrid_data_array(da_in, chunk_size=2)
