@@ -874,6 +874,67 @@ def test_main_run_mypy_sets_bytecode_env_and_forwards_exit_code(
     assert env["PYTHONDONTWRITEBYTECODE"] == "1"
 
 
+def test_windows_backslash_paths_normalize_for_docs_l1_and_single_crate_l2() -> None:
+    docs_plan = fast_verify.build_verification_plan(
+        [r"docs\index.rst", r".\docs\index.rst", r".\.\docs\index.rst", ".\\", "\\"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert docs_plan.changed_files == (
+        "docs/index.rst",
+        "docs/index.rst",
+        "docs/index.rst",
+    )
+    assert docs_plan.tier == "docs"
+    assert not docs_plan.rust_quality
+    assert not docs_plan.rust_test
+    assert not docs_plan.type_check
+    assert not docs_plan.python_test
+    assert docs_plan.rust_crates == ()
+
+    python_plan = fast_verify.build_verification_plan(
+        [
+            r"src\fullpos\grids.py",
+            r".\src/fullpos\grids.py",
+            r"\src\fullpos\grids.py",
+        ],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert python_plan.changed_files == (
+        "src/fullpos/grids.py",
+        "src/fullpos/grids.py",
+        "src/fullpos/grids.py",
+    )
+    assert python_plan.tier == "L1"
+    assert not python_plan.rust_quality
+    assert not python_plan.rust_test
+    assert python_plan.type_check
+    assert python_plan.python_test
+    assert python_plan.rust_crates == ()
+
+    rust_plan = fast_verify.build_verification_plan(
+        [r"rust\fullpos-spectral\src\lib.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert rust_plan.changed_files == ("rust/fullpos-spectral/src/lib.rs",)
+    assert rust_plan.tier == "L2"
+    assert rust_plan.rust_quality
+    assert rust_plan.rust_test
+    assert rust_plan.rust_crates == ("fullpos-spectral",)
+    assert rust_plan.rust_test_args == "-p fullpos-spectral"
+    assert rust_plan.clippy_targets == ("fullpos-spectral",)
+    assert not rust_plan.type_check
+    assert rust_plan.python_test
+
+
 def test_ci_requirements_change_triggers_type_check_and_python_test() -> None:
     plan = fast_verify.build_verification_plan(
         [".github/requirements/type-check.txt"],
