@@ -654,9 +654,127 @@ def test_fpps_terrain_ps_and_remap_927_propagate_nan_columns_across_paths(
         assert np.all(np.isnan(mono[var].values[:, 0, 1]))
         assert np.all(np.isnan(mono[var].values[:, 0, 2]))
         assert np.all(np.isnan(corphy[var].values[:, 0, 1]))
-        if not reversed_levels:
-            assert np.all(np.isnan(corphy[var].values[:, 0, 2]))
+        assert np.all(np.isnan(corphy[var].values[:, 0, 2]))
         # Clean valid columns remain finite across both oro1 != oro2 and oro1 == oro2
         assert np.all(np.isfinite(mono[var].values[:, 0, 0]))
         assert np.all(np.isfinite(mono[var].values[:, 1, 1]))
         assert np.all(np.isfinite(mono[var].values[:, 1, 2]))
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["corphy", "surface", "correct_surface_orography", "hydrostatic"],
+)
+def test_remap_model_levels_corphy_reversed_hybrid_and_constants_parity(
+    method: str,
+) -> None:
+    """corphy and aliases pick the lowest atmospheric level regardless of hybrid order."""
+    nlev = 6
+    s = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
+    ak = 20_000.0 * s * (1.0 - s)
+    ak[0] = 0.0
+    bk = s**2
+    t_prof = 212.0 + 78.0 * np.linspace(0.05, 1.0, nlev)
+    t_top = np.broadcast_to(t_prof[:, None, None], (nlev, 2, 2)).copy()
+    t_top[-1, 0, 1] = np.nan  # surface-layer mask
+
+    ps = xr.DataArray(np.full((2, 2), 100_000.0), dims=("lat", "lon"), name="sp")
+    ds_top = xr.Dataset(
+        {"t": xr.DataArray(t_top, dims=("hybrid", "lat", "lon")), "sp": ps}
+    )
+    ds_bot = xr.Dataset(
+        {"t": xr.DataArray(t_top[::-1].copy(), dims=("hybrid", "lat", "lon")), "sp": ps}
+    )
+    oro1 = xr.DataArray(np.full((2, 2), 1000.0), dims=("lat", "lon"))
+    oro2 = xr.DataArray(np.full((2, 2), 5000.0), dims=("lat", "lon"))
+
+    out_top = fp.remap_model_levels_3d(
+        ds_top,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        source_orography=oro1,
+        target_orography=oro2,
+        sp_correction_method=method,
+    )
+    out_bot = fp.remap_model_levels_3d(
+        ds_bot,
+        hybrid_coefficients=(ak[::-1], bk[::-1]),
+        target_hybrid_coefficients=(ak[::-1], bk[::-1]),
+        surface_pressure=ps,
+        source_orography=oro1,
+        target_orography=oro2,
+        sp_correction_method=method,
+    )
+    out_bot_slab = fp.remap_model_levels_3d(
+        ds_bot,
+        hybrid_coefficients=(ak[::-1], bk[::-1]),
+        target_hybrid_coefficients=(ak[::-1], bk[::-1]),
+        surface_pressure=ps,
+        source_orography=oro1,
+        target_orography=oro2,
+        sp_correction_method=method,
+        max_mem="4KiB",
+    )
+
+    np.testing.assert_allclose(
+        out_bot["t"].values[::-1],
+        out_top["t"].values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        out_bot["sp"].values,
+        out_top["sp"].values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        out_bot_slab["t"].values,
+        out_bot["t"].values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        out_bot_slab["sp"].values,
+        out_bot["sp"].values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    assert np.all(np.isnan(out_bot["t"].values[:, 0, 1]))
+    assert np.isnan(out_bot["sp"].values[0, 1])
+
+    if method == "corphy":
+        custom_tc = fp.ThermodynamicConstants(rd=320.0)
+        out_top_c = fp.remap_model_levels_3d(
+            ds_top,
+            hybrid_coefficients=(ak, bk),
+            target_hybrid_coefficients=(ak, bk),
+            surface_pressure=ps,
+            source_orography=oro1,
+            target_orography=oro2,
+            sp_correction_method="corphy",
+            constants=custom_tc,
+        )
+        out_bot_c = fp.remap_model_levels_3d(
+            ds_bot,
+            hybrid_coefficients=(ak[::-1], bk[::-1]),
+            target_hybrid_coefficients=(ak[::-1], bk[::-1]),
+            surface_pressure=ps,
+            source_orography=oro1,
+            target_orography=oro2,
+            sp_correction_method="corphy",
+            constants=custom_tc,
+        )
+        np.testing.assert_allclose(
+            out_bot_c["sp"].values,
+            out_top_c["sp"].values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
+        )
+        assert not np.isclose(out_bot_c["sp"].values[0, 0], out_bot["sp"].values[0, 0])
