@@ -222,5 +222,33 @@ fn cubed_sphere_csr_builders_eliminate_per_cell_allocations_c96_and_c192() {
             &csr_c96_to_hpn_slab,
             "C96 -> H64(Nested) slabbed",
         );
+
+        // 5. Verify C16 slabbed vs non-slabbed CSR parity under default Sinkhorn iterations.
+        runtime_config::set_runtime_config(prev).unwrap();
+        let c16 = CubedSphereOrConservative::CubedSphere(
+            CubedSphereSpec::new(16, CubedSphereLayout::Equiangular, RA).unwrap(),
+        );
+        let f24 = make_ring_grid(48, 96);
+        let h16_ring = CubedSphereOrConservative::Conservative(ConservativeGrid::Healpix(
+            HealpixGridSpec::new(16, HealpixOrder::Ring).unwrap(),
+        ));
+        let h16_nest = CubedSphereOrConservative::Conservative(ConservativeGrid::Healpix(
+            HealpixGridSpec::new(16, HealpixOrder::Nested).unwrap(),
+        ));
+        let c16_to_r_ns = build_cubed_sphere_conservative_csr(&c16, &f24).unwrap();
+        let c16_to_hpr_ns = build_cubed_sphere_conservative_csr(&c16, &h16_ring).unwrap();
+        let c16_to_hpn_ns = build_cubed_sphere_conservative_csr(&c16, &h16_nest).unwrap();
+
+        let mut c16_slab_cfg = prev;
+        c16_slab_cfg.horizontal_cache_max_bytes = 512 * 1024;
+        runtime_config::set_runtime_config(c16_slab_cfg).unwrap();
+
+        let c16_to_r_sl = build_cubed_sphere_conservative_csr(&c16, &f24).unwrap();
+        let c16_to_hpr_sl = build_cubed_sphere_conservative_csr(&c16, &h16_ring).unwrap();
+        let c16_to_hpn_sl = build_cubed_sphere_conservative_csr(&c16, &h16_nest).unwrap();
+
+        assert_csr_parity(&c16_to_r_ns, &c16_to_r_sl, "C16 -> Ring slabbed");
+        assert_csr_parity(&c16_to_hpr_ns, &c16_to_hpr_sl, "C16 -> H16(Ring) slabbed");
+        assert_csr_parity(&c16_to_hpn_ns, &c16_to_hpn_sl, "C16 -> H16(Nested) slabbed");
     });
 }

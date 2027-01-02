@@ -1300,6 +1300,7 @@ impl LonZPolys {
         &self.pts[..self.offsets[self.n_polys]]
     }
 }
+
 fn cubed_quad_to_lon_z_polys(
     q: [[f64; 3]; 4],
     panel: usize,
@@ -2173,28 +2174,6 @@ mod tests {
         }
     }
 
-    fn assert_csr_parity(a: &CsrWeights, b: &CsrWeights, label: &str) {
-        assert_eq!(a.n_tgt, b.n_tgt, "{label}: n_tgt mismatch");
-        assert_eq!(a.n_src, b.n_src, "{label}: n_src mismatch");
-        assert_eq!(a.row_ptr, b.row_ptr, "{label}: row_ptr mismatch");
-        assert_eq!(a.col_idx, b.col_idx, "{label}: col_idx mismatch");
-        assert_eq!(
-            a.weights.len(),
-            b.weights.len(),
-            "{label}: weights len mismatch"
-        );
-        for (idx, (&wa, &wb)) in a.weights.iter().zip(b.weights.iter()).enumerate() {
-            if wa.is_nan() && wb.is_nan() {
-                continue;
-            }
-            let tol = 1.0e-12 + 1.0e-11 * wb.abs();
-            assert!(
-                (wa - wb).abs() <= tol,
-                "{label}: weight mismatch at {idx}: {wa} vs {wb} (tol={tol})"
-            );
-        }
-    }
-
     #[test]
     fn cubed_quad_to_lon_z_polys_handles_polar_and_non_polar_cells() {
         for n in [1_usize, 2, 3, 4] {
@@ -2245,19 +2224,7 @@ mod tests {
     }
 
     #[test]
-    fn cubed_sphere_csr_slabbed_non_slabbed_and_small_grid_parity() {
-        let _rw = crate::plan::RUNTIME_CONFIG_TEST_LOCK
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev = runtime_config::snapshot();
-        struct Guard(runtime_config::RuntimeConfig);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                let _ = runtime_config::set_runtime_config(self.0);
-            }
-        }
-        let _guard = Guard(prev);
-
+    fn cubed_sphere_csr_small_grid_and_target_parity() {
         let cs = CubedSphereSpec::new(16, CubedSphereLayout::Equiangular, RA).unwrap();
         let nlat = 48_usize;
         let nlon = 96_usize;
@@ -2279,31 +2246,14 @@ mod tests {
         let hp_nest_ref =
             CubedSphereOrConservative::Conservative(ConservativeGrid::Healpix(hp_nest));
 
-        // Non-slabbed baselines (default budget allows >4608 rows in a single slab)
-        let cs_to_ring_ns = build_cubed_sphere_conservative_csr(&cs_ref, &ring_ref).unwrap();
-        let cs_to_hpr_ns = build_cubed_sphere_conservative_csr(&cs_ref, &hp_ring_ref).unwrap();
-        let cs_to_hpn_ns = build_cubed_sphere_conservative_csr(&cs_ref, &hp_nest_ref).unwrap();
-
-        // Force multi-slab execution (64 KiB / 64 = 1024 rows per slab < 3072 / 4608)
-        let mut slab_cfg = prev;
-        slab_cfg.horizontal_cache_max_bytes = 512 * 1024;
-        runtime_config::set_runtime_config(slab_cfg).unwrap();
-
-        let cs_to_ring_sl = build_cubed_sphere_conservative_csr(&cs_ref, &ring_ref).unwrap();
-        let cs_to_hpr_sl = build_cubed_sphere_conservative_csr(&cs_ref, &hp_ring_ref).unwrap();
-        let cs_to_hpn_sl = build_cubed_sphere_conservative_csr(&cs_ref, &hp_nest_ref).unwrap();
-
-        assert_csr_parity(&cs_to_ring_ns, &cs_to_ring_sl, "C16 -> Ring slabbed");
-        assert_csr_parity(&cs_to_hpr_ns, &cs_to_hpr_sl, "C16 -> H16(Ring) slabbed");
-        assert_csr_parity(&cs_to_hpn_ns, &cs_to_hpn_sl, "C16 -> H16(Nested) slabbed");
-
-        // Restore default config and verify cubed_is_target=true + small grid (total_cs < CELL_TILE)
-        runtime_config::set_runtime_config(prev).unwrap();
         let cs_small = CubedSphereSpec::new(4, CubedSphereLayout::Equiangular, RA).unwrap();
         assert!(cs_small.npoints() < CELL_TILE);
         let cs_small_ref = CubedSphereOrConservative::CubedSphere(cs_small);
 
         for (label, src, tgt) in [
+            ("C16 -> Ring", &cs_ref, &ring_ref),
+            ("C16 -> H16(Ring)", &cs_ref, &hp_ring_ref),
+            ("C16 -> H16(Nested)", &cs_ref, &hp_nest_ref),
             ("Ring -> C16", &ring_ref, &cs_ref),
             ("H16(Ring) -> C16", &hp_ring_ref, &cs_ref),
             ("H16(Nested) -> C16", &hp_nest_ref, &cs_ref),
