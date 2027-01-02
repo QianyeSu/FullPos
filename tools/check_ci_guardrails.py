@@ -131,6 +131,14 @@ WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS = frozenset(
     }
 )
 WORKFLOW_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", ">", ">>"})
+WHEEL_RELEASE_PUBLISH_JOBS: tuple[str, ...] = (
+    "attest-release",
+    "publish-github-release",
+    "publish-pypi",
+)
+WHEEL_VERIFY_RELEASE_CMD_RE = re.compile(
+    r"\btools/verify_wheels\.py\b[^\n]*--release\b"
+)
 DOCKER_FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s#]+)(?:\s+[Aa][Ss]\s+([^\s#]+))?",
     re.IGNORECASE,
@@ -1954,6 +1962,188 @@ def scan_local_tooling_portability(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _extract_workflow_jobs_yaml(
+    source: str,
+) -> dict[str, tuple[str | None, list[str]]] | None:
+    """Extract job-level `if` and step `run` scripts via PyYAML, or None if unavailable."""
+    if yaml is None:
+        return None
+    try:
+        data = yaml.safe_load(source)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_jobs = data.get("jobs")
+    if not isinstance(raw_jobs, dict):
+        return {}
+
+    result: dict[str, tuple[str | None, list[str]]] = {}
+    for job_name, job_cfg in raw_jobs.items():
+        if not isinstance(job_cfg, dict):
+            continue
+        raw_if = job_cfg.get("if")
+        job_if = str(raw_if).strip() if raw_if is not None else None
+        runs: list[str] = []
+        raw_steps = job_cfg.get("steps")
+        if isinstance(raw_steps, list):
+            for step in raw_steps:
+                if isinstance(step, dict) and isinstance(step.get("run"), str):
+                    runs.append(step["run"])
+        result[str(job_name)] = (job_if, runs)
+    return result
+
+
+def _extract_workflow_jobs_fallback(
+    source: str,
+) -> dict[str, tuple[str | None, list[str]]]:
+    """Indentation-based fallback extractor for job-level `if` and step `run` scripts."""
+    jobs: dict[str, tuple[str | None, list[str]]] = {}
+    in_jobs = False
+    job_indent: int | None = None
+    current_job: str | None = None
+    job_prop_indent: int | None = None
+    in_steps = False
+    steps_indent: int | None = None
+    run_indent: int | None = None
+    run_lines: list[str] = []
+
+    def _flush_run() -> None:
+        nonlocal run_indent, run_lines
+        if run_indent is not None and current_job is not None:
+            jobs[current_job][1].append("\n".join(run_lines))
+        run_indent = None
+        run_lines = []
+
+    for line in source.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+
+        if run_indent is not None:
+            if not stripped:
+                run_lines.append("")
+                continue
+            if indent > run_indent:
+                run_lines.append(line)
+                continue
+            _flush_run()
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if not in_jobs:
+            if indent == 0 and re.match(r"^jobs:\s*(?:#.*)?$", stripped):
+                in_jobs = True
+            continue
+
+        if indent == 0:
+            break
+
+        if job_indent is None:
+            job_indent = indent
+
+        if indent == job_indent:
+            job_match = re.match(r"^([A-Za-z0-9_-]+):\s*(?:#.*)?$", stripped)
+            if job_match:
+                current_job = job_match.group(1)
+                jobs[current_job] = (None, [])
+                job_prop_indent = None
+                in_steps = False
+                steps_indent = None
+            continue
+
+        if current_job is None or indent < job_indent:
+            continue
+
+        if job_prop_indent is None:
+            job_prop_indent = indent
+
+        if indent == job_prop_indent:
+            in_steps = False
+            steps_indent = None
+            if stripped.startswith("if:"):
+                raw_if = re.sub(r"\s+#.*$", "", stripped[3:]).strip()
+                _, existing_runs = jobs[current_job]
+                jobs[current_job] = (raw_if, existing_runs)
+            elif re.match(r"^steps:\s*(?:#.*)?$", stripped):
+                in_steps = True
+                steps_indent = indent
+            continue
+
+        if in_steps and steps_indent is not None and indent > steps_indent:
+            run_match = WORKFLOW_RUN_KEY_RE.match(line)
+            if run_match:
+                inline = run_match.group(2).strip()
+                if WORKFLOW_BLOCK_SCALAR_RE.match(inline):
+                    run_indent = indent
+                    run_lines = []
+                else:
+                    jobs[current_job][1].append(inline)
+
+    _flush_run()
+    return jobs
+
+
+def _run_scripts_invoke_release_verify(runs: list[str]) -> bool:
+    """Return True if any non-comment line in `runs` invokes `tools/verify_wheels.py --release`."""
+    for script in runs:
+        for raw_line in script.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            code_line = re.sub(r"\s+#.*$", "", raw_line)
+            if WHEEL_VERIFY_RELEASE_CMD_RE.search(code_line):
+                return True
+    return False
+
+
+def check_wheel_workflow_verification_source(source: str, label: str) -> list[str]:
+    """Verify build-wheels.yml runs verify-wheels on non-tag builds and guards publish jobs to tags."""
+    jobs = _extract_workflow_jobs_yaml(source)
+    if jobs is None:
+        jobs = _extract_workflow_jobs_fallback(source)
+
+    errors: list[str] = []
+    if "verify-wheels" not in jobs:
+        errors.append(f"missing verify-wheels job in {label}")
+    else:
+        verify_if, verify_runs = jobs["verify-wheels"]
+        if verify_if is not None and "refs/tags/v" in verify_if:
+            errors.append(
+                f"verify-wheels job in {label} must not restrict execution to "
+                f"refs/tags/v: {verify_if}"
+            )
+        if not _run_scripts_invoke_release_verify(verify_runs):
+            errors.append(
+                f"verify-wheels job in {label} must invoke "
+                "tools/verify_wheels.py --release"
+            )
+
+    for job_name in WHEEL_RELEASE_PUBLISH_JOBS:
+        if job_name not in jobs:
+            errors.append(f"missing release/publish job {job_name!r} in {label}")
+            continue
+        job_if, _ = jobs[job_name]
+        if not job_if or "refs/tags/v" not in job_if:
+            errors.append(
+                f"release/publish job {job_name!r} in {label} must guard execution "
+                f"on refs/tags/v (got if={job_if!r})"
+            )
+
+    return errors
+
+
+def scan_wheel_workflow_verification(root: pathlib.Path) -> list[str]:
+    """Fail if build-wheels.yml restricts verify-wheels to tags, drops --release, or unguards publish jobs."""
+    workflow_path = root / ".github" / "workflows" / "build-wheels.yml"
+    if not workflow_path.is_file():
+        return []
+    rel = workflow_path.relative_to(root).as_posix()
+    return check_wheel_workflow_verification_source(
+        workflow_path.read_text(encoding="utf-8"), rel
+    )
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1967,6 +2157,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_roadmap_stage_filenames(root))
     errors.extend(scan_golden_fixtures(root))
     errors.extend(scan_workflow_supply_chain(root))
+    errors.extend(scan_wheel_workflow_verification(root))
     errors.extend(scan_dockerfile_supply_chain(root))
     errors.extend(scan_local_tooling_portability(root))
     if base_ref:

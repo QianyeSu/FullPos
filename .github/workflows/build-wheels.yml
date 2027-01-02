@@ -715,7 +715,7 @@ jobs:
 
   verify-wheels:
     name: Verify binary-only wheels & source-leak guard
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     needs: [preflight, build_linux, build_linux_aarch64, build_macos, build_windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -737,7 +737,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -B tools/verify_wheels.py --release dist-wheels
+          if [ "${FULL_MATRIX}" = "true" ]; then
+            python3 -B tools/verify_wheels.py --release dist-wheels
+          else
+            python3 -B tools/verify_wheels.py --release --abis cp312 dist-wheels
+          fi
 
       - name: Generate SHA256SUMS.txt
         shell: bash
@@ -747,6 +751,7 @@ jobs:
           cat dist-wheels/SHA256SUMS.txt
 
       - name: Upload verified wheels artifact
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verified-wheels
