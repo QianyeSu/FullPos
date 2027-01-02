@@ -741,3 +741,75 @@ def test_regridder_4d_oriented_data_array_flattened_per_field_mask(
     assert np.array_equal(
         np.asarray(got.values), np.asarray(ref.values), equal_nan=True
     )
+
+
+@pytest.mark.parametrize("mask_layout", ["static_flat", "leading_flat", "fields_flat"])
+@pytest.mark.parametrize("use_dask", [False, True])
+def test_regridder_flat_masks_chunked_and_vector_parity(
+    mask_layout: str,
+    use_dask: bool,
+) -> None:
+    src_grid = parse_grid("LL22.5")
+    tgt_grid = parse_grid("LL30")
+    nlat, nlon = src_grid.nlat, src_grid.work_nlon
+    n_src = nlat * nlon
+    rng = np.random.default_rng(808)
+    u_vals = rng.standard_normal((2, 3, nlat, nlon))
+    v_vals = rng.standard_normal((2, 3, nlat, nlon))
+
+    if mask_layout == "static_flat":
+        mask_canon = np.ones((nlat, nlon), dtype=bool)
+        mask_canon[2, 4] = False
+        mask_flat = mask_canon.reshape((n_src,))
+    else:
+        mask_canon = np.ones((2, 3, nlat, nlon), dtype=bool)
+        mask_canon[0, 1, 2, 4] = False
+        mask_canon[1, 2, 5, 8] = False
+        mask_flat = (
+            mask_canon.reshape((2, 3, n_src))
+            if mask_layout == "leading_flat"
+            else mask_canon.reshape((6, n_src))
+        )
+
+    rg_ref = Regridder(src_grid, tgt_grid, method="bilinear", source_mask=mask_canon)
+    rg_got = Regridder(src_grid, tgt_grid, method="bilinear", source_mask=mask_flat)
+
+    if use_dask:
+        in_arr = dask_da.from_array(u_vals, chunks=(1, 2, nlat, nlon))
+        ref_d = rg_ref.regrid_values(in_arr, chunk_size=2).compute()
+        got_d = rg_got.regrid_values(in_arr, chunk_size=2).compute()
+        assert np.array_equal(got_d, ref_d, equal_nan=True)
+    else:
+        ref_c = rg_ref.regrid_chunked(u_vals, chunk_size=2)
+        got_c = rg_got.regrid_chunked(u_vals, chunk_size=2)
+        assert np.array_equal(got_c, ref_c, equal_nan=True)
+
+    chunks = (1, 2, nlat, nlon) if use_dask else None
+    u_da = _make_da(
+        u_vals,
+        src_grid,
+        RegularGridOrient(),
+        lead_dims=("time", "level"),
+        dask_chunks=chunks,
+    )
+    v_da = _make_da(
+        v_vals,
+        src_grid,
+        RegularGridOrient(),
+        lead_dims=("time", "level"),
+        dask_chunks=chunks,
+    )
+    if mask_layout == "static_flat":
+        ref_s = rg_ref.regrid_data_array(u_da, chunk_size=2)
+        got_s = rg_got.regrid_data_array(u_da, chunk_size=2)
+        assert np.array_equal(
+            np.asarray(got_s.values), np.asarray(ref_s.values), equal_nan=True
+        )
+    ru_ref, rv_ref = rg_ref.apply_vector(u_da, v_da, chunk_size=2)
+    ru_got, rv_got = rg_got.apply_vector(u_da, v_da, chunk_size=2)
+    assert np.array_equal(
+        np.asarray(ru_got.values), np.asarray(ru_ref.values), equal_nan=True
+    )
+    assert np.array_equal(
+        np.asarray(rv_got.values), np.asarray(rv_ref.values), equal_nan=True
+    )
