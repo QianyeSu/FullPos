@@ -2137,6 +2137,10 @@ def _compute_derived_geopotential_column_target(
         specific_humidity, _ = convert_to_si(
             specific_humidity, "specific_humidity", name="specific_humidity"
         )
+    use_f32 = temperature.dtype == np.float32 and (
+        specific_humidity is None or specific_humidity.dtype == np.float32
+    )
+    out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
     out_dims = tuple(
         target_dim if dim == hybrid_dim else str(dim) for dim in temperature.dims
     )
@@ -2146,13 +2150,15 @@ def _compute_derived_geopotential_column_target(
         target_pressures = target_pressures_fn(sel, t_b, ps_b, q_b, orog_b)
         extrap_kw = {"extrap_config": extrap_dict} if extrap_dict is not None else {}
         return col_ppgeop(
-            flatten_hybrid_columns(t_b, hybrid_dim),
+            flatten_hybrid_columns(t_b, hybrid_dim, dtype=out_dtype),
             ak,
             bk,
             flatten_surface_columns(ps_b),
             flatten_surface_columns(orog_b),
             target_pressures,
-            None if q_b is None else flatten_hybrid_columns(q_b, hybrid_dim),
+            None
+            if q_b is None
+            else flatten_hybrid_columns(q_b, hybrid_dim, dtype=out_dtype),
             bool(height),
             constants=tc,
             **extrap_kw,
@@ -2168,7 +2174,7 @@ def _compute_derived_geopotential_column_target(
         hybrid_dim=hybrid_dim,
         nout=levels.size,
         height=bool(height),
-        out_dtype=np.dtype(np.float64),
+        out_dtype=out_dtype,
         monolithic_fn=_mono,
         target_pressures_fn=target_pressures_fn,
         chunks=chunks,
