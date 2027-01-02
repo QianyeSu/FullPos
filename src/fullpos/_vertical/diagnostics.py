@@ -418,6 +418,7 @@ def diagnose_potential_vorticity(
                 n_fields=8,
                 itemsize=work_dtype.itemsize,
                 vertical_streaming_supported=False,
+                force_stream=(auto_stream is True),
             )
     else:
         validate_hybrid_data_array(
@@ -437,6 +438,7 @@ def diagnose_potential_vorticity(
                 n_fields=8,
                 itemsize=work_dtype.itemsize,
                 vertical_streaming_supported=False,
+                force_stream=(auto_stream is True),
             )
     selections = list(
         leading_chunk_selections(temperature, hybrid_dim=hybrid_dim, chunks=lead_chunks)
