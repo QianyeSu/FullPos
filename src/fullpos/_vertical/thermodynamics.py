@@ -520,6 +520,7 @@ def diagnose_tropopause(
                 pv_threshold=pv_threshold,
                 source_grid=source_grid,
                 chunks=chunks,
+                auto_stream=auto_stream,
                 keep_attrs=keep_attrs,
                 constants=tc,
             )
@@ -616,6 +617,7 @@ def diagnose_tropopause(
                 + int(geopotential is not None),
                 name="diagnose_tropopause",
                 explicit_chunks=lead_chunks,
+                auto_stream=auto_stream,
             )
         want_geop = orog is not None or geopotential is not None
         fn = _native_vertical_fn("diagnose_tropopause_pressure")
@@ -838,6 +840,7 @@ def _diagnose_pv_tropopause(
     pv_threshold: float,
     source_grid: str | GaussianGrid | None,
     chunks: Any,
+    auto_stream: bool | None = None,
     keep_attrs: bool,
     constants=None,
 ) -> xr.Dataset:
@@ -965,15 +968,20 @@ def _diagnose_pv_tropopause(
         vdim=hybrid_dim,
         label="temperature",
     )
-    pv_lead_chunks = resolve_leading_slab_chunks(
-        temperature,
-        exclude_dims=(hybrid_dim,),
-        vdim=hybrid_dim,
-        nout=1,
-        n_fields=2 + int(specific_humidity is not None),
-        itemsize=8,
-        vertical_streaming_supported=False,
-        explicit_chunks=pv_explicit_chunks,
+    pv_lead_chunks = (
+        pv_explicit_chunks
+        if auto_stream is False
+        else resolve_leading_slab_chunks(
+            temperature,
+            exclude_dims=(hybrid_dim,),
+            vdim=hybrid_dim,
+            nout=1,
+            n_fields=2 + int(specific_humidity is not None),
+            itemsize=8,
+            vertical_streaming_supported=False,
+            explicit_chunks=pv_explicit_chunks,
+            force_stream=(auto_stream is True),
+        )
     )
     surf_dims, surf_coords, out_arrays = _run_surface_diagnostic_chunks(
         temperature,
@@ -1830,6 +1838,7 @@ def diagnose_cape_cin(
                 name="diagnose_cape_cin",
                 explicit_chunks=lead_chunks,
                 raw_chunks=chunks,
+                auto_stream=auto_stream,
             )
         want_mlcape = resolved_type == 6
         fn = _native_vertical_fn("diagnose_cape_cin")
@@ -2341,6 +2350,7 @@ def diagnose_srh(
                 + int(geopotential is not None),
                 name="diagnose_srh",
                 explicit_chunks=lead_chunks,
+                auto_stream=auto_stream,
             )
         fn = _native_vertical_fn("diagnose_srh")
 
