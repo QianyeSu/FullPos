@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
 use fullpos_core::streaming::{
-    par_chunks_mut, par_for_each_range_with_scratch, try_par_chunks_mut_with_scratch,
+    par_chunks_mut, par_map_collect_with_scratch, try_par_chunks_mut_with_scratch,
     try_par_for_each_vec_with_scratch, try_par_map_collect_with_scratch,
 };
 use fullpos_core::{
@@ -352,31 +352,28 @@ pub(crate) fn uv_sym_asym_pair_to_vordiv_m(
 pub(crate) fn map_wavenumbers_balanced<S, R, F>(trunc: usize, use_par: bool, f: F) -> Vec<R>
 where
     S: Default + Send,
-    R: Send + Default,
+    R: Send,
     F: Fn(&mut S, usize) -> R + Sync,
 {
     let len = trunc + 1;
-    let mut out_vec = Vec::with_capacity(len);
-    out_vec.resize_with(len, R::default);
-    let out = std::sync::Mutex::new(out_vec);
     let n_pairs = len.div_ceil(2);
-    par_for_each_range_with_scratch(n_pairs, 1, use_par, S::default, |start, end, scratch| {
-        for k in start..end {
-            let partner = trunc - k;
-            let ms: &[usize] = if k < partner { &[k, partner] } else { &[k] };
-            for &m in ms {
-                let val = f(scratch, m);
-                let mut guard = out
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(slot) = guard.get_mut(m) {
-                    *slot = val;
-                }
-            }
-        }
+    let pairs = par_map_collect_with_scratch(n_pairs, 1, use_par, S::default, |k, scratch| {
+        let v_lo = f(scratch, k);
+        let partner = trunc - k;
+        let v_hi = (k < partner).then(|| f(scratch, partner));
+        (v_lo, v_hi)
     });
-    out.into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    let mut lo = Vec::with_capacity(len);
+    let mut hi = Vec::with_capacity(len - n_pairs);
+    for (v_lo, v_hi) in pairs {
+        lo.push(v_lo);
+        if let Some(v) = v_hi {
+            hi.push(v);
+        }
+    }
+    hi.reverse();
+    lo.extend(hi);
+    lo
 }
 
 /// Output target descriptor for a fused multi-variable [`SpectralPlan::ftinv_multi_from_m_chunk`] pass.
