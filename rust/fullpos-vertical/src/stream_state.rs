@@ -627,7 +627,12 @@ pub(crate) fn validate_hybrid_stream_grid(
     })
 }
 
-fn build_hybrid_da_db(ak: &[f64], bk: &[f64], nlev: usize, reversed: bool) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn build_hybrid_da_db(
+    ak: &[f64],
+    bk: &[f64],
+    nlev: usize,
+    reversed: bool,
+) -> (Vec<f64>, Vec<f64>) {
     let mut da = Vec::with_capacity(nlev);
     let mut db = Vec::with_capacity(nlev);
     if !reversed {

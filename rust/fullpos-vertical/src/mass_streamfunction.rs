@@ -4453,4 +4453,64 @@ mod tests {
         .unwrap();
         assert!(st_empty_outer.finalize().unwrap().is_empty());
     }
+
+    #[test]
+    fn test_streaming_msf_hybrid_empty_grid_validation_and_reversed_order() {
+        let hmap = unit_meridional_map();
+        let tc = ThermodynamicConstants::default();
+        let targets = [25_000.0, 50_000.0, 75_000.0];
+
+        let invalid_cases: [(&str, [f64; 3], [f64; 3]); 5] = [
+            ("nan_ak", [0.0, f64::NAN, 0.0], [0.0, 0.5, 1.0]),
+            ("nan_bk", [0.0, 2000.0, 0.0], [0.0, f64::NAN, 1.0]),
+            ("inf_ak", [0.0, f64::INFINITY, 0.0], [0.0, 0.5, 1.0]),
+            (
+                "neg_inf_bk",
+                [0.0, 2000.0, 0.0],
+                [0.0, f64::NEG_INFINITY, 1.0],
+            ),
+            ("non_monotonic", [0.0, 80_000.0, 0.0], [0.0, 0.5, 1.0]),
+        ];
+        for (label, ak, bk) in invalid_cases {
+            let err = StreamingMassStreamfunctionState::new_hybrid(
+                0,
+                2,
+                hmap.clone(),
+                &ak,
+                &bk,
+                &[],
+                &targets,
+                StreamDirection::TopDown,
+                BelowSurfacePolicy::Clamp,
+                false,
+                tc,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, FullposError::InvalidArgument(_)),
+                "expected InvalidArgument for {label}, got {err:?}"
+            );
+        }
+
+        let ak_rev = [0.0, 2000.0, 0.0];
+        let bk_rev = [1.0, 0.5, 0.0];
+        let mut state = StreamingMassStreamfunctionState::new_hybrid(
+            0,
+            2,
+            hmap,
+            &ak_rev,
+            &bk_rev,
+            &[],
+            &targets,
+            StreamDirection::TopDown,
+            BelowSurfacePolicy::Clamp,
+            false,
+            tc,
+        )
+        .unwrap();
+        assert!(state.hyb.as_ref().unwrap().reversed);
+        state.update_chunk::<f64>(&[], 1, Some(1), Some(2)).unwrap();
+        state.update_chunk::<f64>(&[], 1, Some(0), Some(1)).unwrap();
+        assert!(state.finalize().unwrap().is_empty());
+    }
 }

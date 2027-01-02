@@ -23,11 +23,12 @@ use crate::column_integral::{
 use crate::constants::{DefaultThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::pp_chain::{should_parallelize, FloatOutBuf, FloatOutSlice};
 use crate::stream_state::{
-    bound_is_none, ensure_not_consumed, finalize_scalar, layer_overlap, prepare_hybrid_geom,
+    bound_is_none, build_hybrid_da_db, ensure_not_consumed, finalize_scalar, layer_overlap,
     prepare_nd_full_col, prepare_nd_half_col, reset_vec_with, resolve_col_bounds,
     validate_bound_pair, validate_coord_empty_full, validate_coord_empty_half,
-    validate_coord_empty_hybrid, validate_strided_dims, validate_surface_pressures, FloatSlice,
-    NdColStatus, NdPressureScratch, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    validate_coord_empty_hybrid, validate_hybrid_stream_grid, validate_strided_dims,
+    validate_surface_pressures, FloatSlice, NdColStatus, NdPressureScratch, StreamDirection,
+    StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::vertical_velocity::{collect_strided_slice_tiles_mut, dispatch_strided_out_tiles};
 
@@ -132,29 +133,26 @@ impl HybridGeom {
         ps: &[f64],
         ncol: usize,
     ) -> Result<Self> {
-        if ncol == 0 {
-            validate_coord_empty_hybrid(ak.len(), bk.len(), ps.len(), nlev)?;
-            let mut da = Vec::with_capacity(nlev);
-            let mut db = Vec::with_capacity(nlev);
-            for k in 0..nlev {
-                da.push(ak[k + 1] - ak[k]);
-                db.push(bk[k + 1] - bk[k]);
-            }
-            return Ok(Self {
-                ak: ak.to_vec(),
-                bk: bk.to_vec(),
-                da,
-                db,
-                reversed: false,
+        if ak.len() != nlev + 1 || bk.len() != nlev + 1 {
+            return Err(FullposError::DimensionMismatch {
+                expected: format!("ak/bk len {}", nlev + 1),
+                actual: format!("ak={}, bk={}", ak.len(), bk.len()),
             });
         }
-        let core = prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
+        if ps.len() != ncol {
+            return Err(FullposError::DimensionMismatch {
+                expected: format!("surface_pressure len {ncol}"),
+                actual: ps.len().to_string(),
+            });
+        }
+        let grid = validate_hybrid_stream_grid(ak, bk, ps, 1, false, true)?;
+        let (da, db) = build_hybrid_da_db(ak, bk, nlev, grid.reversed);
         Ok(Self {
             ak: ak.to_vec(),
             bk: bk.to_vec(),
-            da: core.da,
-            db: core.db,
-            reversed: core.reversed,
+            da,
+            db,
+            reversed: grid.reversed,
         })
     }
 
@@ -2217,5 +2215,128 @@ mod tests {
                 assert_eq!(state.steps_done(), 0);
             }
         }
+    }
+
+    #[test]
+    fn test_streaming_cumsum_hybrid_empty_grid_validation_and_reversed_order() {
+        let cfg = ColumnCumsumConfig {
+            direction: CumsumDirection::TopDown,
+            level_location: LevelLocation::Full,
+            divide_by_g: true,
+            skipna: false,
+        };
+        let tc = ThermodynamicConstants::default();
+
+        let invalid_cases: [(&str, [f64; 3], [f64; 3]); 5] = [
+            ("nan_ak", [0.0, f64::NAN, 0.0], [0.0, 0.5, 1.0]),
+            ("nan_bk", [0.0, 2000.0, 0.0], [0.0, f64::NAN, 1.0]),
+            ("inf_ak", [0.0, f64::INFINITY, 0.0], [0.0, 0.5, 1.0]),
+            (
+                "neg_inf_bk",
+                [0.0, 2000.0, 0.0],
+                [0.0, f64::NEG_INFINITY, 1.0],
+            ),
+            ("non_monotonic", [0.0, 80_000.0, 0.0], [0.0, 0.5, 1.0]),
+        ];
+        for (label, ak, bk) in invalid_cases {
+            let err = StreamingColumnCumsumState::new_hybrid(
+                1,
+                2,
+                0,
+                &ak,
+                &bk,
+                &[],
+                BoundSpec::None,
+                BoundSpec::None,
+                cfg,
+                tc,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, FullposError::InvalidArgument(_)),
+                "expected InvalidArgument for {label}, got {err:?}"
+            );
+        }
+
+        // Preserve DimensionMismatch for ak/bk/ps length mismatches at ncol == 0 and ncol > 0.
+        let valid_ak = [0.0, 2000.0, 0.0];
+        let valid_bk = [0.0, 0.5, 1.0];
+        assert!(matches!(
+            StreamingColumnCumsumState::new_hybrid(
+                1,
+                2,
+                0,
+                &[0.0, 0.0],
+                &valid_bk,
+                &[],
+                BoundSpec::None,
+                BoundSpec::None,
+                cfg,
+                tc,
+            ),
+            Err(FullposError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            StreamingColumnCumsumState::new_hybrid(
+                1,
+                2,
+                0,
+                &valid_ak,
+                &valid_bk,
+                &[100_000.0],
+                BoundSpec::None,
+                BoundSpec::None,
+                cfg,
+                tc,
+            ),
+            Err(FullposError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            StreamingColumnCumsumState::new_hybrid(
+                1,
+                2,
+                1,
+                &valid_ak,
+                &valid_bk,
+                &[],
+                BoundSpec::None,
+                BoundSpec::None,
+                cfg,
+                tc,
+            ),
+            Err(FullposError::DimensionMismatch { .. })
+        ));
+
+        // Reversed (bottom-up) hybrid coefficients at ncol == 0 must detect reversed = true
+        // and accept top-down chunks in descending index order: [1, 2) then [0, 1).
+        let ak_rev = [0.0, 2000.0, 0.0];
+        let bk_rev = [1.0, 0.5, 0.0];
+        let mut state = StreamingColumnCumsumState::new_hybrid(
+            1,
+            2,
+            0,
+            &ak_rev,
+            &bk_rev,
+            &[],
+            BoundSpec::None,
+            BoundSpec::None,
+            cfg,
+            tc,
+        )
+        .unwrap();
+        assert!(!state.is_forward());
+        assert!(matches!(
+            state.update_chunk::<f64>(&[], 1, Some(0), Some(1)),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(state
+            .update_chunk::<f64>(&[], 1, Some(1), Some(2))
+            .unwrap()
+            .is_empty());
+        assert!(state
+            .update_chunk::<f64>(&[], 1, Some(0), Some(1))
+            .unwrap()
+            .is_empty());
+        assert!(state.finalize::<f64>().unwrap().is_empty());
     }
 }
