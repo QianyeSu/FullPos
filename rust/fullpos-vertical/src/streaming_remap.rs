@@ -3905,6 +3905,7 @@ impl StreamingOceanVerticalAccumulator {
             dst_coords,
             dst_is_1d: *dst_is_1d,
             dst_order: *dst_order,
+            coord_is_1d,
             bad_mono: &bad_mono,
         };
 
@@ -4788,6 +4789,7 @@ struct OceanCtx<'a> {
     dst_coords: &'a [f64],
     dst_is_1d: bool,
     dst_order: DstCoordOrder,
+    coord_is_1d: bool,
     bad_mono: &'a std::sync::atomic::AtomicBool,
 }
 
@@ -4825,7 +4827,7 @@ fn validate_ocean_edge_grid(edges: &[f64], ncells: usize, label: &str) -> Result
     Ok(())
 }
 
-#[inline]
+#[inline(always)]
 fn check_ocean_depth_mono(
     tile: &mut OceanTile<'_>,
     lj: usize,
@@ -4833,29 +4835,32 @@ fn check_ocean_depth_mono(
     ctx: &OceanCtx<'_>,
 ) -> bool {
     let prev = tile.last_mono_z[lj];
-    if !prev.is_finite() {
-        tile.last_mono_z[lj] = zk;
-        return true;
-    }
-    let sign = tile.src_sign[lj];
-    if sign == 0 {
-        if zk > prev {
-            tile.src_sign[lj] = 1;
-            tile.last_mono_z[lj] = zk;
-            return true;
+    let ok = if !prev.is_finite() {
+        true
+    } else {
+        let sign = tile.src_sign[lj];
+        if sign == 0 {
+            if zk > prev {
+                tile.src_sign[lj] = 1;
+                true
+            } else if zk < prev {
+                tile.src_sign[lj] = -1;
+                true
+            } else {
+                false
+            }
+        } else {
+            (sign as f64) * zk > (sign as f64) * prev
         }
-        if zk < prev {
-            tile.src_sign[lj] = -1;
-            tile.last_mono_z[lj] = zk;
-            return true;
-        }
-    } else if (sign as f64) * zk > (sign as f64) * prev {
+    };
+    if ok {
         tile.last_mono_z[lj] = zk;
-        return true;
+        true
+    } else {
+        ctx.bad_mono
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        false
     }
-    ctx.bad_mono
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    false
 }
 
 struct OceanTile<'a> {
@@ -5161,7 +5166,7 @@ fn step_ocean_depth_linear_level(
     let dst_slice = &ctx.dst_coords[dst_off..dst_off + nout];
     let (floor_min, floor_max) = seafloor_valid_range(b_depth, ctx.positive_down);
     let coord_valid = zk.is_finite() && zk >= floor_min && zk <= floor_max;
-    if coord_valid && !check_ocean_depth_mono(tile, lj, zk, ctx) {
+    if !ctx.coord_is_1d && coord_valid && !check_ocean_depth_mono(tile, lj, zk, ctx) {
         return;
     }
     let wet = coord_valid && val.is_finite();
@@ -5244,7 +5249,7 @@ fn step_ocean_depth_pchip_level(
     let dst_slice = &ctx.dst_coords[dst_off..dst_off + nout];
     let (floor_min, floor_max) = seafloor_valid_range(b_depth, ctx.positive_down);
     let coord_valid = zk.is_finite() && zk >= floor_min && zk <= floor_max;
-    if coord_valid && !check_ocean_depth_mono(tile, lj, zk, ctx) {
+    if !ctx.coord_is_1d && coord_valid && !check_ocean_depth_mono(tile, lj, zk, ctx) {
         return;
     }
     let wet = coord_valid && val.is_finite();
