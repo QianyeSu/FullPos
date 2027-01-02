@@ -34,7 +34,7 @@ from fullpos.schmidt import (
     schmidt_spectral_regrid,
     schmidt_spectral_regrid_vector,
 )
-from fullpos.surface import masked_regrid_data_array
+from fullpos.surface import masked_regrid_chunks, masked_regrid_data_array
 from fullpos.vertical import vertical_velocity
 
 _ALL_ORIENTS: tuple[tuple[str, RegularGridOrient], ...] = (
@@ -640,4 +640,82 @@ def test_vertical_velocity_gaussian_orient_slab_parity(
 
     assert np.array_equal(
         _to_canon_np(w_got, orient), np.asarray(w_ref.values), equal_nan=True
+    )
+
+
+def test_masked_regrid_chunks_non_contiguous_and_integer_2d_input() -> None:
+    src_grid = parse_grid("LL22.5")
+    tgt_grid = parse_grid("LL30")
+    rng = np.random.default_rng(606)
+    base_f64 = rng.standard_normal((5, src_grid.size))
+
+    ref_f64 = masked_regrid_chunks(
+        base_f64,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        chunk_size=2,
+    )
+    got_fortran = masked_regrid_chunks(
+        np.asfortranarray(base_f64),
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        chunk_size=2,
+    )
+    assert np.array_equal(got_fortran, ref_f64, equal_nan=True)
+
+    base_i32 = rng.integers(-50, 50, size=(5, src_grid.size), dtype=np.int32)
+    ref_i32 = masked_regrid_chunks(
+        base_i32.astype(np.float64),
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        chunk_size=2,
+    )
+    got_i32 = masked_regrid_chunks(
+        base_i32,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        chunk_size=2,
+    )
+    assert np.array_equal(got_i32, ref_i32, equal_nan=True)
+
+    got_strided = masked_regrid_chunks(
+        base_f64[::-1],
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        chunk_size=2,
+    )
+    assert np.array_equal(got_strided, ref_f64[::-1], equal_nan=True)
+
+
+@pytest.mark.parametrize("mask_layout", ["leading_flat", "fields_flat"])
+def test_regridder_4d_oriented_data_array_flattened_per_field_mask(
+    mask_layout: str,
+) -> None:
+    src_grid = parse_grid("LL22.5")
+    tgt_grid = parse_grid("LL30")
+    nlat, nlon = src_grid.nlat, src_grid.work_nlon
+    orient = RegularGridOrient(flip_lat=True, lon_shift=5)
+    rng = np.random.default_rng(707)
+    vals_canon = rng.standard_normal((2, 3, nlat, nlon))
+    mask_canon = np.ones((2, 3, nlat, nlon), dtype=bool)
+    mask_canon[0, 1, 2, 4] = False
+    mask_canon[1, 2, 5, 8] = False
+
+    n_src = nlat * nlon
+    mask_flat = (
+        mask_canon.reshape((2, 3, n_src))
+        if mask_layout == "leading_flat"
+        else mask_canon.reshape((6, n_src))
+    )
+    da_ref = _make_da(
+        vals_canon, src_grid, RegularGridOrient(), lead_dims=("time", "level")
+    )
+    da_in = _make_da(vals_canon, src_grid, orient, lead_dims=("time", "level"))
+
+    rg_ref = Regridder(src_grid, tgt_grid, method="bilinear", source_mask=mask_flat)
+    rg_got = Regridder(src_grid, tgt_grid, method="bilinear", source_mask=mask_flat)
+    ref = rg_ref.regrid_data_array(da_ref, chunk_size=2)
+    got = rg_got.regrid_data_array(da_in, chunk_size=2)
+    assert np.array_equal(
+        np.asarray(got.values), np.asarray(ref.values), equal_nan=True
     )

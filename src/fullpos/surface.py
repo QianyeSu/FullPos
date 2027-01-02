@@ -1170,6 +1170,12 @@ def _masked_regrid_slabs_impl(
     out_all: np.ndarray | None = (
         None if single_chunk else np.empty((n_fields,) + tgt_shape, dtype=val_dtype)
     )
+    is_flat_input = (
+        orient.is_identity
+        and arr.ndim == 2
+        and leading_shape == (n_fields,)
+        and arr.shape[1] == src_grid.size
+    )
     can_direct_flat = (
         orient.is_identity and arr.flags.c_contiguous and arr.dtype == val_dtype
     )
@@ -1178,7 +1184,7 @@ def _masked_regrid_slabs_impl(
     )
     orient_scratch: np.ndarray | None = (
         None
-        if can_direct_flat
+        if (can_direct_flat or is_flat_input)
         else np.empty((eff_chunk_size, *expected_hshape), dtype=val_dtype)
     )
     with scoped_threads(budget.num_threads if budget is not None else None):
@@ -1187,6 +1193,8 @@ def _masked_regrid_slabs_impl(
             block_mask: np.ndarray | None
             if arr_flat is not None:
                 chunk_view = arr_flat[start:stop]
+            elif is_flat_input:
+                chunk_view = np.ascontiguousarray(arr[start:stop], dtype=val_dtype)
             else:
                 assert orient_scratch is not None
                 chunk_view = orient.extract_slab_into(

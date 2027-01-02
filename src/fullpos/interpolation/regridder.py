@@ -1695,11 +1695,12 @@ class Regridder:
         per_field_mask: np.ndarray | None = None
         if raw_mask is not None:
             m_arr = np.asarray(raw_mask)
+            n_src = int(math.prod(self.source_shape))
             if m_arr.shape == lead_shape + self.source_shape:
                 per_field_mask = m_arr.reshape((nfields, *self.source_shape))
             elif m_arr.shape == (nfields, *self.source_shape):
                 per_field_mask = m_arr
-            elif m_arr.shape == (nfields, int(math.prod(self.source_shape))):
+            elif m_arr.shape == (nfields, n_src) or m_arr.shape == (*lead_shape, n_src):
                 per_field_mask = m_arr.reshape((nfields, *self.source_shape))
 
         scratch = np.empty((slab_k, *self.source_shape), dtype=work_dtype)
