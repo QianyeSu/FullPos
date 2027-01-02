@@ -981,14 +981,18 @@ def _broadcast_surface_vector(
         raise TypeError(f"{name} must be an xarray.DataArray")
     if hybrid_dim in obj.dims:
         raise ValueError(f"{name} must not include the hybrid dimension")
-    target_dims = tuple(str(d) for d in reference.dims if d != hybrid_dim)
-    return align_labeled_dataarray(
-        reference,
-        obj,
-        target_dims=target_dims,
-        name=name,
-        allow_broadcast=True,
-    )
+    base = reference.isel({hybrid_dim: 0}, drop=True)
+    if set(obj.dims) == set(base.dims):
+        aligned = obj if obj.dims == base.dims else obj.transpose(*base.dims)
+        if shapes_equal(aligned.shape, base.shape):
+            validate_same_coords(base, aligned, label=f"reference and {name}")
+            return aligned
+    try:
+        return obj.broadcast_like(base)
+    except Exception as exc:
+        raise ValueError(
+            f"{name} dimensions must be broadcastable to the input horizontal grid"
+        ) from exc
 
 
 def _wrap_diagnostic_output(

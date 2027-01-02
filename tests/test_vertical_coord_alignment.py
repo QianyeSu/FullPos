@@ -221,7 +221,8 @@ def test_diagnostics_transposed_and_reversed_orography():
     )
     np.testing.assert_allclose(got_msl.values, ref_msl.values, rtol=1e-12, atol=1e-12)
 
-    # 3. diagnose_potential_vorticity accepts transposed & reversed surface_pressure and coriolis
+    # 3. diagnose_potential_vorticity accepts transposed surface_pressure and coriolis
+    #    with matching coordinate orientation, and rejects reversed-latitude surface_pressure
     rng = np.random.default_rng(103)
     pv_grid = fp.grids.parse_grid("F2")
     pv_nlat, pv_nlon = pv_grid.nlat, pv_grid.work_nlon
@@ -291,13 +292,9 @@ def test_diagnostics_transposed_and_reversed_orography():
         u=u_da,
         v=v_da,
         temperature=t_pv,
-        surface_pressure=sp_pv.isel(
-            time=slice(None, None, -1), latitude=slice(None, None, -1)
-        ).transpose("time", "longitude", "latitude"),
+        surface_pressure=sp_pv.transpose("time", "longitude", "latitude"),
         specific_humidity=q_pv,
-        coriolis=coriolis_da.isel(latitude=slice(None, None, -1)).transpose(
-            "longitude", "latitude"
-        ),
+        coriolis=coriolis_da.transpose("longitude", "latitude"),
         source_grid=pv_grid,
         hybrid_coefficients=(st["ak"], st["bk"]),
     )
@@ -307,6 +304,17 @@ def test_diagnostics_transposed_and_reversed_orography():
         rtol=1e-12,
         atol=1e-12,
     )
+    with pytest.raises(ValueError, match="coordinate|orientation"):
+        fp.diagnose_potential_vorticity(
+            u=u_da,
+            v=v_da,
+            temperature=t_pv,
+            surface_pressure=sp_pv.isel(latitude=slice(None, None, -1)),
+            specific_humidity=q_pv,
+            coriolis=coriolis_da,
+            source_grid=pv_grid,
+            hybrid_coefficients=(st["ak"], st["bk"]),
+        )
 
 
 def test_column_integral_reversed_coords_surface_pressure_and_nd_pressure():
