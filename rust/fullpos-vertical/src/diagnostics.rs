@@ -123,6 +123,9 @@ fn validate_pressure_mode_dims(
                     ps.len().to_string(),
                 ));
             }
+            validate_hybrid_coeffs(ak, bk, nlev)?;
+            let ((ps_min, ps_max), _) = tolerant_surface_pressure_bounds(ps, ncol)?;
+            let _ = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
         }
     }
     Ok(())
@@ -11813,5 +11816,64 @@ mod tier1_parity_tests {
         assert_close(&mix_srh.srh, &ref_srh.srh, "srh mix");
         assert_close(&mix_srh.storm_u, &ref_srh.storm_u, "srh su mix");
         assert_close(&mix_srh.storm_v, &ref_srh.storm_v, "srh sv mix");
+    }
+
+    #[test]
+    fn hybrid_rh_and_w_reject_negative_nonmonotonic_and_accept_reversed() {
+        let ak_ok = [0.0_f64, 5_000.0, 15_000.0, 10_000.0, 0.0];
+        let bk_ok = [0.0_f64, 0.05, 0.25, 0.65, 1.0];
+        let mut ak_rev = ak_ok;
+        let mut bk_rev = bk_ok;
+        ak_rev.reverse();
+        bk_rev.reverse();
+
+        let mut ak_neg = ak_ok;
+        ak_neg[0] = -100.0;
+        let mut ak_nonmono = ak_ok;
+        ak_nonmono[2] = 0.0;
+        ak_nonmono[1] = 25_000.0;
+        let mut ak_nan = ak_ok;
+        ak_nan[0] = f64::NAN;
+
+        let t = [220.0_f64, 240.0, 265.0, 285.0, 225.0, 245.0, 268.0, 288.0];
+        let q = [0.002_f64; 8];
+        let vv = [0.1_f64; 8];
+        let ps = [101_000.0_f64, 98_000.0];
+
+        for (ak_bad, bk_bad) in [(&ak_neg, &bk_ok), (&ak_nonmono, &bk_ok), (&ak_nan, &bk_ok)] {
+            assert!(crate::hydrostatic::gprh_hybrid(
+                &t, &q, 2, 4, ak_bad, bk_bad, &ps, true, false, 0.0, 1.0
+            )
+            .is_err());
+            assert!(convert_vertical_velocity_hybrid(
+                &vv,
+                &t,
+                Some(&q),
+                2,
+                4,
+                ak_bad,
+                bk_bad,
+                &ps,
+                true
+            )
+            .is_err());
+        }
+
+        assert!(crate::hydrostatic::gprh_hybrid(
+            &t, &q, 2, 4, &ak_rev, &bk_rev, &ps, true, false, 0.0, 1.0
+        )
+        .is_ok());
+        assert!(convert_vertical_velocity_hybrid(
+            &vv,
+            &t,
+            Some(&q),
+            2,
+            4,
+            &ak_rev,
+            &bk_rev,
+            &ps,
+            true
+        )
+        .is_ok());
     }
 }
