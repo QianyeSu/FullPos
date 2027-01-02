@@ -20,6 +20,7 @@ from .._grid_utils import (
     _native_pl,
     _normalize_horizontal_axes,
     _resolve_horizontal_axes,
+    _resolve_regular_grid_orient,
 )
 from .._resource_budget import (
     OperatorCostProfile,
@@ -449,6 +450,7 @@ def _make_lazy_grid_block_fn(
     work_dtype: np.dtype[Any],
     num_threads: int | None,
     weights: np.ndarray | None = None,
+    orient: Any = None,
 ) -> Any:
     """Build a Dask ``map_blocks`` block callback for grid-space spectral filters."""
     per_field_2d = weights is not None and weights.ndim == 2 and weights.shape[0] > 1
@@ -461,6 +463,8 @@ def _make_lazy_grid_block_fn(
 
         def _grid_block_weighted(blk: np.ndarray, block_info: Any = None) -> np.ndarray:
             b_arr = np.asarray(blk)
+            if orient is not None:
+                b_arr = orient.to_canonical(b_arr)
             lead_b = b_arr.shape[: b_arr.ndim - n_horiz]
             if b_arr.size == 0:
                 return np.empty(b_arr.shape, dtype=work_dtype)
@@ -476,15 +480,19 @@ def _make_lazy_grid_block_fn(
             else:
                 blk_w = weights
             with scoped_threads(num_threads):
-                return chunk_fn(b_arr, lead_b, eff_chunk_size, blk_w)
+                out_b = chunk_fn(b_arr, lead_b, eff_chunk_size, blk_w)
+            return orient.from_canonical(out_b) if orient is not None else out_b
 
         return _grid_block_weighted
 
     def _grid_block_plain(blk: np.ndarray) -> np.ndarray:
         b_arr = np.asarray(blk)
+        if orient is not None:
+            b_arr = orient.to_canonical(b_arr)
         lead_b = b_arr.shape[: b_arr.ndim - n_horiz]
         with scoped_threads(num_threads):
-            return chunk_fn(b_arr, lead_b, eff_chunk_size)
+            out_b = chunk_fn(b_arr, lead_b, eff_chunk_size)
+        return orient.from_canonical(out_b) if orient is not None else out_b
 
     return _grid_block_plain
 
@@ -505,6 +513,7 @@ def _filter_data_array_gaussian(
     horizontal_dims, leading_dims = _extract_da_horiz_dims(obj, grid)
     target_dims = (*leading_dims, *horizontal_dims)
     transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
+    orient = _resolve_regular_grid_orient(transposed, horizontal_dims, grid)
     leading_shape = transposed.shape[: len(leading_dims)]
     nfields = 1 if not leading_shape else int(np.prod(leading_shape))
     if weights is not None and weights.ndim == 2:
@@ -540,6 +549,7 @@ def _filter_data_array_gaussian(
             work_dtype=work_dtype,
             num_threads=num_threads,
             weights=weights,
+            orient=orient,
         )
         stacked: Any = _lazy_map_tail(
             transposed.data,
@@ -548,7 +558,7 @@ def _filter_data_array_gaussian(
             out_dtype=work_dtype,
         )
     else:
-        vals = np.asarray(transposed.data)
+        vals = orient.to_canonical(np.asarray(transposed.data))
         mono_chunk_size = _resolve_eager_filter_chunk_size(
             vals,
             grid=grid,
@@ -561,11 +571,29 @@ def _filter_data_array_gaussian(
         )
         with scoped_threads(num_threads):
             stacked = chunk_fn(vals, leading_shape, mono_chunk_size)
+        stacked = orient.from_canonical(stacked)
 
     coords = _leading_coords(obj, leading_dims, drop_grid_mapping=not keep_attrs)
     tgt_hdims, tgt_hcoords = _target_horiz_coords(grid)
-    out_dims = tuple(leading_dims) + tgt_hdims
-    coords.update(tgt_hcoords)
+    if (
+        not grid.is_reduced
+        and len(horizontal_dims) == 2
+        and any(d in obj.coords for d in horizontal_dims)
+    ):
+        out_dims = tuple(leading_dims) + tuple(horizontal_dims)
+        for idx_h, d in enumerate(horizontal_dims):
+            if d in obj.coords:
+                coords[d] = getattr(obj.coords[d], "variable", obj.coords[d])
+            else:
+                tgt_val = tgt_hcoords[tgt_hdims[idx_h]]
+                coords[d] = (
+                    (d, tgt_val[1], tgt_val[2])
+                    if isinstance(tgt_val, tuple)
+                    else tgt_val
+                )
+    else:
+        out_dims = tuple(leading_dims) + tgt_hdims
+        coords.update(tgt_hcoords)
 
     if keep_attrs:
         attrs = dict(obj.attrs)
@@ -1462,10 +1490,24 @@ def level_specific_spectral_filter(
         transposed = (
             values if values.dims == target_dims else values.transpose(*target_dims)
         )
+        orient = _resolve_regular_grid_orient(
+            transposed, horizontal_dims, resolved_grid
+        )
         lvl_pos = len(other_dims)
         horiz_axis: int | tuple[int, ...] = -1 if resolved_grid.is_reduced else (-2, -1)
+        raw_in: Any = transposed.data
+        if not orient.is_identity:
+            if is_dask_array(raw_in):
+                raw_in = _lazy_map_tail(
+                    raw_in,
+                    n_tail=len(horizontal_dims),
+                    block_fn=lambda blk: orient.to_canonical(np.asarray(blk)),
+                    out_dtype=np.dtype(raw_in.dtype),
+                )
+            else:
+                raw_in = orient.to_canonical(np.asarray(raw_in))
         filtered = level_specific_spectral_filter(
-            transposed.data,
+            raw_in,
             grid=resolved_grid,
             ntrunc=ntrunc,
             profiles=profiles,
@@ -1481,6 +1523,16 @@ def level_specific_spectral_filter(
             missing_policy=missing_policy,
             num_threads=num_threads,
         )
+        if not orient.is_identity:
+            if is_dask_array(filtered):
+                filtered = _lazy_map_tail(
+                    filtered,
+                    n_tail=len(horizontal_dims),
+                    block_fn=lambda blk: orient.from_canonical(np.asarray(blk)),
+                    out_dtype=np.dtype(filtered.dtype),
+                )
+            else:
+                filtered = orient.from_canonical(np.asarray(filtered))
         xr = import_xarray()
         out_da = xr.DataArray(
             filtered,
