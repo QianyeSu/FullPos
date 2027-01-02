@@ -36,6 +36,7 @@ from .._grid_utils import (
     is_grid_mapping_coord,
 )
 from .._mask_validation import coerce_bool_mask
+from .._option_coercion import get_opt_float, get_opt_str
 from .._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
@@ -659,8 +660,8 @@ def grid_cell_areas(grid) -> np.ndarray:
         return np.asarray(
             fn(
                 int(spec["n"]),
-                layout=str(spec.get("layout", "equiangular")),
-                earth_radius=float(spec.get("earth_radius", 6_371_229.0)),
+                layout=get_opt_str(spec, "layout", "equiangular"),
+                earth_radius=get_opt_float(spec, "earth_radius", 6_371_229.0),
             ),
             dtype=np.float64,
         )

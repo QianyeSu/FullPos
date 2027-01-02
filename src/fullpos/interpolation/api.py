@@ -12,6 +12,7 @@ from .._grid_utils import (
     _infer_dataset_source_grid_fallback,
     _is_invalid_grid_metadata,
 )
+from .._option_coercion import get_opt_bool, get_opt_int
 from .._resource_budget import _validate_chunk_size_arg, scoped_threads
 from .._types import GridLike
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
@@ -97,7 +98,9 @@ def _extract_horiz_pass_kwargs(normalized: str, method_kwargs: dict) -> dict:
         normalized in {"average", "avg", "fpavg", "masked"}
         and "average_radius" in method_kwargs
     ):
-        out["average_radius"] = int(method_kwargs.pop("average_radius"))
+        avg_r = method_kwargs.pop("average_radius")
+        if avg_r is not None:
+            out["average_radius"] = int(avg_r)
     if (
         normalized
         in {
@@ -127,7 +130,9 @@ def _extract_horiz_pass_kwargs(normalized: str, method_kwargs: dict) -> dict:
     ):
         out["shape_preserving"] = bool(method_kwargs.pop("monotonic"))
     if "fallback_radius" in method_kwargs:
-        out["fallback_radius"] = int(method_kwargs.pop("fallback_radius"))
+        fb_r = method_kwargs.pop("fallback_radius")
+        if fb_r is not None:
+            out["fallback_radius"] = int(fb_r)
     if "source_mask" in method_kwargs:
         out["source_mask"] = method_kwargs.pop("source_mask")
     if "src_mask" in method_kwargs:
@@ -709,11 +714,19 @@ def _dispatch_healpix_route(
             or policy is not None
             or horiz_pass_kwargs.get("source_mask") is not None
             or horiz_pass_kwargs.get("target_mask") is not None
-            or int(horiz_pass_kwargs.get("fallback_radius", 0)) > 0
-            or bool(horiz_pass_kwargs.get("shape_preserving", False))
-            or int(horiz_pass_kwargs.get("average_radius", 1)) != 1
+            or get_opt_int(horiz_pass_kwargs, "fallback_radius", 0) > 0
+            or get_opt_bool(horiz_pass_kwargs, "shape_preserving", False)
+            or get_opt_int(horiz_pass_kwargs, "average_radius", 1) != 1
             or normalized not in _HEALPIX_FAST_METHODS
         )
+        clean_pass_kwargs = {
+            k: v
+            for k, v in horiz_pass_kwargs.items()
+            if not (
+                v is None
+                and k in {"fallback_radius", "average_radius", "shape_preserving"}
+            )
+        }
         if not src_is_hp and has_masked_or_higher_order:
             if is_xarray_mode:
                 return horizontal_interpolate(
@@ -731,7 +744,7 @@ def _dispatch_healpix_route(
                     skip_non_horizontal=skip_non_horizontal,
                     num_threads=num_threads,
                     _prepared_geom=_prepared_geom,
-                    **horiz_pass_kwargs,
+                    **clean_pass_kwargs,
                 )
             return horizontal_interpolate(
                 obj_or_values,
@@ -745,7 +758,7 @@ def _dispatch_healpix_route(
                 missing_policy=policy,
                 num_threads=num_threads,
                 _prepared_geom=_prepared_geom,
-                **horiz_pass_kwargs,
+                **clean_pass_kwargs,
             )
         if src_is_hp and missing_value is not None:
             raise FullposNotImplementedError(
@@ -767,7 +780,7 @@ def _dispatch_healpix_route(
                     variables=variables,
                     skip_non_horizontal=skip_non_horizontal,
                     num_threads=num_threads,
-                    **horiz_pass_kwargs,
+                    **clean_pass_kwargs,
                 )
             return healpix_interpolate(
                 obj_or_values,
@@ -779,7 +792,7 @@ def _dispatch_healpix_route(
                 axis=axis,
                 chunk_size=chunk_size,
                 num_threads=num_threads,
-                **horiz_pass_kwargs,
+                **clean_pass_kwargs,
             )
 
     eff_mv = missing_value if missing_value is not None else float("nan")
