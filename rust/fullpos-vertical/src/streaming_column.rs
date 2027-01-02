@@ -184,6 +184,13 @@ impl StoredBound {
         }
     }
 
+    fn matches_p_top(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::Scalar(v)) | (Self::Scalar(v), Self::None) => *v == 0.0,
+            _ => self.matches(other),
+        }
+    }
+
     fn memory_bytes(&self) -> u64 {
         match self {
             Self::PerColumn(v) => (v.len() as u64).saturating_mul(8),
@@ -4429,7 +4436,7 @@ impl MergeableAccumulator for StreamingColumnIntegralAccumulator {
             ));
         }
         if !coords_match(&self.coord, &other.coord)
-            || !self.p_top.matches(&other.p_top)
+            || !self.p_top.matches_p_top(&other.p_top)
             || !self.p_bottom.matches(&other.p_bottom)
             || self.ps_optional.as_deref().is_some() != other.ps_optional.as_deref().is_some()
             || matches!(
