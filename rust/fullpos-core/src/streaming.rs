@@ -1648,7 +1648,7 @@ pub fn ensure_stream_complete(
     };
     if ingested == 0 {
         return Err(FullposError::InvalidArgument(format!(
-            "{caller} called before ingesting any chunks ({remaining} level(s) remaining)"
+            "{caller} called before full column ingestion (no chunks ingested; {remaining} level(s) remaining)"
         )));
     }
     if remaining == 0 || (allow_early_exit && all_done) {
@@ -2254,6 +2254,11 @@ mod tests {
                     assert!(matches!(err, FullposError::InvalidArgument(_)));
                     let msg = err.to_string();
                     assert!(msg.contains("TestAcc::finalize"), "unexpected msg: {msg}");
+                    assert!(
+                        msg.contains("before full column ingestion"),
+                        "unexpected msg: {msg}"
+                    );
+                    assert!(msg.contains("no chunks ingested"), "unexpected msg: {msg}");
                     assert!(
                         msg.contains("6 level(s) remaining"),
                         "unexpected msg: {msg}"
