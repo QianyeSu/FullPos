@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import shlex
@@ -461,7 +462,7 @@ def test_build_local_commands_l1_python_targets_and_cpd() -> None:
             py_ver,
             "--no-incremental",
             "--cache-dir",
-            "/dev/null",
+            os.devnull,
             "src/fullpos",
             "tools",
         ]
@@ -802,3 +803,72 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
         in ci_text
     )
     assert 'python -B tools/verify_wheels.py "$WHL"' in ci_text
+
+
+def test_build_mypy_command_and_local_commands_use_dynamic_devnull(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fast_verify.os, "devnull", "nul")
+
+    cmd = fast_verify.build_mypy_command("3.10", py_exe="C:/Python312/python.exe")
+    assert cmd == [
+        "C:/Python312/python.exe",
+        "-B",
+        "-m",
+        "mypy",
+        "--config-file",
+        "pyproject.toml",
+        "--python-version",
+        "3.10",
+        "--no-incremental",
+        "--cache-dir",
+        "nul",
+        "src/fullpos",
+        "tools",
+    ]
+
+    plan = fast_verify.build_verification_plan(
+        ["src/fullpos/api.py"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    commands = fast_verify.build_local_commands(plan, base_ref="origin/main")
+    mypy_cmds = [c for c in commands if "mypy" in c]
+    assert len(mypy_cmds) == 2
+    for c in mypy_cmds:
+        cache_idx = c.index("--cache-dir")
+        assert c[cache_idx + 1] == "nul"
+
+
+def test_main_run_mypy_sets_bytecode_env_and_forwards_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fast_verify.os, "devnull", "nul")
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+
+    captured: dict[str, object] = {}
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        cwd: pathlib.Path,
+        env: dict[str, str],
+        check: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        captured["cwd"] = cwd
+        captured["env"] = env
+        captured["check"] = check
+        return subprocess.CompletedProcess(cmd, 3)
+
+    monkeypatch.setattr(fast_verify.subprocess, "run", _fake_run)
+
+    rc = fast_verify.main(["--run-mypy", "3.12"])
+    assert rc == 3
+    assert captured["cmd"] == fast_verify.build_mypy_command("3.12")
+    assert captured["cwd"] == fast_verify.REPO_ROOT
+    assert captured["check"] is False
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"

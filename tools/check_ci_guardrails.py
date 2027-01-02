@@ -27,6 +27,7 @@ else:
     yaml = _yaml
 
 sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 _TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
@@ -1801,6 +1802,158 @@ def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
     return errors
 
 
+PRE_COMMIT_ENV_RE = re.compile(r"(?:^|\s)env\s+")
+PRE_COMMIT_PYTHON3_RE = re.compile(r"\bpython3(?:\.\d+)?\b")
+PRE_COMMIT_REPO_RE = re.compile(r"^\s*-\s*repo:\s*(.+?)\s*$")
+PRE_COMMIT_ENTRY_RE = re.compile(r"^\s*entry:\s*(.+?)\s*$")
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return re.sub(r"\s+#.*$", "", value).strip()
+
+
+def _check_pre_commit_entry_portability(
+    entry: str, label: str, lineno: int, errors: list[str]
+) -> None:
+    if PRE_COMMIT_ENV_RE.search(entry):
+        errors.append(
+            f"non-portable Unix 'env' in local pre-commit hook: {label}:{lineno}: "
+            f"{entry} (set environment variables inside the Python entrypoint)"
+        )
+    if PRE_COMMIT_PYTHON3_RE.search(entry):
+        errors.append(
+            f"non-portable 'python3' in local pre-commit hook: {label}:{lineno}: "
+            f"{entry} (use 'python' for Windows compatibility)"
+        )
+    if "/dev/null" in entry:
+        errors.append(
+            f"non-portable '/dev/null' in local pre-commit hook: {label}:{lineno}: "
+            f"{entry} (resolve os.devnull inside Python)"
+        )
+
+
+def _check_pre_commit_portability_yaml(source: str, label: str) -> list[str] | None:
+    if yaml is None:
+        return None
+    try:
+        doc = yaml.compose(source, Loader=yaml.SafeLoader)
+    except Exception:
+        return None
+    if doc is None:
+        return []
+    if not isinstance(doc, yaml.MappingNode):
+        return None
+
+    def _mapping_get(node: Any, key_name: str) -> Any | None:
+        if not isinstance(node, yaml.MappingNode):
+            return None
+        for k_node, v_node in node.value:
+            if isinstance(k_node, yaml.ScalarNode) and k_node.value == key_name:
+                return v_node
+        return None
+
+    errors: list[str] = []
+    repos_node = _mapping_get(doc, "repos")
+    if not isinstance(repos_node, yaml.SequenceNode):
+        return errors
+    for repo_node in repos_node.value:
+        if not isinstance(repo_node, yaml.MappingNode):
+            continue
+        repo_val = _mapping_get(repo_node, "repo")
+        if (
+            not isinstance(repo_val, yaml.ScalarNode)
+            or repo_val.value.strip() != "local"
+        ):
+            continue
+        hooks_node = _mapping_get(repo_node, "hooks")
+        if not isinstance(hooks_node, yaml.SequenceNode):
+            continue
+        for hook_node in hooks_node.value:
+            entry_node = _mapping_get(hook_node, "entry")
+            if isinstance(entry_node, yaml.ScalarNode) and entry_node.value:
+                _check_pre_commit_entry_portability(
+                    entry_node.value.strip(),
+                    label,
+                    entry_node.start_mark.line + 1,
+                    errors,
+                )
+    return errors
+
+
+def _check_pre_commit_portability_fallback(source: str, label: str) -> list[str]:
+    errors: list[str] = []
+    in_local_repo = False
+    for lineno, line in enumerate(source.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        repo_match = PRE_COMMIT_REPO_RE.match(line)
+        if repo_match:
+            in_local_repo = _strip_yaml_scalar(repo_match.group(1)) == "local"
+            continue
+        if not in_local_repo:
+            continue
+        entry_match = PRE_COMMIT_ENTRY_RE.match(line)
+        if entry_match:
+            entry_val = _strip_yaml_scalar(entry_match.group(1))
+            _check_pre_commit_entry_portability(entry_val, label, lineno, errors)
+    return errors
+
+
+def check_pre_commit_portability_source(
+    source: str, label: str = ".pre-commit-config.yaml"
+) -> list[str]:
+    """Check local hooks in .pre-commit-config.yaml for POSIX-only env, python3, or /dev/null."""
+    yaml_errors = _check_pre_commit_portability_yaml(source, label)
+    if yaml_errors is not None:
+        return yaml_errors
+    return _check_pre_commit_portability_fallback(source, label)
+
+
+def check_fast_verify_portability_source(
+    source: str, label: str = "tools/fast_verify.py"
+) -> list[str]:
+    """Check tools/fast_verify.py for hardcoded '/dev/null' string literals."""
+    errors: list[str] = []
+    try:
+        tree = ast.parse(source, filename=label)
+    except SyntaxError:
+        return errors
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if "/dev/null" in node.value:
+                errors.append(
+                    f"non-portable '/dev/null' literal in {label}:{node.lineno}: "
+                    "use os.devnull for cross-platform portability"
+                )
+    return errors
+
+
+def scan_local_tooling_portability(root: pathlib.Path) -> list[str]:
+    """Fail if local pre-commit hooks or tools/fast_verify.py embed POSIX-only commands/paths."""
+    errors: list[str] = []
+    pre_commit = root / ".pre-commit-config.yaml"
+    if pre_commit.is_file():
+        errors.extend(
+            check_pre_commit_portability_source(
+                pre_commit.read_text(encoding="utf-8"),
+                pre_commit.relative_to(root).as_posix(),
+            )
+        )
+    fast_verify_path = root / "tools" / "fast_verify.py"
+    if fast_verify_path.is_file():
+        errors.extend(
+            check_fast_verify_portability_source(
+                fast_verify_path.read_text(encoding="utf-8"),
+                fast_verify_path.relative_to(root).as_posix(),
+            )
+        )
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1815,6 +1968,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_golden_fixtures(root))
     errors.extend(scan_workflow_supply_chain(root))
     errors.extend(scan_dockerfile_supply_chain(root))
+    errors.extend(scan_local_tooling_portability(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
         errors.extend(scan_new_undocumented_exports(root, base_ref))
