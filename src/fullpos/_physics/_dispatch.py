@@ -2127,9 +2127,7 @@ def run_column_streamed(
                         "dtype": raw_arr.dtype,
                     },
                 )()
-                if auto_stream is not False and (
-                    not should_stream or v_chunk_explicit is None
-                ):
+                if auto_stream is not False:
                     np_lead_chunks = resolve_leading_slab_chunks(
                         np_plan_obj,
                         exclude_dims=(vdim,),
@@ -2139,6 +2137,8 @@ def run_column_streamed(
                         itemsize=eff_itemsize,
                         vertical_streaming_supported=allow_vertical_stream,
                         explicit_chunks=explicit_np_lead,
+                        budget=budget,
+                        force_stream=bool(auto_stream is True and not should_stream),
                     )
                 selections = list(
                     leading_chunk_selections(

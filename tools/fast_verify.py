@@ -181,7 +181,7 @@ def _format_rust_test_args(rust_crates: tuple[str, ...]) -> str:
 
 
 def _normalize_path(raw: str) -> str:
-    norm = raw.strip()
+    norm = raw.strip().replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
     return norm.lstrip("/")

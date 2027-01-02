@@ -3243,6 +3243,15 @@ def sample_trajectories(
                 sp_obj = cand_sp
                 sp_has_time = True
 
+        resolve_leading_chunks_arg(chunks, ref.dims, label="input")
+        slice_chunks: Any
+        if isinstance(chunks, Mapping):
+            slice_chunks = {
+                k: v for k, v in chunks.items() if str(k) != str(time_dim)
+            } or None
+        else:
+            slice_chunks = chunks
+
         if is_dataset(data):
             assert selected is not None
             keep_vars = list(selected)
@@ -3281,7 +3290,7 @@ def sample_trajectories(
                     source_pl=source_pl,
                     hybrid_coefficients=hybrid_coefficients,
                     surface_pressure=None,
-                    chunks=chunks,
+                    chunks=slice_chunks,
                     chunk_size=chunk_size,
                     max_mem=None,
                     num_threads=None,
@@ -3388,7 +3397,7 @@ def sample_trajectories(
                     source_pl=source_pl,
                     hybrid_coefficients=hybrid_coefficients,
                     surface_pressure=None,
-                    chunks=chunks,
+                    chunks=slice_chunks,
                     chunk_size=chunk_size,
                     max_mem=None,
                     num_threads=None,

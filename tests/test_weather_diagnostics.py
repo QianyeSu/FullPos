@@ -823,3 +823,399 @@ def test_weather_planner_autostream_ptype_and_scalar_gust_parity() -> None:
         auto_stream=True,
     )
     np.testing.assert_allclose(g_scalar_np, g_ref, rtol=1e-12, atol=1e-12)
+
+
+def test_weather_align_labeled_obj_subsets_coords_errors_and_dask_laziness() -> None:
+    """_align_labeled_obj aligns subsets & 1D coords lazily and rejects mismatched dims/labels."""
+    dask_array = pytest.importorskip("dask.array")
+    xr = pytest.importorskip("xarray")
+    from fullpos._vertical.weather import _align_labeled_obj
+
+    levels = np.array([500.0, 700.0, 850.0, 1000.0], dtype=np.float64)
+    lats = np.array([60.0, 30.0, 0.0, -30.0], dtype=np.float64)
+    lons = np.array([0.0, 90.0, 180.0, 270.0], dtype=np.float64)
+    tpl_vals = np.arange(4 * 4 * 4, dtype=np.float64).reshape(4, 4, 4)
+    tpl = xr.DataArray(
+        tpl_vals,
+        dims=("level", "lat", "lon"),
+        coords={"level": levels, "lat": lats, "lon": lons},
+    )
+    t_dims = ("level", "lat", "lon")
+
+    # Fast-path preservation for None, scalars, raw NumPy arrays, and already-aligned DataArray.
+    assert _align_labeled_obj(None, t_dims, "level", template=tpl) is None
+    np.testing.assert_array_equal(
+        _align_labeled_obj(3.5, t_dims, "level", template=tpl), np.asarray(3.5)
+    )
+    raw = np.ones((4, 4), dtype=np.float64)
+    np.testing.assert_array_equal(
+        _align_labeled_obj(raw, t_dims, "level", template=tpl), raw
+    )
+    assert _align_labeled_obj(tpl, t_dims, "level", template=tpl) is tpl
+
+    # Vertical-containing subset ('lat', 'level') with reversed level & permuted lat.
+    sub_ref = np.arange(16, dtype=np.float64).reshape(4, 4)
+    lat_perm = [2, 0, 3, 1]
+    sub_mis = xr.DataArray(
+        sub_ref[::-1, lat_perm].T,
+        dims=("lat", "level"),
+        coords={"lat": lats[lat_perm], "level": levels[::-1]},
+    )
+    sub_aligned = _align_labeled_obj(sub_mis, t_dims, "level", template=tpl)
+    assert sub_aligned.dims == ("level", "lat")
+    np.testing.assert_array_equal(sub_aligned.values, sub_ref)
+    np.testing.assert_array_equal(sub_aligned.coords["level"].values, levels)
+    np.testing.assert_array_equal(sub_aligned.coords["lat"].values, lats)
+
+    # Dask laziness preserved across reversed + multi-axis permuted coordinates.
+    lon_perm = [3, 1, 0, 2]
+    dask_mis = xr.DataArray(
+        dask_array.from_array(
+            tpl_vals[::-1][:, lat_perm][:, :, lon_perm], chunks=(2, 2, 2)
+        ),
+        dims=("level", "lat", "lon"),
+        coords={
+            "level": levels[::-1],
+            "lat": lats[lat_perm],
+            "lon": lons[lon_perm],
+        },
+    )
+    dask_aligned = _align_labeled_obj(dask_mis, t_dims, "level", template=tpl)
+    assert hasattr(dask_aligned.data, "chunks")
+    np.testing.assert_array_equal(dask_aligned.compute().values, tpl_vals)
+
+    # Unrecognized square-grid dims ('y', 'x') must raise ValueError.
+    bad_dims = xr.DataArray(np.ones((4, 4)), dims=("y", "x"))
+    with pytest.raises(ValueError, match="incompatible with template dims"):
+        _align_labeled_obj(bad_dims, t_dims, "level", template=tpl)
+
+    # Mismatched coordinate label sets must raise ValueError.
+    bad_labels = xr.DataArray(
+        np.ones((4, 4)),
+        dims=("lat", "lon"),
+        coords={"lat": np.array([60.0, 30.0, 0.0, -45.0]), "lon": lons},
+    )
+    with pytest.raises(ValueError, match="labels do not match template"):
+        _align_labeled_obj(bad_labels, t_dims, "level", template=tpl)
+
+    # Duplicate coordinate labels when reindexing is needed must raise ValueError.
+    dup_labels = xr.DataArray(
+        np.ones((4, 4)),
+        dims=("lat", "lon"),
+        coords={"lat": np.array([60.0, 60.0, 0.0, -30.0]), "lon": lons},
+    )
+    with pytest.raises(ValueError, match="duplicate labels"):
+        _align_labeled_obj(dup_labels, t_dims, "level", template=tpl)
+
+    # Coordinate-less auxiliary DataArrays fall back to dimension-size validation.
+    no_coord_ok = xr.DataArray(np.ones((4, 4)), dims=("lon", "lat"))
+    ok_aligned = _align_labeled_obj(no_coord_ok, t_dims, "level", template=tpl)
+    assert ok_aligned.dims == ("lat", "lon")
+
+    no_coord_bad_len = xr.DataArray(np.ones((3, 4)), dims=("lat", "lon"))
+    with pytest.raises(ValueError, match="has length 3, expected 4"):
+        _align_labeled_obj(no_coord_bad_len, t_dims, "level", template=tpl)
+
+
+def test_diagnose_freezing_level_aligns_reversed_aux_coords_and_rejects_bad_dims() -> (
+    None
+):
+    """diagnose_freezing_level aligns reversed level/lat aux coords and rejects ('y', 'x')."""
+    xr = pytest.importorskip("xarray")
+
+    levels = np.array([500.0, 700.0, 850.0, 1000.0], dtype=np.float64)
+    lats = np.array([60.0, 30.0, 0.0], dtype=np.float64)
+    lons = np.array([0.0, 90.0, 180.0], dtype=np.float64)
+
+    # Distinct freezing heights across latitudes.
+    t_col = np.array([258.0, 268.0, 276.0, 286.0], dtype=np.float64)
+    lat_offset = np.array([-4.0, 0.0, 6.0], dtype=np.float64)
+    t_vals = (
+        t_col[:, None, None]
+        + lat_offset[None, :, None]
+        + np.zeros((1, 1, 3), dtype=np.float64)
+    )
+    z_col = np.array([5500.0, 3000.0, 1500.0, 100.0], dtype=np.float64)
+    z_vals = np.broadcast_to(z_col[:, None, None], (4, 3, 3)).copy()
+    z_vals[:, 2, :] += 400.0
+    zs_vals = np.array(
+        [[50.0, 50.0, 50.0], [200.0, 200.0, 200.0], [600.0, 600.0, 600.0]],
+        dtype=np.float64,
+    )
+
+    t_da = xr.DataArray(
+        t_vals,
+        dims=("level", "lat", "lon"),
+        coords={"level": levels, "lat": lats, "lon": lons},
+    )
+    z_da = xr.DataArray(
+        z_vals,
+        dims=("level", "lat", "lon"),
+        coords={"level": levels, "lat": lats, "lon": lons},
+    )
+    zs_da = xr.DataArray(
+        zs_vals,
+        dims=("lat", "lon"),
+        coords={"lat": lats, "lon": lons},
+    )
+    p_da = xr.DataArray(
+        levels * 100.0,
+        dims=("level",),
+        coords={"level": levels},
+        attrs={"units": "Pa"},
+    )
+
+    ref = diagnose_freezing_level(
+        t_da, pressure=p_da, geopotential_height=z_da, z_sfc=zs_da
+    )
+
+    z_rev = z_da.isel(level=slice(None, None, -1), lat=slice(None, None, -1))
+    zs_rev = zs_da.isel(lat=slice(None, None, -1))
+    p_rev = p_da.isel(level=slice(None, None, -1))
+    got = diagnose_freezing_level(
+        t_da, pressure=p_rev, geopotential_height=z_rev, z_sfc=zs_rev
+    )
+
+    for var in ("height", "height_above_orography", "pressure"):
+        np.testing.assert_allclose(got[var].values, ref[var].values, rtol=1e-12)
+
+    zs_bad_dims = xr.DataArray(zs_vals, dims=("y", "x"))
+    with pytest.raises(ValueError, match="incompatible with template dims"):
+        diagnose_freezing_level(
+            t_da, pressure=p_da, geopotential_height=z_da, z_sfc=zs_bad_dims
+        )
+
+
+def test_diagnose_precipitation_type_aligns_reversed_aux_coords_and_rejects_bad_dims() -> (
+    None
+):
+    """diagnose_precipitation_type aligns reversed level/lat aux coords instead of flipping ptype."""
+    xr = pytest.importorskip("xarray")
+
+    levels = np.array([500.0, 700.0, 850.0, 1000.0], dtype=np.float64)
+    lats = np.array([60.0, 30.0, 0.0], dtype=np.float64)
+    lons = np.array([0.0, 90.0, 180.0], dtype=np.float64)
+
+    # Lat 0 (60N): cold snow profile; Lat 2 (0N): warm rain profile.
+    t_vals = np.empty((4, 3, 3), dtype=np.float64)
+    t_vals[:, 0, :] = np.array([250.0, 260.0, 268.0, 270.0])[:, None]
+    t_vals[:, 1, :] = np.array([256.0, 266.0, 274.5, 274.0])[:, None]
+    t_vals[:, 2, :] = np.array([262.0, 274.0, 282.0, 290.0])[:, None]
+
+    q_vals = np.empty((4, 3, 3), dtype=np.float64)
+    q_vals[:, 0, :] = 1.0e-4
+    q_vals[:, 1, :] = 1.0e-4  # dry low level -> evaporative cooling to snow
+    q_vals[:, 2, :] = 1.2e-2  # moist warm -> rain
+
+    ts_vals = np.array(
+        [[269.0, 269.0, 269.0], [274.0, 274.0, 274.0], [291.0, 291.0, 291.0]],
+        dtype=np.float64,
+    )
+    pr_vals = np.array(
+        [[1.0e-3, 1.0e-3, 1.0e-3], [1.0e-3, 1.0e-3, 1.0e-3], [0.0, 1.0e-3, 1.0e-3]],
+        dtype=np.float64,
+    )
+
+    t_da = xr.DataArray(
+        t_vals,
+        dims=("level", "lat", "lon"),
+        coords={"level": levels, "lat": lats, "lon": lons},
+    )
+    q_da = xr.DataArray(
+        q_vals,
+        dims=("level", "lat", "lon"),
+        coords={"level": levels, "lat": lats, "lon": lons},
+    )
+    ts_da = xr.DataArray(
+        ts_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons}
+    )
+    pr_da = xr.DataArray(
+        pr_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons}
+    )
+    p_da = xr.DataArray(
+        levels * 100.0,
+        dims=("level",),
+        coords={"level": levels},
+        attrs={"units": "Pa"},
+    )
+
+    ref = diagnose_precipitation_type(
+        t_da,
+        pressure=p_da,
+        specific_humidity=q_da,
+        t_sfc=ts_da,
+        precip=pr_da,
+        use_wet_bulb=True,
+    )
+    got = diagnose_precipitation_type(
+        t_da,
+        pressure=p_da.isel(level=slice(None, None, -1)),
+        specific_humidity=q_da.isel(
+            level=slice(None, None, -1), lat=slice(None, None, -1)
+        ),
+        t_sfc=ts_da.isel(lat=slice(None, None, -1)),
+        precip=pr_da.isel(lat=slice(None, None, -1)),
+        use_wet_bulb=True,
+    )
+    np.testing.assert_array_equal(got.values, ref.values)
+
+    pr_bad_dims = xr.DataArray(pr_vals, dims=("y", "x"))
+    with pytest.raises(ValueError, match="incompatible with template dims"):
+        diagnose_precipitation_type(
+            t_da, pressure=p_da, precip=pr_bad_dims, use_wet_bulb=False
+        )
+
+
+def test_diagnose_wind_gust_aligns_reversed_aux_coords_and_rejects_bad_dims() -> None:
+    """diagnose_wind_gust aligns reversed lat/level aux coords in 2D and 3D modes and rejects bad dims."""
+    xr = pytest.importorskip("xarray")
+
+    lats = np.array([60.0, 30.0, 0.0], dtype=np.float64)
+    lons = np.array([0.0, 90.0, 180.0], dtype=np.float64)
+
+    u10_vals = np.array(
+        [[2.0, 2.5, 3.0], [8.0, 8.5, 9.0], [16.0, 17.0, 18.0]], dtype=np.float64
+    )
+    v10_vals = np.array(
+        [[1.0, 1.0, 1.0], [4.0, 4.0, 4.0], [10.0, 10.0, 10.0]], dtype=np.float64
+    )
+    u850_vals = u10_vals * 1.8
+    v850_vals = v10_vals * 1.5
+    u950_vals = u10_vals * 1.3
+    v950_vals = v10_vals * 1.2
+
+    u10_da = xr.DataArray(
+        u10_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons}
+    )
+    v10_da = xr.DataArray(
+        v10_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons}
+    )
+    u850_da = xr.DataArray(
+        u850_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons}
+    )
+    v850_da = xr.DataArray(
+        v850_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons}
+    )
+    u950_da = xr.DataArray(
+        u950_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons}
+    )
+    v950_da = xr.DataArray(
+        v950_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons}
+    )
+
+    ref_2d = diagnose_wind_gust(
+        u10_da,
+        v10_da,
+        u850=u850_da,
+        v850=v850_da,
+        u950=u950_da,
+        v950=v950_da,
+    )
+    got_2d = diagnose_wind_gust(
+        u10_da,
+        v10_da.isel(lat=slice(None, None, -1)),
+        u850=u850_da.isel(lat=slice(None, None, -1)),
+        v850=v850_da.isel(lat=slice(None, None, -1)),
+        u950=u950_da.isel(lat=slice(None, None, -1)),
+        v950=v950_da.isel(lat=slice(None, None, -1)),
+    )
+    np.testing.assert_allclose(got_2d.values, ref_2d.values, rtol=1e-12, atol=1e-12)
+
+    v10_bad_dims = xr.DataArray(v10_vals, dims=("y", "x"))
+    with pytest.raises(ValueError, match="incompatible with template dims"):
+        diagnose_wind_gust(u10_da, v10_bad_dims)
+
+    # 3D hybrid wind gust with reversed level and lat on auxiliary fields.
+    nlev = 4
+    levels = np.arange(1, nlev + 1, dtype=np.float64)
+    ak = np.zeros(nlev + 1, dtype=np.float64)
+    bk = np.linspace(0.5, 1.0, nlev + 1, dtype=np.float64)
+    u3d_vals = (
+        np.broadcast_to(u10_vals[None, :, :], (nlev, 3, 3)).copy()
+        * np.array([2.2, 1.8, 1.4, 1.1])[:, None, None]
+    )
+    v3d_vals = (
+        np.broadcast_to(v10_vals[None, :, :], (nlev, 3, 3)).copy()
+        * np.array([2.0, 1.6, 1.3, 1.0])[:, None, None]
+    )
+    sp_vals = np.array(
+        [
+            [98000.0, 99000.0, 100000.0],
+            [100500.0, 101000.0, 101200.0],
+            [101500.0, 101800.0, 102000.0],
+        ],
+        dtype=np.float64,
+    )
+
+    u3d_da = xr.DataArray(
+        u3d_vals,
+        dims=("hybrid", "lat", "lon"),
+        coords={"hybrid": levels, "lat": lats, "lon": lons},
+    )
+    v3d_da = xr.DataArray(
+        v3d_vals,
+        dims=("hybrid", "lat", "lon"),
+        coords={"hybrid": levels, "lat": lats, "lon": lons},
+    )
+    sp_da = xr.DataArray(
+        sp_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons}
+    )
+
+    ref_3d = diagnose_wind_gust(
+        u10_da, v10_da, u=u3d_da, v=v3d_da, ak=ak, bk=bk, surface_pressure=sp_da
+    )
+    got_3d = diagnose_wind_gust(
+        u10_da.isel(lat=slice(None, None, -1)),
+        v10_da.isel(lat=slice(None, None, -1)),
+        u=u3d_da,
+        v=v3d_da.isel(hybrid=slice(None, None, -1), lat=slice(None, None, -1)),
+        ak=ak,
+        bk=bk,
+        surface_pressure=sp_da.isel(lat=slice(None, None, -1)),
+    )
+    np.testing.assert_allclose(got_3d.values, ref_3d.values, rtol=1e-12, atol=1e-12)
+
+
+def test_diagnose_cloud_base_aligns_reversed_aux_coords() -> None:
+    """diagnose_cloud_base aligns reversed level and lat coordinates on height and z_sfc."""
+    xr = pytest.importorskip("xarray")
+
+    levels = np.array([500.0, 700.0, 850.0, 1000.0], dtype=np.float64)
+    lats = np.array([60.0, 30.0, 0.0], dtype=np.float64)
+    lons = np.array([0.0, 90.0, 180.0], dtype=np.float64)
+
+    cc_vals = np.zeros((4, 3, 3), dtype=np.float64)
+    cc_vals[2, 0, :] = 0.8
+    cc_vals[1, 1, :] = 0.9
+    cc_vals[3, 2, :] = 0.7
+
+    h_col = np.array([5500.0, 3000.0, 1500.0, 300.0], dtype=np.float64)
+    h_vals = np.broadcast_to(h_col[:, None, None], (4, 3, 3)).copy()
+    h_vals[:, 2, :] += 250.0
+    zs_vals = np.array(
+        [[50.0, 50.0, 50.0], [150.0, 150.0, 150.0], [200.0, 200.0, 200.0]],
+        dtype=np.float64,
+    )
+
+    cc_da = xr.DataArray(
+        cc_vals,
+        dims=("level", "lat", "lon"),
+        coords={"level": levels, "lat": lats, "lon": lons},
+    )
+    h_da = xr.DataArray(
+        h_vals,
+        dims=("level", "lat", "lon"),
+        coords={"level": levels, "lat": lats, "lon": lons},
+    )
+    zs_da = xr.DataArray(
+        zs_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons}
+    )
+
+    ref = diagnose_cloud_base(cc_da, height=h_da, z_sfc=zs_da)
+    got = diagnose_cloud_base(
+        cc_da,
+        height=h_da.isel(level=slice(None, None, -1), lat=slice(None, None, -1)),
+        z_sfc=zs_da.isel(lat=slice(None, None, -1)),
+    )
+    for var in ("cloud_base", "ceiling", "cloud_base_above_orography"):
+        np.testing.assert_allclose(got[var].values, ref[var].values, rtol=1e-12)

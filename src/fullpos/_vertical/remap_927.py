@@ -37,6 +37,9 @@ from ..metadata import (
 )
 from ..native import add_native_runtime_dir
 from ._common import (
+    align_nd_da_canonical,
+    align_shared_1d_coords,
+    align_surface_da_canonical,
     normalize_pressure_input,
     normalize_surface_pressure_to_pa,
     pressure_array_in_pa,
@@ -129,6 +132,100 @@ def _scale_orography_to_geopotential(
     if not orography_is_geopotential:
         arr = arr * g_val
     return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _extract_ref_da_dims(
+    ref_da: Any,
+    axis: int,
+) -> tuple[tuple[str, ...], tuple[str, ...], str, tuple[str, ...]]:
+    """Extract ``(dims, outer_dims, v_dim, inner_dims)`` from a reference DataArray."""
+    ndim = ref_da.ndim
+    if ndim == 0:
+        raise ValueError("input array must be at least 1D")
+    norm_axis = axis + ndim if axis < 0 else axis
+    if norm_axis < 0 or norm_axis >= ndim:
+        raise ValueError(f"axis {axis} is out of bounds for array of dimension {ndim}")
+    t_dims = tuple(str(d) for d in ref_da.dims)
+    return (
+        t_dims,
+        t_dims[:norm_axis],
+        t_dims[norm_axis],
+        t_dims[norm_axis + 1 :],
+    )
+
+
+def _align_nd_field_to_ref(
+    val: Any,
+    ref_da: Any,
+    t_dims: tuple[str, ...],
+    *,
+    label: str,
+) -> Any:
+    """Align a labeled N-D DataArray field to ``ref_da`` dimensions and coordinates."""
+    if val is None or not is_dataarray(val):
+        return val
+    val_dims = tuple(str(d) for d in val.dims)
+    if len(val_dims) != len(t_dims) or set(val_dims) != set(t_dims):
+        raise ValueError(f"{label} dims {val.dims} must match t dims {t_dims}")
+    if val_dims != t_dims:
+        val = val.transpose(*t_dims)
+    return align_shared_1d_coords(val, ref_da, t_dims, label=label, ref_label="t")
+
+
+def _align_surface_field_to_ref(
+    val: Any,
+    ref_da: Any,
+    non_v_dims: tuple[str, ...],
+    *,
+    ncol: int,
+    label: str,
+) -> Any:
+    """Align a labeled surface DataArray to ``ref_da`` non-vertical dimensions and coordinates."""
+    if val is None or not is_dataarray(val):
+        return val
+    val_dims = tuple(str(d) for d in val.dims)
+    if len(val_dims) == 1 and len(non_v_dims) > 1:
+        if val.size == ncol and val_dims[0] in non_v_dims:
+            return align_shared_1d_coords(
+                val, ref_da, val_dims, label=label, ref_label="t"
+            )
+        return val
+    if len(val_dims) != len(non_v_dims) or set(val_dims) != set(non_v_dims):
+        raise ValueError(
+            f"{label} dims {val.dims} must match t non-vertical dims {non_v_dims}"
+        )
+    if val_dims != non_v_dims:
+        val = val.transpose(*non_v_dims)
+    return align_shared_1d_coords(val, ref_da, non_v_dims, label=label, ref_label="t")
+
+
+def _align_targets_to_ref(
+    val: Any,
+    ref_da: Any,
+    outer_dims: tuple[str, ...],
+    inner_dims: tuple[str, ...],
+    *,
+    label: str = "targets",
+) -> Any:
+    """Align a labeled N-D target-pressure DataArray to ``ref_da`` non-vertical dims and coords."""
+    if val is None or not is_dataarray(val) or val.ndim <= 1:
+        return val
+    non_v_dims = outer_dims + inner_dims
+    val_dims = tuple(str(d) for d in val.dims)
+    if len(val_dims) != len(non_v_dims) + 1:
+        raise ValueError(
+            f"{label} dims {val.dims} must have {len(non_v_dims) + 1} dimensions "
+            f"matching t non-vertical dims {non_v_dims}"
+        )
+    if any(d not in val_dims for d in non_v_dims):
+        raise ValueError(
+            f"{label} dims {val.dims} must include t non-vertical dims {non_v_dims}"
+        )
+    tgt_v_dim = next(d for d in val_dims if d not in non_v_dims)
+    target_order = (*outer_dims, tgt_v_dim, *inner_dims)
+    if val_dims != target_order:
+        val = val.transpose(*target_order)
+    return align_shared_1d_coords(val, ref_da, non_v_dims, label=label, ref_label="t")
 
 
 def _extract_hybrid_ab(
@@ -602,11 +699,115 @@ def apache_pressure_interpolate(
         else normalize_pressure_input(targets, dim_name="targets")
     )
 
-    t_arr = np.asarray(t_si)
-    u_arr = None if u is None else np.asarray(u)
-    v_arr = None if v is None else np.asarray(v)
+    if is_dataarray(t_si):
+        t_dims, outer_dims, _v_dim, inner_dims = _extract_ref_da_dims(t_si, axis)
+        non_v_dims = outer_dims + inner_dims
+        ncol_ref = _math_prod(int(t_si.sizes[d]) for d in non_v_dims)
+        u_aligned = _align_nd_field_to_ref(u, t_si, t_dims, label="u")
+        v_aligned = _align_nd_field_to_ref(v, t_si, t_dims, label="v")
+        q_si = _align_nd_field_to_ref(q_si, t_si, t_dims, label="q")
+        tr_aligned = (
+            None
+            if tracers is None
+            else [
+                _align_nd_field_to_ref(tr, t_si, t_dims, label=f"tracers[{idx}]")
+                for idx, tr in enumerate(tracers)
+            ]
+        )
+        ps_si = _align_surface_field_to_ref(
+            ps_si, t_si, non_v_dims, ncol=ncol_ref, label="ps"
+        )
+        eff_target_ps_si = _align_surface_field_to_ref(
+            eff_target_ps_si, t_si, non_v_dims, ncol=ncol_ref, label="target_ps"
+        )
+        source_orography_si = _align_surface_field_to_ref(
+            source_orography_si,
+            t_si,
+            non_v_dims,
+            ncol=ncol_ref,
+            label="source_orography",
+        )
+        target_orography_si = _align_surface_field_to_ref(
+            target_orography_si,
+            t_si,
+            non_v_dims,
+            ncol=ncol_ref,
+            label="target_orography",
+        )
+        pts1_si = _align_surface_field_to_ref(
+            pts1_si, t_si, non_v_dims, ncol=ncol_ref, label="pts1"
+        )
+        pts2_si = _align_surface_field_to_ref(
+            pts2_si, t_si, non_v_dims, ncol=ncol_ref, label="pts2"
+        )
+        targets_si = _align_targets_to_ref(
+            targets_si, t_si, outer_dims, inner_dims, label="targets"
+        )
+        t_arr = np.asarray(t_si)
+    else:
+        t_arr = np.asarray(t_si)
+        u_aligned = u
+        v_aligned = v
+        tr_aligned = None if tracers is None else list(tracers)
+        if t_arr.ndim >= 2:
+            norm_axis_pre = axis + t_arr.ndim if axis < 0 else axis
+            if 0 <= norm_axis_pre < t_arr.ndim:
+                other_shape_pre = (
+                    t_arr.shape[:norm_axis_pre] + t_arr.shape[norm_axis_pre + 1 :]
+                )
+                v_size_pre = t_arr.shape[norm_axis_pre]
+                u_aligned = align_nd_da_canonical(
+                    u_aligned,
+                    other_shape=other_shape_pre,
+                    norm_axis=norm_axis_pre,
+                    expected_v_size=v_size_pre,
+                )
+                v_aligned = align_nd_da_canonical(
+                    v_aligned,
+                    other_shape=other_shape_pre,
+                    norm_axis=norm_axis_pre,
+                    expected_v_size=v_size_pre,
+                )
+                q_si = align_nd_da_canonical(
+                    q_si,
+                    other_shape=other_shape_pre,
+                    norm_axis=norm_axis_pre,
+                    expected_v_size=v_size_pre,
+                )
+                if tr_aligned is not None:
+                    tr_aligned = [
+                        align_nd_da_canonical(
+                            tr,
+                            other_shape=other_shape_pre,
+                            norm_axis=norm_axis_pre,
+                            expected_v_size=v_size_pre,
+                        )
+                        for tr in tr_aligned
+                    ]
+                ps_si = align_surface_da_canonical(ps_si, other_shape_pre)
+                eff_target_ps_si = align_surface_da_canonical(
+                    eff_target_ps_si, other_shape_pre
+                )
+                source_orography_si = align_surface_da_canonical(
+                    source_orography_si, other_shape_pre
+                )
+                target_orography_si = align_surface_da_canonical(
+                    target_orography_si, other_shape_pre
+                )
+                pts1_si = align_surface_da_canonical(pts1_si, other_shape_pre)
+                pts2_si = align_surface_da_canonical(pts2_si, other_shape_pre)
+                if is_dataarray(targets_si) and targets_si.ndim == t_arr.ndim:
+                    targets_si = align_nd_da_canonical(
+                        targets_si,
+                        other_shape=other_shape_pre,
+                        norm_axis=norm_axis_pre,
+                        expected_v_size=None,
+                    )
+
+    u_arr = None if u_aligned is None else np.asarray(u_aligned)
+    v_arr = None if v_aligned is None else np.asarray(v_aligned)
     q_arr = None if q_si is None else np.asarray(q_si)
-    tr_arrs = [] if tracers is None else [np.asarray(tr) for tr in tracers]
+    tr_arrs = [] if tr_aligned is None else [np.asarray(tr) for tr in tr_aligned]
 
     work_dtype = _resolve_work_dtype(t_arr, u_arr, v_arr, q_arr, extra=tr_arrs)
 

@@ -283,6 +283,7 @@ fn backend_info(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 pub(crate) fn clear_caches_internal(include_thread_pools: bool) {
     fullpos_horizontal::clear_caches();
     fullpos_spectral::clear_caches();
+    fullpos_core::clear_healpix_lut_cache();
     horizontal::clear_local_caches();
     if include_thread_pools {
         fullpos_core::clear_pool_cache();
@@ -300,7 +301,8 @@ fn clear_caches(include_thread_pools: bool) {
 #[pyfunction]
 fn cached_memory_bytes(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     let spectral_bytes = fullpos_spectral::cached_bytes();
-    let horizontal_bytes = fullpos_horizontal::cached_bytes();
+    let horizontal_bytes =
+        fullpos_horizontal::cached_bytes().saturating_add(fullpos_core::cached_healpix_lut_bytes());
     let total_bytes = spectral_bytes.saturating_add(horizontal_bytes);
     let dict = PyDict::new(py);
     dict.set_item("spectral_bytes", spectral_bytes)?;
