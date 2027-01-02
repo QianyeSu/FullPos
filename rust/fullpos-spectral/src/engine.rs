@@ -227,10 +227,12 @@ pub(crate) fn unpack_sym_asym_to_spec_m(
         if m == 0 {
             for k in 0..n_sym {
                 spec_m[f_off + 4 * k] = c_sym[(k, f)];
+                spec_m[f_off + 4 * k + 1] = 0.0_f64;
             }
             if let Some(ca) = c_asym {
                 for k in 0..n_asym {
                     spec_m[f_off + 2 * (2 * k + 1)] = ca[(k, f)];
+                    spec_m[f_off + 2 * (2 * k + 1) + 1] = 0.0_f64;
                 }
             }
         } else {
@@ -3032,6 +3034,15 @@ impl SpectralPlan {
             ))
         })?;
 
+        if !matches!(
+            (vorticity, divergence),
+            (FloatSliceRef::F32(_), FloatSliceRef::F32(_))
+                | (FloatSliceRef::F64(_), FloatSliceRef::F64(_))
+        ) {
+            return Err(FullposError::InvalidArgument(
+                "vorticity and divergence must share matching float precision".to_string(),
+            ));
+        }
         if vorticity.len() != expected_spec || divergence.len() != expected_spec {
             return Err(FullposError::dim_mismatch(
                 format!("{expected_spec} spectral values per vorticity/divergence"),
@@ -3140,6 +3151,15 @@ impl SpectralPlan {
             return Err(FullposError::dim_mismatch(
                 format!("{expected_scalar_gp} scalar grid points ({n_scalars} x {npoints})"),
                 format!("{} scalar grid points", out_scalars.len()),
+            ));
+        }
+        if !matches!(
+            (vorticity, divergence),
+            (FloatSliceRef::F32(_), FloatSliceRef::F32(_))
+                | (FloatSliceRef::F64(_), FloatSliceRef::F64(_))
+        ) {
+            return Err(FullposError::InvalidArgument(
+                "vorticity and divergence must share matching float precision".to_string(),
             ));
         }
         if vorticity.len() != expected_wind_spec || divergence.len() != expected_wind_spec {

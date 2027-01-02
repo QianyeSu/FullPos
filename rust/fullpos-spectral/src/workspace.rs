@@ -566,7 +566,8 @@ pub(crate) fn dispatch_pooled_ftinv(
     let nlat = grid.nlat;
     let ndgnh = plan.legendre.ndgnh;
     let npoints = grid.npoints;
-    let lat_tile = fullpos_core::runtime_config::ftinv_lat_tile().max(1);
+    let lat_tile = fullpos_core::runtime_config::ftinv_lat_tile()
+        .clamp(1, ndgnh.max(nlat.saturating_sub(ndgnh)).max(1));
     let total_fields = targets.len().saturating_mul(chunk_nfld);
     let use_par = fullpos_core::streaming::should_parallelize(total_fields.saturating_mul(npoints));
 
@@ -780,5 +781,76 @@ mod tests {
         );
         assert!(u_out.iter().all(|&x| x == 0.0));
         assert!(v_out.iter().all(|&x| x == 0.0));
+
+        // Reusing a single SpectralWorkspace across growing nfld and trunc must zero m=0 imag slots.
+        let mut ws_fit = SpectralWorkspace::new();
+        let gp1: Vec<f64> = (0..npoints).map(|i| ((i as f64) * 0.17).cos()).collect();
+        let mut sp1 = vec![f64::NAN; plan_t10.geometry.nspec2];
+        plan_t10
+            .fit_into_with_workspace(
+                FloatSliceRef::F64(&gp1),
+                1,
+                FloatSliceMut::F64(&mut sp1),
+                &mut ws_fit,
+            )
+            .unwrap();
+        let gp2: Vec<f64> = (0..2 * npoints)
+            .map(|i| ((i as f64) * 0.11).sin())
+            .collect();
+        let mut sp2 = vec![f64::NAN; 2 * plan_t10.geometry.nspec2];
+        plan_t10
+            .fit_into_with_workspace(
+                FloatSliceRef::F64(&gp2),
+                2,
+                FloatSliceMut::F64(&mut sp2),
+                &mut ws_fit,
+            )
+            .unwrap();
+        for f in 0..2 {
+            let off = f * plan_t10.geometry.nspec2;
+            for n in 0..=10 {
+                assert_eq!(
+                    sp2[off + 2 * n + 1].to_bits(),
+                    0.0_f64.to_bits(),
+                    "m=0 imag slot for field {f} degree {n} must be exact +0.0"
+                );
+            }
+        }
+
+        // Mixed vorticity/divergence precision returns Err instead of panicking.
+        let vor_f32 = vec![0.0_f32; plan_t10.geometry.nspec2];
+        let div_f64 = vec![0.0_f64; plan_t10.geometry.nspec2];
+        let mut u_chk = vec![0.0_f64; npoints];
+        let mut v_chk = vec![0.0_f64; npoints];
+        assert!(plan_t10
+            .vordiv_synthesis_into_with_workspace(
+                FloatSliceRef::F32(&vor_f32),
+                FloatSliceRef::F64(&div_f64),
+                1,
+                FloatSliceMut::F64(&mut u_chk),
+                FloatSliceMut::F64(&mut v_chk),
+                &mut ws,
+            )
+            .is_err());
+
+        // Extreme ftinv_lat_tile must clamp cleanly without capacity overflow.
+        let mut out_extreme = vec![0.0_f64; nfld * npoints];
+        with_runtime_config(
+            |cfg| cfg.ftinv_lat_tile = usize::MAX,
+            || {
+                plan_t10
+                    .synthesis_into_with_workspace(
+                        FloatSliceRef::F64(&coeffs),
+                        nfld,
+                        FloatSliceMut::F64(&mut out_extreme),
+                        &mut ws,
+                    )
+                    .unwrap();
+            },
+        );
+        assert_eq!(
+            out_extreme.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ref_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
     }
 }
