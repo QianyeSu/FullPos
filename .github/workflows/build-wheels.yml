@@ -304,13 +304,19 @@ jobs:
                 INTERPS+=("$py")
               done
               test "${#INTERPS[@]}" -gt 0
-              CARGO_PROFILE_DIST_STRIP=false /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              CARGO_PROFILE_DIST_STRIP=false /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
               chmod -R a+rX dist
               UNSTRIPPED_SO="$(find /tmp/cargo-target -maxdepth 3 -path '\''*/dist/lib_fullpos_rs.so'\'' -print -quit)"
               CP312_WHL="$(find dist -name '\''fullpos-*-cp312-*manylinux*.whl'\'' -print -quit)"
               test -n "$UNSTRIPPED_SO"
               test -n "$CP312_WHL"
-              /opt/python/cp312-cp312/bin/python -B tools/verify_wheels.py --elf-profile "$UNSTRIPPED_SO" --summary /tmp/elf-summary.md "$CP312_WHL"
+              for w in dist/*.whl; do
+                if [ "$w" = "$CP312_WHL" ]; then
+                  /opt/python/cp312-cp312/bin/python -B tools/verify_wheels.py --strip-wheel --elf-profile "$UNSTRIPPED_SO" --summary /tmp/elf-summary.md "$w"
+                else
+                  /opt/python/cp312-cp312/bin/python -B tools/verify_wheels.py --strip-wheel "$w"
+                fi
+              done
               for dir in /tmp/cargo-target/dist /tmp/cargo-target/dist/deps /tmp/cargo-target/dist/.fingerprint; do
                 if [ -d "$dir" ]; then
                   rm -rf "$dir"/fullpos-* "$dir"/libfullpos_* "$dir"/*_fullpos_rs*
@@ -498,13 +504,19 @@ jobs:
                 INTERPS+=("$py")
               done
               test "${#INTERPS[@]}" -gt 0
-              CARGO_PROFILE_DIST_STRIP=false /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              CARGO_PROFILE_DIST_STRIP=false /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
               chmod -R a+rX dist
               UNSTRIPPED_SO="$(find /tmp/cargo-target -maxdepth 3 -path '\''*/dist/lib_fullpos_rs.so'\'' -print -quit)"
               CP312_WHL="$(find dist -name '\''fullpos-*-cp312-*manylinux*.whl'\'' -print -quit)"
               test -n "$UNSTRIPPED_SO"
               test -n "$CP312_WHL"
-              /opt/python/cp312-cp312/bin/python -B tools/verify_wheels.py --elf-profile "$UNSTRIPPED_SO" --summary /tmp/elf-summary.md "$CP312_WHL"
+              for w in dist/*.whl; do
+                if [ "$w" = "$CP312_WHL" ]; then
+                  /opt/python/cp312-cp312/bin/python -B tools/verify_wheels.py --strip-wheel --elf-profile "$UNSTRIPPED_SO" --summary /tmp/elf-summary.md "$w"
+                else
+                  /opt/python/cp312-cp312/bin/python -B tools/verify_wheels.py --strip-wheel "$w"
+                fi
+              done
               for dir in /tmp/cargo-target/dist /tmp/cargo-target/dist/deps /tmp/cargo-target/dist/.fingerprint; do
                 if [ -d "$dir" ]; then
                   rm -rf "$dir"/fullpos-* "$dir"/libfullpos_* "$dir"/*_fullpos_rs*

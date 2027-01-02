@@ -4,11 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
 import fnmatch
+import hashlib
+import io
+import os
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import zipfile
 from collections.abc import Sequence
 
@@ -497,6 +503,106 @@ def profile_elf_binary(
     )
 
 
+def _record_digest(data: bytes) -> tuple[str, str]:
+    digest = (
+        base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    return f"sha256={digest}", str(len(data))
+
+
+def strip_wheel_shared_objects(
+    whl_path: pathlib.Path, *, strip_cmd: str = "strip"
+) -> tuple[int, list[str]]:
+    """Strip ELF `.so` members inside a wheel and update `dist-info/RECORD` atomically."""
+    if not whl_path.is_file():
+        return 0, [f"Wheel does not exist: {whl_path}"]
+    errors: list[str] = []
+    stripped_count = 0
+    replaced_data: dict[str, bytes] = {}
+    record_name: str | None = None
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = pathlib.Path(tmp_dir)
+        with zipfile.ZipFile(whl_path, "r") as zf:
+            infos = zf.infolist()
+            for info in infos:
+                pure = pathlib.PurePosixPath(info.filename)
+                if (
+                    len(pure.parts) == 2
+                    and pure.parts[0].endswith(".dist-info")
+                    and pure.parts[1] == "RECORD"
+                ):
+                    record_name = info.filename
+                if not info.filename.endswith(".so"):
+                    continue
+                so_tmp = tmp_root / f"member_{stripped_count}.so"
+                so_tmp.write_bytes(zf.read(info.filename))
+                try:
+                    proc = subprocess.run(
+                        [strip_cmd, "--strip-all", str(so_tmp)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                except FileNotFoundError:
+                    return 0, [f"`{strip_cmd}` command not found for --strip-wheel"]
+                if proc.returncode != 0:
+                    return 0, [
+                        f"`{strip_cmd} --strip-all` failed on {info.filename} "
+                        f"({proc.returncode}): {proc.stderr.strip()}"
+                    ]
+                replaced_data[info.filename] = so_tmp.read_bytes()
+                stripped_count += 1
+
+            if stripped_count == 0:
+                return 0, [f"No .so members found to strip in {whl_path.name}"]
+            if record_name is None:
+                return 0, [f"Missing dist-info/RECORD in {whl_path.name}"]
+
+            raw_record = zf.read(record_name).decode("utf-8")
+            out_buf = io.StringIO(newline="")
+            writer = csv.writer(out_buf, lineterminator="\n")
+            for row in csv.reader(io.StringIO(raw_record)):
+                if not row:
+                    continue
+                member = row[0]
+                if member in replaced_data:
+                    digest, length = _record_digest(replaced_data[member])
+                    writer.writerow([member, digest, length])
+                else:
+                    writer.writerow(row)
+            replaced_data[record_name] = out_buf.getvalue().encode("utf-8")
+
+            fd, tmp_whl_str = tempfile.mkstemp(
+                dir=whl_path.parent, prefix=f".{whl_path.name}.", suffix=".tmp"
+            )
+            os.close(fd)
+            tmp_whl = pathlib.Path(tmp_whl_str)
+            try:
+                with zipfile.ZipFile(tmp_whl, "w") as out_zf:
+                    for info in infos:
+                        payload = replaced_data.get(info.filename)
+                        if payload is None:
+                            payload = zf.read(info.filename)
+                        new_info = zipfile.ZipInfo(
+                            info.filename, date_time=info.date_time
+                        )
+                        new_info.compress_type = info.compress_type
+                        new_info.create_system = info.create_system
+                        new_info.external_attr = info.external_attr
+                        new_info.internal_attr = info.internal_attr
+                        out_zf.writestr(new_info, payload)
+                os.chmod(tmp_whl, whl_path.stat().st_mode & 0o777)
+                os.replace(tmp_whl, whl_path)
+            except BaseException:
+                tmp_whl.unlink(missing_ok=True)
+                raise
+
+    return stripped_count, errors
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -561,6 +667,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--strip-wheel",
+        action="store_true",
+        help=(
+            "Strip ELF .so members inside each input wheel (updating RECORD) before "
+            "size verification while keeping the external --elf-profile .so unstripped."
+        ),
+    )
+    parser.add_argument(
         "--top-n",
         type=int,
         default=DEFAULT_SYMBOL_TOP_N,
@@ -573,12 +687,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning 0 on success and 1 on verification failure."""
     args = build_parser().parse_args(argv)
     parsed_abis = args.abis.split(",") if args.abis is not None else None
+    pre_errors: list[str] = []
+    if args.strip_wheel:
+        for raw_path in args.paths:
+            if raw_path.is_file() and raw_path.name.endswith(".whl"):
+                _, strip_errs = strip_wheel_shared_objects(raw_path)
+                pre_errors.extend(strip_errs)
+            elif raw_path.is_dir():
+                for whl_path in sorted(raw_path.glob("*.whl")):
+                    _, strip_errs = strip_wheel_shared_objects(whl_path)
+                    pre_errors.extend(strip_errs)
     verified, errors = verify_wheels(
         args.paths,
         release=args.release,
         max_bytes=args.max_bytes,
         abis=parsed_abis,
     )
+    errors = pre_errors + errors
     for whl, size in verified:
         print(f"Wheel: {whl} ({size} bytes)")
 

@@ -569,3 +569,41 @@ def test_cli_elf_profile_writes_summary(
     assert "### ELF Symbol & Size Profile" in summary_text
     assert "| Rayon symbols | 1 | <= 500 |" in summary_text
     assert "| `Default*` kernel symbols | 0 | <= 0 |" in summary_text
+
+
+def test_strip_wheel_shared_objects_updates_record(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_so = b"\x7fELF" + b"X" * 128
+    stripped_so = b"\x7fELF" + b"Y" * 32
+    record = (
+        b"fullpos/__init__.py,,\n"
+        b"fullpos/_fullpos_rs.so,sha256=old,132\n"
+        b"fullpos-0.8.0.dist-info/RECORD,,\n"
+    )
+    whl = _make_wheel(
+        tmp_path / RELEASE_WHEEL_NAMES[0],
+        extra_entries={
+            "fullpos/_fullpos_rs.so": original_so,
+            "fullpos-0.8.0.dist-info/RECORD": record,
+        },
+    )
+
+    def fake_strip(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        assert cmd[0] == "strip" and cmd[1] == "--strip-all"
+        pathlib.Path(cmd[2]).write_bytes(stripped_so)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(verify_wheels.subprocess, "run", fake_strip)
+    count, errors = verify_wheels.strip_wheel_shared_objects(whl)
+    assert errors == []
+    assert count == 1
+
+    with zipfile.ZipFile(whl, "r") as zf:
+        assert zf.read("fullpos/_fullpos_rs.so") == stripped_so
+        updated_record = zf.read("fullpos-0.8.0.dist-info/RECORD").decode("utf-8")
+        digest, length = verify_wheels._record_digest(stripped_so)
+        assert f"fullpos/_fullpos_rs.so,{digest},{length}" in updated_record
+        assert "fullpos-0.8.0.dist-info/RECORD,," in updated_record

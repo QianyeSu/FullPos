@@ -269,14 +269,20 @@ jobs:
           python -B -c 'import os, numpy as np; spec = os.environ["NUMPY_SPEC"]; actual = int(np.__version__.split(".", 1)[0]); expected = 1 if "<2" in spec else 2; assert actual == expected, f"Expected NumPy {expected}.x for {spec!r}, got {np.__version__}"; print(f"Verified NumPy {np.__version__} for {spec!r}")'
           PY_EXE="$(python -B -c 'import sys; print(sys.executable)')"
           if [ "${{ runner.os }}" = "Linux" ] && [ "${WHEEL_PROFILE}" = "dist" ]; then
-            CARGO_PROFILE_DIST_STRIP=false maturin build --profile "${WHEEL_PROFILE}" --strip --out "$RUNNER_TEMP/wheels" -i "$PY_EXE"
+            CARGO_PROFILE_DIST_STRIP=false maturin build --profile "${WHEEL_PROFILE}" --out "$RUNNER_TEMP/wheels" -i "$PY_EXE"
           else
             maturin build --profile "${WHEEL_PROFILE}" --strip --out "$RUNNER_TEMP/wheels" -i "$PY_EXE"
           fi
           WHL="$(python -B -c 'import os, pathlib; print(next(pathlib.Path(os.environ["RUNNER_TEMP"], "wheels").glob("fullpos-*.whl")))')"
           test -n "$WHL"
           if [ "${WHEEL_PROFILE}" = "dist" ]; then
-            python -B tools/verify_wheels.py "$WHL"
+            if [ "${{ runner.os }}" = "Linux" ]; then
+              UNSTRIPPED_SO="$(find "${CARGO_TARGET_DIR:-target}" -maxdepth 3 -path '*/dist/lib_fullpos_rs.so' -print -quit)"
+              test -n "$UNSTRIPPED_SO"
+              python -B tools/verify_wheels.py --strip-wheel --elf-profile "$UNSTRIPPED_SO" --summary "$GITHUB_STEP_SUMMARY" "$WHL"
+            else
+              python -B tools/verify_wheels.py "$WHL"
+            fi
           else
             python -B tools/verify_wheels.py --max-bytes 1073741824 "$WHL"
           fi
@@ -293,16 +299,6 @@ jobs:
               exit 1
             fi
           fi
-
-      - name: Profile Linux ELF sections & symbol counts (zero-rebuild)
-        if: runner.os == 'Linux' && env.WHEEL_PROFILE == 'dist'
-        shell: bash
-        run: |
-          set -euo pipefail
-          UNSTRIPPED_SO="$(find "${CARGO_TARGET_DIR:-target}" -maxdepth 3 -path '*/dist/lib_fullpos_rs.so' -print -quit)"
-          test -n "$UNSTRIPPED_SO"
-          WHL="$(python -B -c 'import os, pathlib; print(next(pathlib.Path(os.environ["RUNNER_TEMP"], "wheels").glob("fullpos-*.whl")))')"
-          python -B tools/verify_wheels.py --elf-profile "$UNSTRIPPED_SO" --summary "$GITHUB_STEP_SUMMARY" "$WHL"
 
       - name: Run pytest suite
         shell: bash
