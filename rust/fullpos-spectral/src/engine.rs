@@ -1704,15 +1704,25 @@ impl SpectralPlan {
     ) -> Result<()> {
         let npoints = self.geometry.grid.npoints;
         let nspec2 = self.geometry.nspec2;
-        if values.len() != nfld * npoints {
+        let expected_values = nfld.checked_mul(npoints).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "grid buffer length ({nfld} x {npoints}) overflows usize"
+            ))
+        })?;
+        let expected_spec = nfld.checked_mul(nspec2).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "spectral buffer length ({nfld} x {nspec2}) overflows usize"
+            ))
+        })?;
+        if values.len() != expected_values {
             return Err(FullposError::dim_mismatch(
-                format!("{} grid points ({nfld} x {npoints})", nfld * npoints),
+                format!("{expected_values} grid points ({nfld} x {npoints})"),
                 format!("{} grid points", values.len()),
             ));
         }
-        if out.len() != nfld * nspec2 {
+        if out.len() != expected_spec {
             return Err(FullposError::dim_mismatch(
-                format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
+                format!("{expected_spec} spectral values ({nfld} x {nspec2})"),
                 format!("{} spectral values", out.len()),
             ));
         }
@@ -1753,15 +1763,25 @@ impl SpectralPlan {
     ) -> Result<()> {
         let npoints = self.geometry.grid.npoints;
         let nspec2 = self.geometry.nspec2;
-        if coefficients.len() != nfld * nspec2 {
+        let expected_spec = nfld.checked_mul(nspec2).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "spectral buffer length ({nfld} x {nspec2}) overflows usize"
+            ))
+        })?;
+        let expected_values = nfld.checked_mul(npoints).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "grid buffer length ({nfld} x {npoints}) overflows usize"
+            ))
+        })?;
+        if coefficients.len() != expected_spec {
             return Err(FullposError::dim_mismatch(
-                format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
+                format!("{expected_spec} spectral values ({nfld} x {nspec2})"),
                 format!("{} spectral values", coefficients.len()),
             ));
         }
-        if out.len() != nfld * npoints {
+        if out.len() != expected_values {
             return Err(FullposError::dim_mismatch(
-                format!("{} grid points ({nfld} x {npoints})", nfld * npoints),
+                format!("{expected_values} grid points ({nfld} x {npoints})"),
                 format!("{} grid points", out.len()),
             ));
         }
@@ -2836,18 +2856,31 @@ impl SpectralPlan {
         let npoints = self.geometry.grid.npoints;
         let trunc = self.geometry.trunc;
 
-        if vorticity.len() != nvordiv * nspec2 || divergence.len() != nvordiv * nspec2 {
+        let expected_spec = nvordiv.checked_mul(nspec2).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "spectral buffer length ({nvordiv} x {nspec2}) overflows usize"
+            ))
+        })?;
+        let expected_uv_half = nvordiv.checked_mul(npoints).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "wind field length ({nvordiv} x {npoints}) overflows usize"
+            ))
+        })?;
+        let expected_uv = expected_uv_half.checked_mul(2).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "output wind buffer length (2 x {nvordiv} x {npoints}) overflows usize"
+            ))
+        })?;
+
+        if vorticity.len() != expected_spec || divergence.len() != expected_spec {
             return Err(FullposError::dim_mismatch(
-                format!(
-                    "{} spectral values per vorticity/divergence",
-                    nvordiv * nspec2
-                ),
+                format!("{expected_spec} spectral values per vorticity/divergence"),
                 format!("vor={}, div={}", vorticity.len(), divergence.len()),
             ));
         }
-        if out_uv.len() != 2 * nvordiv * npoints {
+        if out_uv.len() != expected_uv {
             return Err(FullposError::dim_mismatch(
-                format!("{} output wind points", 2 * nvordiv * npoints),
+                format!("{expected_uv} output wind points"),
                 format!("{} output wind points", out_uv.len()),
             ));
         }
@@ -2855,7 +2888,7 @@ impl SpectralPlan {
             return Ok(());
         }
 
-        let (out_u_all, out_v_all) = out_uv.split_at_mut(nvordiv * npoints);
+        let (out_u_all, out_v_all) = out_uv.split_at_mut(expected_uv_half);
         let pair_chunk = self.choose_field_chunk(nvordiv, 2);
 
         let mut p0 = 0_usize;
@@ -5389,5 +5422,24 @@ mod tests {
         assert!(out_o16[..o16_plan.geometry.grid.npoints]
             .iter()
             .all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn spectral_into_entrypoints_reject_usize_overflow_lengths() {
+        let spec = GaussianGridSpec::regular(8, 16).unwrap();
+        let plan = SpectralPlan::build(spec, 3).unwrap();
+        let mut out = Vec::<f64>::new();
+        assert!(matches!(
+            plan.fit_into(&[], usize::MAX, &mut out),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            plan.synthesis_into(&[], usize::MAX, &mut out),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            plan.vordiv_synthesis_into(&[], &[], usize::MAX, &mut out),
+            Err(FullposError::InvalidArgument(_))
+        ));
     }
 }

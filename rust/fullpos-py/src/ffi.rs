@@ -1526,6 +1526,41 @@ pub(crate) fn is_f32_ndarray(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
     false
 }
 
+/// Strictly classify a NumPy ndarray as `float32` (`Some(true)`), `float64`
+/// (`Some(false)`), or other/non-ndarray (`None`).
+#[inline(never)]
+pub(crate) fn ndarray_is_f32_strict(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Option<bool> {
+    let arr = obj.cast::<PyUntypedArray>().ok()?;
+    let dt = arr.dtype();
+    if dt.is_equiv_to(&dtype::<f32>(py)) {
+        Some(true)
+    } else if dt.is_equiv_to(&dtype::<f64>(py)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolve a pair of inputs to `f32` (`true`) or `f64` (`false`), rejecting
+/// mixed `float32`/`float64` NumPy ndarray pairs instead of silently promoting.
+#[inline(never)]
+pub(crate) fn resolve_pair_f32_strict(
+    py: Python<'_>,
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    name_a: &str,
+    name_b: &str,
+) -> PyResult<bool> {
+    match (ndarray_is_f32_strict(py, a), ndarray_is_f32_strict(py, b)) {
+        (Some(true), Some(true)) => Ok(true),
+        (Some(false), Some(false)) => Ok(false),
+        (Some(true), Some(false)) | (Some(false), Some(true)) => Err(crate::argument_err(format!(
+            "{name_a} and {name_b} must have matching float32 or float64 dtypes"
+        ))),
+        _ => Ok(false),
+    }
+}
+
 #[inline(never)]
 pub(crate) fn is_f32_array(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
     if let Ok(arr) = obj.cast::<PyUntypedArray>() {
@@ -3602,6 +3637,91 @@ pub(crate) fn extract_grid_spec(
     GaussianGridSpec::from_nloen(nloen).map_err(crate::error_to_py)
 }
 
+/// Verify two contiguous raw byte spans `[a_ptr, a_ptr + a_len * elem_bytes)`
+/// and `[b_ptr, b_ptr + b_len * elem_bytes)` do not overlap, using checked
+/// arithmetic before any mutable borrow or slice creation.
+#[inline(never)]
+pub(crate) fn check_disjoint_ranges(
+    a_ptr: *const u8,
+    a_len: usize,
+    b_ptr: *const u8,
+    b_len: usize,
+    elem_bytes: usize,
+    err_msg: &str,
+) -> PyResult<()> {
+    if a_len == 0 || b_len == 0 || elem_bytes == 0 {
+        return Ok(());
+    }
+    if a_ptr.is_null() || b_ptr.is_null() {
+        return Err(crate::argument_err(
+            "array data buffer pointer is null".to_string(),
+        ));
+    }
+    let a_bytes = a_len.checked_mul(elem_bytes).ok_or_else(|| {
+        crate::argument_err("input buffer byte length overflows usize".to_string())
+    })?;
+    let b_bytes = b_len.checked_mul(elem_bytes).ok_or_else(|| {
+        crate::argument_err("output buffer byte length overflows usize".to_string())
+    })?;
+    let a_start = a_ptr as usize;
+    let b_start = b_ptr as usize;
+    let a_end = a_start.checked_add(a_bytes).ok_or_else(|| {
+        crate::argument_err("input buffer address range overflows usize".to_string())
+    })?;
+    let b_end = b_start.checked_add(b_bytes).ok_or_else(|| {
+        crate::argument_err("output buffer address range overflows usize".to_string())
+    })?;
+    if a_start < b_end && b_start < a_end {
+        return Err(crate::argument_err(err_msg.to_string()));
+    }
+    Ok(())
+}
+
+/// Return the raw data pointer of a non-empty `PyUntypedArray` (or null when empty).
+#[inline]
+pub(crate) fn untyped_array_data_ptr(arr: &Bound<'_, PyUntypedArray>) -> PyResult<*const u8> {
+    if arr.is_empty() {
+        return Ok(std::ptr::null());
+    }
+    // SAFETY: `arr` is a valid non-empty `PyUntypedArray`; reading `fields.data` is valid.
+    let ptr = unsafe { (*arr.as_array_ptr()).fields.data.cast::<u8>() };
+    if ptr.is_null() {
+        return Err(crate::argument_err(
+            "array data buffer pointer is null".to_string(),
+        ));
+    }
+    Ok(ptr)
+}
+
+/// Verify an output buffer has exact shape `(out_cols,)` for 1D inputs or
+/// `(nfld, out_cols)` for 2D inputs.
+#[inline(never)]
+pub(crate) fn check_out_shape_1d_or_2d(
+    out_shape: &[usize],
+    ndim: usize,
+    nfld: usize,
+    out_cols: usize,
+    name: &str,
+) -> PyResult<()> {
+    let valid = match ndim {
+        1 => out_shape == [out_cols],
+        2 => out_shape == [nfld, out_cols],
+        _ => false,
+    };
+    if !valid {
+        let expected_shape = if ndim == 1 {
+            format!("({out_cols},)")
+        } else {
+            format!("({nfld}, {out_cols})")
+        };
+        let expected_len = nfld.saturating_mul(out_cols);
+        return Err(crate::dimension_err(format!(
+            "{name} must have shape {expected_shape} (expected {expected_len} elements), got {out_shape:?}"
+        )));
+    }
+    Ok(())
+}
+
 #[inline(never)]
 pub(crate) fn borrow_mut_c_array<'py, T: Element>(
     out: &Bound<'py, PyAny>,
@@ -3620,6 +3740,19 @@ pub(crate) fn borrow_mut_c_array<'py, T: Element>(
     let len = arr.len();
     if len != expected_len {
         return Err(len_mismatch_err(name, len, expected_len));
+    }
+    let aligned_ok = if expected_len > 0 {
+        is_untyped_aligned_strict::<T>(arr.as_untyped())
+    } else {
+        // SAFETY: `arr` is a valid `PyArrayDyn<T>`; reading `fields.data` checks
+        // pointer non-nullness and alignment before creating any `&mut [T]` slice.
+        let ptr = unsafe { (*arr.as_untyped().as_array_ptr()).fields.data.cast::<u8>() };
+        !ptr.is_null() && (ptr as usize).is_multiple_of(std::mem::align_of::<T>())
+    };
+    if !aligned_ok {
+        return Err(crate::argument_err(format!(
+            "{name} buffer must be properly aligned for {dtype_name}"
+        )));
     }
     arr.try_readwrite().map_err(|e| {
         crate::argument_err(format!("{name} buffer must be writable and unaliased: {e}"))
@@ -3966,5 +4099,20 @@ mod tests {
         assert!(!is_integer_dtype_kind("c"));
         assert!(!is_integer_dtype_kind("U"));
         assert!(!is_integer_dtype_kind("O"));
+    }
+
+    #[test]
+    fn check_disjoint_ranges_rejects_overlap_and_overflow() {
+        let buf = [0_u8; 64];
+        let base = buf.as_ptr();
+        // Disjoint adjacent ranges pass.
+        assert!(check_disjoint_ranges(base, 4, buf[32..].as_ptr(), 4, 8, "overlap").is_ok());
+        // Empty ranges always pass.
+        assert!(check_disjoint_ranges(base, 0, base, 4, 8, "overlap").is_ok());
+        assert!(check_disjoint_ranges(base, 4, std::ptr::null(), 0, 8, "overlap").is_ok());
+        // Partial sub-range overlap rejected.
+        assert!(check_disjoint_ranges(base, 4, buf[24..].as_ptr(), 4, 8, "overlap").is_err());
+        // Byte-length overflow rejected cleanly.
+        assert!(check_disjoint_ranges(base, usize::MAX, base, 1, 8, "overlap").is_err());
     }
 }
