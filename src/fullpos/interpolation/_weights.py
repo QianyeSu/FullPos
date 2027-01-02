@@ -28,6 +28,7 @@ from typing import IO, Any
 
 import numpy as np
 
+from .._option_coercion import get_opt_bool, get_opt_float, get_opt_str
 from .._resource_budget import (
     OperatorCostProfile,
     get_active_resource_budget,
@@ -641,7 +642,7 @@ def deserialize_grid_spec(
             longitudes=tuple(spec["longitudes"])
             if spec.get("longitudes") is not None
             else None,
-            kind=str(spec.get("kind", "regular_ll")),
+            kind=get_opt_str(spec, "kind", "regular_ll"),
         )
     if gtype == "HealpixGrid":
         return HealpixGrid(nside=int(spec["nside"]), order=str(spec["order"]))
@@ -668,18 +669,18 @@ def deserialize_grid_spec(
             dlat=float(spec["dlat"]),
             dlon=float(spec["dlon"]),
             earth_radius=float(spec["earth_radius"]),
-            altitude=float(spec.get("altitude", 35_785_831.0)),
-            sweep_axis=str(spec.get("sweep_axis", "y")),
+            altitude=get_opt_float(spec, "altitude", 35_785_831.0),
+            sweep_axis=get_opt_str(spec, "sweep_axis", "y"),
             semi_major_axis=spec.get("semi_major_axis"),
             semi_minor_axis=spec.get("semi_minor_axis"),
-            k0=float(spec.get("k0", 1.0)),
+            k0=get_opt_float(spec, "k0", 1.0),
             name=spec.get("name"),
         )
     if gtype == "CubedSphereGrid":
         return CubedSphereGrid(
             n=int(spec["n"]),
-            layout=str(spec.get("layout", "equiangular")),
-            earth_radius=float(spec.get("earth_radius", 6_371_229.0)),
+            layout=get_opt_str(spec, "layout", "equiangular"),
+            earth_radius=get_opt_float(spec, "earth_radius", 6_371_229.0),
             name=spec.get("name"),
         )
     if gtype == "UnstructuredGrid":
@@ -726,7 +727,7 @@ def deserialize_grid_spec(
                 if spec.get("cell_vertices") is not None
                 else None
             ),
-            name=str(spec.get("name", "unstructured")),
+            name=get_opt_str(spec, "name", "unstructured"),
         )
     if gtype == "CurvilinearGrid":
         eff_budget = (
@@ -743,8 +744,8 @@ def deserialize_grid_spec(
             lons_2d=_decode_ndarray(
                 spec["lons_2d"], max_bytes=max_bytes, budget=eff_budget
             ),
-            periodic_x=bool(spec.get("periodic_x", False)),
-            tripolar_north=bool(spec.get("tripolar_north", False)),
+            periodic_x=get_opt_bool(spec, "periodic_x", False),
+            tripolar_north=get_opt_bool(spec, "tripolar_north", False),
             cell_areas=(
                 _decode_ndarray(
                     spec["cell_areas"], max_bytes=max_bytes, budget=eff_budget
@@ -752,7 +753,7 @@ def deserialize_grid_spec(
                 if spec.get("cell_areas") is not None
                 else None
             ),
-            name=str(spec.get("name", "curvilinear")),
+            name=get_opt_str(spec, "name", "curvilinear"),
         )
     raise ValueError(f"unsupported or corrupt .fpw grid type: {gtype!r}")
 
@@ -1277,8 +1278,8 @@ def read_fpw(
             target_grid=target_grid,
             method=str(meta["method"]),
             method_kwargs=method_kwargs,
-            polar_mode=str(meta.get("polar_mode", "legacy")),
-            missing_policy=str(meta.get("missing_policy", "error")),
+            polar_mode=get_opt_str(meta, "polar_mode", "legacy"),
+            missing_policy=get_opt_str(meta, "missing_policy", "error"),
             nonlinear=meta.get("nonlinear"),
             n_src=n_src,
             n_tgt=n_tgt,

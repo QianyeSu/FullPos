@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from ._option_coercion import get_opt_float, get_opt_str
 from ._xarray_compat import is_xarray
 from .errors import FullposFallbackWarning, FullposGridError, _external_stacklevel
 
@@ -4571,7 +4572,7 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
     if raw_type in {"cubed_sphere_lfric", "lfric"}:
         return lfric_cubed_sphere_grid(
             int(spec["n"]),
-            arrangement=str(spec.get("arrangement", "C")),
+            arrangement=get_opt_str(spec, "arrangement", "C"),
             equatorial_latitude=spec.get("equatorial_latitude"),
             target_north_pole=spec.get("target_north_pole"),
             target_south_pole=spec.get("target_south_pole"),
@@ -4581,8 +4582,8 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
     if raw_type == "cubed_sphere" or ("n" in spec and "layout" in spec):
         return CubedSphereGrid(
             n=int(spec["n"]),
-            layout=str(spec.get("layout", "equiangular")),
-            earth_radius=float(spec.get("earth_radius", EARTH_RADIUS_ECMWF)),
+            layout=get_opt_str(spec, "layout", "equiangular"),
+            earth_radius=get_opt_float(spec, "earth_radius", EARTH_RADIUS_ECMWF),
             name=spec.get("name"),
         )
     if raw_type == "healpix" or "nside" in spec or "Nside" in spec:
