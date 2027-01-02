@@ -6634,8 +6634,8 @@ fn masked_horizontal_honors_polar_mode_legacy_and_fallback() {
         (&scat_lats, &scat_lons, "unstructured"),
     ] {
         for (method, mono) in [
-            (InterpolationMethod::Bilinear, MonotonicMode::None),
-            (InterpolationMethod::Quadratic12, MonotonicMode::None),
+            (InterpolationMethod::Bilinear, MonotonicMode::Off),
+            (InterpolationMethod::Quadratic12, MonotonicMode::Off),
             (InterpolationMethod::Quadratic12, MonotonicMode::Clamp4Point),
         ] {
             for mode in [crate::PolarMode::Legacy, crate::PolarMode::Slextpol] {
