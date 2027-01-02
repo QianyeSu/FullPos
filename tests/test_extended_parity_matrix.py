@@ -123,6 +123,7 @@ def test_spectral_pooled_workspace_reuse_and_nan_isolation(
     """Growing/shrinking (trunc, nfld) reuse and m=0 vs m>=1 NaN coupling."""
     pl = _pl_for_grid("F64")
     npts = int(pl.sum())
+    rtol, atol = (1e-12, 1e-11) if dtype is np.float64 else (1e-6, 1e-5)
     sequence = [(64, 1, 1), (85, 3, 3), (64, 2, 1), (85, 1, 2)]
 
     with fp.scoped_threads(4):
@@ -137,9 +138,42 @@ def test_spectral_pooled_workspace_reuse_and_nan_isolation(
             rs.inv_trans_scalar_wind_into(scalars, vor, div, pl, trunc, sf, uf, vf)
             rs.synthesis_into(scalars, pl, trunc, sr)
             rs.vordiv_synthesis_into(vor, div, pl, trunc, ur, vr)
-            np.testing.assert_array_equal(sf, sr)
-            np.testing.assert_array_equal(uf, ur)
-            np.testing.assert_array_equal(vf, vr)
+
+            paired = min(ns, nw)
+            if ns == paired:
+                np.testing.assert_array_equal(sf, sr)
+            else:
+                # Fused dispatch splits mismatched batches into [0:paired] and [paired:];
+                # compare each slice against a matching-width standalone call at 0 ULP,
+                # and allow GEMM panel-width FMA rounding against the full-width call.
+                sr_pair = np.empty((paired, npts), dtype=dtype)
+                sr_tail = np.empty((ns - paired, npts), dtype=dtype)
+                rs.synthesis_into(scalars[:paired], pl, trunc, sr_pair)
+                rs.synthesis_into(scalars[paired:], pl, trunc, sr_tail)
+                np.testing.assert_array_equal(sf[:paired], sr_pair)
+                np.testing.assert_array_equal(sf[paired:], sr_tail)
+                np.testing.assert_allclose(sf, sr, rtol=rtol, atol=atol)
+
+            if nw == paired:
+                np.testing.assert_array_equal(uf, ur)
+                np.testing.assert_array_equal(vf, vr)
+            else:
+                ur_pair = np.empty((paired, npts), dtype=dtype)
+                vr_pair = np.empty((paired, npts), dtype=dtype)
+                ur_tail = np.empty((nw - paired, npts), dtype=dtype)
+                vr_tail = np.empty((nw - paired, npts), dtype=dtype)
+                rs.vordiv_synthesis_into(
+                    vor[:paired], div[:paired], pl, trunc, ur_pair, vr_pair
+                )
+                rs.vordiv_synthesis_into(
+                    vor[paired:], div[paired:], pl, trunc, ur_tail, vr_tail
+                )
+                np.testing.assert_array_equal(uf[:paired], ur_pair)
+                np.testing.assert_array_equal(vf[:paired], vr_pair)
+                np.testing.assert_array_equal(uf[paired:], ur_tail)
+                np.testing.assert_array_equal(vf[paired:], vr_tail)
+                np.testing.assert_allclose(uf, ur, rtol=rtol, atol=atol)
+                np.testing.assert_allclose(vf, vr, rtol=rtol, atol=atol)
 
     trunc_nan = 64
     scalars = _make_spectral_batch(trunc_nan, 2, dtype, 1001, is_wind=False)
