@@ -1757,6 +1757,12 @@ class Regridder:
                 arr_m, _, moved_back_m = _move_horizontal_to_end(
                     arr_probe, expected_m, axis
                 )
+                eff_m_kw = self._masked_regrid_kwargs(
+                    input_shape=arr_probe.shape,
+                    expected_shape=expected_m,
+                    axis=axis,
+                    moved_back=moved_back_m,
+                )
                 res_m = masked_regrid_values(
                     arr_m,
                     source_grid=self.source_grid,
@@ -1765,6 +1771,7 @@ class Regridder:
                     chunk_size=resolved_chunk_size,
                     missing_value=self.missing_value,
                     nonlinear=self.nonlinear,
+                    **eff_m_kw,
                 )
                 if moved_back_m is None:
                     return res_m
@@ -1846,6 +1853,36 @@ class Regridder:
                 res_api, self.target_shape, moved_back_api, len(expected_api)
             )
 
+    def _masked_regrid_kwargs(
+        self,
+        *,
+        input_shape: tuple[int, ...] | None = None,
+        expected_shape: tuple[int, ...] | None = None,
+        axis: int | tuple[int, ...] = -1,
+        moved_back: tuple[int, ...] | None = None,
+    ) -> dict[str, Any]:
+        eff_kw = dict(self.method_kwargs)
+        if "src_mask" in eff_kw:
+            src_m = eff_kw.pop("src_mask")
+            if src_m is not None:
+                if eff_kw.get("source_mask") is not None:
+                    raise ValueError("pass either src_mask or source_mask, not both")
+                eff_kw["source_mask"] = src_m
+        if (
+            moved_back is not None
+            and input_shape is not None
+            and expected_shape is not None
+            and eff_kw.get("source_mask") is not None
+        ):
+            eff_kw["source_mask"] = _move_mask_if_matching_input(
+                eff_kw["source_mask"],
+                input_shape=input_shape,
+                expected_shape=expected_shape,
+                axis=axis,
+                moved_back=moved_back,
+            )
+        return eff_kw
+
     def regrid_data_array(
         self,
         obj: xr.DataArray,
@@ -1878,6 +1915,7 @@ class Regridder:
                     itemsize=4 if np.dtype(obj.dtype) == np.float32 else 8,
                 )
                 assert not isinstance(concrete_chunk_size, str)
+                eff_m_kw = self._masked_regrid_kwargs()
                 return masked_regrid_data_array(
                     obj,
                     source_grid=self.source_grid,
@@ -1886,6 +1924,7 @@ class Regridder:
                     missing_value=self.missing_value,
                     keep_attrs=keep_attrs,
                     nonlinear=self.nonlinear,
+                    **eff_m_kw,
                 )
 
             if (
