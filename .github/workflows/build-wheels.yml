@@ -266,6 +266,7 @@ jobs:
             "$RUNNER_TEMP/manylinux-cargo-cache/git-db" \
             "$RUNNER_TEMP/manylinux-pip-cache" \
             "$RUNNER_TEMP/manylinux-cargo-target"
+          : > "$RUNNER_TEMP/elf-summary.md"
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
             -e CARGO_TARGET_DIR="/tmp/cargo-target" \
@@ -274,6 +275,7 @@ jobs:
             -e HOST_GID="$(id -g)" \
             -e CARGO_TERM_COLOR="always" \
             -v "$PWD:/io" \
+            -v "$RUNNER_TEMP/elf-summary.md:/tmp/elf-summary.md" \
             -v "$RUNNER_TEMP/manylinux-cargo-cache/registry-index:/root/.cargo/registry/index" \
             -v "$RUNNER_TEMP/manylinux-cargo-cache/registry-cache:/root/.cargo/registry/cache" \
             -v "$RUNNER_TEMP/manylinux-cargo-cache/git-db:/root/.cargo/git/db" \
@@ -282,7 +284,7 @@ jobs:
             -w /io \
             "$IMAGE" \
             bash -euxo pipefail -c '
-              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /root/.cargo/registry/index /root/.cargo/registry/cache /root/.cargo/git/db /pip-cache /tmp/cargo-target 2>/dev/null || true'\'' EXIT
+              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /root/.cargo/registry/index /root/.cargo/registry/cache /root/.cargo/git/db /pip-cache /tmp/cargo-target /tmp/elf-summary.md 2>/dev/null || true'\'' EXIT
               rustc --version
               cargo --version
               /opt/python/cp312-cp312/bin/maturin --version
@@ -302,8 +304,13 @@ jobs:
                 INTERPS+=("$py")
               done
               test "${#INTERPS[@]}" -gt 0
-              /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              CARGO_PROFILE_DIST_STRIP=false /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
               chmod -R a+rX dist
+              UNSTRIPPED_SO="$(find /tmp/cargo-target -maxdepth 3 -path '\''*/dist/lib_fullpos_rs.so'\'' | head -n 1)"
+              CP312_WHL="$(find dist -name '\''fullpos-*-cp312-*manylinux*.whl'\'' | head -n 1)"
+              if [ -n "$UNSTRIPPED_SO" ] && [ -n "$CP312_WHL" ]; then
+                /opt/python/cp312-cp312/bin/python -B tools/verify_wheels.py --elf-profile "$UNSTRIPPED_SO" --summary /tmp/elf-summary.md "$CP312_WHL"
+              fi
               for dir in /tmp/cargo-target/dist /tmp/cargo-target/dist/deps /tmp/cargo-target/dist/.fingerprint; do
                 if [ -d "$dir" ]; then
                   rm -rf "$dir"/fullpos-* "$dir"/libfullpos_* "$dir"/*_fullpos_rs*
@@ -311,6 +318,10 @@ jobs:
               done
               find /tmp/cargo-target -mindepth 1 -maxdepth 3 -type d \( -name incremental -o -name tmp \) -prune -exec rm -rf {} +
             '
+          if [ -s "$RUNNER_TEMP/elf-summary.md" ]; then
+            cat "$RUNNER_TEMP/elf-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          rm -f "$RUNNER_TEMP/elf-summary.md"
           TARGET_SIZE_MB="$(du -sm "$RUNNER_TEMP/manylinux-cargo-target" | cut -f1)"
           echo "manylinux-cargo-target size after pruning: ${TARGET_SIZE_MB} MB"
           if [ "$TARGET_SIZE_MB" -gt 1500 ]; then
@@ -449,6 +460,7 @@ jobs:
             "$RUNNER_TEMP/manylinux-cargo-cache/git-db" \
             "$RUNNER_TEMP/manylinux-pip-cache" \
             "$RUNNER_TEMP/manylinux-cargo-target"
+          : > "$RUNNER_TEMP/elf-summary.md"
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
             -e CARGO_TARGET_DIR="/tmp/cargo-target" \
@@ -457,6 +469,7 @@ jobs:
             -e HOST_GID="$(id -g)" \
             -e CARGO_TERM_COLOR="always" \
             -v "$PWD:/io" \
+            -v "$RUNNER_TEMP/elf-summary.md:/tmp/elf-summary.md" \
             -v "$RUNNER_TEMP/manylinux-cargo-cache/registry-index:/root/.cargo/registry/index" \
             -v "$RUNNER_TEMP/manylinux-cargo-cache/registry-cache:/root/.cargo/registry/cache" \
             -v "$RUNNER_TEMP/manylinux-cargo-cache/git-db:/root/.cargo/git/db" \
@@ -465,7 +478,7 @@ jobs:
             -w /io \
             "$IMAGE" \
             bash -euxo pipefail -c '
-              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /root/.cargo/registry/index /root/.cargo/registry/cache /root/.cargo/git/db /pip-cache /tmp/cargo-target 2>/dev/null || true'\'' EXIT
+              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /root/.cargo/registry/index /root/.cargo/registry/cache /root/.cargo/git/db /pip-cache /tmp/cargo-target /tmp/elf-summary.md 2>/dev/null || true'\'' EXIT
               rustc --version
               cargo --version
               /opt/python/cp312-cp312/bin/maturin --version
@@ -485,8 +498,13 @@ jobs:
                 INTERPS+=("$py")
               done
               test "${#INTERPS[@]}" -gt 0
-              /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              CARGO_PROFILE_DIST_STRIP=false /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
               chmod -R a+rX dist
+              UNSTRIPPED_SO="$(find /tmp/cargo-target -maxdepth 3 -path '\''*/dist/lib_fullpos_rs.so'\'' | head -n 1)"
+              CP312_WHL="$(find dist -name '\''fullpos-*-cp312-*manylinux*.whl'\'' | head -n 1)"
+              if [ -n "$UNSTRIPPED_SO" ] && [ -n "$CP312_WHL" ]; then
+                /opt/python/cp312-cp312/bin/python -B tools/verify_wheels.py --elf-profile "$UNSTRIPPED_SO" --summary /tmp/elf-summary.md "$CP312_WHL"
+              fi
               for dir in /tmp/cargo-target/dist /tmp/cargo-target/dist/deps /tmp/cargo-target/dist/.fingerprint; do
                 if [ -d "$dir" ]; then
                   rm -rf "$dir"/fullpos-* "$dir"/libfullpos_* "$dir"/*_fullpos_rs*
@@ -494,6 +512,10 @@ jobs:
               done
               find /tmp/cargo-target -mindepth 1 -maxdepth 3 -type d \( -name incremental -o -name tmp \) -prune -exec rm -rf {} +
             '
+          if [ -s "$RUNNER_TEMP/elf-summary.md" ]; then
+            cat "$RUNNER_TEMP/elf-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          rm -f "$RUNNER_TEMP/elf-summary.md"
           TARGET_SIZE_MB="$(du -sm "$RUNNER_TEMP/manylinux-cargo-target" | cut -f1)"
           echo "manylinux-cargo-target size after pruning: ${TARGET_SIZE_MB} MB"
           if [ "$TARGET_SIZE_MB" -gt 1500 ]; then

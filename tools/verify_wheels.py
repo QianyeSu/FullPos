@@ -6,13 +6,28 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import pathlib
+import re
+import subprocess
 import sys
 import zipfile
 from collections.abc import Sequence
 
 sys.dont_write_bytecode = True
 
-MAX_WHEEL_BYTES: int = 9_961_472  # 9.50 MiB
+MAX_WHEEL_BYTES: int = 8_912_896  # 8.50 MiB
+MAX_RAYON_SYMBOLS: int = 500
+MAX_DEFAULT_KERNEL_SYMBOLS: int = 0
+DEFAULT_SYMBOL_TOP_N: int = 15
+_READELF_SECTION_RE = re.compile(
+    r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\b"
+)
+_NM_SIZED_RE = re.compile(r"^[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s+[A-Za-z]\s+(.+)$")
+_NM_UNSIZED_RE = re.compile(r"^[0-9a-fA-F]+\s+[A-Za-z]\s+(.+)$")
+_RAYON_SYMBOL_RE = re.compile(r"\brayon(?:_core)?::")
+_DEFAULT_KERNEL_SYMBOL_RE = re.compile(
+    r"\bfullpos_[a-z0-9_]+::(?:[a-z0-9_]+::)*Default[A-Z][A-Za-z0-9_]*\b"
+)
+_LLVM_SUFFIX_RE = re.compile(r"\.llvm\.[0-9]+$")
 REQUIRED_MEMBERS: tuple[str, ...] = (
     "fullpos/py.typed",
     "fullpos/_fullpos_rs.pyi",
@@ -250,12 +265,244 @@ def verify_wheels(
     return verified, errors
 
 
+def parse_readelf_sections(output: str) -> dict[str, int]:
+    """Parse `readelf -SW` output into `{section_name: size_bytes}`."""
+    sections: dict[str, int] = {}
+    for line in output.splitlines():
+        match = _READELF_SECTION_RE.match(line)
+        if match:
+            sections[match.group(1)] = int(match.group(2), 16)
+    return sections
+
+
+def parse_nm_symbols(output: str) -> list[tuple[int, str]]:
+    """Parse `nm -C --defined-only -S` output into `(size_bytes, demangled_name)` pairs."""
+    symbols: list[tuple[int, str]] = []
+    for line in output.splitlines():
+        sized = _NM_SIZED_RE.match(line)
+        if sized:
+            symbols.append((int(sized.group(1), 16), sized.group(2).strip()))
+            continue
+        unsized = _NM_UNSIZED_RE.match(line)
+        if unsized:
+            symbols.append((0, unsized.group(1).strip()))
+    return symbols
+
+
+def symbol_prefix(name: str) -> str:
+    """Collapse a demangled Rust/C symbol into a compact crate::module prefix."""
+    cleaned = name.strip()
+    if cleaned.startswith("<"):
+        cleaned = cleaned[1:]
+        if " as " in cleaned:
+            cleaned = cleaned.split(" as ", 1)[0]
+        elif ">" in cleaned:
+            cleaned = cleaned.split(">", 1)[0]
+    cleaned = cleaned.split("<", 1)[0]
+    cleaned = _LLVM_SUFFIX_RE.sub("", cleaned)
+    parts = [p for p in cleaned.split("::") if p]
+    if len(parts) >= 2:
+        return f"{parts[0]}::{parts[1]}"
+    return parts[0] if parts else cleaned
+
+
+def analyze_elf_profile(
+    sections: dict[str, int],
+    symbols: Sequence[tuple[int, str]],
+    *,
+    top_n: int = DEFAULT_SYMBOL_TOP_N,
+    max_rayon_symbols: int = MAX_RAYON_SYMBOLS,
+    max_default_kernel_symbols: int = MAX_DEFAULT_KERNEL_SYMBOLS,
+) -> tuple[dict[str, object], list[str]]:
+    """Compute ELF section/symbol telemetry and enforce Rayon and Default* kernel caps."""
+    errors: list[str] = []
+    text_bytes = sections.get(".text", 0)
+    eh_frame_bytes = sections.get(".eh_frame", 0)
+    total_symbols = len(symbols)
+    rayon_symbols = sum(1 for _, name in symbols if _RAYON_SYMBOL_RE.search(name))
+    default_kernel_names = [
+        name for _, name in symbols if _DEFAULT_KERNEL_SYMBOL_RE.search(name)
+    ]
+    default_kernel_symbols = len(default_kernel_names)
+
+    if text_bytes <= 0:
+        errors.append("ELF profile missing non-empty .text section")
+    if total_symbols <= 0:
+        errors.append(
+            "ELF profile found 0 defined symbols (pass an unstripped .so "
+            "built with CARGO_PROFILE_DIST_STRIP=false to avoid vacuous checks)"
+        )
+    if rayon_symbols > max_rayon_symbols:
+        errors.append(
+            f"Rayon symbol count exceeds cap: {rayon_symbols} > {max_rayon_symbols}"
+        )
+    if default_kernel_symbols > max_default_kernel_symbols:
+        sample = ", ".join(default_kernel_names[:5])
+        errors.append(
+            f"Default* kernel symbol count exceeds cap: "
+            f"{default_kernel_symbols} > {max_default_kernel_symbols} (sample: {sample})"
+        )
+
+    prefix_stats: dict[str, list[int]] = {}
+    for size, name in symbols:
+        prefix = symbol_prefix(name)
+        entry = prefix_stats.get(prefix)
+        if entry is None:
+            prefix_stats[prefix] = [1, size]
+        else:
+            entry[0] += 1
+            entry[1] += size
+
+    limit = max(top_n, 0)
+    top_prefixes = sorted(
+        ((prefix, stats[0], stats[1]) for prefix, stats in prefix_stats.items()),
+        key=lambda item: (-item[2], -item[1], item[0]),
+    )[:limit]
+    top_symbols = sorted(
+        ((name, size) for size, name in symbols if size > 0),
+        key=lambda item: (-item[1], item[0]),
+    )[:limit]
+
+    profile: dict[str, object] = {
+        "text_bytes": text_bytes,
+        "eh_frame_bytes": eh_frame_bytes,
+        "total_symbols": total_symbols,
+        "rayon_symbols": rayon_symbols,
+        "default_kernel_symbols": default_kernel_symbols,
+        "max_rayon_symbols": max_rayon_symbols,
+        "max_default_kernel_symbols": max_default_kernel_symbols,
+        "top_prefixes": top_prefixes,
+        "top_symbols": top_symbols,
+    }
+    return profile, errors
+
+
+def _format_mib(num_bytes: int) -> str:
+    return f"{num_bytes / (1024 * 1024):.2f} MiB"
+
+
+def format_elf_profile_markdown(
+    profile: dict[str, object],
+    *,
+    label: str,
+    wheel_bytes: int | None = None,
+    max_wheel_bytes: int | None = None,
+) -> str:
+    """Render ELF section and symbol-prefix telemetry as concise GFM Markdown."""
+    text_bytes = int(str(profile["text_bytes"]))
+    eh_frame_bytes = int(str(profile["eh_frame_bytes"]))
+    total_symbols = int(str(profile["total_symbols"]))
+    rayon_symbols = int(str(profile["rayon_symbols"]))
+    default_kernel_symbols = int(str(profile["default_kernel_symbols"]))
+    max_rayon = int(str(profile["max_rayon_symbols"]))
+    max_default = int(str(profile["max_default_kernel_symbols"]))
+    top_prefixes = profile["top_prefixes"]
+    top_symbols = profile["top_symbols"]
+
+    lines = [
+        f"### ELF Symbol & Size Profile (`{label}`)",
+        "",
+        "| Metric | Value | Limit |",
+        "| --- | ---: | ---: |",
+    ]
+    if wheel_bytes is not None and max_wheel_bytes is not None:
+        lines.append(
+            f"| Wheel size | {wheel_bytes:,} B ({_format_mib(wheel_bytes)}) "
+            f"| <= {max_wheel_bytes:,} B ({_format_mib(max_wheel_bytes)}) |"
+        )
+    lines.extend(
+        [
+            f"| `.text` | {text_bytes:,} B ({_format_mib(text_bytes)}) | - |",
+            f"| `.eh_frame` | {eh_frame_bytes:,} B ({_format_mib(eh_frame_bytes)}) | - |",
+            f"| Defined symbols (`nm -C`) | {total_symbols:,} | > 0 |",
+            f"| Rayon symbols | {rayon_symbols:,} | <= {max_rayon:,} |",
+            f"| `Default*` kernel symbols | {default_kernel_symbols:,} | <= {max_default:,} |",
+        ]
+    )
+
+    if isinstance(top_prefixes, list) and top_prefixes:
+        lines.extend(
+            [
+                "",
+                "| Prefix | Symbols | Bytes |",
+                "| --- | ---: | ---: |",
+            ]
+        )
+        for prefix, count, size in top_prefixes:
+            lines.append(f"| `{prefix}` | {count:,} | {size:,} |")
+
+    if isinstance(top_symbols, list) and top_symbols:
+        lines.extend(
+            [
+                "",
+                "| Top Symbol | Bytes |",
+                "| --- | ---: |",
+            ]
+        )
+        for name, size in top_symbols:
+            compact = name if len(name) <= 96 else name[:93] + "..."
+            lines.append(f"| `{compact.replace('|', '&#124;')}` | {size:,} |")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def profile_elf_binary(
+    so_path: pathlib.Path,
+    *,
+    top_n: int = DEFAULT_SYMBOL_TOP_N,
+    max_rayon_symbols: int = MAX_RAYON_SYMBOLS,
+    max_default_kernel_symbols: int = MAX_DEFAULT_KERNEL_SYMBOLS,
+) -> tuple[dict[str, object], list[str]]:
+    """Inspect an unstripped ELF shared object with `readelf` and `nm` (zero rebuild)."""
+    if not so_path.is_file():
+        return {}, [f"ELF profile target does not exist: {so_path}"]
+    try:
+        readelf_proc = subprocess.run(
+            ["readelf", "-SW", str(so_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return {}, ["`readelf` command not found for --elf-profile"]
+    if readelf_proc.returncode != 0:
+        return {}, [
+            f"`readelf -SW` failed ({readelf_proc.returncode}): "
+            f"{readelf_proc.stderr.strip()}"
+        ]
+    try:
+        nm_proc = subprocess.run(
+            ["nm", "-C", "--defined-only", "-S", str(so_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return {}, ["`nm` command not found for --elf-profile"]
+    if nm_proc.returncode != 0:
+        return {}, [
+            f"`nm -C --defined-only -S` failed ({nm_proc.returncode}): "
+            f"{nm_proc.stderr.strip()}"
+        ]
+
+    sections = parse_readelf_sections(readelf_proc.stdout)
+    symbols = parse_nm_symbols(nm_proc.stdout)
+    return analyze_elf_profile(
+        sections,
+        symbols,
+        top_n=top_n,
+        max_rayon_symbols=max_rayon_symbols,
+        max_default_kernel_symbols=max_default_kernel_symbols,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
     parser = argparse.ArgumentParser(
         description=(
             "Verify FullPos wheel size, typing stubs, source-leak/METADATA "
-            "hygiene, and optional release matrix & binary-only guards."
+            "hygiene, optional ELF section/symbol telemetry, and release matrix guards."
         )
     )
     parser.add_argument(
@@ -286,6 +533,39 @@ def build_parser() -> argparse.ArgumentParser:
         default=MAX_WHEEL_BYTES,
         help=f"Maximum allowed wheel size in bytes (default: {MAX_WHEEL_BYTES}).",
     )
+    parser.add_argument(
+        "--elf-profile",
+        type=pathlib.Path,
+        default=None,
+        help="Optional unstripped ELF .so path to inspect with readelf/nm (zero rebuild).",
+    )
+    parser.add_argument(
+        "--summary",
+        type=pathlib.Path,
+        default=None,
+        help="Optional Markdown summary file (e.g. GITHUB_STEP_SUMMARY) to append to.",
+    )
+    parser.add_argument(
+        "--max-rayon-symbols",
+        type=int,
+        default=MAX_RAYON_SYMBOLS,
+        help=f"Maximum allowed Rayon symbols in --elf-profile (default: {MAX_RAYON_SYMBOLS}).",
+    )
+    parser.add_argument(
+        "--max-default-kernel-symbols",
+        type=int,
+        default=MAX_DEFAULT_KERNEL_SYMBOLS,
+        help=(
+            "Maximum allowed Default* kernel symbols in --elf-profile "
+            f"(default: {MAX_DEFAULT_KERNEL_SYMBOLS})."
+        ),
+    )
+    parser.add_argument(
+        "--top-n",
+        type=int,
+        default=DEFAULT_SYMBOL_TOP_N,
+        help=f"Number of top symbol prefixes/symbols in summary (default: {DEFAULT_SYMBOL_TOP_N}).",
+    )
     return parser
 
 
@@ -301,6 +581,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     for whl, size in verified:
         print(f"Wheel: {whl} ({size} bytes)")
+
+    if args.elf_profile is not None:
+        profile, elf_errors = profile_elf_binary(
+            args.elf_profile,
+            top_n=args.top_n,
+            max_rayon_symbols=args.max_rayon_symbols,
+            max_default_kernel_symbols=args.max_default_kernel_symbols,
+        )
+        errors.extend(elf_errors)
+        if profile:
+            first_whl = verified[0] if verified else None
+            label = (
+                first_whl[0].name if first_whl is not None else args.elf_profile.name
+            )
+            md = format_elf_profile_markdown(
+                profile,
+                label=label,
+                wheel_bytes=first_whl[1] if first_whl is not None else None,
+                max_wheel_bytes=args.max_bytes if first_whl is not None else None,
+            )
+            print(md)
+            if args.summary is not None:
+                with args.summary.open("a", encoding="utf-8") as fh:
+                    fh.write(md + "\n")
+
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)

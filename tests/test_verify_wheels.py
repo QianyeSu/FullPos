@@ -75,7 +75,9 @@ def _make_release_dir(tmp_path: pathlib.Path) -> pathlib.Path:
 
 
 def test_default_constants_match_release_policy() -> None:
-    assert verify_wheels.MAX_WHEEL_BYTES == 9_961_472
+    assert verify_wheels.MAX_WHEEL_BYTES == 8_912_896
+    assert verify_wheels.MAX_RAYON_SYMBOLS == 500
+    assert verify_wheels.MAX_DEFAULT_KERNEL_SYMBOLS == 0
     assert verify_wheels.EXPECTED_RELEASE_WHEEL_COUNT == 30
     assert len(RELEASE_WHEEL_NAMES) == 30
 
@@ -454,3 +456,116 @@ def test_cli_rejects_invalid_abis(
     )
     assert proc.returncode == 1
     assert expected_fragment in proc.stderr
+
+
+_SAMPLE_READELF_OUTPUT = """\
+There are 28 section headers, starting at offset 0x1000:
+
+Section Headers:
+  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0
+  [12] .text             PROGBITS        0000000000040000 040000 df0000 00  AX  0   0 16
+  [16] .eh_frame         PROGBITS        0000000000e80000 e80000 130000 00   A  0   0  8
+"""
+
+_SAMPLE_NM_OUTPUT = """\
+0000000000100000 0000000000000400 t fullpos_physics::cloud_optics::diagnose_cloud_batch
+0000000000100400 0000000000000200 t rayon_core::registry::WorkerThread::wait_until_cold
+0000000000100600 0000000000000150 t <fullpos_core::thermo_constants::ThermodynamicConstants as core::default::Default>::default
+0000000000100750 T PyInit__fullpos_rs
+"""
+
+
+def test_parse_readelf_nm_and_analyze_pass() -> None:
+    sections = verify_wheels.parse_readelf_sections(_SAMPLE_READELF_OUTPUT)
+    assert sections[".text"] == 0xDF0000
+    assert sections[".eh_frame"] == 0x130000
+
+    symbols = verify_wheels.parse_nm_symbols(_SAMPLE_NM_OUTPUT)
+    assert len(symbols) == 4
+    assert symbols[0] == (0x400, "fullpos_physics::cloud_optics::diagnose_cloud_batch")
+    assert symbols[3] == (0, "PyInit__fullpos_rs")
+
+    profile, errors = verify_wheels.analyze_elf_profile(
+        sections,
+        symbols,
+        top_n=3,
+        max_rayon_symbols=500,
+        max_default_kernel_symbols=0,
+    )
+    assert errors == []
+    assert profile["text_bytes"] == 0xDF0000
+    assert profile["eh_frame_bytes"] == 0x130000
+    assert profile["total_symbols"] == 4
+    assert profile["rayon_symbols"] == 1
+    assert profile["default_kernel_symbols"] == 0
+
+    md = verify_wheels.format_elf_profile_markdown(
+        profile,
+        label="fullpos-0.8.1-cp312.whl",
+        wheel_bytes=7_579_755,
+        max_wheel_bytes=verify_wheels.MAX_WHEEL_BYTES,
+    )
+    assert "ELF Symbol & Size Profile" in md
+    assert "`rayon_core::registry`" in md
+    assert "`fullpos_physics::cloud_optics`" in md
+
+
+def test_analyze_elf_profile_rejects_stripped_rayon_and_default_kernels() -> None:
+    sections = {".text": 1024, ".eh_frame": 128}
+    _, stripped_errors = verify_wheels.analyze_elf_profile(sections, [])
+    assert any("0 defined symbols" in err for err in stripped_errors)
+
+    _, no_text_errors = verify_wheels.analyze_elf_profile({}, [(16, "foo")])
+    assert any("missing non-empty .text" in err for err in no_text_errors)
+
+    bad_syms = [
+        (10, "rayon::iter::plumbing::bridge"),
+        (10, "rayon_core::job::StackJob::execute"),
+        (
+            10,
+            "fullpos_physics::pbl::compute_pbl<fullpos_physics::pbl::DefaultPbl>",
+        ),
+    ]
+    _, cap_errors = verify_wheels.analyze_elf_profile(
+        sections,
+        bad_syms,
+        max_rayon_symbols=1,
+        max_default_kernel_symbols=0,
+    )
+    assert any("Rayon symbol count exceeds cap: 2 > 1" in err for err in cap_errors)
+    assert any(
+        "Default* kernel symbol count exceeds cap: 1 > 0" in err for err in cap_errors
+    )
+
+
+def test_cli_elf_profile_writes_summary(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    whl = _make_wheel(tmp_path / RELEASE_WHEEL_NAMES[0])
+    fake_so = tmp_path / "lib_fullpos_rs.so"
+    fake_so.write_bytes(b"\x7fELF")
+    summary_path = tmp_path / "summary.md"
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "readelf":
+            return subprocess.CompletedProcess(cmd, 0, _SAMPLE_READELF_OUTPUT, "")
+        if cmd[0] == "nm":
+            return subprocess.CompletedProcess(cmd, 0, _SAMPLE_NM_OUTPUT, "")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(verify_wheels.subprocess, "run", fake_run)
+    rc = verify_wheels.main(
+        [
+            "--elf-profile",
+            str(fake_so),
+            "--summary",
+            str(summary_path),
+            str(whl),
+        ]
+    )
+    assert rc == 0
+    summary_text = summary_path.read_text(encoding="utf-8")
+    assert "### ELF Symbol & Size Profile" in summary_text
+    assert "| Rayon symbols | 1 | <= 500 |" in summary_text
+    assert "| `Default*` kernel symbols | 0 | <= 0 |" in summary_text

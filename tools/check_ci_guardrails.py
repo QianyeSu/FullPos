@@ -45,6 +45,36 @@ from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, validate_golden_fixture  
 LOCAL_PATH_PREFIXES = ("/" + "Users/", "/" + "Volumes/")
 FORBIDDEN_VERTICAL_IMPORTS = {"xarray", "pandas", "dask"}
 APPROVED_DETACH_FILES = {"lib.rs"}
+RUST_RAYON_DISPATCHER_FILE = "rust/fullpos-core/src/streaming.rs"
+RUST_RAYON_ALLOWLIST: dict[str, int] = {
+    "rust/fullpos-core/src/thread_pool.rs": 17,
+    "rust/fullpos-horizontal/src/conservative_2nd.rs": 2,
+    "rust/fullpos-horizontal/src/knn.rs": 2,
+    "rust/fullpos-horizontal/src/spatial.rs": 1,
+    "rust/fullpos-physics/src/clouds_fog.rs": 1,
+}
+RUST_RAW_RAYON_METHODS = frozenset(
+    {
+        "into_par_iter",
+        "par_iter",
+        "par_iter_mut",
+        "par_chunks",
+        "par_chunks_mut",
+        "par_rchunks",
+        "par_rchunks_mut",
+        "par_windows",
+        "par_split",
+        "par_bridge",
+        "par_sort",
+        "par_sort_by",
+        "par_sort_by_key",
+        "par_sort_by_cached_key",
+        "par_sort_unstable",
+        "par_sort_unstable_by",
+        "par_sort_unstable_by_key",
+    }
+)
+RUST_RAYON_SKIP_DIRS = frozenset({"tests", "benches", "examples"})
 DEAD_CODE_RE = re.compile(r"allow\([^)]*dead_code")
 ALLOW_SAFETY_CLIPPY_RE = re.compile(
     r"allow\([^)]*clippy::(?:"
@@ -2719,12 +2749,139 @@ def scan_tool_version_parity(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _strip_cfg_test_tokens(tokens: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Drop items annotated with `#[cfg(test)]` (or `#[cfg(all(test, ...))]`) from Rust tokens."""
+    out: list[tuple[int, str]] = []
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        if tokens[idx][1] == "#" and idx + 1 < n and tokens[idx + 1][1] == "[":
+            attr_end = idx + 2
+            bracket_depth = 1
+            while attr_end < n and bracket_depth > 0:
+                if tokens[attr_end][1] == "[":
+                    bracket_depth += 1
+                elif tokens[attr_end][1] == "]":
+                    bracket_depth -= 1
+                attr_end += 1
+            attr_toks = [tok for _, tok in tokens[idx + 2 : attr_end - 1]]
+            if _is_cfg_test_attr(attr_toks):
+                idx = _skip_rust_item(tokens, attr_end)
+                continue
+        out.append(tokens[idx])
+        idx += 1
+    return out
+
+
+def _is_cfg_test_attr(attr_toks: list[str]) -> bool:
+    """Return True for `cfg(test)` or `cfg(all(..., test, ...))` (excluding `not(test)`)."""
+    if len(attr_toks) < 4 or attr_toks[0] != "cfg" or attr_toks[1] != "(":
+        return False
+    inner = attr_toks[2:-1]
+    if inner == ["test"]:
+        return True
+    if len(inner) >= 4 and inner[0] == "all" and inner[1] == "(" and inner[-1] == ")":
+        depth = 0
+        for tok in inner[2:-1]:
+            if tok == "(":
+                depth += 1
+            elif tok == ")":
+                depth -= 1
+            elif tok == "test" and depth == 0:
+                return True
+    return False
+
+
+def _skip_rust_item(tokens: list[tuple[int, str]], start: int) -> int:
+    """Advance past one Rust item (skipping subsequent attributes and `{...}` or `;`)."""
+    n = len(tokens)
+    idx = start
+    while idx < n:
+        tok = tokens[idx][1]
+        if tok == "#" and idx + 1 < n and tokens[idx + 1][1] == "[":
+            idx += 2
+            bracket_depth = 1
+            while idx < n and bracket_depth > 0:
+                if tokens[idx][1] == "[":
+                    bracket_depth += 1
+                elif tokens[idx][1] == "]":
+                    bracket_depth -= 1
+                idx += 1
+            continue
+        if tok == "{":
+            brace_depth = 1
+            idx += 1
+            while idx < n and brace_depth > 0:
+                if tokens[idx][1] == "{":
+                    brace_depth += 1
+                elif tokens[idx][1] == "}":
+                    brace_depth -= 1
+                idx += 1
+            return idx
+        if tok == ";":
+            return idx + 1
+        idx += 1
+    return idx
+
+
+def check_rust_rayon_usage_source(
+    source: str, label: str, *, max_allowed: int = 0
+) -> list[str]:
+    """Flag raw Rayon usages outside `streaming.rs` and `#[cfg(test)]` beyond `max_allowed`."""
+    if label == RUST_RAYON_DISPATCHER_FILE:
+        return []
+    tokens = _strip_cfg_test_tokens(_tokenize_rust_with_lines(source))
+    hits: list[tuple[int, str]] = []
+    n = len(tokens)
+    for idx, (lineno, tok) in enumerate(tokens):
+        if tok == "rayon" and idx + 1 < n and tokens[idx + 1][1] == "::":
+            snippet = "rayon::" + (tokens[idx + 2][1] if idx + 2 < n else "")
+            hits.append((lineno, snippet))
+        elif (
+            tok == "."
+            and idx + 2 < n
+            and tokens[idx + 1][1] in RUST_RAW_RAYON_METHODS
+            and tokens[idx + 2][1] in {"(", "::"}
+        ):
+            hits.append((lineno, f".{tokens[idx + 1][1]}(...)"))
+    if len(hits) <= max_allowed:
+        return []
+    detail = ", ".join(f"{ln}:{snip}" for ln, snip in hits)
+    return [
+        f"raw Rayon usage exceeds allowlist in {label}: "
+        f"found {len(hits)} > allowed {max_allowed} ({detail}); "
+        f"route parallel loops through {RUST_RAYON_DISPATCHER_FILE}"
+    ]
+
+
+def scan_rust_rayon_usage(root: pathlib.Path) -> list[str]:
+    """Enforce centralized type-erased Rayon dispatch across non-test Rust sources."""
+    rust_dir = root / "rust"
+    if not rust_dir.is_dir():
+        return []
+    errors: list[str] = []
+    for path in sorted(rust_dir.rglob("*.rs")):
+        rel_parts = path.relative_to(root).parts
+        if any(part in RUST_RAYON_SKIP_DIRS for part in rel_parts):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel == RUST_RAYON_DISPATCHER_FILE:
+            continue
+        source = path.read_text(encoding="utf-8")
+        max_allowed = RUST_RAYON_ALLOWLIST.get(rel, 0)
+        errors.extend(
+            check_rust_rayon_usage_source(source, rel, max_allowed=max_allowed)
+        )
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
     errors.extend(scan_local_paths(root))
     errors.extend(scan_vertical_lazy_imports(root))
     errors.extend(scan_unapproved_detach(root))
+    errors.extend(scan_rust_rayon_usage(root))
     errors.extend(scan_internal_lib_helper_names(root))
     errors.extend(scan_api_doc_coverage(root))
     errors.extend(scan_streaming_value_assertions(root))

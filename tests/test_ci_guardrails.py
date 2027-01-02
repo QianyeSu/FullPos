@@ -1197,3 +1197,74 @@ def test_tool_version_parity_stdlib_fallbacks(
     assert any("ruff version mismatch" in e and "'0.17.4'" in e for e in errs)
     assert any("missing 'with.version' input" in e for e in errs)
     assert len(errs) == 3
+
+
+def test_rust_rayon_usage_guardrail_skips_tests_comments_and_dispatcher() -> None:
+    clean_sample = """
+// rayon::join should be ignored in comments
+/* (0..10).into_par_iter() */
+pub fn uses_central_dispatch(data: &mut [f64]) {
+    let msg = "rayon::current_num_threads()";
+    let _ = msg;
+    par_chunks_mut(data, 16, true, |_, _| {});
+}
+
+#[cfg(test)]
+mod tests {
+    use rayon::prelude::*;
+
+    #[test]
+    fn parallel_unit_test() {
+        let _ = (0..4).into_par_iter().sum::<i32>();
+    }
+}
+"""
+    assert (
+        guardrails.check_rust_rayon_usage_source(
+            clean_sample, "rust/fullpos-physics/src/sample.rs"
+        )
+        == []
+    )
+    assert (
+        guardrails.check_rust_rayon_usage_source(
+            "fn f(x: Vec<i32>) { x.into_par_iter(); }",
+            guardrails.RUST_RAYON_DISPATCHER_FILE,
+        )
+        == []
+    )
+
+    bad_sample = """
+use rayon::prelude::*;
+
+pub fn bad_loops(items: &mut [i32]) {
+    items.par_iter_mut().for_each(|x| *x += 1);
+    items.par_sort_unstable_by(|a, b| a.cmp(b));
+    let _ = rayon::current_num_threads();
+}
+"""
+    errs = guardrails.check_rust_rayon_usage_source(
+        bad_sample, "rust/fullpos-physics/src/bad.rs", max_allowed=0
+    )
+    assert len(errs) == 1
+    assert "found 4 > allowed 0" in errs[0]
+    assert "rayon::prelude" in errs[0]
+    assert ".par_iter_mut(...)" in errs[0]
+    assert ".par_sort_unstable_by(...)" in errs[0]
+    assert "rayon::current_num_threads" in errs[0]
+
+    # Allowlisted count cap still rejects any additional raw Rayon usage.
+    assert (
+        guardrails.check_rust_rayon_usage_source(
+            bad_sample, "rust/fullpos-horizontal/src/sample.rs", max_allowed=4
+        )
+        == []
+    )
+    over = guardrails.check_rust_rayon_usage_source(
+        bad_sample, "rust/fullpos-horizontal/src/sample.rs", max_allowed=3
+    )
+    assert len(over) == 1
+    assert "found 4 > allowed 3" in over[0]
+
+
+def test_live_rust_workspace_passes_rayon_guardrail() -> None:
+    assert guardrails.scan_rust_rayon_usage(REPO_ROOT) == []
