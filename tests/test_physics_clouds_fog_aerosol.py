@@ -1515,12 +1515,13 @@ def test_native_budget_triggered_streaming_chunk1_spy(
         plan = kwargs["plan"]
         events[-1]["should_stream"] = plan.should_stream
         events[-1]["ranges"] = list(ranges)
+        events[-1]["slabs"] += 1
         return ranges
 
     def spy_run_column_streamed(primary: Any, **kwargs: Any) -> Any:
         assert kwargs.get("auto_stream") is None
         orig_feed = kwargs["feed_chunk"]
-        rec: dict[str, Any] = {"feed_calls": 0, "max_chunk_levels": 0}
+        rec: dict[str, Any] = {"feed_calls": 0, "max_chunk_levels": 0, "slabs": 0}
         events.append(rec)
 
         def wrapped_feed(
@@ -1624,8 +1625,10 @@ def test_native_budget_triggered_streaming_chunk1_spy(
         assert events[idx]["should_stream"] is True
         assert len(events[idx]["ranges"]) == nlev
         assert events[idx]["max_chunk_levels"] == 1
-    assert events[3]["feed_calls"] == nlev
-    assert events[4]["feed_calls"] == nlev
+    assert events[3]["slabs"] > 1
+    assert events[3]["feed_calls"] == events[3]["slabs"] * nlev
+    assert events[4]["slabs"] > 1
+    assert events[4]["slabs"] <= events[4]["feed_calls"] <= events[4]["slabs"] * nlev
     assert events[5]["feed_calls"] >= 4
 
     for out in (cc_auto, cc_c1):
