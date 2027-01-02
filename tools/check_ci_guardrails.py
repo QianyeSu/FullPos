@@ -283,7 +283,7 @@ def scan_local_paths(root: pathlib.Path) -> list[str]:
     """Fail if tracked source, test, docs, root config, or workflow files contain local machine paths."""
     errors: list[str] = []
     targets = _iter_tracked_files(
-        root, ("rust", "src", "tests", "tools", ".github", "docs")
+        root, ("rust", "src", "tests", "tools", ".github", "docs", "docker")
     ) + _iter_tracked_root_text_files(root)
     for path in sorted(set(targets)):
         text = path.read_text(encoding="utf-8", errors="ignore")
