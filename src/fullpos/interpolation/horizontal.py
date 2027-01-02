@@ -5,6 +5,11 @@ from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
+from .._dataset_dispatch import (
+    project_chunks_for_var,
+    resolve_named_chunks,
+    validate_dataset_chunks,
+)
 from .._grid_utils import (
     _effective_dataset_var_source_grid,
     _infer_dataset_source_grid_fallback,
@@ -1811,7 +1816,7 @@ def _horizontal_interpolate_dataset(
             source_grid=eff_var_source_grid,
             source_pl=source_pl,
             chunk_size=chunk_size,
-            chunks=chunks,
+            chunks=project_chunks_for_var(data_array, chunks),
             num_threads=num_threads,
             keep_attrs=keep_attrs,
             average_radius=average_radius,
@@ -2292,7 +2297,7 @@ def _validate_data_array_request(
     chunks: dict[str, int] | None,
 ) -> dict:
     source = _resolve_labeled_source(obj, source_grid=source_grid, source_pl=source_pl)
-    _resolve_named_chunks(
+    resolve_named_chunks(
         obj, [str(dim) for dim in obj.dims if dim not in source["dims"]], chunks
     )
     return source
@@ -2311,6 +2316,7 @@ def _validate_dataset_request(
     missing = [name for name in selected if name not in obj.data_vars]
     if missing:
         raise KeyError(f"variables not found in dataset: {missing}")
+    validate_dataset_chunks(obj, chunks)
     ds_source_grid = (
         _infer_dataset_source_grid_fallback(obj)
         if (source_grid is None and source_pl is None)
@@ -2340,36 +2346,15 @@ def _validate_dataset_request(
             raise ValueError(
                 f"variable {name!r} does not have supported horizontal dimensions"
             ) from exc
-        _resolve_named_chunks(
+        resolve_named_chunks(
             data_array,
             [str(dim) for dim in data_array.dims if dim not in source["dims"]],
-            chunks,
+            project_chunks_for_var(data_array, chunks),
         )
         if eff_src is not None:
             source["source_grid"] = eff_src
         resolved[name_key] = source
     return resolved
-
-
-def _resolve_named_chunks(
-    obj: xr.DataArray,
-    leading_dims: list[str],
-    chunks: dict[str, int] | None,
-) -> tuple[int, ...] | None:
-    if chunks is None:
-        return None
-    unknown = set(chunks) - set(obj.dims)
-    if unknown:
-        raise ValueError(
-            f"chunks contains dimensions not present in object: {sorted(unknown)}"
-        )
-    resolved = []
-    for dim in leading_dims:
-        size = int(chunks.get(dim, obj.sizes[dim]))
-        if size <= 0:
-            raise ValueError("chunk sizes must be positive")
-        resolved.append(size)
-    return tuple(resolved)
 
 
 def _target_dims_and_coords(

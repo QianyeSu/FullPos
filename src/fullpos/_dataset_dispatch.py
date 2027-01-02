@@ -7,6 +7,7 @@ pure-NumPy callers never import ``xarray`` or ``pandas``.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from numbers import Integral
 from typing import TYPE_CHECKING, Any
 
 from ._grid_utils import is_grid_mapping_coord
@@ -19,6 +20,56 @@ from .metadata import (
 
 if TYPE_CHECKING:
     import xarray as xr
+
+
+def validate_dataset_chunks(
+    ds: xr.Dataset | xr.DataArray,
+    chunks: Mapping[str, int] | None,
+) -> None:
+    """Validate that named ``chunks`` keys exist in ``ds.dims`` with positive integer sizes."""
+    if chunks is None:
+        return
+    ds_dims = {str(d) for d in ds.dims}
+    unknown = sorted(str(k) for k in chunks if str(k) not in ds_dims)
+    if unknown:
+        raise ValueError(f"chunks contains dimensions not present in object: {unknown}")
+    for size in chunks.values():
+        if isinstance(size, bool):
+            raise ValueError("chunk sizes must be positive integers, not bool")
+        if not isinstance(size, Integral):
+            raise ValueError("chunk sizes must be positive integers")
+        if int(size) <= 0:
+            raise ValueError("chunk sizes must be positive")
+
+
+def project_chunks_for_var(
+    da: xr.DataArray,
+    chunks: Mapping[str, int] | None,
+) -> dict[str, int] | None:
+    """Project a Dataset ``chunks`` mapping onto ``da.dims``, or ``None`` if no keys match."""
+    if chunks is None:
+        return None
+    da_dims = {str(d) for d in da.dims}
+    projected = {str(k): int(v) for k, v in chunks.items() if str(k) in da_dims}
+    return projected or None
+
+
+def resolve_named_chunks(
+    da: xr.DataArray,
+    leading_dims: Sequence[str],
+    chunks: Mapping[str, int] | None,
+) -> tuple[int, ...] | None:
+    """Validate ``chunks`` against ``da`` and return per-leading-dim chunk sizes."""
+    if chunks is None:
+        return None
+    validate_dataset_chunks(da, chunks)
+    resolved: list[int] = []
+    for dim in leading_dims:
+        size = int(chunks.get(dim, da.sizes[dim]))
+        if size <= 0:
+            raise ValueError("chunk sizes must be positive")
+        resolved.append(size)
+    return tuple(resolved)
 
 
 def resolve_dataset_variables(
@@ -132,7 +183,7 @@ def dispatch_dataset_variables(
     should_transform: Callable[[str, xr.DataArray], bool] | None = None,
     non_target_error: Callable[[str, xr.DataArray], Exception] | None = None,
     is_invalid_metadata: Callable[[xr.DataArray], bool] | None = None,
-    skip_error_types: tuple[type[BaseException], ...] = (ValueError,),
+    skip_error_types: tuple[type[BaseException], ...] = (),
     keep_attrs: bool = True,
     history_entry: str | Callable[[list[str]], str | None] | None = None,
     target_grid: Any = None,
@@ -216,5 +267,8 @@ __all__ = [
     "dispatch_dataset_variables",
     "finalize_dataset_result",
     "prepare_skipped_var",
+    "project_chunks_for_var",
     "resolve_dataset_variables",
+    "resolve_named_chunks",
+    "validate_dataset_chunks",
 ]
