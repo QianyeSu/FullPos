@@ -2787,8 +2787,13 @@ fn eval_pressure_hydro(
         (eff_hi, true)
     };
     if hydro_valid {
-        let (lnpr, alph) =
-            eval_gphpre_layer_fast(lo, hydro_hi, is_top, lo <= top_pressure, top_pressure);
+        let (lnpr, alph) = eval_gphpre_layer_fast(
+            lo,
+            hydro_hi,
+            is_top || lo <= 1.0e-12,
+            lo <= top_pressure,
+            top_pressure,
+        );
         (true, lnpr, alph)
     } else {
         (false, 0.0, 0.0)
@@ -3869,7 +3874,7 @@ fn eval_tile_level(
                                 let (lnpr, alph) = eval_gphpre_layer_fast(
                                     lo,
                                     hi,
-                                    is_top,
+                                    is_top || lo <= 1.0e-12,
                                     lo <= top_pressure,
                                     top_pressure,
                                 );
@@ -5325,7 +5330,14 @@ fn energy_step_col(
                 None => step_hydrostatic_phi_direct(tk, r_moist, ev.lnpr, ev.alph, phi_b),
             }
         }
-        None => 0.0,
+        None => {
+            if let Some(gap) = last_t {
+                if tk.is_finite() {
+                    gap.record_below(tk, ev.p_mid);
+                }
+            }
+            0.0
+        }
     };
 
     let Some(w) = ev.w else {
@@ -8349,5 +8361,300 @@ mod tests {
             ),
             Err(FullposError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn test_zero_pressure_top_after_nan_interface_parity() {
+        let tc = ThermodynamicConstants::default();
+        let mode = StreamingColumnIntegralMode::ColumnEnergy {
+            has_q: true,
+            has_ke: true,
+            skipna: true,
+        };
+        let nlev = 4_usize;
+        let ncol = 2_usize;
+        let phis = [1_200.0_f64, 500.0];
+        let ps_vals = [100_000.0_f64, 95_000.0];
+
+        let p_fwd_1d = [f64::NAN, 0.0, 25_000.0, 60_000.0, 100_000.0];
+        let t_fwd_col0 = [210.0, 225.0, 255.0, 288.0];
+        let t_fwd_col1 = [215.0, 232.0, 260.0, 292.0];
+        let q_fwd_col0 = [1e-5, 5e-4, 4e-3, 1.1e-2];
+        let q_fwd_col1 = [2e-5, 7e-4, 5e-3, 1.3e-2];
+        let u_fwd_col0 = [18.0, 14.0, 9.0, 4.0];
+        let u_fwd_col1 = [15.0, 11.0, 7.0, 3.0];
+        let v_fwd_col0 = [5.0, 4.0, 3.0, 1.0];
+        let v_fwd_col1 = [4.0, 3.0, 2.0, 0.5];
+
+        let build_layout = |c0: &[f64], c1: &[f64], reversed: bool, n_inner: usize| -> Vec<f64> {
+            let n = c0.len();
+            let mut out = vec![0.0_f64; ncol * n];
+            for k in 0..n {
+                let src = if reversed { n - 1 - k } else { k };
+                if n_inner == 1 {
+                    out[k] = c0[src];
+                    out[n + k] = c1[src];
+                } else {
+                    out[k * ncol] = c0[src];
+                    out[k * ncol + 1] = c1[src];
+                }
+            }
+            out
+        };
+
+        for reversed in [false, true] {
+            let p_1d: Vec<f64> = if reversed {
+                p_fwd_1d.iter().copied().rev().collect()
+            } else {
+                p_fwd_1d.to_vec()
+            };
+            for (n_outer, n_inner) in [(ncol, 1_usize), (1_usize, ncol)] {
+                let t_all = build_layout(&t_fwd_col0, &t_fwd_col1, reversed, n_inner);
+                let q_all = build_layout(&q_fwd_col0, &q_fwd_col1, reversed, n_inner);
+                let u_all = build_layout(&u_fwd_col0, &u_fwd_col1, reversed, n_inner);
+                let v_all = build_layout(&v_fwd_col0, &v_fwd_col1, reversed, n_inner);
+                let p_nd = build_layout(&p_fwd_1d, &p_fwd_1d, reversed, n_inner);
+
+                for p_is_1d in [true, false] {
+                    for use_ps in [false, true] {
+                        let ps_opt = if use_ps { Some(&ps_vals[..]) } else { None };
+                        let mono = diagnose_column_energy_strided(
+                            &t_all,
+                            Some(&q_all),
+                            None,
+                            Some(&u_all),
+                            Some(&v_all),
+                            BoundSpec::PerColumn(&phis),
+                            n_outer,
+                            nlev,
+                            n_inner,
+                            VerticalCoord::HalfPressures {
+                                p_half: &p_nd,
+                                is_1d: false,
+                                ps: ps_opt,
+                            },
+                            BoundSpec::None,
+                            BoundSpec::None,
+                            true,
+                        )
+                        .unwrap();
+
+                        let mut acc =
+                            StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                                mode,
+                                ncol,
+                                nlev,
+                                reversed,
+                                ps_opt,
+                                Some(&phis),
+                                BoundSpec::None,
+                                BoundSpec::None,
+                                tc,
+                                8,
+                            )
+                            .unwrap();
+
+                        let chunks: [(usize, usize); 2] = if !reversed {
+                            [(2, 4), (0, 2)]
+                        } else {
+                            [(0, 2), (2, 4)]
+                        };
+                        for (ks, ke) in chunks {
+                            let cl = ke - ks;
+                            let slice_var = |arr: &[f64]| -> Vec<f64> {
+                                if n_inner == 1 {
+                                    let mut out = Vec::with_capacity(ncol * cl);
+                                    for j in 0..ncol {
+                                        out.extend_from_slice(&arr[j * nlev + ks..j * nlev + ke]);
+                                    }
+                                    out
+                                } else {
+                                    arr[ks * n_inner..ke * n_inner].to_vec()
+                                }
+                            };
+                            let p_chunk: Vec<f64> = if p_is_1d {
+                                p_1d[ks..=ke].to_vec()
+                            } else if n_inner == 1 {
+                                let mut out = Vec::with_capacity(ncol * (cl + 1));
+                                for j in 0..ncol {
+                                    out.extend_from_slice(
+                                        &p_nd[j * (nlev + 1) + ks..=j * (nlev + 1) + ke],
+                                    );
+                                }
+                                out
+                            } else {
+                                p_nd[ks * n_inner..(ke + 1) * n_inner].to_vec()
+                            };
+                            acc.update_energy_chunk::<f64, f64, f64>(
+                                ks,
+                                ke,
+                                &slice_var(&t_all),
+                                Some(&slice_var(&q_all)),
+                                None,
+                                Some(&slice_var(&u_all)),
+                                Some(&slice_var(&v_all)),
+                                Some(&p_chunk),
+                                p_is_1d,
+                                n_outer,
+                                n_inner,
+                            )
+                            .unwrap();
+                        }
+
+                        let StreamingColumnIntegralOutput::ColumnEnergy(got) =
+                            acc.finalize().unwrap()
+                        else {
+                            panic!("expected ColumnEnergy");
+                        };
+                        assert_close_nan(&got.dse, &mono.dse, 1e-12, 1e-9);
+                        assert_close_nan(
+                            got.mse.as_ref().unwrap(),
+                            mono.mse.as_ref().unwrap(),
+                            1e-12,
+                            1e-9,
+                        );
+                        assert_close_nan(
+                            got.ke.as_ref().unwrap(),
+                            mono.ke.as_ref().unwrap(),
+                            1e-12,
+                            1e-9,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_underground_finite_t_below_nan_gap_parity() {
+        let tc = ThermodynamicConstants::default();
+        let mode = StreamingColumnIntegralMode::ColumnEnergy {
+            has_q: true,
+            has_ke: false,
+            skipna: true,
+        };
+        let nlev = 5_usize;
+        let ncol = 2_usize;
+        let phis = [800.0_f64, 1_500.0];
+        let ps = [85_000.0_f64, 85_000.0];
+
+        // Level 4 ([90_000, 105_000]) is underground (lo >= ps).
+        // Col 0: finite underground T (298 K) beneath a NaN gap at level 3 ([80_000, 90_000]).
+        // Col 1: NaN underground T must NOT open a pending gap or alter phi_b; finite T at level 3
+        //        interpolates across a NaN gap at level 2.
+        let p_fwd_1d = [10_000.0, 30_000.0, 55_000.0, 80_000.0, 90_000.0, 105_000.0];
+        let t_fwd_col0 = [220.0, 248.0, 272.0, f64::NAN, 298.0];
+        let t_fwd_col1 = [222.0, 250.0, f64::NAN, 288.0, f64::NAN];
+        let q_fwd_col0 = [1e-4, 1e-3, 5e-3, 9e-3, 1.2e-2];
+        let q_fwd_col1 = [2e-4, 1.5e-3, 6e-3, 1.0e-2, 1.1e-2];
+
+        let build_layout = |c0: &[f64], c1: &[f64], reversed: bool, n_inner: usize| -> Vec<f64> {
+            let n = c0.len();
+            let mut out = vec![0.0_f64; ncol * n];
+            for k in 0..n {
+                let src = if reversed { n - 1 - k } else { k };
+                if n_inner == 1 {
+                    out[k] = c0[src];
+                    out[n + k] = c1[src];
+                } else {
+                    out[k * ncol] = c0[src];
+                    out[k * ncol + 1] = c1[src];
+                }
+            }
+            out
+        };
+
+        for reversed in [false, true] {
+            let p_1d: Vec<f64> = if reversed {
+                p_fwd_1d.iter().copied().rev().collect()
+            } else {
+                p_fwd_1d.to_vec()
+            };
+            for (n_outer, n_inner) in [(ncol, 1_usize), (1_usize, ncol)] {
+                let t_all = build_layout(&t_fwd_col0, &t_fwd_col1, reversed, n_inner);
+                let q_all = build_layout(&q_fwd_col0, &q_fwd_col1, reversed, n_inner);
+
+                let mono = diagnose_column_energy_strided(
+                    &t_all,
+                    Some(&q_all),
+                    None,
+                    None,
+                    None,
+                    BoundSpec::PerColumn(&phis),
+                    n_outer,
+                    nlev,
+                    n_inner,
+                    VerticalCoord::HalfPressures {
+                        p_half: &p_1d,
+                        is_1d: true,
+                        ps: Some(&ps),
+                    },
+                    BoundSpec::None,
+                    BoundSpec::None,
+                    true,
+                )
+                .unwrap();
+
+                let mut acc = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                    mode,
+                    ncol,
+                    nlev,
+                    reversed,
+                    Some(&ps),
+                    Some(&phis),
+                    BoundSpec::None,
+                    BoundSpec::None,
+                    tc,
+                    8,
+                )
+                .unwrap();
+
+                let chunks: [(usize, usize); 2] = if !reversed {
+                    [(3, 5), (0, 3)]
+                } else {
+                    [(0, 2), (2, 5)]
+                };
+                for (ks, ke) in chunks {
+                    let cl = ke - ks;
+                    let slice_var = |arr: &[f64]| -> Vec<f64> {
+                        if n_inner == 1 {
+                            let mut out = Vec::with_capacity(ncol * cl);
+                            for j in 0..ncol {
+                                out.extend_from_slice(&arr[j * nlev + ks..j * nlev + ke]);
+                            }
+                            out
+                        } else {
+                            arr[ks * n_inner..ke * n_inner].to_vec()
+                        }
+                    };
+                    acc.update_energy_chunk::<f64, f64, f64>(
+                        ks,
+                        ke,
+                        &slice_var(&t_all),
+                        Some(&slice_var(&q_all)),
+                        None,
+                        None,
+                        None,
+                        Some(&p_1d[ks..=ke]),
+                        true,
+                        n_outer,
+                        n_inner,
+                    )
+                    .unwrap();
+                }
+
+                let StreamingColumnIntegralOutput::ColumnEnergy(got) = acc.finalize().unwrap()
+                else {
+                    panic!("expected ColumnEnergy");
+                };
+                assert_close_nan(&got.dse, &mono.dse, 1e-12, 1e-9);
+                assert_close_nan(
+                    got.mse.as_ref().unwrap(),
+                    mono.mse.as_ref().unwrap(),
+                    1e-12,
+                    1e-9,
+                );
+            }
+        }
     }
 }
