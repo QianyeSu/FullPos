@@ -550,6 +550,18 @@ class RegularGridOrient:
             self.flip_lat or self.flip_lon or self.drop_seam or self.lon_shift != 0
         )
 
+    def canonical_shape(self, caller_horiz_shape: tuple[int, ...]) -> tuple[int, ...]:
+        """Return canonical trailing horizontal shape corresponding to ``caller_horiz_shape``."""
+        if self.drop_seam and len(caller_horiz_shape) == 2:
+            return (caller_horiz_shape[0], caller_horiz_shape[1] - 1)
+        return caller_horiz_shape
+
+    def caller_shape(self, canonical_horiz_shape: tuple[int, ...]) -> tuple[int, ...]:
+        """Return caller trailing horizontal shape corresponding to ``canonical_horiz_shape``."""
+        if self.drop_seam and len(canonical_horiz_shape) == 2:
+            return (canonical_horiz_shape[0], canonical_horiz_shape[1] + 1)
+        return canonical_horiz_shape
+
     def to_canonical(self, arr: np.ndarray) -> np.ndarray:
         """Transform ``(..., lat, lon)`` from caller orientation to canonical N-to-S ``[0, 360)``."""
         if self.is_identity:
@@ -565,6 +577,24 @@ class RegularGridOrient:
             out = np.roll(out, self.lon_shift, axis=-1)
         return out
 
+    def to_canonical_into(self, arr: np.ndarray, out: np.ndarray) -> np.ndarray:
+        """Transform ``(..., lat, lon)`` from caller orientation into pre-allocated ``out``."""
+        src = arr
+        if self.flip_lat:
+            src = src[..., ::-1, :]
+        if self.flip_lon:
+            src = src[..., :, ::-1]
+        if self.drop_seam:
+            src = src[..., :, :-1]
+        nlon = src.shape[-1] if src.ndim >= 1 else 0
+        shift = (self.lon_shift % nlon) if (self.lon_shift and nlon > 0) else 0
+        if shift:
+            out[..., :, shift:] = src[..., :, :-shift]
+            out[..., :, :shift] = src[..., :, -shift:]
+        else:
+            out[...] = src
+        return out
+
     def from_canonical(self, arr: np.ndarray) -> np.ndarray:
         """Invert :meth:`to_canonical`, restoring caller ``(..., lat, lon)`` orientation."""
         if self.is_identity:
@@ -578,6 +608,48 @@ class RegularGridOrient:
             out = out[..., :, ::-1]
         if self.flip_lat:
             out = out[..., ::-1, :]
+        return out
+
+    def from_canonical_into(self, arr: np.ndarray, out: np.ndarray) -> np.ndarray:
+        """Invert :meth:`to_canonical` directly into pre-allocated caller-oriented ``out``."""
+        dst = out
+        if self.flip_lat:
+            dst = dst[..., ::-1, :]
+        if self.flip_lon:
+            dst = dst[..., :, ::-1]
+        nlon = arr.shape[-1] if arr.ndim >= 1 else 0
+        dst_main = dst[..., :, :-1] if self.drop_seam else dst
+        shift = ((-self.lon_shift) % nlon) if (self.lon_shift and nlon > 0) else 0
+        if shift:
+            dst_main[..., :, shift:] = arr[..., :, :-shift]
+            dst_main[..., :, :shift] = arr[..., :, -shift:]
+        else:
+            dst_main[...] = arr
+        if self.drop_seam and nlon > 0:
+            seam_col = (self.lon_shift % nlon) if self.lon_shift else 0
+            dst[..., :, -1:] = arr[..., :, seam_col : seam_col + 1]
+        return out
+
+    def extract_slab_into(
+        self,
+        arr: np.ndarray,
+        start: int,
+        stop: int,
+        *,
+        lead_shape: tuple[int, ...],
+        out: np.ndarray,
+    ) -> np.ndarray:
+        """Extract flat leading slice ``[start:stop]`` of ``arr`` and orient into ``out``."""
+        if not lead_shape:
+            return self.to_canonical_into(arr, out)
+        if len(lead_shape) == 1:
+            return self.to_canonical_into(arr[start:stop], out)
+        if arr.flags.c_contiguous:
+            flat_lead = arr.reshape((-1, *arr.shape[len(lead_shape) :]))
+            return self.to_canonical_into(flat_lead[start:stop], out)
+        for loc, flat_idx in enumerate(range(start, stop)):
+            idx_tup = np.unravel_index(flat_idx, lead_shape)
+            self.to_canonical_into(arr[idx_tup], out[loc])
         return out
 
 

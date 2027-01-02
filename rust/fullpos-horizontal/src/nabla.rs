@@ -44,7 +44,9 @@ use std::sync::{Arc, OnceLock};
 
 use fullpos_core::streaming::{
     balanced_chunk_size, par_chunks_mut, par_chunks_mut_2, par_chunks_mut_3, par_for_each_vec,
+    par_for_each_vec_with_scratch,
 };
+use fullpos_core::thread_pool::active_rayon_threads;
 use fullpos_core::{
     fij_corner_to_z_lon, runtime_config, FullposError, FullposFloat, HealpixGridSpec, HealpixOrder,
     Result,
@@ -723,17 +725,100 @@ struct CsrPair {
 }
 
 #[inline]
-fn add_or_push_scalar(row: &mut Vec<(u32, f64)>, col: u32, val: f64) {
-    if val == 0.0 {
-        return;
-    }
-    for entry in row.iter_mut() {
-        if entry.0 == col {
-            entry.1 += val;
-            return;
+fn sort_small_row_by_col<V: Copy>(row: &mut [(u32, V)]) {
+    let len = row.len();
+    if len <= 32 {
+        for i in 1..len {
+            let key = row[i];
+            let mut j = i;
+            while j > 0 && row[j - 1].0 > key.0 {
+                row[j] = row[j - 1];
+                j -= 1;
+            }
+            row[j] = key;
         }
+    } else {
+        row.sort_unstable_by_key(|&(c, _)| c);
     }
-    row.push((col, val));
+}
+
+/// Monotonic longitude edge sequence (`k = 1..n` followed by `k = 0`) for a periodic ring of `n`
+/// cells, matching `((k as f64 - 0.5) * dlon).rem_euclid(TWO_PI)` bit-for-bit.
+#[inline]
+fn ring_edge_lon(idx: usize, n: usize, dlon: f64) -> f64 {
+    let k = if idx + 1 < n { idx + 1 } else { 0 };
+    ((k as f64 - 0.5) * dlon).rem_euclid(TWO_PI)
+}
+
+/// Merge the two already-monotonic ring breakpoint sequences over `[0, 2*pi]` in `O(n_n + n_s)`
+/// time and `O(1)` stack memory, invoking `f(a, b)` for every sub-segment with `b - a > 1e-14`.
+#[inline]
+fn for_each_ring_subface(
+    n_n: usize,
+    dlon_n: f64,
+    n_s: usize,
+    dlon_s: f64,
+    mut f: impl FnMut(f64, f64),
+) {
+    let mut i_n = 0_usize;
+    let mut i_s = 0_usize;
+    let mut next_n = if n_n > 0 {
+        ring_edge_lon(0, n_n, dlon_n)
+    } else {
+        TWO_PI
+    };
+    let mut next_s = if n_s > 0 {
+        ring_edge_lon(0, n_s, dlon_s)
+    } else {
+        TWO_PI
+    };
+    let mut prev = 0.0_f64;
+
+    loop {
+        let cur = match (i_n < n_n, i_s < n_s) {
+            (true, true) => {
+                if next_n.total_cmp(&next_s).is_le() {
+                    let v = next_n;
+                    i_n += 1;
+                    if i_n < n_n {
+                        next_n = ring_edge_lon(i_n, n_n, dlon_n);
+                    }
+                    v
+                } else {
+                    let v = next_s;
+                    i_s += 1;
+                    if i_s < n_s {
+                        next_s = ring_edge_lon(i_s, n_s, dlon_s);
+                    }
+                    v
+                }
+            }
+            (true, false) => {
+                let v = next_n;
+                i_n += 1;
+                if i_n < n_n {
+                    next_n = ring_edge_lon(i_n, n_n, dlon_n);
+                }
+                v
+            }
+            (false, true) => {
+                let v = next_s;
+                i_s += 1;
+                if i_s < n_s {
+                    next_s = ring_edge_lon(i_s, n_s, dlon_s);
+                }
+                v
+            }
+            (false, false) => break,
+        };
+        if cur - prev > 1.0e-14 {
+            f(prev, cur);
+        }
+        prev = cur;
+    }
+    if TWO_PI - prev > 1.0e-14 {
+        f(prev, TWO_PI);
+    }
 }
 
 /// Inline-capacity sparse row that avoids per-row heap allocations for typical mesh degrees
@@ -3888,83 +3973,170 @@ impl ReducedRingsPlan {
         self.lap_ns.get_or_init(|| self.build_ns_flux_csr(true))
     }
 
-    fn build_grad_y_csr(&self) -> CsrScalar {
-        let nlat = self.nlat;
-        let mut row_ptr = Vec::with_capacity(self.npoints + 1);
-        let mut col_idx = Vec::with_capacity(self.npoints * 8);
-        let mut w = Vec::with_capacity(self.npoints * 8);
-        let mut row_buf: Vec<(u32, f64)> = Vec::with_capacity(12);
-        row_ptr.push(0);
+    #[inline]
+    fn step_to_r(&self, step: usize) -> usize {
+        if !self.lat_asc {
+            step
+        } else {
+            self.nlat - 1 - step
+        }
+    }
 
-        for step in 0..nlat {
-            let r = if !self.lat_asc { step } else { nlat - 1 - step };
-            let n = self.nloen_desc[r];
-            let off = self.user_offsets_desc[r];
-            let dlon = TWO_PI / (n as f64);
-
-            for k in 0..n {
-                let idx = off + k;
-                let lon_rel = (k as f64) * dlon;
-                row_buf.clear();
-
-                let (hp, hm, (n_pts, n_len), (s_pts, s_len)) = if r == 0 {
-                    let hp = 2.0 * (HALF_PI - self.lats_desc[0]);
-                    let hm = self.lats_desc[0] - self.lats_desc[1];
-                    let n_st = periodic_ring_interp_weights(n, lon_rel + PI, off);
-                    let s_st = periodic_ring_interp_weights(
-                        self.nloen_desc[1],
-                        lon_rel,
-                        self.user_offsets_desc[1],
-                    );
-                    (hp, hm, n_st, s_st)
-                } else if r + 1 == nlat {
-                    let hp = self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1];
-                    let hm = 2.0 * (HALF_PI + self.lats_desc[nlat - 1]);
-                    let n_st = periodic_ring_interp_weights(
-                        self.nloen_desc[nlat - 2],
-                        lon_rel,
-                        self.user_offsets_desc[nlat - 2],
-                    );
-                    let s_st = periodic_ring_interp_weights(n, lon_rel + PI, off);
-                    (hp, hm, n_st, s_st)
-                } else {
-                    let hp = self.lats_desc[r - 1] - self.lats_desc[r];
-                    let hm = self.lats_desc[r] - self.lats_desc[r + 1];
-                    let n_st = periodic_ring_interp_weights(
-                        self.nloen_desc[r - 1],
-                        lon_rel,
-                        self.user_offsets_desc[r - 1],
-                    );
-                    let s_st = periodic_ring_interp_weights(
-                        self.nloen_desc[r + 1],
-                        lon_rel,
-                        self.user_offsets_desc[r + 1],
-                    );
-                    (hp, hm, n_st, s_st)
-                };
-
-                let sum = hp + hm;
-                let wn = hm / (hp * sum);
-                let ws = -hp / (hm * sum);
-
-                for &(col, wt) in &n_pts[..n_len] {
-                    add_or_push_scalar(&mut row_buf, col, wn * wt);
-                }
-                for &(col, wt) in &s_pts[..s_len] {
-                    add_or_push_scalar(&mut row_buf, col, ws * wt);
-                }
-                row_buf.sort_unstable_by_key(|&(c, _)| c);
-                for &(col, val) in &row_buf {
-                    if val != 0.0 && col as usize != idx {
-                        col_idx.push(col);
-                        w.push(val);
-                    }
-                }
-                row_ptr.push(col_idx.len() as u32);
+    /// Locate `(step, k)` for flat row index `row_idx` in `O(log nlat)` time.
+    #[inline]
+    fn find_step_and_k(&self, row_idx: usize) -> (usize, usize) {
+        let mut lo = 0_usize;
+        let mut hi = self.nlat;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off_mid = self.user_offsets_desc[self.step_to_r(mid)];
+            if off_mid <= row_idx {
+                lo = mid;
+            } else {
+                hi = mid;
             }
         }
-        col_idx.shrink_to_fit();
-        w.shrink_to_fit();
+        let off = self.user_offsets_desc[self.step_to_r(lo)];
+        (lo, row_idx - off)
+    }
+
+    #[inline]
+    fn fill_grad_y_row(&self, r: usize, k: usize, dlon: f64, row_buf: &mut SmallRow<f64, 12>) {
+        let nlat = self.nlat;
+        let n = self.nloen_desc[r];
+        let off = self.user_offsets_desc[r];
+        let lon_rel = (k as f64) * dlon;
+        row_buf.clear();
+
+        let (hp, hm, (n_pts, n_len), (s_pts, s_len)) = if r == 0 {
+            let hp = 2.0 * (HALF_PI - self.lats_desc[0]);
+            let hm = self.lats_desc[0] - self.lats_desc[1];
+            let n_st = periodic_ring_interp_weights(n, lon_rel + PI, off);
+            let s_st = periodic_ring_interp_weights(
+                self.nloen_desc[1],
+                lon_rel,
+                self.user_offsets_desc[1],
+            );
+            (hp, hm, n_st, s_st)
+        } else if r + 1 == nlat {
+            let hp = self.lats_desc[nlat - 2] - self.lats_desc[nlat - 1];
+            let hm = 2.0 * (HALF_PI + self.lats_desc[nlat - 1]);
+            let n_st = periodic_ring_interp_weights(
+                self.nloen_desc[nlat - 2],
+                lon_rel,
+                self.user_offsets_desc[nlat - 2],
+            );
+            let s_st = periodic_ring_interp_weights(n, lon_rel + PI, off);
+            (hp, hm, n_st, s_st)
+        } else {
+            let hp = self.lats_desc[r - 1] - self.lats_desc[r];
+            let hm = self.lats_desc[r] - self.lats_desc[r + 1];
+            let n_st = periodic_ring_interp_weights(
+                self.nloen_desc[r - 1],
+                lon_rel,
+                self.user_offsets_desc[r - 1],
+            );
+            let s_st = periodic_ring_interp_weights(
+                self.nloen_desc[r + 1],
+                lon_rel,
+                self.user_offsets_desc[r + 1],
+            );
+            (hp, hm, n_st, s_st)
+        };
+
+        let sum = hp + hm;
+        let wn = hm / (hp * sum);
+        let ws = -hp / (hm * sum);
+
+        for &(col, wt) in &n_pts[..n_len] {
+            add_or_push_small_scalar(row_buf, col, wn * wt);
+        }
+        for &(col, wt) in &s_pts[..s_len] {
+            add_or_push_small_scalar(row_buf, col, ws * wt);
+        }
+    }
+
+    fn build_grad_y_csr(&self) -> CsrScalar {
+        let nrows = self.npoints;
+        let parallel = should_parallelize(nrows);
+        let tile = adaptive_tile(nrows);
+
+        // Pass 1: count exact nonzeros per row using a stack-only SmallRow<f64, 12>.
+        let mut row_counts = vec![0_u32; nrows];
+        par_chunks_mut(&mut row_counts, tile, parallel, |r_start, chunk| {
+            let mut row_buf = SmallRow::<f64, 12>::new(0.0);
+            let (mut step, mut k) = self.find_step_and_k(r_start);
+            let mut r = self.step_to_r(step);
+            let mut n = self.nloen_desc[r];
+            let mut dlon = TWO_PI / (n as f64);
+
+            for (offset, count_slot) in chunk.iter_mut().enumerate() {
+                let idx = r_start + offset;
+                self.fill_grad_y_row(r, k, dlon, &mut row_buf);
+                let mut nnz = 0_u32;
+                for &(col, val) in row_buf.as_slice() {
+                    if val != 0.0 && col as usize != idx {
+                        nnz += 1;
+                    }
+                }
+                *count_slot = nnz;
+
+                k += 1;
+                if k == n && idx + 1 < nrows {
+                    step += 1;
+                    k = 0;
+                    r = self.step_to_r(step);
+                    n = self.nloen_desc[r];
+                    dlon = TWO_PI / (n as f64);
+                }
+            }
+        });
+
+        let mut row_ptr = Vec::with_capacity(nrows + 1);
+        row_ptr.push(0_u32);
+        let mut total_nnz = 0_usize;
+        for &c in &row_counts {
+            total_nnz += c as usize;
+            row_ptr.push(total_nnz as u32);
+        }
+        drop(row_counts);
+
+        // Pass 2: allocate exact-sized CSR buffers once and fill disjoint row chunks in parallel.
+        let mut col_idx = vec![0_u32; total_nnz];
+        let mut w = vec![0.0_f64; total_nnz];
+        if total_nnz > 0 {
+            let tasks = split_csr_row_tasks(&row_ptr, &mut col_idx, &mut w, nrows, tile);
+            par_for_each_vec(tasks, parallel, |(r_start, r_end, c_slice, w_slice)| {
+                let mut row_buf = SmallRow::<f64, 12>::new(0.0);
+                let (mut step, mut k) = self.find_step_and_k(r_start);
+                let mut r = self.step_to_r(step);
+                let mut n = self.nloen_desc[r];
+                let mut dlon = TWO_PI / (n as f64);
+                let mut pos = 0_usize;
+
+                for idx in r_start..r_end {
+                    self.fill_grad_y_row(r, k, dlon, &mut row_buf);
+                    sort_small_row_by_col(row_buf.as_mut_slice());
+                    for &(col, val) in row_buf.as_slice() {
+                        if val != 0.0 && col as usize != idx {
+                            c_slice[pos] = col;
+                            w_slice[pos] = val;
+                            pos += 1;
+                        }
+                    }
+
+                    k += 1;
+                    if k == n && idx + 1 < r_end {
+                        step += 1;
+                        k = 0;
+                        r = self.step_to_r(step);
+                        n = self.nloen_desc[r];
+                        dlon = TWO_PI / (n as f64);
+                    }
+                }
+                debug_assert_eq!(pos, c_slice.len());
+            });
+        }
         // Diagonal dropped; SpMV evaluates `sum w * (f[col] - f[i])` (bit-exact 0 on constants)
         CsrScalar {
             row_ptr,
@@ -3973,155 +4145,308 @@ impl ReducedRingsPlan {
         }
     }
 
-    /// Build exact overlapping-subface conservative meridional CSR for `div_v` (`is_lap = false`)
-    /// or `lap_ns` (`is_lap = true`) using a streaming 2-ring window (O(max_nloen) temp RAM).
-    fn build_ns_flux_csr(&self, is_lap: bool) -> CsrScalar {
+    /// Partition `0..nlat` into point-balanced contiguous `(step_start, step_end, pt_start, pt_end)`
+    /// bands for parallel two-pass meridional flux assembly.
+    fn partition_step_bands(&self, parallel: bool) -> Vec<(usize, usize, usize, usize)> {
         let nlat = self.nlat;
-        let mut row_ptr = Vec::with_capacity(self.npoints + 1);
-        let mut col_idx = Vec::with_capacity(self.npoints * 12);
-        let mut w = Vec::with_capacity(self.npoints * 12);
-        row_ptr.push(0);
+        if !parallel || nlat <= 1 {
+            return vec![(0, nlat, 0, self.npoints)];
+        }
+        let target_bands = active_rayon_threads().saturating_mul(2).clamp(1, nlat);
+        let mut bands = Vec::with_capacity(target_bands);
+        let mut step_start = 0_usize;
+        let mut pt_start = 0_usize;
+        for b in 0..target_bands {
+            if step_start >= nlat {
+                break;
+            }
+            let remaining_bands = target_bands - b;
+            let remaining_pts = self.npoints - pt_start;
+            let target_pts = remaining_pts.div_ceil(remaining_bands);
+            let mut step_end = step_start;
+            let mut acc_pts = 0_usize;
+            while step_end < nlat {
+                let n = self.nloen_desc[self.step_to_r(step_end)];
+                acc_pts += n;
+                step_end += 1;
+                if acc_pts >= target_pts || nlat - step_end < remaining_bands - 1 {
+                    break;
+                }
+            }
+            if b + 1 == target_bands && step_end < nlat {
+                while step_end < nlat {
+                    acc_pts += self.nloen_desc[self.step_to_r(step_end)];
+                    step_end += 1;
+                }
+            }
+            let pt_end = pt_start + acc_pts;
+            bands.push((step_start, step_end, pt_start, pt_end));
+            step_start = step_end;
+            pt_start = pt_end;
+        }
+        debug_assert_eq!(pt_start, self.npoints);
+        bands
+    }
 
-        let r0 = if !self.lat_asc { 0 } else { nlat - 1 };
-        let mut curr_ring: Vec<Vec<(u32, f64)>> = vec![Vec::new(); self.nloen_desc[r0]];
-        let mut breaks: Vec<f64> = Vec::new();
+    /// Accumulate conservative meridional flux contributions across the interface between rings
+    /// `pair_r` (north) and `pair_r + 1` (south) into the requested `SmallRow<f64, 24>` buffers.
+    fn accumulate_ns_face(
+        &self,
+        pair_r: usize,
+        is_lap: bool,
+        mut north_buf: Option<&mut [SmallRow<f64, 24>]>,
+        mut south_buf: Option<&mut [SmallRow<f64, 24>]>,
+    ) {
+        let n_n = self.nloen_desc[pair_r];
+        let n_s = self.nloen_desc[pair_r + 1];
+        let off_n = self.user_offsets_desc[pair_r];
+        let off_s = self.user_offsets_desc[pair_r + 1];
+        let dlon_n = TWO_PI / (n_n as f64);
+        let dlon_s = TWO_PI / (n_s as f64);
+        let inv_area_n = 1.0 / (self.dz[pair_r] * dlon_n);
+        let inv_area_s = 1.0 / (self.dz[pair_r + 1] * dlon_s);
+        let cos_face = self.lat_edges_desc[pair_r + 1].cos();
+        let dphi_ns = self.lats_desc[pair_r] - self.lats_desc[pair_r + 1];
+        let alpha = self.ns_alpha[pair_r];
+        let use_gl3 = n_n.min(n_s) <= 40;
 
-        for step in 0..nlat {
-            let r = if !self.lat_asc { step } else { nlat - 1 - step };
-            let mut next_ring: Vec<Vec<(u32, f64)>> = if step + 1 < nlat {
-                let r_next = if !self.lat_asc {
-                    step + 1
-                } else {
-                    nlat - 2 - step
-                };
-                vec![Vec::new(); self.nloen_desc[r_next]]
+        for_each_ring_subface(n_n, dlon_n, n_s, dlon_s, |a, b| {
+            let width = b - a;
+            let mid = 0.5 * (a + b);
+            let kn = (((mid / dlon_n) + 0.5).floor() as usize) % n_n;
+            let ks = (((mid / dlon_s) + 0.5).floor() as usize) % n_s;
+
+            let (q_pts, q_len): ([(f64, f64); 3], usize) = if use_gl3 {
+                let xi = 0.387_298_334_620_741_7 * width;
+                (
+                    [
+                        (mid - xi, width * (5.0 / 18.0)),
+                        (mid, width * (8.0 / 18.0)),
+                        (mid + xi, width * (5.0 / 18.0)),
+                    ],
+                    3,
+                )
             } else {
-                Vec::new()
+                let xi = 0.288_675_134_594_812_9 * width;
+                (
+                    [(mid - xi, 0.5 * width), (mid + xi, 0.5 * width), (0.0, 0.0)],
+                    2,
+                )
             };
 
-            if step + 1 < nlat {
-                let pair_r = if !self.lat_asc { r } else { r - 1 };
-                let n_n = self.nloen_desc[pair_r];
-                let n_s = self.nloen_desc[pair_r + 1];
-                let off_n = self.user_offsets_desc[pair_r];
-                let off_s = self.user_offsets_desc[pair_r + 1];
-                let dlon_n = TWO_PI / (n_n as f64);
-                let dlon_s = TWO_PI / (n_s as f64);
-                let inv_area_n = 1.0 / (self.dz[pair_r] * dlon_n);
-                let inv_area_s = 1.0 / (self.dz[pair_r + 1] * dlon_s);
-                let cos_face = self.lat_edges_desc[pair_r + 1].cos();
-                let dphi_ns = self.lats_desc[pair_r] - self.lats_desc[pair_r + 1];
-                let alpha = self.ns_alpha[pair_r];
-                let use_gl3 = n_n.min(n_s) <= 40;
+            for &(q_lon, q_w) in &q_pts[..q_len] {
+                let (n_pts, n_len) = periodic_ring_interp_weights(n_n, q_lon, off_n);
+                let (s_pts, s_len) = periodic_ring_interp_weights(n_s, q_lon, off_s);
 
-                breaks.clear();
-                breaks.reserve(n_n + n_s + 2);
-                breaks.push(0.0_f64);
-                breaks.push(TWO_PI);
-                for k in 0..n_n {
-                    breaks.push(((k as f64 - 0.5) * dlon_n).rem_euclid(TWO_PI));
-                }
-                for k in 0..n_s {
-                    breaks.push(((k as f64 - 0.5) * dlon_s).rem_euclid(TWO_PI));
-                }
-                breaks.sort_unstable_by(|a, b| a.total_cmp(b));
-
-                let (north_buf, south_buf) = if !self.lat_asc {
-                    (&mut curr_ring, &mut next_ring)
-                } else {
-                    (&mut next_ring, &mut curr_ring)
-                };
-
-                for w_seg in breaks.windows(2) {
-                    let a = w_seg[0];
-                    let b = w_seg[1];
-                    let width = b - a;
-                    if width <= 1.0e-14 {
-                        continue;
+                if is_lap {
+                    let c_face = q_w * cos_face / dphi_ns;
+                    if let Some(nb) = north_buf.as_deref_mut() {
+                        let c_n = -c_face * inv_area_n;
+                        let rn = &mut nb[kn];
+                        for &(col, wt) in &n_pts[..n_len] {
+                            add_or_push_small_scalar(rn, col, c_n * wt);
+                        }
+                        for &(col, wt) in &s_pts[..s_len] {
+                            add_or_push_small_scalar(rn, col, -c_n * wt);
+                        }
                     }
-                    let mid = 0.5 * (a + b);
-                    let kn = (((mid / dlon_n) + 0.5).floor() as usize) % n_n;
-                    let ks = (((mid / dlon_s) + 0.5).floor() as usize) % n_s;
-
-                    let (q_pts, q_len): ([(f64, f64); 3], usize) = if use_gl3 {
-                        let xi = 0.387_298_334_620_741_7 * width;
-                        (
-                            [
-                                (mid - xi, width * (5.0 / 18.0)),
-                                (mid, width * (8.0 / 18.0)),
-                                (mid + xi, width * (5.0 / 18.0)),
-                            ],
-                            3,
-                        )
-                    } else {
-                        let xi = 0.288_675_134_594_812_9 * width;
-                        (
-                            [(mid - xi, 0.5 * width), (mid + xi, 0.5 * width), (0.0, 0.0)],
-                            2,
-                        )
-                    };
-
-                    for &(q_lon, q_w) in &q_pts[..q_len] {
-                        let (n_pts, n_len) = periodic_ring_interp_weights(n_n, q_lon, off_n);
-                        let (s_pts, s_len) = periodic_ring_interp_weights(n_s, q_lon, off_s);
-
-                        if is_lap {
-                            let c_face = q_w * cos_face / dphi_ns;
-                            let c_n = -c_face * inv_area_n;
-                            let c_s = c_face * inv_area_s;
-                            let rn = &mut north_buf[kn];
-                            for &(col, wt) in &n_pts[..n_len] {
-                                add_or_push_scalar(rn, col, c_n * wt);
-                            }
-                            for &(col, wt) in &s_pts[..s_len] {
-                                add_or_push_scalar(rn, col, -c_n * wt);
-                            }
-                            let rs = &mut south_buf[ks];
-                            for &(col, wt) in &n_pts[..n_len] {
-                                add_or_push_scalar(rs, col, c_s * wt);
-                            }
-                            for &(col, wt) in &s_pts[..s_len] {
-                                add_or_push_scalar(rs, col, -c_s * wt);
-                            }
-                        } else {
-                            let c_face = q_w * cos_face;
-                            let wn_face = (1.0 - alpha) * c_face;
-                            let ws_face = alpha * c_face;
-                            let rn = &mut north_buf[kn];
-                            for &(col, wt) in &n_pts[..n_len] {
-                                add_or_push_scalar(rn, col, -wn_face * inv_area_n * wt);
-                            }
-                            for &(col, wt) in &s_pts[..s_len] {
-                                add_or_push_scalar(rn, col, -ws_face * inv_area_n * wt);
-                            }
-                            let rs = &mut south_buf[ks];
-                            for &(col, wt) in &n_pts[..n_len] {
-                                add_or_push_scalar(rs, col, wn_face * inv_area_s * wt);
-                            }
-                            for &(col, wt) in &s_pts[..s_len] {
-                                add_or_push_scalar(rs, col, ws_face * inv_area_s * wt);
-                            }
+                    if let Some(sb) = south_buf.as_deref_mut() {
+                        let c_s = c_face * inv_area_s;
+                        let rs = &mut sb[ks];
+                        for &(col, wt) in &n_pts[..n_len] {
+                            add_or_push_small_scalar(rs, col, c_s * wt);
+                        }
+                        for &(col, wt) in &s_pts[..s_len] {
+                            add_or_push_small_scalar(rs, col, -c_s * wt);
+                        }
+                    }
+                } else {
+                    let c_face = q_w * cos_face;
+                    let wn_face = (1.0 - alpha) * c_face;
+                    let ws_face = alpha * c_face;
+                    if let Some(nb) = north_buf.as_deref_mut() {
+                        let rn = &mut nb[kn];
+                        for &(col, wt) in &n_pts[..n_len] {
+                            add_or_push_small_scalar(rn, col, -wn_face * inv_area_n * wt);
+                        }
+                        for &(col, wt) in &s_pts[..s_len] {
+                            add_or_push_small_scalar(rn, col, -ws_face * inv_area_n * wt);
+                        }
+                    }
+                    if let Some(sb) = south_buf.as_deref_mut() {
+                        let rs = &mut sb[ks];
+                        for &(col, wt) in &n_pts[..n_len] {
+                            add_or_push_small_scalar(rs, col, wn_face * inv_area_s * wt);
+                        }
+                        for &(col, wt) in &s_pts[..s_len] {
+                            add_or_push_small_scalar(rs, col, ws_face * inv_area_s * wt);
                         }
                     }
                 }
             }
+        });
+    }
+
+    /// Sweep a contiguous `step_start..step_end` ring band using two reusable `SmallRow<f64, 24>`
+    /// ring buffers, preserving exact north/south face accumulation order for both `lat_asc` modes.
+    fn sweep_ns_band(
+        &self,
+        step_start: usize,
+        step_end: usize,
+        is_lap: bool,
+        scratch: &mut (Vec<SmallRow<f64, 24>>, Vec<SmallRow<f64, 24>>),
+        mut on_row: impl FnMut(usize, &mut SmallRow<f64, 24>),
+    ) {
+        let nlat = self.nlat;
+        if step_start >= step_end {
+            return;
+        }
+        let (curr_ring, next_ring) = scratch;
+
+        if step_start > 0 {
+            let r_prev = self.step_to_r(step_start - 1);
+            let pair_r = if !self.lat_asc { r_prev } else { r_prev - 1 };
+            let n_start = self.nloen_desc[self.step_to_r(step_start)];
+            if !self.lat_asc {
+                self.accumulate_ns_face(pair_r, is_lap, None, Some(&mut curr_ring[..n_start]));
+            } else {
+                self.accumulate_ns_face(pair_r, is_lap, Some(&mut curr_ring[..n_start]), None);
+            }
+        }
+
+        for step in step_start..step_end {
+            let r = self.step_to_r(step);
+            let n_curr = self.nloen_desc[r];
+            let has_next_in_band = step + 1 < step_end;
+
+            if step + 1 < nlat {
+                let pair_r = if !self.lat_asc { r } else { r - 1 };
+                if has_next_in_band {
+                    let n_next = self.nloen_desc[self.step_to_r(step + 1)];
+                    if !self.lat_asc {
+                        self.accumulate_ns_face(
+                            pair_r,
+                            is_lap,
+                            Some(&mut curr_ring[..n_curr]),
+                            Some(&mut next_ring[..n_next]),
+                        );
+                    } else {
+                        self.accumulate_ns_face(
+                            pair_r,
+                            is_lap,
+                            Some(&mut next_ring[..n_next]),
+                            Some(&mut curr_ring[..n_curr]),
+                        );
+                    }
+                } else if !self.lat_asc {
+                    self.accumulate_ns_face(pair_r, is_lap, Some(&mut curr_ring[..n_curr]), None);
+                } else {
+                    self.accumulate_ns_face(pair_r, is_lap, None, Some(&mut curr_ring[..n_curr]));
+                }
+            }
 
             let off_r = self.user_offsets_desc[r];
-            for (k, row) in curr_ring.iter_mut().enumerate() {
-                let idx = off_r + k;
-                row.sort_unstable_by_key(|&(c, _)| c);
-                for &(col, val) in row.iter() {
-                    if val != 0.0 && (!is_lap || col as usize != idx) {
-                        col_idx.push(col);
-                        w.push(val);
-                    }
-                }
-                row_ptr.push(col_idx.len() as u32);
+            for (k, row) in curr_ring[..n_curr].iter_mut().enumerate() {
+                on_row(off_r + k, row);
+                row.clear();
             }
-            curr_ring = next_ring;
+
+            if has_next_in_band {
+                std::mem::swap(curr_ring, next_ring);
+            }
         }
-        col_idx.shrink_to_fit();
-        w.shrink_to_fit();
+    }
+
+    /// Build exact overlapping-subface conservative meridional CSR for `div_v` (`is_lap = false`)
+    /// or `lap_ns` (`is_lap = true`) using a two-pass parallel ring-band `SmallRow<f64, 24>`
+    /// builder (`O(threads * max_nloen)` scratch, zero per-cell heap allocations, exact CSR sizing).
+    fn build_ns_flux_csr(&self, is_lap: bool) -> CsrScalar {
+        let nrows = self.npoints;
+        let parallel = should_parallelize(nrows);
+        let bands = self.partition_step_bands(parallel);
+        let max_nloen = self.nloen_desc.iter().copied().max().unwrap_or(0);
+        let init_scratch = || {
+            (
+                vec![SmallRow::<f64, 24>::new(0.0); max_nloen],
+                vec![SmallRow::<f64, 24>::new(0.0); max_nloen],
+            )
+        };
+
+        // Pass 1: count exact nonzeros per row across all bands in parallel.
+        let mut row_counts = vec![0_u32; nrows];
+        let mut count_tasks: Vec<(usize, usize, &mut [u32])> = Vec::with_capacity(bands.len());
+        let mut rem_counts = row_counts.as_mut_slice();
+        for &(step_start, step_end, pt_start, pt_end) in &bands {
+            let (head, tail) = rem_counts.split_at_mut(pt_end - pt_start);
+            count_tasks.push((step_start, step_end, head));
+            rem_counts = tail;
+        }
+        par_for_each_vec_with_scratch(
+            count_tasks,
+            parallel,
+            init_scratch,
+            |(step_start, step_end, counts_slice), scratch| {
+                let mut local_idx = 0_usize;
+                self.sweep_ns_band(step_start, step_end, is_lap, scratch, |idx, row| {
+                    let mut nnz = 0_u32;
+                    for &(col, val) in row.as_slice() {
+                        if val != 0.0 && (!is_lap || col as usize != idx) {
+                            nnz += 1;
+                        }
+                    }
+                    counts_slice[local_idx] = nnz;
+                    local_idx += 1;
+                });
+                debug_assert_eq!(local_idx, counts_slice.len());
+            },
+        );
+
+        let mut row_ptr = Vec::with_capacity(nrows + 1);
+        row_ptr.push(0_u32);
+        let mut total_nnz = 0_usize;
+        for &c in &row_counts {
+            total_nnz += c as usize;
+            row_ptr.push(total_nnz as u32);
+        }
+        drop(row_counts);
+
+        // Pass 2: allocate exact-sized CSR buffers once and write sorted entries in parallel.
+        let mut col_idx = vec![0_u32; total_nnz];
+        let mut w = vec![0.0_f64; total_nnz];
+        if total_nnz > 0 {
+            let mut fill_tasks: Vec<(usize, usize, &mut [u32], &mut [f64])> =
+                Vec::with_capacity(bands.len());
+            let mut col_rest = col_idx.as_mut_slice();
+            let mut w_rest = w.as_mut_slice();
+            for &(step_start, step_end, pt_start, pt_end) in &bands {
+                let band_nnz = (row_ptr[pt_end] - row_ptr[pt_start]) as usize;
+                let (c_head, c_tail) = col_rest.split_at_mut(band_nnz);
+                let (w_head, w_tail) = w_rest.split_at_mut(band_nnz);
+                fill_tasks.push((step_start, step_end, c_head, w_head));
+                col_rest = c_tail;
+                w_rest = w_tail;
+            }
+            par_for_each_vec_with_scratch(
+                fill_tasks,
+                parallel,
+                init_scratch,
+                |(step_start, step_end, c_slice, w_slice), scratch| {
+                    let mut pos = 0_usize;
+                    self.sweep_ns_band(step_start, step_end, is_lap, scratch, |idx, row| {
+                        sort_small_row_by_col(row.as_mut_slice());
+                        for &(col, val) in row.as_slice() {
+                            if val != 0.0 && (!is_lap || col as usize != idx) {
+                                c_slice[pos] = col;
+                                w_slice[pos] = val;
+                                pos += 1;
+                            }
+                        }
+                    });
+                    debug_assert_eq!(pos, c_slice.len());
+                },
+            );
+        }
+
         CsrScalar {
             row_ptr,
             col_idx,
@@ -7603,6 +7928,431 @@ mod tests {
             assert!(egy < tol, "np={np} egy={egy} >= {tol}");
             assert!(ediv < tol, "np={np} ediv={ediv} >= {tol}");
             assert!(elap < tol, "np={np} elap={elap} >= {tol}");
+        }
+    }
+
+    #[test]
+    fn test_for_each_ring_subface_matches_sorted_breaks() {
+        let pairs = [
+            (3_usize, 3_usize),
+            (3, 4),
+            (3, 7),
+            (20, 24),
+            (24, 20),
+            (36, 40),
+            (40, 44),
+            (20, 40),
+            (97, 131),
+            (128, 128),
+            (512, 516),
+        ];
+        for (n_n, n_s) in pairs {
+            let dlon_n = TWO_PI / (n_n as f64);
+            let dlon_s = TWO_PI / (n_s as f64);
+
+            let mut breaks = Vec::with_capacity(n_n + n_s + 2);
+            breaks.push(0.0_f64);
+            breaks.push(TWO_PI);
+            for k in 0..n_n {
+                breaks.push(((k as f64 - 0.5) * dlon_n).rem_euclid(TWO_PI));
+            }
+            for k in 0..n_s {
+                breaks.push(((k as f64 - 0.5) * dlon_s).rem_euclid(TWO_PI));
+            }
+            breaks.sort_unstable_by(|a, b| a.total_cmp(b));
+            let expected: Vec<(u64, u64)> = breaks
+                .windows(2)
+                .filter(|w| w[1] - w[0] > 1.0e-14)
+                .map(|w| (w[0].to_bits(), w[1].to_bits()))
+                .collect();
+
+            let mut got = Vec::with_capacity(expected.len());
+            for_each_ring_subface(n_n, dlon_n, n_s, dlon_s, |a, b| {
+                got.push((a.to_bits(), b.to_bits()));
+            });
+            assert_eq!(got, expected, "mismatch for ring pair ({n_n}, {n_s})");
+        }
+    }
+
+    fn ref_add_or_push_scalar(row: &mut Vec<(u32, f64)>, col: u32, val: f64) {
+        if val == 0.0 {
+            return;
+        }
+        for entry in row.iter_mut() {
+            if entry.0 == col {
+                entry.1 += val;
+                return;
+            }
+        }
+        row.push((col, val));
+    }
+
+    fn ref_build_grad_y_csr(plan: &ReducedRingsPlan) -> CsrScalar {
+        let nlat = plan.nlat;
+        let mut row_ptr = Vec::with_capacity(plan.npoints + 1);
+        let mut col_idx = Vec::new();
+        let mut w = Vec::new();
+        let mut row_buf: Vec<(u32, f64)> = Vec::with_capacity(12);
+        row_ptr.push(0);
+
+        for step in 0..nlat {
+            let r = if !plan.lat_asc { step } else { nlat - 1 - step };
+            let n = plan.nloen_desc[r];
+            let off = plan.user_offsets_desc[r];
+            let dlon = TWO_PI / (n as f64);
+
+            for k in 0..n {
+                let idx = off + k;
+                let lon_rel = (k as f64) * dlon;
+                row_buf.clear();
+
+                let (hp, hm, (n_pts, n_len), (s_pts, s_len)) = if r == 0 {
+                    let hp = 2.0 * (HALF_PI - plan.lats_desc[0]);
+                    let hm = plan.lats_desc[0] - plan.lats_desc[1];
+                    let n_st = periodic_ring_interp_weights(n, lon_rel + PI, off);
+                    let s_st = periodic_ring_interp_weights(
+                        plan.nloen_desc[1],
+                        lon_rel,
+                        plan.user_offsets_desc[1],
+                    );
+                    (hp, hm, n_st, s_st)
+                } else if r + 1 == nlat {
+                    let hp = plan.lats_desc[nlat - 2] - plan.lats_desc[nlat - 1];
+                    let hm = 2.0 * (HALF_PI + plan.lats_desc[nlat - 1]);
+                    let n_st = periodic_ring_interp_weights(
+                        plan.nloen_desc[nlat - 2],
+                        lon_rel,
+                        plan.user_offsets_desc[nlat - 2],
+                    );
+                    let s_st = periodic_ring_interp_weights(n, lon_rel + PI, off);
+                    (hp, hm, n_st, s_st)
+                } else {
+                    let hp = plan.lats_desc[r - 1] - plan.lats_desc[r];
+                    let hm = plan.lats_desc[r] - plan.lats_desc[r + 1];
+                    let n_st = periodic_ring_interp_weights(
+                        plan.nloen_desc[r - 1],
+                        lon_rel,
+                        plan.user_offsets_desc[r - 1],
+                    );
+                    let s_st = periodic_ring_interp_weights(
+                        plan.nloen_desc[r + 1],
+                        lon_rel,
+                        plan.user_offsets_desc[r + 1],
+                    );
+                    (hp, hm, n_st, s_st)
+                };
+
+                let sum = hp + hm;
+                let wn = hm / (hp * sum);
+                let ws = -hp / (hm * sum);
+                for &(col, wt) in &n_pts[..n_len] {
+                    ref_add_or_push_scalar(&mut row_buf, col, wn * wt);
+                }
+                for &(col, wt) in &s_pts[..s_len] {
+                    ref_add_or_push_scalar(&mut row_buf, col, ws * wt);
+                }
+                row_buf.sort_unstable_by_key(|&(c, _)| c);
+                for &(col, val) in &row_buf {
+                    if val != 0.0 && col as usize != idx {
+                        col_idx.push(col);
+                        w.push(val);
+                    }
+                }
+                row_ptr.push(col_idx.len() as u32);
+            }
+        }
+        CsrScalar {
+            row_ptr,
+            col_idx,
+            w,
+        }
+    }
+
+    fn ref_build_ns_flux_csr(plan: &ReducedRingsPlan, is_lap: bool) -> CsrScalar {
+        let nlat = plan.nlat;
+        let mut row_ptr = Vec::with_capacity(plan.npoints + 1);
+        let mut col_idx = Vec::new();
+        let mut w = Vec::new();
+        row_ptr.push(0);
+
+        let r0 = if !plan.lat_asc { 0 } else { nlat - 1 };
+        let mut curr_ring: Vec<Vec<(u32, f64)>> = vec![Vec::new(); plan.nloen_desc[r0]];
+        let mut breaks: Vec<f64> = Vec::new();
+
+        for step in 0..nlat {
+            let r = if !plan.lat_asc { step } else { nlat - 1 - step };
+            let mut next_ring: Vec<Vec<(u32, f64)>> = if step + 1 < nlat {
+                let r_next = if !plan.lat_asc {
+                    step + 1
+                } else {
+                    nlat - 2 - step
+                };
+                vec![Vec::new(); plan.nloen_desc[r_next]]
+            } else {
+                Vec::new()
+            };
+
+            if step + 1 < nlat {
+                let pair_r = if !plan.lat_asc { r } else { r - 1 };
+                let n_n = plan.nloen_desc[pair_r];
+                let n_s = plan.nloen_desc[pair_r + 1];
+                let off_n = plan.user_offsets_desc[pair_r];
+                let off_s = plan.user_offsets_desc[pair_r + 1];
+                let dlon_n = TWO_PI / (n_n as f64);
+                let dlon_s = TWO_PI / (n_s as f64);
+                let inv_area_n = 1.0 / (plan.dz[pair_r] * dlon_n);
+                let inv_area_s = 1.0 / (plan.dz[pair_r + 1] * dlon_s);
+                let cos_face = plan.lat_edges_desc[pair_r + 1].cos();
+                let dphi_ns = plan.lats_desc[pair_r] - plan.lats_desc[pair_r + 1];
+                let alpha = plan.ns_alpha[pair_r];
+                let use_gl3 = n_n.min(n_s) <= 40;
+
+                breaks.clear();
+                breaks.push(0.0_f64);
+                breaks.push(TWO_PI);
+                for k in 0..n_n {
+                    breaks.push(((k as f64 - 0.5) * dlon_n).rem_euclid(TWO_PI));
+                }
+                for k in 0..n_s {
+                    breaks.push(((k as f64 - 0.5) * dlon_s).rem_euclid(TWO_PI));
+                }
+                breaks.sort_unstable_by(|a, b| a.total_cmp(b));
+
+                let (north_buf, south_buf) = if !plan.lat_asc {
+                    (&mut curr_ring, &mut next_ring)
+                } else {
+                    (&mut next_ring, &mut curr_ring)
+                };
+
+                for w_seg in breaks.windows(2) {
+                    let a = w_seg[0];
+                    let b = w_seg[1];
+                    let width = b - a;
+                    if width <= 1.0e-14 {
+                        continue;
+                    }
+                    let mid = 0.5 * (a + b);
+                    let kn = (((mid / dlon_n) + 0.5).floor() as usize) % n_n;
+                    let ks = (((mid / dlon_s) + 0.5).floor() as usize) % n_s;
+
+                    let (q_pts, q_len): ([(f64, f64); 3], usize) = if use_gl3 {
+                        let xi = 0.387_298_334_620_741_7 * width;
+                        (
+                            [
+                                (mid - xi, width * (5.0 / 18.0)),
+                                (mid, width * (8.0 / 18.0)),
+                                (mid + xi, width * (5.0 / 18.0)),
+                            ],
+                            3,
+                        )
+                    } else {
+                        let xi = 0.288_675_134_594_812_9 * width;
+                        (
+                            [(mid - xi, 0.5 * width), (mid + xi, 0.5 * width), (0.0, 0.0)],
+                            2,
+                        )
+                    };
+
+                    for &(q_lon, q_w) in &q_pts[..q_len] {
+                        let (n_pts, n_len) = periodic_ring_interp_weights(n_n, q_lon, off_n);
+                        let (s_pts, s_len) = periodic_ring_interp_weights(n_s, q_lon, off_s);
+                        if is_lap {
+                            let c_face = q_w * cos_face / dphi_ns;
+                            let c_n = -c_face * inv_area_n;
+                            let c_s = c_face * inv_area_s;
+                            let rn = &mut north_buf[kn];
+                            for &(col, wt) in &n_pts[..n_len] {
+                                ref_add_or_push_scalar(rn, col, c_n * wt);
+                            }
+                            for &(col, wt) in &s_pts[..s_len] {
+                                ref_add_or_push_scalar(rn, col, -c_n * wt);
+                            }
+                            let rs = &mut south_buf[ks];
+                            for &(col, wt) in &n_pts[..n_len] {
+                                ref_add_or_push_scalar(rs, col, c_s * wt);
+                            }
+                            for &(col, wt) in &s_pts[..s_len] {
+                                ref_add_or_push_scalar(rs, col, -c_s * wt);
+                            }
+                        } else {
+                            let c_face = q_w * cos_face;
+                            let wn_face = (1.0 - alpha) * c_face;
+                            let ws_face = alpha * c_face;
+                            let rn = &mut north_buf[kn];
+                            for &(col, wt) in &n_pts[..n_len] {
+                                ref_add_or_push_scalar(rn, col, -wn_face * inv_area_n * wt);
+                            }
+                            for &(col, wt) in &s_pts[..s_len] {
+                                ref_add_or_push_scalar(rn, col, -ws_face * inv_area_n * wt);
+                            }
+                            let rs = &mut south_buf[ks];
+                            for &(col, wt) in &n_pts[..n_len] {
+                                ref_add_or_push_scalar(rs, col, wn_face * inv_area_s * wt);
+                            }
+                            for &(col, wt) in &s_pts[..s_len] {
+                                ref_add_or_push_scalar(rs, col, ws_face * inv_area_s * wt);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let off_r = plan.user_offsets_desc[r];
+            for (k, row) in curr_ring.iter_mut().enumerate() {
+                let idx = off_r + k;
+                row.sort_unstable_by_key(|&(c, _)| c);
+                for &(col, val) in row.iter() {
+                    if val != 0.0 && (!is_lap || col as usize != idx) {
+                        col_idx.push(col);
+                        w.push(val);
+                    }
+                }
+                row_ptr.push(col_idx.len() as u32);
+            }
+            curr_ring = next_ring;
+        }
+        CsrScalar {
+            row_ptr,
+            col_idx,
+            w,
+        }
+    }
+
+    fn assert_csr_scalar_bit_exact(got: &CsrScalar, expected: &CsrScalar, label: &str) {
+        assert_eq!(got.row_ptr, expected.row_ptr, "{label}: row_ptr mismatch");
+        assert_eq!(got.col_idx, expected.col_idx, "{label}: col_idx mismatch");
+        assert_eq!(got.w.len(), expected.w.len(), "{label}: w len mismatch");
+        for (i, (&a, &b)) in got.w.iter().zip(expected.w.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{label}: w[{i}] bit mismatch got={a} expected={b}"
+            );
+        }
+        assert_eq!(
+            got.col_idx.capacity(),
+            got.col_idx.len(),
+            "{label}: col_idx over-allocated"
+        );
+        assert_eq!(got.w.capacity(), got.w.len(), "{label}: w over-allocated");
+    }
+
+    #[test]
+    fn test_reduced_rings_parallel_csr_bit_exact_parity_and_conservation() {
+        let make_octahedral = |n: usize| -> (Vec<f64>, Vec<usize>) {
+            let nlat = 2 * n;
+            let lats: Vec<f64> = (0..nlat)
+                .map(|r| HALF_PI * (1.0 - (2.0 * (r as f64) + 1.0) / (nlat as f64)))
+                .collect();
+            let nloen: Vec<usize> = (0..nlat)
+                .map(|r| {
+                    let ring = r.min(nlat - 1 - r);
+                    20 + 4 * ring
+                })
+                .collect();
+            (lats, nloen)
+        };
+        let make_classic = |n: usize| -> (Vec<f64>, Vec<usize>) {
+            let nlat = 2 * n;
+            let lats: Vec<f64> = (0..nlat)
+                .map(|r| HALF_PI * (1.0 - (2.0 * (r as f64) + 1.0) / (nlat as f64)))
+                .collect();
+            let nloen: Vec<usize> = (0..nlat)
+                .map(|r| {
+                    let c = lats[r].cos();
+                    let raw = ((4 * n) as f64 * c).round() as usize;
+                    raw.max(18)
+                })
+                .collect();
+            (lats, nloen)
+        };
+
+        let cases: Vec<(&str, Vec<f64>, Vec<usize>)> = vec![
+            ("tiny_2x3", vec![0.5, -0.5], vec![3, 3]),
+            ("tiny_2x3_7", vec![0.6, -0.4], vec![3, 7]),
+            ("O16_serial", make_octahedral(16).0, make_octahedral(16).1),
+            ("O64_parallel", make_octahedral(64).0, make_octahedral(64).1),
+            ("N16_classic", make_classic(16).0, make_classic(16).1),
+            ("N48_classic_par", make_classic(48).0, make_classic(48).1),
+        ];
+
+        let opts = NablaOptions {
+            radius: 1.0,
+            poles_missing_values: false,
+        };
+
+        for (name, lats_desc, nloen_desc) in cases {
+            for lat_asc in [false, true] {
+                let (lats, nloen) = if lat_asc {
+                    (
+                        lats_desc.iter().rev().copied().collect::<Vec<_>>(),
+                        nloen_desc.iter().rev().copied().collect::<Vec<_>>(),
+                    )
+                } else {
+                    (lats_desc.clone(), nloen_desc.clone())
+                };
+                let plan = ReducedRingsPlan::build(&lats, &nloen, 0.0, None).unwrap();
+                let np = plan.npoints;
+
+                let grad_y = plan.build_grad_y_csr();
+                let div_v = plan.build_ns_flux_csr(false);
+                let lap_ns = plan.build_ns_flux_csr(true);
+
+                assert_csr_scalar_invariants(&grad_y, np, true);
+                assert_csr_scalar_invariants(&div_v, np, false);
+                assert_csr_scalar_invariants(&lap_ns, np, true);
+
+                let ref_grad_y = ref_build_grad_y_csr(&plan);
+                let ref_div_v = ref_build_ns_flux_csr(&plan, false);
+                let ref_lap_ns = ref_build_ns_flux_csr(&plan, true);
+
+                assert_csr_scalar_bit_exact(
+                    &grad_y,
+                    &ref_grad_y,
+                    &format!("{name} lat_asc={lat_asc} grad_y"),
+                );
+                assert_csr_scalar_bit_exact(
+                    &div_v,
+                    &ref_div_v,
+                    &format!("{name} lat_asc={lat_asc} div_v"),
+                );
+                assert_csr_scalar_bit_exact(
+                    &lap_ns,
+                    &ref_lap_ns,
+                    &format!("{name} lat_asc={lat_asc} lap_ns"),
+                );
+
+                // Verify global conservation on non-tiny grids
+                if np >= 100 {
+                    let nabla_plan = NablaPlan::build(&NablaGrid::ReducedGaussian {
+                        lats_rad: lats,
+                        nloen,
+                        lon0_rad: 0.0,
+                        lat_bounds_rad: None,
+                    })
+                    .unwrap();
+                    let (f, u, v, _) = y21_field(&plan.node_lats, &plan.node_lons);
+                    let div = nabla_plan.divergence_single(&u, &v, None, opts).unwrap();
+                    let curl = nabla_plan.curl_single(&u, &v, None, opts).unwrap();
+                    let lap = nabla_plan.laplacian_single(&f, None, opts).unwrap();
+                    let areas = nabla_plan.cell_areas_unit();
+                    let int_div: f64 = areas.iter().zip(div.iter()).map(|(a, x)| a * x).sum();
+                    let int_curl: f64 = areas.iter().zip(curl.iter()).map(|(a, x)| a * x).sum();
+                    let int_lap: f64 = areas.iter().zip(lap.iter()).map(|(a, x)| a * x).sum();
+                    assert!(
+                        int_div.abs() < 1.0e-12,
+                        "{name} lat_asc={lat_asc} int_div={int_div}"
+                    );
+                    assert!(
+                        int_curl.abs() < 1.0e-12,
+                        "{name} lat_asc={lat_asc} int_curl={int_curl}"
+                    );
+                    assert!(
+                        int_lap.abs() < 1.0e-12,
+                        "{name} lat_asc={lat_asc} int_lap={int_lap}"
+                    );
+                }
+            }
         }
     }
 }

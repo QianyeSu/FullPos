@@ -20,9 +20,11 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 import numpy as np
 
 from .._grid_utils import (
+    _IDENTITY_ORIENT,
     RegularGridOrient,
     _apply_regular_grid_orient,
     _apply_regular_grid_orient_to_mask,
+    _chunk_slices,
     _grid_name,
     _horizontal_shape,
     _leading_coords,
@@ -273,6 +275,8 @@ def _lazy_regrid_block(
     chunk_size: ChunkSizeSpec,
     num_threads: int | None = None,
     static_dask_mask: bool = False,
+    orient: RegularGridOrient = _IDENTITY_ORIENT,
+    mask_orient: RegularGridOrient = _IDENTITY_ORIENT,
 ) -> np.ndarray:
     """Execute one concrete chunk inside ``dask.array.map_blocks``."""
     if block.size == 0:
@@ -280,11 +284,26 @@ def _lazy_regrid_block(
         leading_shape = block.shape[: block.ndim - horiz_ndim]
         work_dtype = np.float32 if block.dtype == np.float32 else np.float64
         return np.empty(leading_shape + regridder.target_shape, dtype=work_dtype)
-    if block_mask is not None and static_dask_mask:
-        block_mask = np.asarray(block_mask, dtype=bool).reshape(regridder.source_shape)
+    if block_mask is not None:
+        if not mask_orient.is_identity:
+            block_mask = mask_orient.to_canonical(np.asarray(block_mask))
+        if static_dask_mask:
+            block_mask = np.asarray(block_mask, dtype=bool).reshape(
+                regridder.source_shape
+            )
     eff_regridder = (
         regridder if block_mask is None else regridder._clone_with_src_mask(block_mask)
     )
+    if not orient.is_identity:
+        horiz_ndim = len(regridder.source_shape)
+        blk_lead = block.shape[: block.ndim - horiz_ndim]
+        return eff_regridder._regrid_values_eager_oriented(
+            np.asarray(block),
+            orient=orient,
+            lead_shape=blk_lead,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+        )
     return eff_regridder.regrid_values(
         block,
         axis=-1,
@@ -304,6 +323,8 @@ def _lazy_regrid_vector_block(
     chunk_size: ChunkSizeSpec,
     num_threads: int | None = None,
     static_dask_mask: bool = False,
+    orient: RegularGridOrient = _IDENTITY_ORIENT,
+    mask_orient: RegularGridOrient = _IDENTITY_ORIENT,
 ) -> np.ndarray:
     """Execute one stacked ``(2, ..., *source_shape)`` vector chunk inside ``map_blocks``."""
     if block.size == 0:
@@ -311,8 +332,13 @@ def _lazy_regrid_vector_block(
         leading_shape = block.shape[1 : block.ndim - horiz_ndim]
         work_dtype = np.float32 if block.dtype == np.float32 else np.float64
         return np.empty((2, *leading_shape, *regridder.target_shape), dtype=work_dtype)
-    if block_mask is not None and static_dask_mask:
-        block_mask = np.asarray(block_mask, dtype=bool).reshape(regridder.source_shape)
+    if block_mask is not None:
+        if not mask_orient.is_identity:
+            block_mask = mask_orient.to_canonical(np.asarray(block_mask))
+        if static_dask_mask:
+            block_mask = np.asarray(block_mask, dtype=bool).reshape(
+                regridder.source_shape
+            )
     eff_mask = block_mask if block_mask is not None else src_mask
     with scoped_threads(num_threads):
         u_out, v_out = regridder._apply_vector_eager(
@@ -323,6 +349,7 @@ def _lazy_regrid_vector_block(
             src_mask=eff_mask,
             axis=-1,
             chunk_size=chunk_size,
+            orient=orient,
         )
     return np.stack([u_out, v_out], axis=0)
 
@@ -1634,6 +1661,86 @@ class Regridder:
             out[...] = np.asarray(res, dtype=out_dtype).reshape(out.shape)
             return out
 
+    def _regrid_values_eager_oriented(
+        self,
+        data_in: np.ndarray,
+        *,
+        orient: RegularGridOrient,
+        lead_shape: tuple[int, ...],
+        chunk_size: ChunkSizeSpec,
+        num_threads: int | None = None,
+    ) -> np.ndarray:
+        """Regrid eager ``(*lead_shape, *caller_shape)`` array by orienting per slab."""
+        work_dtype = np.float32 if data_in.dtype == np.float32 else np.float64
+        nfields = 1 if not lead_shape else int(math.prod(lead_shape))
+        if nfields == 0:
+            return np.empty(lead_shape + self.target_shape, dtype=work_dtype)
+        eff_k = self._resolve_concrete_chunk_size(
+            chunk_size,
+            nlev=nfields,
+            itemsize=np.dtype(work_dtype).itemsize,
+            n_active_fields=1,
+        )
+        slab_k = eff_k if (isinstance(eff_k, int) and eff_k > 0) else nfields
+        if not lead_shape or slab_k >= nfields:
+            scratch = np.empty(
+                (nfields, *self.source_shape) if lead_shape else self.source_shape,
+                dtype=work_dtype,
+            )
+            orient.extract_slab_into(
+                data_in, 0, nfields, lead_shape=lead_shape, out=scratch
+            )
+            return self.regrid_values(
+                scratch.reshape(lead_shape + self.source_shape),
+                axis=-1,
+                chunk_size=None,
+                num_threads=num_threads,
+            )
+
+        raw_mask = self.method_kwargs.get(
+            "src_mask", self.method_kwargs.get("source_mask")
+        )
+        per_field_mask: np.ndarray | None = None
+        if raw_mask is not None:
+            m_arr = np.asarray(raw_mask)
+            n_src = int(math.prod(self.source_shape))
+            if m_arr.shape == lead_shape + self.source_shape:
+                per_field_mask = m_arr.reshape((nfields, *self.source_shape))
+            elif m_arr.shape == (nfields, *self.source_shape):
+                per_field_mask = m_arr
+            elif m_arr.shape == (nfields, n_src) or m_arr.shape == (*lead_shape, n_src):
+                per_field_mask = m_arr.reshape((nfields, *self.source_shape))
+
+        scratch = np.empty((slab_k, *self.source_shape), dtype=work_dtype)
+        out_buf: np.ndarray | None = None
+        with scoped_threads(num_threads):
+            for start, stop in _chunk_slices(nfields, slab_k):
+                cnt = stop - start
+                buf = scratch[:cnt]
+                orient.extract_slab_into(
+                    data_in, start, stop, lead_shape=lead_shape, out=buf
+                )
+                slab_rg = (
+                    self._clone_with_src_mask(per_field_mask[start:stop])
+                    if per_field_mask is not None
+                    else self
+                )
+                slab_out = np.asarray(
+                    slab_rg.regrid_values(
+                        buf,
+                        axis=-1,
+                        chunk_size=None,
+                        num_threads=num_threads,
+                    )
+                )
+                if out_buf is None:
+                    out_buf = np.empty(
+                        (nfields, *self.target_shape), dtype=slab_out.dtype
+                    )
+                out_buf[start:stop] = slab_out.reshape((cnt, *self.target_shape))
+        assert out_buf is not None
+        return out_buf.reshape(lead_shape + self.target_shape)
+
     def _regrid_lazy_values(
         self,
         values,
@@ -1641,9 +1748,11 @@ class Regridder:
         axis: int | tuple[int, ...] = -1,
         chunk_size: ChunkSizeSpec = None,
         num_threads: int | None = None,
+        orient: RegularGridOrient = _IDENTITY_ORIENT,
+        mask_orient: RegularGridOrient = _IDENTITY_ORIENT,
     ):
 
-        expected_shape = self.source_shape
+        expected_shape = orient.caller_shape(self.source_shape)
         horizontal_ndim = len(expected_shape)
         axes = _resolve_horizontal_axes(values, expected_shape, axis)
         leading_axes = tuple(i for i in range(values.ndim) if i not in axes)
@@ -1673,16 +1782,25 @@ class Regridder:
         raw_mask = self.method_kwargs.get(
             "src_mask", self.method_kwargs.get("source_mask")
         )
+        mask_expected = (
+            mask_orient.caller_shape(self.source_shape)
+            if not mask_orient.is_identity
+            else self.source_shape
+        )
         static_mask, mask_da, mask_is_static_dask = _prepare_lazy_mask_arg(
             raw_mask,
             input_shape=tuple(int(s) for s in values.shape),
-            expected_shape=expected_shape,
+            expected_shape=mask_expected,
             leading_shape=tuple(int(s) for s in moved.shape[:horiz_start]),
             leading_chunks=leading_chunks,
             perm=perm,
             is_identity_perm=(moved_back is None),
             grid=self.source_grid,
         )
+        if static_mask is not None and not mask_orient.is_identity:
+            static_mask = _apply_regular_grid_orient_to_mask(
+                static_mask, mask_orient, horiz_shape=mask_expected
+            )
         eff_regridder = (
             self if static_mask is None else self._clone_with_src_mask(static_mask)
         )
@@ -1696,6 +1814,8 @@ class Regridder:
             chunk_size=chunk_size,
             num_threads=eff_threads,
             static_dask_mask=mask_is_static_dask,
+            orient=orient,
+            mask_orient=mask_orient if mask_da is not None else _IDENTITY_ORIENT,
             dtype=work_dtype,
             chunks=out_chunks,
             drop_axis=drop_axis,
@@ -1975,9 +2095,8 @@ class Regridder:
             orient = _resolve_regular_grid_orient(transposed, hdims, self.source_grid)
             hshape = tuple(int(transposed.sizes[d]) for d in hdims)
             data_in = transposed.data if is_dask else np.asarray(transposed.values)
-            if not orient.is_identity:
-                data_in = _apply_regular_grid_orient(data_in, orient)
             eff_rg = self
+            lazy_mask_orient = _IDENTITY_ORIENT
             raw_mask = self.method_kwargs.get(
                 "src_mask", self.method_kwargs.get("source_mask")
             )
@@ -1989,25 +2108,44 @@ class Regridder:
                     raw_mask, hdims, self.source_grid, fallback_orient=orient
                 )
                 if not mask_orient.is_identity:
-                    norm_mask = _apply_regular_grid_orient_to_mask(
-                        norm_mask, mask_orient, horiz_shape=hshape
-                    )
+                    if is_dask and _is_dask_array(norm_mask):
+                        lazy_mask_orient = mask_orient
+                    else:
+                        norm_mask = _apply_regular_grid_orient_to_mask(
+                            norm_mask, mask_orient, horiz_shape=hshape
+                        )
                 if norm_mask is not raw_mask:
                     eff_rg = self._clone_with_src_mask(norm_mask)
-            if is_dask or not (
-                leading_dims and 0 in transposed.shape[: len(leading_dims)]
-            ):
+            leading_shape = tuple(int(transposed.sizes[d]) for d in leading_dims)
+            if is_dask:
+                data_out = eff_rg._regrid_lazy_values(
+                    data_in,
+                    axis=-1,
+                    chunk_size=resolved_chunk_size,
+                    num_threads=num_threads,
+                    orient=orient,
+                    mask_orient=lazy_mask_orient,
+                )
+            elif leading_dims and 0 in leading_shape:
+                work_dtype = np.float32 if data_in.dtype == np.float32 else np.float64
+                data_out = np.empty(
+                    leading_shape + self.target_shape,
+                    dtype=work_dtype,
+                )
+            elif not orient.is_identity:
+                data_out = eff_rg._regrid_values_eager_oriented(
+                    data_in,
+                    orient=orient,
+                    lead_shape=leading_shape,
+                    chunk_size=resolved_chunk_size,
+                    num_threads=num_threads,
+                )
+            else:
                 data_out = eff_rg.regrid_values(
                     data_in,
                     axis=-1,
                     chunk_size=resolved_chunk_size,
                     num_threads=num_threads,
-                )
-            else:
-                work_dtype = np.float32 if data_in.dtype == np.float32 else np.float64
-                data_out = np.empty(
-                    transposed.shape[: len(leading_dims)] + self.target_shape,
-                    dtype=work_dtype,
                 )
 
             return self._wrap_scalar_da(
@@ -2485,6 +2623,7 @@ class Regridder:
         src_mask=None,
         axis: int | tuple[int, ...] = -1,
         chunk_size: ChunkSizeSpec = None,
+        orient: RegularGridOrient = _IDENTITY_ORIENT,
     ) -> tuple[np.ndarray, np.ndarray]:
         from .conservative import (
             _extract_contiguous_slab_flat,
@@ -2495,15 +2634,20 @@ class Regridder:
 
         u_arr = np.asarray(u)
         v_arr = np.asarray(v)
-        expected_shape = _resolve_input_horiz_shape(
-            u_arr.shape, self.source_shape, self.source_grid, axis
+        caller_shape = (
+            orient.caller_shape(self.source_shape)
+            if not orient.is_identity
+            else _resolve_input_horiz_shape(
+                u_arr.shape, self.source_shape, self.source_grid, axis
+            )
         )
-        horizontal_ndim = len(expected_shape)
+        expected_shape = self.source_shape if not orient.is_identity else caller_shape
+        horizontal_ndim = len(caller_shape)
         u_m, leading_shape, moved_back = _move_horizontal_to_end(
-            u_arr, expected_shape, axis
+            u_arr, caller_shape, axis
         )
         v_m, leading_shape_v, moved_back_v = _move_horizontal_to_end(
-            v_arr, expected_shape, axis
+            v_arr, caller_shape, axis
         )
         if leading_shape != leading_shape_v or moved_back != moved_back_v:
             raise ValueError(
@@ -2534,7 +2678,8 @@ class Regridder:
         n_tgt = int(np.prod(target_shape))
         nfields = 1 if not leading_shape else int(np.prod(leading_shape))
         inputs_contiguous = (
-            u_m.flags.c_contiguous
+            orient.is_identity
+            and u_m.flags.c_contiguous
             and u_m.dtype == work_dtype
             and v_m.flags.c_contiguous
             and v_m.dtype == work_dtype
@@ -2680,34 +2825,87 @@ class Regridder:
             return u_oa, v_oa
 
         if not leading_shape or eff_k >= nfields:
-            if not u_m.flags.c_contiguous or u_m.dtype != work_dtype:
-                u_m = np.ascontiguousarray(u_m, dtype=work_dtype)
-            if not v_m.flags.c_contiguous or v_m.dtype != work_dtype:
-                v_m = np.ascontiguousarray(v_m, dtype=work_dtype)
-            u_flat = (
-                u_m.reshape((n_src,)) if not leading_shape else u_m.reshape((-1, n_src))
-            )
-            v_flat = (
-                v_m.reshape((n_src,)) if not leading_shape else v_m.reshape((-1, n_src))
-            )
+            if not orient.is_identity:
+                u_sc = np.empty(
+                    (nfields, *expected_shape) if leading_shape else expected_shape,
+                    dtype=work_dtype,
+                )
+                v_sc = np.empty(
+                    (nfields, *expected_shape) if leading_shape else expected_shape,
+                    dtype=work_dtype,
+                )
+                orient.extract_slab_into(
+                    u_m, 0, nfields, lead_shape=leading_shape, out=u_sc
+                )
+                orient.extract_slab_into(
+                    v_m, 0, nfields, lead_shape=leading_shape, out=v_sc
+                )
+                u_flat = (
+                    u_sc.reshape((n_src,))
+                    if not leading_shape
+                    else u_sc.reshape((nfields, n_src))
+                )
+                v_flat = (
+                    v_sc.reshape((n_src,))
+                    if not leading_shape
+                    else v_sc.reshape((nfields, n_src))
+                )
+            else:
+                if not u_m.flags.c_contiguous or u_m.dtype != work_dtype:
+                    u_m = np.ascontiguousarray(u_m, dtype=work_dtype)
+                if not v_m.flags.c_contiguous or v_m.dtype != work_dtype:
+                    v_m = np.ascontiguousarray(v_m, dtype=work_dtype)
+                u_flat = (
+                    u_m.reshape((n_src,))
+                    if not leading_shape
+                    else u_m.reshape((-1, n_src))
+                )
+                v_flat = (
+                    v_m.reshape((n_src,))
+                    if not leading_shape
+                    else v_m.reshape((-1, n_src))
+                )
             u_out_arr, v_out_arr = _run_vector_slab(u_flat, v_flat, mask_arg, nfields)
         else:
             u_out_arr = np.empty((nfields, n_tgt), dtype=work_dtype)
             v_out_arr = np.empty((nfields, n_tgt), dtype=work_dtype)
             wd = np.dtype(work_dtype)
+            u_scratch = (
+                None
+                if orient.is_identity
+                else np.empty((eff_k, *expected_shape), dtype=wd)
+            )
+            v_scratch = (
+                None
+                if orient.is_identity
+                else np.empty((eff_k, *expected_shape), dtype=wd)
+            )
             for start in range(0, nfields, eff_k):
                 stop = min(nfields, start + eff_k)
-                u_sub = _extract_contiguous_slab_flat(
-                    u_m, leading_shape, n_src, wd, start, stop
-                )
-                v_sub = _extract_contiguous_slab_flat(
-                    v_m, leading_shape, n_src, wd, start, stop
-                )
+                cnt = stop - start
+                if u_scratch is not None and v_scratch is not None:
+                    u_buf = u_scratch[:cnt]
+                    v_buf = v_scratch[:cnt]
+                    orient.extract_slab_into(
+                        u_m, start, stop, lead_shape=leading_shape, out=u_buf
+                    )
+                    orient.extract_slab_into(
+                        v_m, start, stop, lead_shape=leading_shape, out=v_buf
+                    )
+                    u_sub = u_buf.reshape((cnt, n_src))
+                    v_sub = v_buf.reshape((cnt, n_src))
+                else:
+                    u_sub = _extract_contiguous_slab_flat(
+                        u_m, leading_shape, n_src, wd, start, stop
+                    )
+                    v_sub = _extract_contiguous_slab_flat(
+                        v_m, leading_shape, n_src, wd, start, stop
+                    )
                 mask_sub = _slice_per_field_arg(
                     mask_arg, n_fields=nfields, start=start, stop=stop
                 )
                 u_out_arr[start:stop], v_out_arr[start:stop] = _run_vector_slab(
-                    u_sub, v_sub, mask_sub, stop - start
+                    u_sub, v_sub, mask_sub, cnt
                 )
 
         if isinstance(
@@ -2748,10 +2946,12 @@ class Regridder:
         axis: int | tuple[int, ...] = -1,
         chunk_size: ChunkSizeSpec = None,
         num_threads: int | None = None,
+        orient: RegularGridOrient = _IDENTITY_ORIENT,
+        mask_orient: RegularGridOrient = _IDENTITY_ORIENT,
     ):
         import dask.array as da
 
-        expected_shape = self.source_shape
+        expected_shape = orient.caller_shape(self.source_shape)
         horizontal_ndim = len(expected_shape)
         axes_u = _resolve_horizontal_axes(u, expected_shape, axis)
         axes_v = _resolve_horizontal_axes(v, expected_shape, axis)
@@ -2818,16 +3018,25 @@ class Regridder:
                 "src_mask", self.method_kwargs.get("source_mask")
             )
         )
+        mask_expected = (
+            mask_orient.caller_shape(self.source_shape)
+            if not mask_orient.is_identity
+            else self.source_shape
+        )
         static_mask, mask_da, mask_is_static_dask = _prepare_lazy_mask_arg(
             eff_mask,
             input_shape=tuple(int(s) for s in u.shape),
-            expected_shape=expected_shape,
+            expected_shape=mask_expected,
             leading_shape=tuple(int(s) for s in u_moved.shape[:horiz_start]),
             leading_chunks=leading_chunks,
             perm=perm,
             is_identity_perm=(moved_back is None),
             grid=self.source_grid,
         )
+        if static_mask is not None and not mask_orient.is_identity:
+            static_mask = _apply_regular_grid_orient_to_mask(
+                static_mask, mask_orient, horiz_shape=mask_expected
+            )
         map_inputs = (uv, mask_da) if mask_da is not None else (uv,)
         eff_threads = active_num_threads(num_threads)
         out = map_blocks_with_context(
@@ -2841,6 +3050,8 @@ class Regridder:
             chunk_size=chunk_size,
             num_threads=eff_threads,
             static_dask_mask=mask_is_static_dask,
+            orient=orient,
+            mask_orient=mask_orient if mask_da is not None else _IDENTITY_ORIENT,
             dtype=work_dtype,
             chunks=out_chunks,
             drop_axis=drop_axis,
@@ -2868,6 +3079,8 @@ class Regridder:
         axis: int | tuple[int, ...] = -1,
         chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
+        orient: RegularGridOrient = _IDENTITY_ORIENT,
+        mask_orient: RegularGridOrient = _IDENTITY_ORIENT,
     ):
         with scoped_threads(num_threads):
             resolved_chunk_size = self._resolve_chunk_size(chunk_size)
@@ -2883,6 +3096,8 @@ class Regridder:
                     axis=axis,
                     chunk_size=resolved_chunk_size,
                     num_threads=num_threads,
+                    orient=orient,
+                    mask_orient=mask_orient,
                 )
             return self._apply_vector_eager(
                 u,
@@ -2892,6 +3107,7 @@ class Regridder:
                 src_mask=src_mask,
                 axis=axis,
                 chunk_size=resolved_chunk_size,
+                orient=orient,
             )
 
     def _prepare_vector_da_pair(
@@ -2899,6 +3115,8 @@ class Regridder:
         u: xr.DataArray,
         v: xr.DataArray,
         src_mask: Any,
+        *,
+        defer_dask_mask_orient: bool = False,
     ) -> tuple[
         xr.DataArray,
         xr.DataArray,
@@ -2973,7 +3191,9 @@ class Regridder:
             mask_orient = _resolve_mask_orient(
                 raw_mask, hdims, self.source_grid, fallback_orient=orient_u
             )
-            if not mask_orient.is_identity:
+            if not mask_orient.is_identity and not (
+                defer_dask_mask_orient and _is_dask_array(mask_arr)
+            ):
                 mask_arr = _apply_regular_grid_orient_to_mask(
                     mask_arr, mask_orient, horiz_shape=hshape
                 )
@@ -3094,8 +3314,10 @@ class Regridder:
             if is_dataarray(u) or is_dataarray(v):
                 if not (is_dataarray(u) and is_dataarray(v)):
                     raise TypeError("u and v must both be xarray.DataArray")
-                u_t, v_t, _, leading_dims, mask_in, _, orient = (
-                    self._prepare_vector_da_pair(u, v, src_mask)
+                u_t, v_t, hdims_v, leading_dims, mask_in, _, orient = (
+                    self._prepare_vector_da_pair(
+                        u, v, src_mask, defer_dask_mask_orient=True
+                    )
                 )
 
                 is_dask = _is_dask_xarray(u_t) or _is_dask_xarray(v_t)
@@ -3119,9 +3341,24 @@ class Regridder:
                     )
                 u_data = u_t.data if is_dask else np.asarray(u_t.data)
                 v_data = v_t.data if is_dask else np.asarray(v_t.data)
-                if not orient.is_identity:
-                    u_data = _apply_regular_grid_orient(u_data, orient)
-                    v_data = _apply_regular_grid_orient(v_data, orient)
+                vec_mask_orient = _IDENTITY_ORIENT
+                if mask_in is not None and _is_dask_array(mask_in):
+                    raw_m = (
+                        src_mask
+                        if src_mask is not None
+                        else self.method_kwargs.get(
+                            "src_mask", self.method_kwargs.get("source_mask")
+                        )
+                    )
+                    vec_mask_orient = _resolve_mask_orient(
+                        raw_m, hdims_v, self.source_grid, fallback_orient=orient
+                    )
+                    if not is_dask and not vec_mask_orient.is_identity:
+                        hshape_v = tuple(int(u_t.sizes[d]) for d in hdims_v)
+                        mask_in = _apply_regular_grid_orient_to_mask(
+                            mask_in, vec_mask_orient, horiz_shape=hshape_v
+                        )
+                        vec_mask_orient = _IDENTITY_ORIENT
                 u_out_arr, v_out_arr = self._apply_vector_array(
                     u_data,
                     v_data,
@@ -3131,6 +3368,8 @@ class Regridder:
                     axis=-1,
                     chunk_size=resolved_chunk_size,
                     num_threads=num_threads,
+                    orient=orient,
+                    mask_orient=vec_mask_orient,
                 )
                 return self._wrap_vector_da_pair(
                     u_t,

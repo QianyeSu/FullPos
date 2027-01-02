@@ -171,6 +171,85 @@ def _sl3d_extra_kwargs(
     return extra
 
 
+_SL3D_EXTRA_KEYS = (
+    "conserve_vertical",
+    "vetah",
+    "comad",
+    "comad_horiz",
+    "comad_vert",
+    "stddis_u",
+    "stddis_v",
+    "stddis_w",
+    "add",
+    "out",
+    "two_dimensional",
+    "budget",
+    "policy",
+)
+
+
+def _call_op_from_locals(
+    module_path: str,
+    attr_name: str,
+    local_vars: Mapping[str, Any],
+    *args: Any,
+    forward_chunk_size: bool = False,
+    exclude: Sequence[str] = (),
+    extra_kwargs: Mapping[str, Any] | None = None,
+) -> Any:
+    """Forward a method's local arguments directly into ``_call_op``."""
+    skip = {"self", *exclude}
+    kwargs = {k: v for k, v in local_vars.items() if k not in skip}
+    return _call_op(
+        module_path,
+        attr_name,
+        *args,
+        forward_chunk_size=forward_chunk_size,
+        extra_kwargs=extra_kwargs,
+        **kwargs,
+    )
+
+
+def _call_regrid_op(
+    module_path: str,
+    attr_name: str,
+    local_vars: Mapping[str, Any],
+    obj: Any,
+    *extra_args: Any,
+    exclude: Sequence[str] = (),
+) -> Any:
+    """Forward a regridding accessor method with ``method_kwargs`` and ``chunk_size``."""
+    return _call_op_from_locals(
+        module_path,
+        attr_name,
+        local_vars,
+        obj,
+        *extra_args,
+        forward_chunk_size=True,
+        exclude=("method_kwargs", *exclude),
+        extra_kwargs=local_vars["method_kwargs"],
+    )
+
+
+def _call_sl3d_from_locals(
+    attr_name: str,
+    local_vars: Mapping[str, Any],
+    *args: Any,
+    exclude: Sequence[str] = (),
+) -> Any:
+    """Forward SL3D accessor arguments and conditional extra kwargs to ``_call_op``."""
+    extra = _sl3d_extra_kwargs(**{k: local_vars[k] for k in _SL3D_EXTRA_KEYS})
+    return _call_op_from_locals(
+        "._vertical.sl3d",
+        attr_name,
+        local_vars,
+        *args,
+        forward_chunk_size=True,
+        exclude=(*exclude, *_SL3D_EXTRA_KEYS),
+        extra_kwargs=extra,
+    )
+
+
 def _call_op(
     module_path: str,
     attr_name: str,
@@ -1243,26 +1322,7 @@ class FullposDataArrayAccessor(
         **method_kwargs: Any,
     ) -> xr.DataArray:
         """Regrid this ``DataArray`` to ``target_grid`` via :func:`fullpos.regrid`."""
-        return _call_op(
-            ".interpolation.api",
-            "regrid",
-            self._obj,
-            source_grid=source_grid,
-            target_grid=target_grid,
-            method=method,
-            polar_mode=polar_mode,
-            missing_value=missing_value,
-            ntrunc=ntrunc,
-            chunk_size=chunk_size,
-            forward_chunk_size=True,
-            chunks=chunks,
-            missing_policy=missing_policy,
-            nonlinear=nonlinear,
-            keep_attrs=keep_attrs,
-            max_mem=max_mem,
-            num_threads=num_threads,
-            extra_kwargs=method_kwargs,
-        )
+        return _call_regrid_op(".interpolation.api", "regrid", locals(), self._obj)
 
     def horizontal_interpolate(
         self,
@@ -1293,35 +1353,8 @@ class FullposDataArrayAccessor(
         **method_kwargs: Any,
     ) -> xr.DataArray:
         """Interpolate horizontally via :func:`fullpos.horizontal_interpolate`."""
-        return _call_op(
-            ".interpolation.horizontal",
-            "horizontal_interpolate",
-            self._obj,
-            source_grid=source_grid,
-            source_pl=source_pl,
-            source_lats=source_lats,
-            source_lons=source_lons,
-            target_lats=target_lats,
-            target_lons=target_lons,
-            target_grid=target_grid,
-            method=method,
-            shape_preserving=shape_preserving,
-            polar_mode=polar_mode,
-            axis=axis,
-            missing_value=missing_value,
-            source_mask=source_mask,
-            target_mask=target_mask,
-            average_radius=average_radius,
-            fallback_radius=fallback_radius,
-            missing_policy=missing_policy,
-            nonlinear=nonlinear,
-            chunks=chunks,
-            chunk_size=chunk_size,
-            forward_chunk_size=True,
-            max_mem=max_mem,
-            num_threads=num_threads,
-            keep_attrs=keep_attrs,
-            extra_kwargs=method_kwargs,
+        return _call_regrid_op(
+            ".interpolation.horizontal", "horizontal_interpolate", locals(), self._obj
         )
 
     def spectral_regrid(
@@ -2019,51 +2052,14 @@ class FullposDataArrayAccessor(
         policy: Any = None,
     ) -> xr.DataArray:
         """Sample fields along trajectories via :func:`fullpos.sample_trajectories`."""
-        return _call_op(
-            "._vertical.sl3d",
+        return _call_sl3d_from_locals(
             "sample_trajectories",
+            locals(),
             self._obj,
             lats,
             lons,
             levels,
-            source_grid=source_grid,
-            source_levels=source_levels,
-            ak=ak,
-            bk=bk,
-            sp=sp,
-            method=method,
-            stencil=stencil,
-            vertical_coord=vertical_coord,
-            log_p=log_p,
-            bounds=bounds,
-            time_axis=time_axis,
-            dims=dims,
-            source_lats=source_lats,
-            source_lons=source_lons,
-            source_pl=source_pl,
-            hybrid_coefficients=hybrid_coefficients,
-            surface_pressure=surface_pressure,
-            chunks=chunks,
-            chunk_size=chunk_size,
-            forward_chunk_size=True,
-            max_mem=max_mem,
-            num_threads=num_threads,
-            keep_attrs=keep_attrs,
-            extra_kwargs=_sl3d_extra_kwargs(
-                conserve_vertical=conserve_vertical,
-                vetah=vetah,
-                comad=comad,
-                comad_horiz=comad_horiz,
-                comad_vert=comad_vert,
-                stddis_u=stddis_u,
-                stddis_v=stddis_v,
-                stddis_w=stddis_w,
-                add=add,
-                out=out,
-                two_dimensional=two_dimensional,
-                budget=budget,
-                policy=policy,
-            ),
+            exclude=("lats", "lons", "levels"),
         )
 
     def column_integral(
@@ -2131,27 +2127,14 @@ class FullposDataArrayAccessor(
         num_threads: int | None = None,
     ) -> xr.Dataset:
         """Diagnose Integrated Vapor Transport from ``(self, u, v)``."""
-        return _call_op(
+        return _call_op_from_locals(
             "._vertical.column_integral",
             "diagnose_ivt",
+            locals(),
             self._obj,
             u,
             v,
-            pressure=pressure,
-            half_pressures=half_pressures,
-            hybrid_coefficients=hybrid_coefficients,
-            surface_pressure=surface_pressure,
-            p_top=p_top,
-            p_bottom=p_bottom,
-            skipna=skipna,
-            axis=axis,
-            vertical_dim=vertical_dim,
-            chunks=chunks,
-            auto_stream=auto_stream,
-            max_mem=max_mem,
-            keep_attrs=keep_attrs,
-            constants=constants,
-            num_threads=num_threads,
+            exclude=("u", "v"),
         )
 
     def column_cumsum(
@@ -2304,20 +2287,13 @@ class FullposDataArrayAccessor(
         keep_attrs: bool = True,
     ) -> xr.DataArray:
         """Compute OpenIFS CY50R1 ``VERINTS`` full vertical integral via :func:`fullpos.vertical.verints`."""
-        return _call_op(
+        return _call_op_from_locals(
             "._vertical.vfe",
             "verints",
+            locals(),
             self._obj,
             pinte,
-            config=config,
-            vertical_dim=vertical_dim,
-            axis=axis,
-            chunks=chunks,
-            budget=budget,
-            policy=policy,
-            max_mem=max_mem,
-            num_threads=num_threads,
-            keep_attrs=keep_attrs,
+            exclude=("pinte",),
         )
 
     def ocean_vertical_interpolate(
@@ -2357,43 +2333,12 @@ class FullposDataArrayAccessor(
         num_threads: int | None = None,
     ) -> xr.DataArray:
         """Interpolate ocean vertical coordinates via :func:`fullpos.ocean_vertical_interpolate`."""
-        return _call_op(
+        return _call_op_from_locals(
             ".ocean",
             "ocean_vertical_interpolate",
+            locals(),
             self._obj,
-            target=target,
-            levels=levels,
-            source_depth=source_depth,
-            target_depth=target_depth,
-            source_edges=source_edges,
-            target_edges=target_edges,
-            source_thickness=source_thickness,
-            target_thickness=target_thickness,
-            density=density,
-            temperature=temperature,
-            salinity=salinity,
-            p_ref=p_ref,
-            eos=eos,
-            density_anomaly=density_anomaly,
-            bathymetry=bathymetry,
-            ssh=ssh,
-            cs=cs,
-            hc=hc,
-            vtransform=vtransform,
-            positive=positive,
-            method=method,
-            inversion_mode=inversion_mode,
-            extrapolate=extrapolate,
-            dim=dim,
-            axis=axis,
-            target_dim=target_dim,
-            keep_attrs=keep_attrs,
-            auto_stream=auto_stream,
-            chunk_size=chunk_size,
             forward_chunk_size=True,
-            chunks=chunks,
-            max_mem=max_mem,
-            num_threads=num_threads,
         )
 
     def ocean_potential_density(
@@ -2687,53 +2632,8 @@ class FullposDataArrayAccessor(
         **method_kwargs: Any,
     ) -> StreamRegridPlan:
         """Compute a memory-adaptive streaming plan via :func:`fullpos.plan_stream_regrid`."""
-        return _call_op(
-            ".interpolation.zarr_io",
-            "plan_stream_regrid",
-            self._obj,
-            target_grid=target_grid,
-            regridder=regridder,
-            source_grid=source_grid,
-            method=method,
-            ntrunc=ntrunc,
-            chunk_size=chunk_size,
-            forward_chunk_size=True,
-            missing_policy=missing_policy,
-            nonlinear=nonlinear,
-            polar_mode=polar_mode,
-            missing_value=missing_value,
-            chunks=chunks,
-            batch_size=batch_size,
-            max_mem=max_mem,
-            vertical_fn=vertical_fn,
-            output_store=output_store,
-            zarr_format=zarr_format,
-            mode=mode,
-            overwrite=overwrite,
-            consolidated=consolidated,
-            commit_message=commit_message,
-            keep_attrs=keep_attrs,
-            rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask,
-            group=group,
-            source_group=source_group,
-            target_group=target_group,
-            encoding=encoding,
-            temp_store=temp_store,
-            num_workers=num_workers,
-            num_threads=num_threads,
-            extra_private_bytes=extra_private_bytes,
-            shared_mmap_bytes=shared_mmap_bytes,
-            total_levels=total_levels,
-            per_level_bytes=per_level_bytes,
-            storage_chunk_levels=storage_chunk_levels,
-            prefetch_buffers=prefetch_buffers,
-            clamp_low_ram=clamp_low_ram,
-            memory_estimate=memory_estimate,
-            accumulator=accumulator,
-            policy=policy,
-            extra_kwargs=method_kwargs,
+        return _call_regrid_op(
+            ".interpolation.zarr_io", "plan_stream_regrid", locals(), self._obj
         )
 
     def streaming_column_integral(
@@ -2849,53 +2749,8 @@ class FullposDataArrayAccessor(
         **method_kwargs: Any,
     ) -> xr.DataArray | xr.Dataset:
         """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
-        return _call_op(
-            ".interpolation.zarr_io",
-            "stream_regrid",
-            self._obj,
-            target_grid=target_grid,
-            regridder=regridder,
-            source_grid=source_grid,
-            method=method,
-            ntrunc=ntrunc,
-            chunk_size=chunk_size,
-            forward_chunk_size=True,
-            missing_policy=missing_policy,
-            nonlinear=nonlinear,
-            polar_mode=polar_mode,
-            missing_value=missing_value,
-            chunks=chunks,
-            batch_size=batch_size,
-            max_mem=max_mem,
-            vertical_fn=vertical_fn,
-            output_store=output_store,
-            zarr_format=zarr_format,
-            mode=mode,
-            overwrite=overwrite,
-            consolidated=consolidated,
-            commit_message=commit_message,
-            keep_attrs=keep_attrs,
-            rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask,
-            group=group,
-            source_group=source_group,
-            target_group=target_group,
-            encoding=encoding,
-            temp_store=temp_store,
-            num_workers=num_workers,
-            num_threads=num_threads,
-            extra_private_bytes=extra_private_bytes,
-            shared_mmap_bytes=shared_mmap_bytes,
-            total_levels=total_levels,
-            per_level_bytes=per_level_bytes,
-            storage_chunk_levels=storage_chunk_levels,
-            prefetch_buffers=prefetch_buffers,
-            clamp_low_ram=clamp_low_ram,
-            memory_estimate=memory_estimate,
-            accumulator=accumulator,
-            policy=policy,
-            extra_kwargs=method_kwargs,
+        return _call_regrid_op(
+            ".interpolation.zarr_io", "stream_regrid", locals(), self._obj
         )
 
     def regrid_zarr(
@@ -2944,52 +2799,13 @@ class FullposDataArrayAccessor(
         **method_kwargs: Any,
     ) -> xr.Dataset:
         """Regrid out-of-core directly into ``target_store`` via :func:`fullpos.regrid_zarr`."""
-        return _call_op(
+        return _call_regrid_op(
             ".interpolation.zarr_io",
             "regrid_zarr",
+            locals(),
             self._obj,
             target_store,
-            target_grid=target_grid,
-            regridder=regridder,
-            source_grid=source_grid,
-            method=method,
-            ntrunc=ntrunc,
-            chunk_size=chunk_size,
-            forward_chunk_size=True,
-            missing_policy=missing_policy,
-            nonlinear=nonlinear,
-            polar_mode=polar_mode,
-            missing_value=missing_value,
-            chunks=chunks,
-            batch_size=batch_size,
-            max_mem=max_mem,
-            vertical_fn=vertical_fn,
-            zarr_format=zarr_format,
-            mode=mode,
-            overwrite=overwrite,
-            consolidated=consolidated,
-            commit_message=commit_message,
-            keep_attrs=keep_attrs,
-            rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask,
-            source_group=source_group,
-            target_group=target_group,
-            encoding=encoding,
-            temp_store=temp_store,
-            num_workers=num_workers,
-            num_threads=num_threads,
-            extra_private_bytes=extra_private_bytes,
-            shared_mmap_bytes=shared_mmap_bytes,
-            total_levels=total_levels,
-            per_level_bytes=per_level_bytes,
-            storage_chunk_levels=storage_chunk_levels,
-            prefetch_buffers=prefetch_buffers,
-            clamp_low_ram=clamp_low_ram,
-            memory_estimate=memory_estimate,
-            accumulator=accumulator,
-            policy=policy,
-            extra_kwargs=method_kwargs,
+            exclude=("target_store",),
         )
 
 
@@ -3046,28 +2862,7 @@ class FullposDatasetAccessor(
         **method_kwargs: Any,
     ) -> xr.Dataset:
         """Regrid this ``Dataset`` to ``target_grid`` via :func:`fullpos.regrid`."""
-        return _call_op(
-            ".interpolation.api",
-            "regrid",
-            self._obj,
-            source_grid=source_grid,
-            target_grid=target_grid,
-            method=method,
-            polar_mode=polar_mode,
-            variables=variables,
-            missing_value=missing_value,
-            ntrunc=ntrunc,
-            chunk_size=chunk_size,
-            forward_chunk_size=True,
-            chunks=chunks,
-            missing_policy=missing_policy,
-            nonlinear=nonlinear,
-            keep_attrs=keep_attrs,
-            skip_non_horizontal=skip_non_horizontal,
-            max_mem=max_mem,
-            num_threads=num_threads,
-            extra_kwargs=method_kwargs,
-        )
+        return _call_regrid_op(".interpolation.api", "regrid", locals(), self._obj)
 
     def horizontal_interpolate(
         self,
@@ -3100,37 +2895,8 @@ class FullposDatasetAccessor(
         **method_kwargs: Any,
     ) -> xr.Dataset:
         """Interpolate horizontally via :func:`fullpos.horizontal_interpolate`."""
-        return _call_op(
-            ".interpolation.horizontal",
-            "horizontal_interpolate",
-            self._obj,
-            source_grid=source_grid,
-            source_pl=source_pl,
-            source_lats=source_lats,
-            source_lons=source_lons,
-            target_lats=target_lats,
-            target_lons=target_lons,
-            target_grid=target_grid,
-            method=method,
-            shape_preserving=shape_preserving,
-            polar_mode=polar_mode,
-            axis=axis,
-            missing_value=missing_value,
-            source_mask=source_mask,
-            target_mask=target_mask,
-            average_radius=average_radius,
-            fallback_radius=fallback_radius,
-            missing_policy=missing_policy,
-            nonlinear=nonlinear,
-            chunks=chunks,
-            chunk_size=chunk_size,
-            forward_chunk_size=True,
-            max_mem=max_mem,
-            num_threads=num_threads,
-            keep_attrs=keep_attrs,
-            variables=variables,
-            skip_non_horizontal=skip_non_horizontal,
-            extra_kwargs=method_kwargs,
+        return _call_regrid_op(
+            ".interpolation.horizontal", "horizontal_interpolate", locals(), self._obj
         )
 
     def spectral_regrid(
@@ -3995,52 +3761,14 @@ class FullposDatasetAccessor(
         policy: Any = None,
     ) -> xr.Dataset:
         """Sample fields along trajectories via :func:`fullpos.sample_trajectories`."""
-        return _call_op(
-            "._vertical.sl3d",
+        return _call_sl3d_from_locals(
             "sample_trajectories",
+            locals(),
             self._obj,
             lats,
             lons,
             levels,
-            source_grid=source_grid,
-            source_levels=source_levels,
-            ak=ak,
-            bk=bk,
-            sp=sp,
-            method=method,
-            stencil=stencil,
-            vertical_coord=vertical_coord,
-            log_p=log_p,
-            bounds=bounds,
-            time_axis=time_axis,
-            dims=dims,
-            variables=variables,
-            source_lats=source_lats,
-            source_lons=source_lons,
-            source_pl=source_pl,
-            hybrid_coefficients=hybrid_coefficients,
-            surface_pressure=surface_pressure,
-            chunks=chunks,
-            chunk_size=chunk_size,
-            forward_chunk_size=True,
-            max_mem=max_mem,
-            num_threads=num_threads,
-            keep_attrs=keep_attrs,
-            extra_kwargs=_sl3d_extra_kwargs(
-                conserve_vertical=conserve_vertical,
-                vetah=vetah,
-                comad=comad,
-                comad_horiz=comad_horiz,
-                comad_vert=comad_vert,
-                stddis_u=stddis_u,
-                stddis_v=stddis_v,
-                stddis_w=stddis_w,
-                add=add,
-                out=out,
-                two_dimensional=two_dimensional,
-                budget=budget,
-                policy=policy,
-            ),
+            exclude=("lats", "lons", "levels"),
         )
 
     def column_integral(
@@ -4110,27 +3838,11 @@ class FullposDatasetAccessor(
         num_threads: int | None = None,
     ) -> xr.Dataset:
         """Diagnose Integrated Vapor Transport from variables in this ``Dataset``."""
-        return _call_op(
+        return _call_op_from_locals(
             "._vertical.column_integral",
             "diagnose_ivt",
+            locals(),
             self._obj,
-            u=u,
-            v=v,
-            pressure=pressure,
-            half_pressures=half_pressures,
-            hybrid_coefficients=hybrid_coefficients,
-            surface_pressure=surface_pressure,
-            p_top=p_top,
-            p_bottom=p_bottom,
-            skipna=skipna,
-            axis=axis,
-            vertical_dim=vertical_dim,
-            chunks=chunks,
-            auto_stream=auto_stream,
-            max_mem=max_mem,
-            keep_attrs=keep_attrs,
-            constants=constants,
-            num_threads=num_threads,
         )
 
     def column_cumsum(
@@ -4311,20 +4023,13 @@ class FullposDatasetAccessor(
             pinte_arg = self._resolve_ds_var(pinte, ("pinte", "vfe_inte"), "pinte")
         else:
             pinte_arg = pinte
-        return _call_op(
+        return _call_op_from_locals(
             "._vertical.vfe",
             "verints",
+            locals(),
             pin_da,
             pinte_arg,
-            config=config,
-            vertical_dim=vertical_dim,
-            axis=axis,
-            chunks=chunks,
-            budget=budget,
-            policy=policy,
-            max_mem=max_mem,
-            num_threads=num_threads,
-            keep_attrs=keep_attrs,
+            exclude=("pin", "pinte", "pin_da", "pinte_arg"),
         )
 
     def ocean_vertical_interpolate(
@@ -4366,45 +4071,12 @@ class FullposDatasetAccessor(
         num_threads: int | None = None,
     ) -> xr.Dataset:
         """Interpolate ocean vertical coordinates via :func:`fullpos.ocean_vertical_interpolate`."""
-        return _call_op(
+        return _call_op_from_locals(
             ".ocean",
             "ocean_vertical_interpolate",
+            locals(),
             self._obj,
-            target=target,
-            levels=levels,
-            source_depth=source_depth,
-            target_depth=target_depth,
-            source_edges=source_edges,
-            target_edges=target_edges,
-            source_thickness=source_thickness,
-            target_thickness=target_thickness,
-            density=density,
-            temperature=temperature,
-            salinity=salinity,
-            p_ref=p_ref,
-            eos=eos,
-            density_anomaly=density_anomaly,
-            bathymetry=bathymetry,
-            ssh=ssh,
-            cs=cs,
-            hc=hc,
-            vtransform=vtransform,
-            positive=positive,
-            method=method,
-            inversion_mode=inversion_mode,
-            extrapolate=extrapolate,
-            dim=dim,
-            axis=axis,
-            target_dim=target_dim,
-            variables=variables,
-            include_depth=include_depth,
-            keep_attrs=keep_attrs,
-            auto_stream=auto_stream,
-            chunk_size=chunk_size,
             forward_chunk_size=True,
-            chunks=chunks,
-            max_mem=max_mem,
-            num_threads=num_threads,
         )
 
     def ocean_potential_density(
@@ -4735,56 +4407,8 @@ class FullposDatasetAccessor(
         **method_kwargs: Any,
     ) -> StreamRegridPlan:
         """Compute a memory-adaptive streaming plan via :func:`fullpos.plan_stream_regrid`."""
-        return _call_op(
-            ".interpolation.zarr_io",
-            "plan_stream_regrid",
-            self._obj,
-            target_grid=target_grid,
-            regridder=regridder,
-            source_grid=source_grid,
-            method=method,
-            ntrunc=ntrunc,
-            chunk_size=chunk_size,
-            forward_chunk_size=True,
-            missing_policy=missing_policy,
-            nonlinear=nonlinear,
-            polar_mode=polar_mode,
-            missing_value=missing_value,
-            chunks=chunks,
-            batch_size=batch_size,
-            max_mem=max_mem,
-            variables=variables,
-            vector_pairs=vector_pairs,
-            vertical_fn=vertical_fn,
-            output_store=output_store,
-            zarr_format=zarr_format,
-            mode=mode,
-            overwrite=overwrite,
-            consolidated=consolidated,
-            commit_message=commit_message,
-            keep_attrs=keep_attrs,
-            skip_non_horizontal=skip_non_horizontal,
-            rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask,
-            group=group,
-            source_group=source_group,
-            target_group=target_group,
-            encoding=encoding,
-            temp_store=temp_store,
-            num_workers=num_workers,
-            num_threads=num_threads,
-            extra_private_bytes=extra_private_bytes,
-            shared_mmap_bytes=shared_mmap_bytes,
-            total_levels=total_levels,
-            per_level_bytes=per_level_bytes,
-            storage_chunk_levels=storage_chunk_levels,
-            prefetch_buffers=prefetch_buffers,
-            clamp_low_ram=clamp_low_ram,
-            memory_estimate=memory_estimate,
-            accumulator=accumulator,
-            policy=policy,
-            extra_kwargs=method_kwargs,
+        return _call_regrid_op(
+            ".interpolation.zarr_io", "plan_stream_regrid", locals(), self._obj
         )
 
     def streaming_budget(
@@ -5196,56 +4820,8 @@ class FullposDatasetAccessor(
         **method_kwargs: Any,
     ) -> xr.Dataset:
         """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
-        return _call_op(
-            ".interpolation.zarr_io",
-            "stream_regrid",
-            self._obj,
-            target_grid=target_grid,
-            regridder=regridder,
-            source_grid=source_grid,
-            method=method,
-            ntrunc=ntrunc,
-            chunk_size=chunk_size,
-            forward_chunk_size=True,
-            missing_policy=missing_policy,
-            nonlinear=nonlinear,
-            polar_mode=polar_mode,
-            missing_value=missing_value,
-            chunks=chunks,
-            batch_size=batch_size,
-            max_mem=max_mem,
-            variables=variables,
-            vector_pairs=vector_pairs,
-            vertical_fn=vertical_fn,
-            output_store=output_store,
-            zarr_format=zarr_format,
-            mode=mode,
-            overwrite=overwrite,
-            consolidated=consolidated,
-            commit_message=commit_message,
-            keep_attrs=keep_attrs,
-            skip_non_horizontal=skip_non_horizontal,
-            rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask,
-            group=group,
-            source_group=source_group,
-            target_group=target_group,
-            encoding=encoding,
-            temp_store=temp_store,
-            num_workers=num_workers,
-            num_threads=num_threads,
-            extra_private_bytes=extra_private_bytes,
-            shared_mmap_bytes=shared_mmap_bytes,
-            total_levels=total_levels,
-            per_level_bytes=per_level_bytes,
-            storage_chunk_levels=storage_chunk_levels,
-            prefetch_buffers=prefetch_buffers,
-            clamp_low_ram=clamp_low_ram,
-            memory_estimate=memory_estimate,
-            accumulator=accumulator,
-            policy=policy,
-            extra_kwargs=method_kwargs,
+        return _call_regrid_op(
+            ".interpolation.zarr_io", "stream_regrid", locals(), self._obj
         )
 
     def regrid_zarr(
@@ -5297,55 +4873,13 @@ class FullposDatasetAccessor(
         **method_kwargs: Any,
     ) -> xr.Dataset:
         """Regrid out-of-core directly into ``target_store`` via :func:`fullpos.regrid_zarr`."""
-        return _call_op(
+        return _call_regrid_op(
             ".interpolation.zarr_io",
             "regrid_zarr",
+            locals(),
             self._obj,
             target_store,
-            target_grid=target_grid,
-            regridder=regridder,
-            source_grid=source_grid,
-            method=method,
-            ntrunc=ntrunc,
-            chunk_size=chunk_size,
-            forward_chunk_size=True,
-            missing_policy=missing_policy,
-            nonlinear=nonlinear,
-            polar_mode=polar_mode,
-            missing_value=missing_value,
-            chunks=chunks,
-            batch_size=batch_size,
-            max_mem=max_mem,
-            variables=variables,
-            vector_pairs=vector_pairs,
-            vertical_fn=vertical_fn,
-            zarr_format=zarr_format,
-            mode=mode,
-            overwrite=overwrite,
-            consolidated=consolidated,
-            commit_message=commit_message,
-            keep_attrs=keep_attrs,
-            skip_non_horizontal=skip_non_horizontal,
-            rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask,
-            source_group=source_group,
-            target_group=target_group,
-            encoding=encoding,
-            temp_store=temp_store,
-            num_workers=num_workers,
-            num_threads=num_threads,
-            extra_private_bytes=extra_private_bytes,
-            shared_mmap_bytes=shared_mmap_bytes,
-            total_levels=total_levels,
-            per_level_bytes=per_level_bytes,
-            storage_chunk_levels=storage_chunk_levels,
-            prefetch_buffers=prefetch_buffers,
-            clamp_low_ram=clamp_low_ram,
-            memory_estimate=memory_estimate,
-            accumulator=accumulator,
-            policy=policy,
-            extra_kwargs=method_kwargs,
+            exclude=("target_store",),
         )
 
 

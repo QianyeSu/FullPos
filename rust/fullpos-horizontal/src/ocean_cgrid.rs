@@ -305,12 +305,35 @@ impl CGridGeometry {
     }
 }
 
-/// Optional vertical scale factors `e3` (either 2D `ny * nx` or 3D `n_outer * ny * nx`).
+/// Optional vertical scale factors `e3` (either 2D `ny * nx` or 3D `n_outer * ny * nx`),
+/// supporting zero-copy `f64` and `f32` slices (widened to `f64` in-register on read).
 #[derive(Clone, Copy)]
 pub enum E3Slice<'a> {
     None,
     Surface(&'a [f64]),
     Volume(&'a [f64]),
+    SurfaceF32(&'a [f32]),
+    VolumeF32(&'a [f32]),
+}
+
+/// Frame-local view of [`E3Slice`] with three variants so inner cell loops avoid
+/// per-element `frame * npts` indexing and extra discriminant checks.
+#[derive(Clone, Copy)]
+enum FrameE3<'a> {
+    None,
+    F64(&'a [f64]),
+    F32(&'a [f32]),
+}
+
+impl<'a> FrameE3<'a> {
+    #[inline(always)]
+    fn get(self, g: usize) -> f64 {
+        match self {
+            Self::None => 1.0,
+            Self::F64(s) => s[g],
+            Self::F32(s) => f64::from(s[g]),
+        }
+    }
 }
 
 impl<'a> E3Slice<'a> {
@@ -339,15 +362,56 @@ impl<'a> E3Slice<'a> {
                     ))
                 }
             }
+            Self::SurfaceF32(s) => {
+                if s.len() != npts {
+                    return Err(FullposError::dim_mismatch(
+                        format!("{name} length {npts}"),
+                        format!("{}", s.len()),
+                    ));
+                }
+                Ok(Self::SurfaceF32(s))
+            }
+            Self::VolumeF32(s) => {
+                let total = n_outer * npts;
+                if s.len() == npts {
+                    Ok(Self::SurfaceF32(s))
+                } else if s.len() == total {
+                    Ok(Self::VolumeF32(s))
+                } else {
+                    Err(FullposError::dim_mismatch(
+                        format!("{name} length {npts} or {total}"),
+                        format!("{}", s.len()),
+                    ))
+                }
+            }
         }
     }
 
     #[inline]
-    fn get(self, frame: usize, npts: usize, g: usize) -> f64 {
+    fn frame(self, frame: usize, npts: usize) -> FrameE3<'a> {
         match self {
-            Self::None => 1.0,
-            Self::Surface(s) => s[g],
-            Self::Volume(s) => s[frame * npts + g],
+            Self::None => FrameE3::None,
+            Self::Surface(s) => FrameE3::F64(s),
+            Self::Volume(s) => {
+                let start = frame * npts;
+                FrameE3::F64(&s[start..start + npts])
+            }
+            Self::SurfaceF32(s) => FrameE3::F32(s),
+            Self::VolumeF32(s) => {
+                let start = frame * npts;
+                FrameE3::F32(&s[start..start + npts])
+            }
+        }
+    }
+
+    #[inline]
+    fn slice_strip(self, s0: usize, s1: usize) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Surface(s) => Self::Surface(s),
+            Self::Volume(s) => Self::Volume(&s[s0..s1]),
+            Self::SurfaceF32(s) => Self::SurfaceF32(s),
+            Self::VolumeF32(s) => Self::VolumeF32(&s[s0..s1]),
         }
     }
 }
@@ -1307,6 +1371,9 @@ pub fn cgrid_divergence<T: ZeroAllocFloat>(
         let j = global_row % ny;
         let f_off = f * npts;
         let row_off = j * nx;
+        let e3t_f = e3t.frame(f, npts);
+        let e3u_f = e3u.frame(f, npts);
+        let e3v_f = e3v.frame(f, npts);
 
         for (i, out_cell) in dst.iter_mut().enumerate() {
             let g = row_off + i;
@@ -1314,27 +1381,27 @@ pub fn cgrid_divergence<T: ZeroAllocFloat>(
                 *out_cell = nan;
                 continue;
             }
-            let vol = grid.e1t[g] * grid.e2t[g] * e3t.get(f, npts, g);
+            let vol = grid.e1t[g] * grid.e2t[g] * e3t_f.get(g);
             if !(vol > 0.0 && vol.is_finite()) {
                 *out_cell = nan;
                 continue;
             }
             let flux_e = if grid.umask[g] {
-                u[f_off + g].to_f64() * grid.e2u[g] * e3u.get(f, npts, g)
+                u[f_off + g].to_f64() * grid.e2u[g] * e3u_f.get(g)
             } else {
                 0.0
             };
             let flux_w = if i > 0 {
                 let gw = g - 1;
                 if grid.umask[gw] {
-                    u[f_off + gw].to_f64() * grid.e2u[gw] * e3u.get(f, npts, gw)
+                    u[f_off + gw].to_f64() * grid.e2u[gw] * e3u_f.get(gw)
                 } else {
                     0.0
                 }
             } else if periodic_x {
                 let gw = row_off + (nx - 1);
                 if grid.umask[gw] {
-                    u[f_off + gw].to_f64() * grid.e2u[gw] * e3u.get(f, npts, gw)
+                    u[f_off + gw].to_f64() * grid.e2u[gw] * e3u_f.get(gw)
                 } else {
                     0.0
                 }
@@ -1345,12 +1412,12 @@ pub fn cgrid_divergence<T: ZeroAllocFloat>(
             let flux_n = if j + 1 == ny && north_fold == NorthFold::TPivot {
                 let gn = (ny - 2) * nx + ((nx - i) % nx);
                 if grid.vmask[gn] {
-                    -v[f_off + gn].to_f64() * grid.e1v[gn] * e3v.get(f, npts, gn)
+                    -v[f_off + gn].to_f64() * grid.e1v[gn] * e3v_f.get(gn)
                 } else {
                     0.0
                 }
             } else if grid.vmask[g] {
-                v[f_off + g].to_f64() * grid.e1v[g] * e3v.get(f, npts, g)
+                v[f_off + g].to_f64() * grid.e1v[g] * e3v_f.get(g)
             } else {
                 0.0
             };
@@ -1358,7 +1425,7 @@ pub fn cgrid_divergence<T: ZeroAllocFloat>(
             let flux_s = if j > 0 {
                 let gs = g - nx;
                 if grid.vmask[gs] {
-                    v[f_off + gs].to_f64() * grid.e1v[gs] * e3v.get(f, npts, gs)
+                    v[f_off + gs].to_f64() * grid.e1v[gs] * e3v_f.get(gs)
                 } else {
                     0.0
                 }
@@ -1530,16 +1597,12 @@ pub fn cgrid_vorticity<T: ZeroAllocFloat>(
 fn u_face_weight(
     grid: &CGridView<'_>,
     weighting: StaggerWeighting,
-    e3u: E3Slice<'_>,
-    frame: usize,
-    npts: usize,
+    e3u: FrameE3<'_>,
     g: usize,
 ) -> f64 {
     match weighting {
-        StaggerWeighting::Flux => grid.e2u[g] * e3u.get(frame, npts, g),
-        StaggerWeighting::Metric | StaggerWeighting::Area => {
-            grid.e1u[g] * grid.e2u[g] * e3u.get(frame, npts, g)
-        }
+        StaggerWeighting::Flux => grid.e2u[g] * e3u.get(g),
+        StaggerWeighting::Metric | StaggerWeighting::Area => grid.e1u[g] * grid.e2u[g] * e3u.get(g),
         StaggerWeighting::Arithmetic => 1.0,
     }
 }
@@ -1548,16 +1611,12 @@ fn u_face_weight(
 fn v_face_weight(
     grid: &CGridView<'_>,
     weighting: StaggerWeighting,
-    e3v: E3Slice<'_>,
-    frame: usize,
-    npts: usize,
+    e3v: FrameE3<'_>,
     g: usize,
 ) -> f64 {
     match weighting {
-        StaggerWeighting::Flux => grid.e1v[g] * e3v.get(frame, npts, g),
-        StaggerWeighting::Metric | StaggerWeighting::Area => {
-            grid.e1v[g] * grid.e2v[g] * e3v.get(frame, npts, g)
-        }
+        StaggerWeighting::Flux => grid.e1v[g] * e3v.get(g),
+        StaggerWeighting::Metric | StaggerWeighting::Area => grid.e1v[g] * grid.e2v[g] * e3v.get(g),
         StaggerWeighting::Arithmetic => 1.0,
     }
 }
@@ -1649,6 +1708,8 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
         let j = global_row % ny;
         let f_off = f * npts;
         let row_off = j * nx;
+        let e3u_f = e3u.frame(f, npts);
+        let e3v_f = e3v.frame(f, npts);
         if let (true, Some(b)) = (rotate_to_geographic, bases) {
             for i in 0..nx {
                 let g = row_off + i;
@@ -1697,12 +1758,12 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
                 };
 
                 // East U(j, i)
-                let w_e = u_face_weight(grid, weighting, e3u, f, npts, g);
+                let w_e = u_face_weight(grid, weighting, e3u_f, g);
                 accum_face(b.eu[g], w_e, grid.umask[g], u[f_off + g].to_f64());
                 // West U(j, i-1)
                 if i > 0 || periodic_x {
                     let gw = row_off + (i + nx - 1) % nx;
-                    let w_w = u_face_weight(grid, weighting, e3u, f, npts, gw);
+                    let w_w = u_face_weight(grid, weighting, e3u_f, gw);
                     accum_face(b.eu[gw], w_w, grid.umask[gw], u[f_off + gw].to_f64());
                 } else if coastline_mode == CoastlineMode::ZeroFlux {
                     accum_face(b.eu[g], w_e, false, 0.0);
@@ -1714,12 +1775,12 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
                 } else {
                     g
                 };
-                let w_n = v_face_weight(grid, weighting, e3v, f, npts, gn);
+                let w_n = v_face_weight(grid, weighting, e3v_f, gn);
                 accum_face(b.ev[gn], w_n, grid.vmask[gn], v[f_off + gn].to_f64());
                 // South V(j-1, i)
                 if j > 0 {
                     let gs = g - nx;
-                    let w_s = v_face_weight(grid, weighting, e3v, f, npts, gs);
+                    let w_s = v_face_weight(grid, weighting, e3v_f, gs);
                     accum_face(b.ev[gs], w_s, grid.vmask[gs], v[f_off + gs].to_f64());
                 } else if coastline_mode == CoastlineMode::ZeroFlux {
                     accum_face(b.ev[gn], w_n, false, 0.0);
@@ -1783,7 +1844,7 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
             }
 
             // Zonal U-faces (west & east of T(j, i))
-            let w_e = u_face_weight(grid, weighting, e3u, f, npts, g);
+            let w_e = u_face_weight(grid, weighting, e3u_f, g);
             let mut num_u = 0.0_f64;
             let mut wet_u = 0.0_f64;
             let mut tot_u = w_e;
@@ -1794,7 +1855,7 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
             }
             if i > 0 || periodic_x {
                 let gw = row_off + (i + nx - 1) % nx;
-                let w_w = u_face_weight(grid, weighting, e3u, f, npts, gw);
+                let w_w = u_face_weight(grid, weighting, e3u_f, gw);
                 tot_u += w_w;
                 if grid.umask[gw] {
                     let val = u[f_off + gw].to_f64();
@@ -1826,7 +1887,7 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
             } else {
                 (g, 1.0_f64, grid.vmask[g])
             };
-            let w_n = v_face_weight(grid, weighting, e3v, f, npts, gn);
+            let w_n = v_face_weight(grid, weighting, e3v_f, gn);
             let mut num_v = 0.0_f64;
             let mut wet_v = 0.0_f64;
             let mut tot_v = w_n;
@@ -1837,7 +1898,7 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
             }
             if j > 0 {
                 let gs = g - nx;
-                let w_s = v_face_weight(grid, weighting, e3v, f, npts, gs);
+                let w_s = v_face_weight(grid, weighting, e3v_f, gs);
                 tot_v += w_s;
                 if grid.vmask[gs] {
                     let val = v[f_off + gs].to_f64();
@@ -3526,16 +3587,8 @@ pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
         let nf = (n_outer - f0).min(CGRID_STRIP_FRAMES);
         let s0 = f0 * n_src;
         let s1 = s0 + nf * n_src;
-        let sub_e3u = match e3u {
-            E3Slice::None => E3Slice::None,
-            E3Slice::Surface(s) => E3Slice::Surface(s),
-            E3Slice::Volume(s) => E3Slice::Volume(&s[s0..s1]),
-        };
-        let sub_e3v = match e3v {
-            E3Slice::None => E3Slice::None,
-            E3Slice::Surface(s) => E3Slice::Surface(s),
-            E3Slice::Volume(s) => E3Slice::Volume(&s[s0..s1]),
-        };
+        let sub_e3u = e3u.slice_strip(s0, s1);
+        let sub_e3v = e3v.slice_strip(s0, s1);
 
         // Step 1: Coastline-masked wet-only face-to-center geographic reconstruction
         let (ut_geo, vt_geo) = cgrid_to_agrid_with_bases(
@@ -4468,5 +4521,257 @@ mod tests {
         assert_eq!(empty_tgt.row_ptr, vec![0_u64]);
         assert!(empty_tgt.col_idx.is_empty());
         assert!(empty_tgt.weights.is_empty());
+    }
+
+    #[test]
+    fn e3slice_f32_matches_f64_bit_for_bit_across_cgrid_operators() {
+        let src = make_synthetic_orca(6, 10, NorthFold::FPivot);
+        let tgt = make_synthetic_orca(5, 8, NorthFold::FPivot);
+        let sv = src.as_view();
+        let tv = tgt.as_view();
+        let npts = sv.ny * sv.nx;
+        // n_outer = 6 exceeds CGRID_STRIP_FRAMES (4) to exercise multi-strip VolumeF32 slicing.
+        let n_outer = 6_usize;
+        let total = n_outer * npts;
+
+        let u_f32: Vec<f32> = (0..total)
+            .map(|k| (((k * 37) % 101) as f32 - 50.0) * 0.03)
+            .collect();
+        let v_f32: Vec<f32> = (0..total)
+            .map(|k| (((k * 53) % 97) as f32 - 48.0) * 0.025)
+            .collect();
+        let u_f64: Vec<f64> = u_f32.iter().map(|&x| f64::from(x)).collect();
+        let v_f64: Vec<f64> = v_f32.iter().map(|&x| f64::from(x)).collect();
+
+        let e3u_2d_f32: Vec<f32> = (0..npts)
+            .map(|k| 10.0 + ((k * 13) % 29) as f32 * 0.37)
+            .collect();
+        let e3v_2d_f32: Vec<f32> = (0..npts)
+            .map(|k| 11.0 + ((k * 17) % 31) as f32 * 0.41)
+            .collect();
+        let e3t_2d_f32: Vec<f32> = (0..npts)
+            .map(|k| 12.0 + ((k * 19) % 23) as f32 * 0.29)
+            .collect();
+        let e3u_2d_f64: Vec<f64> = e3u_2d_f32.iter().map(|&x| f64::from(x)).collect();
+        let e3v_2d_f64: Vec<f64> = e3v_2d_f32.iter().map(|&x| f64::from(x)).collect();
+        let e3t_2d_f64: Vec<f64> = e3t_2d_f32.iter().map(|&x| f64::from(x)).collect();
+
+        let e3u_3d_f32: Vec<f32> = (0..total)
+            .map(|k| 8.0 + ((k * 23) % 41) as f32 * 0.33)
+            .collect();
+        let e3v_3d_f32: Vec<f32> = (0..total)
+            .map(|k| 9.0 + ((k * 29) % 43) as f32 * 0.31)
+            .collect();
+        let e3t_3d_f32: Vec<f32> = (0..total)
+            .map(|k| 10.0 + ((k * 31) % 37) as f32 * 0.27)
+            .collect();
+        let e3u_3d_f64: Vec<f64> = e3u_3d_f32.iter().map(|&x| f64::from(x)).collect();
+        let e3v_3d_f64: Vec<f64> = e3v_3d_f32.iter().map(|&x| f64::from(x)).collect();
+        let e3t_3d_f64: Vec<f64> = e3t_3d_f32.iter().map(|&x| f64::from(x)).collect();
+
+        // 1. cgrid_divergence: SurfaceF32 vs Surface, VolumeF32 vs Volume (f32 and f64 velocities)
+        let div_surf_f32 = cgrid_divergence(
+            &u_f32,
+            &v_f32,
+            n_outer,
+            &sv,
+            E3Slice::SurfaceF32(&e3u_2d_f32),
+            E3Slice::SurfaceF32(&e3v_2d_f32),
+            E3Slice::SurfaceF32(&e3t_2d_f32),
+        )
+        .expect("SurfaceF32 divergence");
+        let div_surf_f64 = cgrid_divergence(
+            &u_f32,
+            &v_f32,
+            n_outer,
+            &sv,
+            E3Slice::Surface(&e3u_2d_f64),
+            E3Slice::Surface(&e3v_2d_f64),
+            E3Slice::Surface(&e3t_2d_f64),
+        )
+        .expect("Surface f64 divergence");
+        assert_eq!(div_surf_f32.len(), div_surf_f64.len());
+        for (&a, &b) in div_surf_f32.iter().zip(div_surf_f64.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        let div_vol_f32 = cgrid_divergence(
+            &u_f64,
+            &v_f64,
+            n_outer,
+            &sv,
+            E3Slice::VolumeF32(&e3u_3d_f32),
+            E3Slice::VolumeF32(&e3v_3d_f32),
+            E3Slice::VolumeF32(&e3t_3d_f32),
+        )
+        .expect("VolumeF32 divergence");
+        let div_vol_f64 = cgrid_divergence(
+            &u_f64,
+            &v_f64,
+            n_outer,
+            &sv,
+            E3Slice::Volume(&e3u_3d_f64),
+            E3Slice::Volume(&e3v_3d_f64),
+            E3Slice::Volume(&e3t_3d_f64),
+        )
+        .expect("Volume f64 divergence");
+        for (&a, &b) in div_vol_f32.iter().zip(div_vol_f64.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // 2. cgrid_to_agrid: SurfaceF32 and VolumeF32
+        let (ua_s_f32, va_s_f32) = cgrid_to_agrid(
+            &u_f32,
+            &v_f32,
+            n_outer,
+            &sv,
+            StaggerWeighting::Flux,
+            CoastlineMode::WetOnly,
+            true,
+            E3Slice::SurfaceF32(&e3u_2d_f32),
+            E3Slice::SurfaceF32(&e3v_2d_f32),
+        )
+        .expect("SurfaceF32 cgrid_to_agrid");
+        let (ua_s_f64, va_s_f64) = cgrid_to_agrid(
+            &u_f32,
+            &v_f32,
+            n_outer,
+            &sv,
+            StaggerWeighting::Flux,
+            CoastlineMode::WetOnly,
+            true,
+            E3Slice::Surface(&e3u_2d_f64),
+            E3Slice::Surface(&e3v_2d_f64),
+        )
+        .expect("Surface f64 cgrid_to_agrid");
+        for (&a, &b) in ua_s_f32.iter().zip(ua_s_f64.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (&a, &b) in va_s_f32.iter().zip(va_s_f64.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        let (ua_v_f32, va_v_f32) = cgrid_to_agrid(
+            &u_f64,
+            &v_f64,
+            n_outer,
+            &sv,
+            StaggerWeighting::Flux,
+            CoastlineMode::ZeroFlux,
+            false,
+            E3Slice::VolumeF32(&e3u_3d_f32),
+            E3Slice::VolumeF32(&e3v_3d_f32),
+        )
+        .expect("VolumeF32 cgrid_to_agrid");
+        let (ua_v_f64, va_v_f64) = cgrid_to_agrid(
+            &u_f64,
+            &v_f64,
+            n_outer,
+            &sv,
+            StaggerWeighting::Flux,
+            CoastlineMode::ZeroFlux,
+            false,
+            E3Slice::Volume(&e3u_3d_f64),
+            E3Slice::Volume(&e3v_3d_f64),
+        )
+        .expect("Volume f64 cgrid_to_agrid");
+        for (&a, &b) in ua_v_f32.iter().zip(ua_v_f64.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (&a, &b) in va_v_f32.iter().zip(va_v_f64.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // 3. regrid_cgrid_vector: multi-strip SurfaceF32 and VolumeF32
+        let target = CGridTarget::CGrid {
+            grid: tv,
+            weighting: StaggerWeighting::Area,
+            dry_value: 0.0,
+        };
+        let (ru_s_f32, rv_s_f32) = regrid_cgrid_vector(
+            &u_f32,
+            &v_f32,
+            n_outer,
+            &sv,
+            &target,
+            CGridRegridMethod::Conservative,
+            MissingValueMode::MissingIfAll,
+            StaggerWeighting::Flux,
+            CoastlineMode::WetOnly,
+            E3Slice::SurfaceF32(&e3u_2d_f32),
+            E3Slice::SurfaceF32(&e3v_2d_f32),
+            None,
+        )
+        .expect("SurfaceF32 regrid_cgrid_vector");
+        let (ru_s_f64, rv_s_f64) = regrid_cgrid_vector(
+            &u_f32,
+            &v_f32,
+            n_outer,
+            &sv,
+            &target,
+            CGridRegridMethod::Conservative,
+            MissingValueMode::MissingIfAll,
+            StaggerWeighting::Flux,
+            CoastlineMode::WetOnly,
+            E3Slice::Surface(&e3u_2d_f64),
+            E3Slice::Surface(&e3v_2d_f64),
+            None,
+        )
+        .expect("Surface f64 regrid_cgrid_vector");
+        for (&a, &b) in ru_s_f32.iter().zip(ru_s_f64.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (&a, &b) in rv_s_f32.iter().zip(rv_s_f64.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        let (ru_v_f32, rv_v_f32) = regrid_cgrid_vector(
+            &u_f64,
+            &v_f64,
+            n_outer,
+            &sv,
+            &target,
+            CGridRegridMethod::Conservative,
+            MissingValueMode::MissingIfAll,
+            StaggerWeighting::Flux,
+            CoastlineMode::WetOnly,
+            E3Slice::VolumeF32(&e3u_3d_f32),
+            E3Slice::VolumeF32(&e3v_3d_f32),
+            None,
+        )
+        .expect("VolumeF32 regrid_cgrid_vector");
+        let (ru_v_f64, rv_v_f64) = regrid_cgrid_vector(
+            &u_f64,
+            &v_f64,
+            n_outer,
+            &sv,
+            &target,
+            CGridRegridMethod::Conservative,
+            MissingValueMode::MissingIfAll,
+            StaggerWeighting::Flux,
+            CoastlineMode::WetOnly,
+            E3Slice::Volume(&e3u_3d_f64),
+            E3Slice::Volume(&e3v_3d_f64),
+            None,
+        )
+        .expect("Volume f64 regrid_cgrid_vector");
+        for (&a, &b) in ru_v_f32.iter().zip(ru_v_f64.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (&a, &b) in rv_v_f32.iter().zip(rv_v_f64.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // 4. VolumeF32 of length npts promotes to SurfaceF32, and bad lengths error.
+        let promoted = E3Slice::VolumeF32(&e3u_2d_f32)
+            .validate(n_outer, npts, "e3u")
+            .expect("VolumeF32 with npts length should promote to SurfaceF32");
+        assert!(matches!(promoted, E3Slice::SurfaceF32(_)));
+        assert!(E3Slice::SurfaceF32(&e3u_2d_f32[..npts - 1])
+            .validate(n_outer, npts, "e3u")
+            .is_err());
+        assert!(E3Slice::VolumeF32(&e3u_3d_f32[..total - 1])
+            .validate(n_outer, npts, "e3u")
+            .is_err());
     }
 }

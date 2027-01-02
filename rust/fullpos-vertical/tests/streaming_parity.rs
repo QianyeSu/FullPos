@@ -13,8 +13,8 @@ use fullpos_vertical::{
     vertical_velocity_strided, BoundSpec, BudgetConfig, BudgetFormulation, CapeConfig,
     ColumnIntegralConfig, ConservativeRemapConfig, ConservativeRemapMethod, FreezingCrossingMode,
     IsopycnalInversionMode, LevelLocation, MergeableAccumulator, OceanDepthMethod, OceanEos,
-    OceanExtrapolateMode, OceanStreamMode, OutOfBoundsPolicy, PtypeOptions, StormMotionMode,
-    StreamingAccumulator, StreamingBudgetAccumulator, StreamingCapeCinAccumulator,
+    OceanExtrapolateMode, OceanStreamMode, OutOfBoundsPolicy, PpExtrapConfig, PtypeOptions,
+    StormMotionMode, StreamingAccumulator, StreamingBudgetAccumulator, StreamingCapeCinAccumulator,
     StreamingCloudBaseAccumulator, StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode,
     StreamingColumnIntegralOutput, StreamingConservativeRemapAccumulator,
     StreamingFreezingLevelAccumulator, StreamingOceanVerticalAccumulator,
@@ -5624,6 +5624,344 @@ fn streaming_vertical_interp_promotes_f32_accumulator_on_f64_and_mixed_chunks() 
                 mixed_out[hi_idx],
                 ref_out[hi_idx]
             );
+        }
+    }
+}
+
+#[test]
+fn streaming_column_integral_merge_normalizes_zero_p_top() {
+    let (ak, bk) = build_l20_hybrid();
+    let nlev = ak.len() - 1;
+    let ncol = 4usize;
+    let (ps, _phis, _t, q, _u, _v) = synthetic_profiles(1, nlev, ncol, &ak, &bk);
+    let tc = ThermodynamicConstants::default();
+    let mode = StreamingColumnIntegralMode::Generic {
+        divide_by_g: true,
+        skipna: false,
+    };
+
+    let ref_out = column_integral_strided_with_constants(
+        &q,
+        1,
+        nlev,
+        ncol,
+        VerticalCoord::<'_, f64>::Hybrid {
+            ak: &ak,
+            bk: &bk,
+            ps: &ps,
+        },
+        BoundSpec::None,
+        BoundSpec::None,
+        ColumnIntegralConfig {
+            divide_by_g: true,
+            skipna: false,
+        },
+        &tc,
+    )
+    .unwrap();
+
+    let mid = nlev / 2;
+    let q_top = slice_chunk(&q, 1, nlev, ncol, 0, mid);
+    let q_bot = slice_chunk(&q, 1, nlev, ncol, mid, nlev);
+
+    for (top_a, top_b) in [
+        (BoundSpec::None, BoundSpec::Scalar(0.0)),
+        (BoundSpec::Scalar(0.0), BoundSpec::None),
+        (BoundSpec::None, BoundSpec::Scalar(-0.0)),
+    ] {
+        let mut acc_a = StreamingColumnIntegralAccumulator::new_hybrid(
+            mode,
+            &ak,
+            &bk,
+            &ps,
+            None,
+            top_a,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        let mut acc_b = StreamingColumnIntegralAccumulator::new_hybrid(
+            mode,
+            &ak,
+            &bk,
+            &ps,
+            None,
+            top_b,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        acc_a
+            .update_scalar_chunk::<f64, f64>(0, mid, &q_top, None, false, 1, ncol)
+            .unwrap();
+        acc_b
+            .update_scalar_chunk::<f64, f64>(mid, nlev, &q_bot, None, false, 1, ncol)
+            .unwrap();
+        acc_a.merge(&acc_b).unwrap();
+        let merged = match acc_a.finalize().unwrap() {
+            StreamingColumnIntegralOutput::Generic(v) => v,
+            other => panic!("expected Generic output, got {other:?}"),
+        };
+        assert_close_slice(&merged, &ref_out, 1e-13, 1e-13, "merged zero p_top parity");
+    }
+
+    // Mismatched non-zero p_top, NaN p_top, per-column p_top, and mismatched p_bottom must still error.
+    let zero_col = vec![0.0_f64; ncol];
+    let mismatch_cases = [
+        (
+            BoundSpec::None,
+            BoundSpec::Scalar(1_000.0),
+            BoundSpec::None,
+            BoundSpec::None,
+            "non-zero p_top",
+        ),
+        (
+            BoundSpec::None,
+            BoundSpec::Scalar(f64::NAN),
+            BoundSpec::None,
+            BoundSpec::None,
+            "NaN p_top",
+        ),
+        (
+            BoundSpec::None,
+            BoundSpec::PerColumn(&zero_col),
+            BoundSpec::None,
+            BoundSpec::None,
+            "per-column p_top",
+        ),
+        (
+            BoundSpec::None,
+            BoundSpec::None,
+            BoundSpec::None,
+            BoundSpec::Scalar(0.0),
+            "p_bottom None vs Scalar(0.0)",
+        ),
+    ];
+    for (pt_a, pt_b, pb_a, pb_b, label) in mismatch_cases {
+        let mut acc_a = StreamingColumnIntegralAccumulator::new_hybrid(
+            mode, &ak, &bk, &ps, None, pt_a, pb_a, tc, 8,
+        )
+        .unwrap();
+        let acc_b = StreamingColumnIntegralAccumulator::new_hybrid(
+            mode, &ak, &bk, &ps, None, pt_b, pb_b, tc, 8,
+        )
+        .unwrap();
+        let err = acc_a
+            .merge(&acc_b)
+            .expect_err(&format!("expected merge error for {label}"));
+        assert!(
+            matches!(err, FullposError::InvalidArgument(_)),
+            "expected InvalidArgument for {label}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn streaming_vertical_interp_new_hybrid_rejects_reversed_at_zero_ncol() {
+    let (ak, bk) = build_l20_hybrid();
+    let ak_rev: Vec<f64> = ak.iter().rev().copied().collect();
+    let bk_rev: Vec<f64> = bk.iter().rev().copied().collect();
+    let tgt_p = [85_000.0_f64, 50_000.0, 20_000.0];
+    let tc = ThermodynamicConstants::default();
+    let extrap = PpExtrapConfig::default();
+
+    // Non-empty ncol > 0 rejects reversed (ak, bk).
+    let ps_nonempty = [101_325.0_f64];
+    let err_nonempty = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+        VerticalStreamInterpMode::Ppq,
+        &ak_rev,
+        &bk_rev,
+        &ps_nonempty,
+        None,
+        &tgt_p,
+        true,
+        tgt_p.len(),
+        tc,
+        extrap,
+        8,
+    )
+    .expect_err("reversed hybrid coefficients should be rejected for ncol > 0");
+    assert!(matches!(err_nonempty, FullposError::InvalidArgument(_)));
+
+    // Empty ncol == 0 must also reject reversed (ak, bk).
+    let ps_empty: [f64; 0] = [];
+    let err_empty = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+        VerticalStreamInterpMode::Ppq,
+        &ak_rev,
+        &bk_rev,
+        &ps_empty,
+        None,
+        &tgt_p,
+        true,
+        tgt_p.len(),
+        tc,
+        extrap,
+        8,
+    )
+    .expect_err("reversed hybrid coefficients should be rejected for ncol == 0");
+    assert!(matches!(err_empty, FullposError::InvalidArgument(_)));
+
+    // Ascending (ak, bk) with ncol == 0 remains valid and finalizes to empty output.
+    let mut acc_ok = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+        VerticalStreamInterpMode::Ppq,
+        &ak,
+        &bk,
+        &ps_empty,
+        None,
+        &tgt_p,
+        true,
+        tgt_p.len(),
+        tc,
+        extrap,
+        8,
+    )
+    .unwrap();
+    acc_ok
+        .update_chunk::<f64>(0, ak.len() - 1, &[], None, 1, 0)
+        .unwrap();
+    let (out, aux) = acc_ok.finalize().unwrap();
+    assert!(out.is_empty());
+    assert!(aux.is_none());
+}
+
+#[test]
+fn streaming_tropopause_nonfinite_temperature_geopotential_parity() {
+    let (ak, bk) = build_l20_hybrid();
+    let nlev = ak.len() - 1;
+    let ncol = 4usize;
+    let (ps, orog, mut t, _q, _u, _v) = synthetic_profiles(ncol, nlev, 1, &ak, &bk);
+    let tc = ThermodynamicConstants::default();
+    let mut cfg = TropopauseConfig::default();
+    cfg.apply_legacy_overrides(Some(5_000.0), Some(50_000.0), Some(0.002))
+        .unwrap();
+
+    // Find a level well inside [5_000, 50_000] Pa so step_col evaluates non-finite t1 / t2.
+    let mut mid_k = 0usize;
+    for k in 3..(nlev - 3) {
+        let pf = 0.5 * ((ak[k] + bk[k] * ps[0]) + (ak[k + 1] + bk[k + 1] * ps[0]));
+        if (15_000.0..=35_000.0).contains(&pf) {
+            mid_k = k;
+            break;
+        }
+    }
+    assert!(mid_k >= 3 && mid_k < nlev - 3);
+
+    // Col 0: +Inf temperature at mid_k (triggers t1/t2 +Inf propagation).
+    t[mid_k] = f64::INFINITY;
+    // Col 1: +Inf temperature at bottom level (nlev - 1, exercises bottom-level phi1 init).
+    t[nlev + (nlev - 1)] = f64::INFINITY;
+    // Col 2: NaN temperature at mid_k (must preserve NaN geopotential).
+    t[2 * nlev + mid_k] = f64::NAN;
+    // Col 3: finite baseline column.
+
+    for mode in [0u8, 2u8] {
+        let ref_trop = diagnose_tropopause_hybrid_with_config(
+            &t,
+            None,
+            ncol,
+            nlev,
+            &ak,
+            &bk,
+            &ps,
+            Some(&orog),
+            mode,
+            Some(&tc),
+            &cfg,
+        )
+        .unwrap();
+        let ref_z = ref_trop
+            .geopotential
+            .as_ref()
+            .expect("monolithic geopotential should be present");
+        assert!(
+            ref_z[0].is_infinite() && ref_z[0].is_sign_positive(),
+            "mode={mode}: expected +Inf monolithic geopotential at col 0, got {}",
+            ref_z[0]
+        );
+        assert!(
+            ref_z[2].is_nan(),
+            "mode={mode}: expected NaN monolithic geopotential at col 2, got {}",
+            ref_z[2]
+        );
+
+        for &cl in &[1usize, 4, nlev] {
+            let mut acc = StreamingTropopauseAccumulator::new_hybrid_with_options(
+                &ak,
+                &bk,
+                &ps,
+                TropopauseOptions {
+                    mode,
+                    config: Some(cfg),
+                    orography_geopotential: Some(&orog),
+                    constants: Some(&tc),
+                },
+                8,
+            )
+            .unwrap();
+            for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+                let tc_b = slice_chunk(&t, ncol, nlev, 1, ks, ke);
+                if acc.update_chunk(ks, ke, &tc_b, ncol, 1).unwrap() {
+                    break;
+                }
+            }
+            let got = acc.finalize().unwrap();
+            let got_z = got
+                .geopotential
+                .as_ref()
+                .expect("streaming geopotential should be present");
+            assert_eq!(got.level_index, ref_trop.level_index, "mode={mode} cl={cl}");
+            for j in 0..ncol {
+                if ref_trop.pressure[j].is_nan() {
+                    assert!(got.pressure[j].is_nan(), "mode={mode} cl={cl} col={j} p");
+                } else {
+                    assert!(
+                        (got.pressure[j] - ref_trop.pressure[j]).abs() <= 1e-10,
+                        "mode={mode} cl={cl} col={j} p: got={} ref={}",
+                        got.pressure[j],
+                        ref_trop.pressure[j]
+                    );
+                }
+                if ref_trop.temperature[j].is_nan() {
+                    assert!(got.temperature[j].is_nan(), "mode={mode} cl={cl} col={j} t");
+                } else if ref_trop.temperature[j].is_infinite() {
+                    assert_eq!(
+                        got.temperature[j].to_bits(),
+                        ref_trop.temperature[j].to_bits(),
+                        "mode={mode} cl={cl} col={j} t"
+                    );
+                } else {
+                    assert!(
+                        (got.temperature[j] - ref_trop.temperature[j]).abs() <= 1e-10,
+                        "mode={mode} cl={cl} col={j} t: got={} ref={}",
+                        got.temperature[j],
+                        ref_trop.temperature[j]
+                    );
+                }
+                if ref_z[j].is_nan() {
+                    assert!(
+                        got_z[j].is_nan(),
+                        "mode={mode} cl={cl} col={j} z: expected NaN, got {}",
+                        got_z[j]
+                    );
+                } else if ref_z[j].is_infinite() {
+                    assert_eq!(
+                        got_z[j].to_bits(),
+                        ref_z[j].to_bits(),
+                        "mode={mode} cl={cl} col={j} z: expected {}, got {}",
+                        ref_z[j],
+                        got_z[j]
+                    );
+                } else {
+                    assert!(
+                        (got_z[j] - ref_z[j]).abs() <= 1e-7 * (1.0 + ref_z[j].abs()),
+                        "mode={mode} cl={cl} col={j} z: got={} ref={}",
+                        got_z[j],
+                        ref_z[j]
+                    );
+                }
+            }
         }
     }
 }

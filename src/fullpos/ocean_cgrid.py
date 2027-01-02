@@ -998,6 +998,11 @@ def _prepare_e3_array(
     )
 
 
+def _e3_work_dtype(arr: Any) -> np.dtype[Any]:
+    dt = np.dtype(arr.dtype)
+    return np.dtype(np.float32) if dt == np.float32 else np.dtype(np.float64)
+
+
 def _prepare_e3_data(
     e3: Any,
     *,
@@ -1018,8 +1023,14 @@ def _prepare_e3_data(
         eff_da_shape = None if aligned else da_shape
         eff_da_haxis = None if aligned else da_haxis
         if is_dask_array(transposed.data):
+            e3_dt = _e3_work_dtype(transposed.data)
+            dask_data = (
+                transposed.data
+                if np.dtype(transposed.data.dtype) == e3_dt
+                else transposed.data.astype(e3_dt)
+            )
             return _prepare_e3_array(
-                transposed.data.astype(np.float64),
+                dask_data,
                 is_dask=True,
                 shape=shape,
                 leading_shape=leading_shape,
@@ -1039,8 +1050,10 @@ def _prepare_e3_data(
             name=name,
         )
     if is_dask_array(e3):
+        e3_dt = _e3_work_dtype(e3)
+        dask_data = e3 if np.dtype(e3.dtype) == e3_dt else e3.astype(e3_dt)
         return _prepare_e3_array(
-            e3.astype(np.float64),
+            dask_data,
             is_dask=True,
             shape=shape,
             leading_shape=leading_shape,
@@ -1092,7 +1105,8 @@ def _align_cgrid_lazy_inputs(
                 val_exp = val.rechunk(rechunk_spec)
                 dask_e3.append((key, val_exp, False))
         else:
-            arr_np = np.asarray(val, dtype=np.float64)
+            arr_raw = np.asarray(val)
+            arr_np = np.asarray(arr_raw, dtype=_e3_work_dtype(arr_raw))
             np_e3[key] = ("2d" if arr_np.ndim == 2 else "nd", arr_np)
     return u_d, v_d, np_e3, dask_e3
 
@@ -1113,12 +1127,16 @@ def _extract_e3_block(
                 slice(None),
                 slice(None),
             )
-            resolved[key] = np.ascontiguousarray(arr_np[sl], dtype=np.float64)
+            resolved[key] = np.ascontiguousarray(
+                arr_np[sl], dtype=_e3_work_dtype(arr_np)
+            )
     for (key, is_2d), blk in zip(dask_e3_meta, extra_blks, strict=False):
-        arr_b = np.asarray(blk, dtype=np.float64)
+        arr_raw = np.asarray(blk)
+        e3_dt = _e3_work_dtype(arr_raw)
+        arr_b = np.asarray(arr_raw, dtype=e3_dt)
         if is_2d and lead_ndim > 0:
             arr_b = np.squeeze(arr_b, axis=tuple(range(lead_ndim)))
-        resolved[key] = np.ascontiguousarray(arr_b, dtype=np.float64)
+        resolved[key] = np.ascontiguousarray(arr_b, dtype=e3_dt)
     return resolved
 
 
@@ -1321,7 +1339,11 @@ def _run_cgrid_slabbed(
         u_c = np.ascontiguousarray(u_m, dtype=work_dtype)
         v_c = np.ascontiguousarray(v_m, dtype=work_dtype)
         e3_c = {
-            k: (None if arr is None else np.ascontiguousarray(arr, dtype=np.float64))
+            k: (
+                None
+                if arr is None
+                else np.ascontiguousarray(arr, dtype=_e3_work_dtype(arr))
+            )
             for k, arr in e3_items.items()
         }
         with scoped_threads(num_threads):
@@ -1335,19 +1357,18 @@ def _run_cgrid_slabbed(
     u_flat, u_ok = _flatten_leading_no_copy(u_m, n_outer, src_shape)
     v_flat, v_ok = _flatten_leading_no_copy(v_m, n_outer, src_shape)
     e3_2d: dict[str, np.ndarray | None] = {}
-    e3_nd: dict[str, tuple[np.ndarray, np.ndarray, bool]] = {}
+    e3_nd: dict[str, tuple[np.ndarray, np.ndarray, bool, np.dtype[Any]]] = {}
     for k, arr in e3_items.items():
         if arr is None:
             e3_2d[k] = None
         elif arr.ndim == 2:
-            e3_2d[k] = np.ascontiguousarray(arr, dtype=np.float64)
+            e3_2d[k] = np.ascontiguousarray(arr, dtype=_e3_work_dtype(arr))
         else:
             ef, e_ok = _flatten_leading_no_copy(arr, n_outer, src_shape)
-            e3_nd[k] = (arr, ef, e_ok)
+            e3_nd[k] = (arr, ef, e_ok, _e3_work_dtype(arr))
 
     out0 = np.empty((n_outer, *tgt_shape), dtype=work_dtype)
     out1 = np.empty((n_outer, *tgt_shape), dtype=work_dtype) if n_outputs == 2 else None
-    f64_dt = np.dtype(np.float64)
 
     with scoped_threads(num_threads):
         for start in range(0, n_outer, eff_k):
@@ -1359,9 +1380,9 @@ def _run_cgrid_slabbed(
                 v_m, v_flat, v_ok, leading_shape, start, stop, work_dtype
             )
             e3_sl: dict[str, np.ndarray | None] = dict(e3_2d)
-            for k, (earr, ef, e_ok) in e3_nd.items():
+            for k, (earr, ef, e_ok, e3_dt) in e3_nd.items():
                 e3_sl[k] = _slice_cgrid_slab(
-                    earr, ef, e_ok, leading_shape, start, stop, f64_dt
+                    earr, ef, e_ok, leading_shape, start, stop, e3_dt
                 )
             res = kernel_fn(u_sl, v_sl, e3_sl)
             if out1 is not None:

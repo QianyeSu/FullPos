@@ -37,6 +37,7 @@ from ..grids import (
 from ..interpolation.conservative import grid_cell_areas
 from ..metadata import append_history, infer_source_grid
 from ._common import (
+    align_labeled_dataarray,
     align_surface_da_canonical,
     extract_non_vertical_horiz_dims,
     normalize_surface_pressure_to_pa,
@@ -885,15 +886,30 @@ def _align_msf_surface_da(
     expected_horiz_shape: tuple[int, ...],
     *,
     grid: Any = None,
+    reference: xr.DataArray | None = None,
+    name: str = "surface",
 ) -> Any:
     if not is_dataarray(val):
         return val
     if val.ndim == len(expected_horiz_shape):
-        return align_surface_da_canonical(val, expected_horiz_shape, grid=grid)
-    if lead_shape and val.ndim == len(lead_shape) + len(expected_horiz_shape):
-        return align_surface_da_canonical(
+        val = align_surface_da_canonical(val, expected_horiz_shape, grid=grid)
+    elif lead_shape and val.ndim == len(lead_shape) + len(expected_horiz_shape):
+        val = align_surface_da_canonical(
             val, lead_shape + expected_horiz_shape, grid=grid
         )
+    if reference is not None and is_dataarray(reference) and val.ndim > 0:
+        val_dims = tuple(str(d) for d in val.dims)
+        ref_dims = {str(d) for d in reference.dims}
+        shared_dims = tuple(d for d in val_dims if d in ref_dims)
+        if shared_dims:
+            val = align_labeled_dataarray(
+                reference,
+                val,
+                target_dims=val_dims,
+                name=name,
+                allow_broadcast=False,
+                align_dims=shared_dims,
+            )
     return val
 
 
@@ -1240,7 +1256,7 @@ def _mass_streamfunction_impl(
                     "could not resolve vertical coordinate; pass pressure=..., half_pressures=..., or hybrid_coefficients=..."
                 )
 
-        def _prep_lazy_msf_surface(val: Any, *, allow_lnsp: bool) -> Any:
+        def _prep_lazy_msf_surface(val: Any, *, allow_lnsp: bool, name: str) -> Any:
             if val is None or not is_dataarray(val):
                 return val
             if allow_lnsp:
@@ -1270,6 +1286,16 @@ def _mass_streamfunction_impl(
                 str(d) for d in val.dims if str(d) not in s_lead and str(d) not in h_set
             ]
             target_dims = (*s_lead, *s_extra, *s_horiz)
+            shared_dims = tuple(d for d in target_dims if d in da_ord.dims)
+            if shared_dims:
+                return align_labeled_dataarray(
+                    da_ord,
+                    val,
+                    target_dims=target_dims,
+                    name=name,
+                    allow_broadcast=False,
+                    align_dims=shared_dims,
+                )
             if target_dims != tuple(str(d) for d in val.dims):
                 val = val.transpose(*target_dims)
             return val
@@ -1299,8 +1325,12 @@ def _mass_streamfunction_impl(
                 raise ValueError(
                     "surface_pressure is required for hybrid mass_streamfunction"
                 )
-            ps_src = _prep_lazy_msf_surface(surface_pressure, allow_lnsp=True)
-            bw_src = _prep_lazy_msf_surface(barotropic_wind, allow_lnsp=False)
+            ps_src = _prep_lazy_msf_surface(
+                surface_pressure, allow_lnsp=True, name="surface_pressure"
+            )
+            bw_src = _prep_lazy_msf_surface(
+                barotropic_wind, allow_lnsp=False, name="barotropic_wind"
+            )
             if target_pressures is None:
                 raise ValueError(
                     "target_pressures is required for hybrid mass_streamfunction"
@@ -1346,8 +1376,12 @@ def _mass_streamfunction_impl(
             native_targets: np.ndarray | None = tgt_pa_hyb
             p_out_coord = tgt_pa_hyb
         else:
-            ps_src = _prep_lazy_msf_surface(surface_pressure, allow_lnsp=True)
-            bw_src = _prep_lazy_msf_surface(barotropic_wind, allow_lnsp=False)
+            ps_src = _prep_lazy_msf_surface(
+                surface_pressure, allow_lnsp=True, name="surface_pressure"
+            )
+            bw_src = _prep_lazy_msf_surface(
+                barotropic_wind, allow_lnsp=False, name="barotropic_wind"
+            )
             tgt_pa_opt: np.ndarray | None = (
                 None
                 if target_pressures is None

@@ -31,6 +31,7 @@ from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn as _native_col_fn
 from ._common import (
+    align_labeled_dataarray,
     align_nd_da_canonical,
     align_surface_da_canonical,
     normalize_pressure_input,
@@ -343,35 +344,7 @@ def _normalize_da_surface_field(
         val = xr_mod.apply_ufunc(np.exp, val, dask="allowed")
         val.name = "sp"
 
-    if "time" in reference.dims and "time" not in val.dims and val.ndim > 0:
-        # Allow time-invariant 2D surface fields (e.g. orography `z`) when dims match spatial dims,
-        # except surface_pressure which normally varies with time if time is present.
-        if name == "surface_pressure":
-            raise ValueError(
-                "surface_pressure must include a time dimension when values has time"
-            )
-    if "time" in reference.dims and "time" in val.dims:
-        same_time = (
-            "time" in val.coords
-            and "time" in reference.coords
-            and dim_sizes_equal(val.sizes["time"], reference.sizes["time"])
-            and (
-                val.coords["time"].values is reference.coords["time"].values
-                or np.array_equal(
-                    val.coords["time"].values, reference.coords["time"].values
-                )
-            )
-            and ("time" not in val.indexes or val.indexes["time"].is_unique)
-        )
-        if not same_time:
-            try:
-                val = val.sel(time=reference["time"])
-            except Exception as exc:
-                raise ValueError(
-                    f"{name} time coordinate does not cover the input field times"
-                ) from exc
-
-    target_dims = tuple(d for d in reference.dims if d != vertical_dim)
+    target_dims = tuple(str(d) for d in reference.dims if d != vertical_dim)
     if val.ndim == 0:
         if name == "surface_pressure":
             shape = tuple(reference.sizes[d] for d in target_dims)
@@ -385,36 +358,17 @@ def _normalize_da_surface_field(
             )
         return float(val.values)
 
-    if set(val.dims) != set(target_dims):
-        # Broadcast spatial-only field (e.g. orography or static mask) across missing leading dims
-        if set(val.dims).issubset(set(target_dims)):
-            for d in val.dims:
-                if not dim_sizes_equal(val.sizes[d], reference.sizes[d]):
-                    raise ValueError(
-                        f"{name} dimension {d!r} has size {val.sizes[d]}, expected {reference.sizes[d]}"
-                    )
-            expand_dims: dict[Any, Any] = {}
-            for d in target_dims:
-                if d in val.dims:
-                    continue
-                if is_unknown_size(reference.sizes[d]):
-                    raise FullposDimensionError(
-                        f"cannot expand {name} along dimension {d!r} with unknown (nan) Dask "
-                        "chunk size; call .compute_chunk_sizes() on the input first"
-                    )
-                expand_dims[d] = reference.sizes[d]
-            val = val.expand_dims(expand_dims)
-        else:
-            raise ValueError(
-                f"{name} dims {val.dims} must match non-vertical dims {target_dims}"
-            )
-
-    for d in target_dims:
-        if not dim_sizes_equal(val.sizes[d], reference.sizes[d]):
-            raise ValueError(
-                f"{name} dimension {d!r} has size {val.sizes[d]}, expected {reference.sizes[d]}"
-            )
-    return val if val.dims == target_dims else val.transpose(*target_dims)
+    required_dims = (
+        ("time",) if name == "surface_pressure" and "time" in reference.dims else ()
+    )
+    return align_labeled_dataarray(
+        reference,
+        val,
+        target_dims=target_dims,
+        name=name,
+        allow_broadcast=True,
+        required_dims=required_dims,
+    )
 
 
 def _align_da_pressure(
@@ -473,24 +427,30 @@ def _align_da_pressure(
         )
         return True, out, None
 
-    other_dims = tuple(d for d in reference.dims if d != vertical_dim)
-    extra_dims = [d for d in p_obj.dims if d not in other_dims]
-    if len(extra_dims) != 1 or set(p_obj.dims) - {extra_dims[0]} != set(other_dims):
+    other_dims = tuple(str(d) for d in reference.dims if d != vertical_dim)
+    extra_dims = [str(d) for d in p_obj.dims if str(d) not in other_dims]
+    if len(extra_dims) != 1 or set(str(d) for d in p_obj.dims) - {extra_dims[0]} != set(
+        other_dims
+    ):
         raise ValueError(
             f"{name} dims {p_obj.dims} must match non-vertical dims {other_dims} plus one vertical dimension"
         )
-    p_vdim = str(extra_dims[0])
-    for d in other_dims:
-        if not dim_sizes_equal(p_obj.sizes[d], reference.sizes[d]):
-            raise ValueError(
-                f"{name} dimension {d!r} has size {p_obj.sizes[d]}, expected {reference.sizes[d]}"
-            )
+    p_vdim = extra_dims[0]
     if not dim_sizes_equal(p_obj.sizes[p_vdim], expected_n):
         raise ValueError(
             f"{name} dimension {p_vdim!r} has size {p_obj.sizes[p_vdim]}, expected {expected_n}"
         )
-    desired_dims = tuple(p_vdim if d == vertical_dim else d for d in reference.dims)
-    aligned = p_obj if p_obj.dims == desired_dims else p_obj.transpose(*desired_dims)
+    desired_dims = tuple(
+        p_vdim if str(d) == vertical_dim else str(d) for d in reference.dims
+    )
+    aligned = align_labeled_dataarray(
+        reference,
+        p_obj,
+        target_dims=desired_dims,
+        name=name,
+        allow_broadcast=False,
+        align_dims=other_dims,
+    )
     aligned = pressure_to_pa_da(aligned, dim_name=p_vdim, update_attrs=True)
     return False, aligned, p_vdim
 

@@ -2217,6 +2217,66 @@ def diagnose_cape_cin(
 # ---------------------------------------------------------------------------
 
 
+def _wrap_srh_dataset(
+    u: xr.DataArray,
+    out_arrays: dict[str, Any],
+    *,
+    surf_dims: tuple[str, ...],
+    surf_coords: dict[str, Any],
+    resolved_motion: str,
+    top_height: float,
+    keep_attrs: bool,
+    constants: Any,
+    bunkers_config: Any,
+) -> xr.Dataset:
+    native_path = (
+        "FPSTRMM/FPSRH"
+        if resolved_motion in {"fpstrmm", "mean", "openifs"}
+        else f"FPSRH({resolved_motion})"
+    )
+    return _wrap_thermo_dataset(
+        u,
+        out_arrays,
+        field_specs=(
+            (
+                "srh",
+                {
+                    "units": "m**2 s**-2",
+                    "long_name": "storm-relative helicity",
+                    "vertical_native_path": native_path,
+                },
+            ),
+            (
+                "storm_u",
+                {
+                    "units": "m s**-1",
+                    "long_name": "storm motion eastward component",
+                    "vertical_native_path": native_path,
+                },
+            ),
+            (
+                "storm_v",
+                {
+                    "units": "m s**-1",
+                    "long_name": "storm motion northward component",
+                    "vertical_native_path": native_path,
+                },
+            ),
+        ),
+        surf_dims=surf_dims,
+        surf_coords=surf_coords,
+        native_path=native_path,
+        extra_attrs={
+            "srh_top_height_m": float(top_height),
+            "storm_motion": resolved_motion,
+        },
+        history_cmd=f"fullpos diagnose_srh top_height={top_height:g} storm_motion={resolved_motion}",
+        keep_attrs=keep_attrs,
+        constants=constants,
+        history_configs=(("bunkers_config", bunkers_config),),
+    )
+
+
 def diagnose_srh(
     u: xr.DataArray,
     v: xr.DataArray,
@@ -2409,51 +2469,16 @@ def diagnose_srh(
             "storm_u": su_lazy,
             "storm_v": sv_lazy,
         }
-        native_path = (
-            "FPSTRMM/FPSRH"
-            if resolved_motion in {"fpstrmm", "mean", "openifs"}
-            else f"FPSRH({resolved_motion})"
-        )
-        return _wrap_thermo_dataset(
+        return _wrap_srh_dataset(
             u,
             out_arrays,
-            field_specs=(
-                (
-                    "srh",
-                    {
-                        "units": "m**2 s**-2",
-                        "long_name": "storm-relative helicity",
-                        "vertical_native_path": native_path,
-                    },
-                ),
-                (
-                    "storm_u",
-                    {
-                        "units": "m s**-1",
-                        "long_name": "storm motion eastward component",
-                        "vertical_native_path": native_path,
-                    },
-                ),
-                (
-                    "storm_v",
-                    {
-                        "units": "m s**-1",
-                        "long_name": "storm motion northward component",
-                        "vertical_native_path": native_path,
-                    },
-                ),
-            ),
             surf_dims=surf_dims,
             surf_coords=surf_coords,
-            native_path=native_path,
-            extra_attrs={
-                "srh_top_height_m": float(top_height),
-                "storm_motion": resolved_motion,
-            },
-            history_cmd=f"fullpos diagnose_srh top_height={top_height:g} storm_motion={resolved_motion}",
+            resolved_motion=resolved_motion,
+            top_height=top_height,
             keep_attrs=keep_attrs,
             constants=tc,
-            history_configs=(("bunkers_config", bcfg),),
+            bunkers_config=bcfg,
         )
     with _budget_ctx(max_mem), scoped_threads(num_threads):
         should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
@@ -2668,51 +2693,16 @@ def diagnose_srh(
             block_fn=_run_srh_block,
         )
 
-    native_path = (
-        "FPSTRMM/FPSRH"
-        if resolved_motion in {"fpstrmm", "mean", "openifs"}
-        else f"FPSRH({resolved_motion})"
-    )
-    return _wrap_thermo_dataset(
+    return _wrap_srh_dataset(
         u,
         out_arrays,
-        field_specs=(
-            (
-                "srh",
-                {
-                    "units": "m**2 s**-2",
-                    "long_name": "storm-relative helicity",
-                    "vertical_native_path": native_path,
-                },
-            ),
-            (
-                "storm_u",
-                {
-                    "units": "m s**-1",
-                    "long_name": "storm motion eastward component",
-                    "vertical_native_path": native_path,
-                },
-            ),
-            (
-                "storm_v",
-                {
-                    "units": "m s**-1",
-                    "long_name": "storm motion northward component",
-                    "vertical_native_path": native_path,
-                },
-            ),
-        ),
         surf_dims=surf_dims,
         surf_coords=surf_coords,
-        native_path=native_path,
-        extra_attrs={
-            "srh_top_height_m": float(top_height),
-            "storm_motion": resolved_motion,
-        },
-        history_cmd=f"fullpos diagnose_srh top_height={top_height:g} storm_motion={resolved_motion}",
+        resolved_motion=resolved_motion,
+        top_height=top_height,
         keep_attrs=keep_attrs,
         constants=tc,
-        history_configs=(("bunkers_config", bcfg),),
+        bunkers_config=bcfg,
     )
 
 
