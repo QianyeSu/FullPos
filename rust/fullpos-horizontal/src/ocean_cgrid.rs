@@ -316,6 +316,26 @@ pub enum E3Slice<'a> {
     VolumeF32(&'a [f32]),
 }
 
+/// Frame-local view of [`E3Slice`] with three variants so inner cell loops avoid
+/// per-element `frame * npts` indexing and extra discriminant checks.
+#[derive(Clone, Copy)]
+enum FrameE3<'a> {
+    None,
+    F64(&'a [f64]),
+    F32(&'a [f32]),
+}
+
+impl<'a> FrameE3<'a> {
+    #[inline(always)]
+    fn get(self, g: usize) -> f64 {
+        match self {
+            Self::None => 1.0,
+            Self::F64(s) => s[g],
+            Self::F32(s) => f64::from(s[g]),
+        }
+    }
+}
+
 impl<'a> E3Slice<'a> {
     fn validate(self, n_outer: usize, npts: usize, name: &str) -> Result<Self> {
         match self {
@@ -368,13 +388,19 @@ impl<'a> E3Slice<'a> {
     }
 
     #[inline]
-    fn get(self, frame: usize, npts: usize, g: usize) -> f64 {
+    fn frame(self, frame: usize, npts: usize) -> FrameE3<'a> {
         match self {
-            Self::None => 1.0,
-            Self::Surface(s) => s[g],
-            Self::Volume(s) => s[frame * npts + g],
-            Self::SurfaceF32(s) => f64::from(s[g]),
-            Self::VolumeF32(s) => f64::from(s[frame * npts + g]),
+            Self::None => FrameE3::None,
+            Self::Surface(s) => FrameE3::F64(s),
+            Self::Volume(s) => {
+                let start = frame * npts;
+                FrameE3::F64(&s[start..start + npts])
+            }
+            Self::SurfaceF32(s) => FrameE3::F32(s),
+            Self::VolumeF32(s) => {
+                let start = frame * npts;
+                FrameE3::F32(&s[start..start + npts])
+            }
         }
     }
 
@@ -1345,6 +1371,9 @@ pub fn cgrid_divergence<T: ZeroAllocFloat>(
         let j = global_row % ny;
         let f_off = f * npts;
         let row_off = j * nx;
+        let e3t_f = e3t.frame(f, npts);
+        let e3u_f = e3u.frame(f, npts);
+        let e3v_f = e3v.frame(f, npts);
 
         for (i, out_cell) in dst.iter_mut().enumerate() {
             let g = row_off + i;
@@ -1352,27 +1381,27 @@ pub fn cgrid_divergence<T: ZeroAllocFloat>(
                 *out_cell = nan;
                 continue;
             }
-            let vol = grid.e1t[g] * grid.e2t[g] * e3t.get(f, npts, g);
+            let vol = grid.e1t[g] * grid.e2t[g] * e3t_f.get(g);
             if !(vol > 0.0 && vol.is_finite()) {
                 *out_cell = nan;
                 continue;
             }
             let flux_e = if grid.umask[g] {
-                u[f_off + g].to_f64() * grid.e2u[g] * e3u.get(f, npts, g)
+                u[f_off + g].to_f64() * grid.e2u[g] * e3u_f.get(g)
             } else {
                 0.0
             };
             let flux_w = if i > 0 {
                 let gw = g - 1;
                 if grid.umask[gw] {
-                    u[f_off + gw].to_f64() * grid.e2u[gw] * e3u.get(f, npts, gw)
+                    u[f_off + gw].to_f64() * grid.e2u[gw] * e3u_f.get(gw)
                 } else {
                     0.0
                 }
             } else if periodic_x {
                 let gw = row_off + (nx - 1);
                 if grid.umask[gw] {
-                    u[f_off + gw].to_f64() * grid.e2u[gw] * e3u.get(f, npts, gw)
+                    u[f_off + gw].to_f64() * grid.e2u[gw] * e3u_f.get(gw)
                 } else {
                     0.0
                 }
@@ -1383,12 +1412,12 @@ pub fn cgrid_divergence<T: ZeroAllocFloat>(
             let flux_n = if j + 1 == ny && north_fold == NorthFold::TPivot {
                 let gn = (ny - 2) * nx + ((nx - i) % nx);
                 if grid.vmask[gn] {
-                    -v[f_off + gn].to_f64() * grid.e1v[gn] * e3v.get(f, npts, gn)
+                    -v[f_off + gn].to_f64() * grid.e1v[gn] * e3v_f.get(gn)
                 } else {
                     0.0
                 }
             } else if grid.vmask[g] {
-                v[f_off + g].to_f64() * grid.e1v[g] * e3v.get(f, npts, g)
+                v[f_off + g].to_f64() * grid.e1v[g] * e3v_f.get(g)
             } else {
                 0.0
             };
@@ -1396,7 +1425,7 @@ pub fn cgrid_divergence<T: ZeroAllocFloat>(
             let flux_s = if j > 0 {
                 let gs = g - nx;
                 if grid.vmask[gs] {
-                    v[f_off + gs].to_f64() * grid.e1v[gs] * e3v.get(f, npts, gs)
+                    v[f_off + gs].to_f64() * grid.e1v[gs] * e3v_f.get(gs)
                 } else {
                     0.0
                 }
@@ -1568,16 +1597,12 @@ pub fn cgrid_vorticity<T: ZeroAllocFloat>(
 fn u_face_weight(
     grid: &CGridView<'_>,
     weighting: StaggerWeighting,
-    e3u: E3Slice<'_>,
-    frame: usize,
-    npts: usize,
+    e3u: FrameE3<'_>,
     g: usize,
 ) -> f64 {
     match weighting {
-        StaggerWeighting::Flux => grid.e2u[g] * e3u.get(frame, npts, g),
-        StaggerWeighting::Metric | StaggerWeighting::Area => {
-            grid.e1u[g] * grid.e2u[g] * e3u.get(frame, npts, g)
-        }
+        StaggerWeighting::Flux => grid.e2u[g] * e3u.get(g),
+        StaggerWeighting::Metric | StaggerWeighting::Area => grid.e1u[g] * grid.e2u[g] * e3u.get(g),
         StaggerWeighting::Arithmetic => 1.0,
     }
 }
@@ -1586,16 +1611,12 @@ fn u_face_weight(
 fn v_face_weight(
     grid: &CGridView<'_>,
     weighting: StaggerWeighting,
-    e3v: E3Slice<'_>,
-    frame: usize,
-    npts: usize,
+    e3v: FrameE3<'_>,
     g: usize,
 ) -> f64 {
     match weighting {
-        StaggerWeighting::Flux => grid.e1v[g] * e3v.get(frame, npts, g),
-        StaggerWeighting::Metric | StaggerWeighting::Area => {
-            grid.e1v[g] * grid.e2v[g] * e3v.get(frame, npts, g)
-        }
+        StaggerWeighting::Flux => grid.e1v[g] * e3v.get(g),
+        StaggerWeighting::Metric | StaggerWeighting::Area => grid.e1v[g] * grid.e2v[g] * e3v.get(g),
         StaggerWeighting::Arithmetic => 1.0,
     }
 }
@@ -1687,6 +1708,8 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
         let j = global_row % ny;
         let f_off = f * npts;
         let row_off = j * nx;
+        let e3u_f = e3u.frame(f, npts);
+        let e3v_f = e3v.frame(f, npts);
         if let (true, Some(b)) = (rotate_to_geographic, bases) {
             for i in 0..nx {
                 let g = row_off + i;
@@ -1735,12 +1758,12 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
                 };
 
                 // East U(j, i)
-                let w_e = u_face_weight(grid, weighting, e3u, f, npts, g);
+                let w_e = u_face_weight(grid, weighting, e3u_f, g);
                 accum_face(b.eu[g], w_e, grid.umask[g], u[f_off + g].to_f64());
                 // West U(j, i-1)
                 if i > 0 || periodic_x {
                     let gw = row_off + (i + nx - 1) % nx;
-                    let w_w = u_face_weight(grid, weighting, e3u, f, npts, gw);
+                    let w_w = u_face_weight(grid, weighting, e3u_f, gw);
                     accum_face(b.eu[gw], w_w, grid.umask[gw], u[f_off + gw].to_f64());
                 } else if coastline_mode == CoastlineMode::ZeroFlux {
                     accum_face(b.eu[g], w_e, false, 0.0);
@@ -1752,12 +1775,12 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
                 } else {
                     g
                 };
-                let w_n = v_face_weight(grid, weighting, e3v, f, npts, gn);
+                let w_n = v_face_weight(grid, weighting, e3v_f, gn);
                 accum_face(b.ev[gn], w_n, grid.vmask[gn], v[f_off + gn].to_f64());
                 // South V(j-1, i)
                 if j > 0 {
                     let gs = g - nx;
-                    let w_s = v_face_weight(grid, weighting, e3v, f, npts, gs);
+                    let w_s = v_face_weight(grid, weighting, e3v_f, gs);
                     accum_face(b.ev[gs], w_s, grid.vmask[gs], v[f_off + gs].to_f64());
                 } else if coastline_mode == CoastlineMode::ZeroFlux {
                     accum_face(b.ev[gn], w_n, false, 0.0);
@@ -1821,7 +1844,7 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
             }
 
             // Zonal U-faces (west & east of T(j, i))
-            let w_e = u_face_weight(grid, weighting, e3u, f, npts, g);
+            let w_e = u_face_weight(grid, weighting, e3u_f, g);
             let mut num_u = 0.0_f64;
             let mut wet_u = 0.0_f64;
             let mut tot_u = w_e;
@@ -1832,7 +1855,7 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
             }
             if i > 0 || periodic_x {
                 let gw = row_off + (i + nx - 1) % nx;
-                let w_w = u_face_weight(grid, weighting, e3u, f, npts, gw);
+                let w_w = u_face_weight(grid, weighting, e3u_f, gw);
                 tot_u += w_w;
                 if grid.umask[gw] {
                     let val = u[f_off + gw].to_f64();
@@ -1864,7 +1887,7 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
             } else {
                 (g, 1.0_f64, grid.vmask[g])
             };
-            let w_n = v_face_weight(grid, weighting, e3v, f, npts, gn);
+            let w_n = v_face_weight(grid, weighting, e3v_f, gn);
             let mut num_v = 0.0_f64;
             let mut wet_v = 0.0_f64;
             let mut tot_v = w_n;
@@ -1875,7 +1898,7 @@ fn cgrid_to_agrid_with_bases<T: ZeroAllocFloat>(
             }
             if j > 0 {
                 let gs = g - nx;
-                let w_s = v_face_weight(grid, weighting, e3v, f, npts, gs);
+                let w_s = v_face_weight(grid, weighting, e3v_f, gs);
                 tot_v += w_s;
                 if grid.vmask[gs] {
                     let val = v[f_off + gs].to_f64();
