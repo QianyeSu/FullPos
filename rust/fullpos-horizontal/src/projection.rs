@@ -1050,12 +1050,9 @@ impl ProjectionSpec {
                     ));
                 }
                 let hemi = if north_pole { 1.0 } else { -1.0 };
-                if !lat_ts_deg.is_finite()
-                    || !(-90.0..=90.0).contains(&lat_ts_deg)
-                    || hemi * lat_ts_deg < 0.0
-                {
+                if !lat_ts_deg.is_finite() || !(-90.0..=90.0).contains(&lat_ts_deg) {
                     return Err(FullposError::InvalidArgument(format!(
-                        "PolarStereographic lat_ts={lat_ts_deg} is incompatible with north_pole={north_pole}"
+                        "PolarStereographic lat_ts={lat_ts_deg} must be finite and within [-90, 90]"
                     )));
                 }
                 let sin_ts = (lat_ts_deg * DEG2RAD).sin();
@@ -4162,7 +4159,7 @@ mod tests {
     }
 
     #[test]
-    fn polar_stereographic_hemisphere_validation() {
+    fn polar_stereographic_lat_ts_validation() {
         let make_spec = |north_pole: bool, lat_ts_deg: f64| ProjectionSpec::PolarStereographic {
             north_pole,
             lat_ts_deg,
@@ -4177,14 +4174,10 @@ mod tests {
         };
 
         for (north_pole, lat_ts_deg) in [
-            (true, -60.0),
-            (true, -1.0e-6),
             (true, -90.0),
             (true, 95.0),
             (true, f64::NAN),
             (true, f64::INFINITY),
-            (false, 60.0),
-            (false, 1.0e-6),
             (false, 90.0),
             (false, -95.0),
             (false, f64::NAN),
@@ -4206,14 +4199,16 @@ mod tests {
             (true, -0.0),
             (true, 60.0),
             (true, 90.0),
+            (true, -60.0),
             (false, 0.0),
             (false, -0.0),
             (false, -60.0),
             (false, -90.0),
+            (false, 60.0),
         ] {
             make_spec(north_pole, lat_ts_deg)
                 .prepare()
-                .expect("consistent or equatorial PolarStereographic lat_ts must succeed");
+                .expect("finite PolarStereographic lat_ts with positive scale factor must succeed");
         }
     }
 }

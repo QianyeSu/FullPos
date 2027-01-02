@@ -4252,6 +4252,16 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 npole = lat_ts_raw >= 0.0
             else:
                 npole = True
+            if lat_ts_raw is not None:
+                hemi = 1.0 if npole else -1.0
+                if (
+                    not math.isfinite(lat_ts_raw)
+                    or not (-90.0 <= lat_ts_raw <= 90.0)
+                    or hemi * lat_ts_raw < 0.0
+                ):
+                    raise ValueError(
+                        f"GRIB polar_stereographic lat_ts={lat_ts_raw} is incompatible with north_pole={npole}"
+                    )
             kw = {
                 "north_pole": npole,
                 "lat_ts": (
