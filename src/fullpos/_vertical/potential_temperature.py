@@ -177,6 +177,7 @@ def interpolate_to_potential_temperature(
                 constants=tc,
                 lazy_spec=lazy_spec,
                 lazy_aux=lazy_aux,
+                tp_cache=cache,
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -187,7 +188,10 @@ def interpolate_to_potential_temperature(
                 chunks=chunks,
                 required=True,
             )
-            assert hum is not None
+            if hum is None:
+                raise ValueError(
+                    "Specific humidity is required to derive relative humidity"
+                )
             return request.temperature, hum
 
         return dispatch_request_dataset(

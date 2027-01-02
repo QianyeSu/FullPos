@@ -301,6 +301,7 @@ def interpolate_to_model_levels(
                     target_bk=effective_request.target_bk,
                 ),
                 lazy_aux=((target_ps_da, False),),
+                tp_cache=cache,
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:

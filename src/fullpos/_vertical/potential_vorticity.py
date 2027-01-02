@@ -166,6 +166,7 @@ def interpolate_to_potential_vorticity(
                 keep_attrs=keep_attrs,
                 lazy_spec=lazy_spec,
                 lazy_aux=lazy_aux,
+                tp_cache=cache,
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
