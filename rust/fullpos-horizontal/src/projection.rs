@@ -1991,15 +1991,12 @@ impl PreparedProjection {
                 lon0_rad,
                 ..
             } => {
-                if !lat_deg.is_finite() || !lon_deg.is_finite() || lat_deg.abs() >= 90.0 {
+                if !(lat_deg.abs() < 90.0 && lon_deg.is_finite()) {
                     return (f64::NAN, f64::NAN);
                 }
                 let dlam = wrap_lon_rad_pm_pi(lam - lon0_rad);
                 let x = rk0 * dlam;
                 let y = rk0 * (FRAC_PI_4 + 0.5 * phi).tan().ln() - y_off;
-                if !y.is_finite() {
-                    return (f64::NAN, f64::NAN);
-                }
                 (x, y)
             }
             Self::Polar {
@@ -2008,21 +2005,15 @@ impl PreparedProjection {
                 lon0_rad,
                 ..
             } => {
-                if !lat_deg.is_finite() || !lon_deg.is_finite() {
-                    return (f64::NAN, f64::NAN);
-                }
-                let signed_lat = hemi * lat_deg;
-                if signed_lat <= -90.0 {
-                    return (f64::NAN, f64::NAN);
-                }
-                if signed_lat >= 90.0 {
-                    return (0.0, 0.0);
+                if !(lat_deg.abs() < 90.0 && lon_deg.is_finite()) {
+                    return if lat_deg.is_finite() && lon_deg.is_finite() && hemi * lat_deg >= 90.0 {
+                        (0.0, 0.0)
+                    } else {
+                        (f64::NAN, f64::NAN)
+                    };
                 }
                 let dlam = wrap_lon_rad_pm_pi(lam - lon0_rad);
                 let rho = two_r_k0 * (FRAC_PI_4 - 0.5 * hemi * phi).tan();
-                if !rho.is_finite() {
-                    return (f64::NAN, f64::NAN);
-                }
                 let (sd, cd) = dlam.sin_cos();
                 (rho * sd, -hemi * rho * cd)
             }
