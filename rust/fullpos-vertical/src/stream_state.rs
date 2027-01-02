@@ -2661,7 +2661,7 @@ impl SpanBoundary {
     fn get_with_edge(&self, j: usize) -> (f64, bool) {
         match self {
             Self::Scalar { val, at_edge } => (*val, *at_edge),
-            Self::PerCol { vals, at_edge, .. } => (vals[j], at_edge[j] != 0),
+            Self::PerCol { vals, at_edge, .. } => (vals[j], at_edge.is_empty() || at_edge[j] != 0),
         }
     }
 
@@ -2737,6 +2737,9 @@ fn merge_boundary(primary: SpanBoundary, fallback: SpanBoundary) -> SpanBoundary
         ) => {
             let mut has_nan = p_nan;
             if p_nan && f.is_finite() {
+                if pe.is_empty() {
+                    pe = vec![1_u8; p.len()];
+                }
                 for (pv, flag) in p.iter_mut().zip(pe.iter_mut()) {
                     if !pv.is_finite() {
                         *pv = f;
@@ -2761,6 +2764,9 @@ fn merge_boundary(primary: SpanBoundary, fallback: SpanBoundary) -> SpanBoundary
         ) => {
             let mut has_nan = p_nan;
             if p_nan {
+                if pe.is_empty() {
+                    pe = vec![1_u8; p.len()];
+                }
                 let mut any_nan = false;
                 for ((pv, flag), &fv) in p.iter_mut().zip(pe.iter_mut()).zip(f.iter()) {
                     if !pv.is_finite() {
@@ -2796,7 +2802,7 @@ fn half_seam_inversion_err(
     ))
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn check_half_seam_values(
     left_v: f64,
     right_v: f64,
@@ -3451,11 +3457,7 @@ fn fill_nan_fallback_inplace<T: FullposFloat>(
 pub(crate) struct FusedSeamSpec<'a> {
     pub(crate) is_append: bool,
     pub(crate) neighbor_vals: &'a [f64],
-    pub(crate) neighbor_edge: &'a [u8],
-    pub(crate) fallback: &'a [HalfPressureSpan],
     pub(crate) out_vals: &'a mut [f64],
-    pub(crate) out_edge: &'a mut [u8],
-    pub(crate) out_has_nan: &'a mut bool,
 }
 
 /// Shared cross-chunk half-level pressure boundary-span tracker.
@@ -3463,14 +3465,16 @@ pub(crate) struct FusedSeamSpec<'a> {
 /// Tracks ingested contiguous level spans `[k_start, k_stop)` in sorted order,
 /// coalescing adjacent spans so 1D grids use `O(1)` storage per span and N-D
 /// grids collapse to two `O(ncol)` boundary vectors once chunks coalesce.
+///
+/// On `SpanBoundary::PerCol`, an empty `at_edge` vector means every column's
+/// boundary value originated from the span's outer interface, avoiding `Vec<u8>`
+/// allocation and cache traffic on finite grids.
 #[derive(Debug, Clone)]
 pub(crate) struct HalfPressureSeamTracker {
     ncol: usize,
     reversed: bool,
     spans: Vec<HalfPressureSpan>,
     scratch_vals: Vec<f64>,
-    scratch_edge: Vec<u8>,
-    scratch_has_nan: bool,
 }
 
 impl HalfPressureSeamTracker {
@@ -3480,15 +3484,19 @@ impl HalfPressureSeamTracker {
             reversed,
             spans: Vec::new(),
             scratch_vals: Vec::new(),
-            scratch_edge: Vec::new(),
-            scratch_has_nan: false,
         }
     }
 
-    /// Borrow reusable scratch buffers alongside the adjacent neighbor span for a fused pass.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// Borrow reusable scratch buffer alongside an all-edge, finite adjacent neighbor span.
     ///
-    /// Returns `None` on the first chunk, 1D grids, or non-adjacent/out-of-order ingestion.
-    pub(crate) fn split_for_fused(
+    /// Returns `None` on the first chunk, 1D grids, non-adjacent/out-of-order ingestion,
+    /// or when the neighbor span contains NaNs, non-edge entries, or earlier/later spans.
+    pub(crate) fn split_for_fused_fast(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -3496,77 +3504,78 @@ impl HalfPressureSeamTracker {
         n_half: usize,
         ncol: usize,
     ) -> Option<FusedSeamSpec<'_>> {
-        if p_is_1d || ncol == 0 || n_half == 0 {
+        if p_is_1d || ncol == 0 || n_half == 0 || self.spans.len() != 1 {
             return None;
         }
-        let is_append = if let Some(last) = self.spans.last() {
-            if last.k_stop == k_start {
-                matches!(&last.hi, SpanBoundary::PerCol { vals, .. } if vals.len() == ncol)
-            } else {
-                false
-            }
-        } else {
-            return None;
-        };
-        let is_prepend = if is_append {
-            false
-        } else if let Some(first) = self.spans.first() {
-            if first.k_start == k_stop {
-                matches!(&first.lo, SpanBoundary::PerCol { vals, .. } if vals.len() == ncol)
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let span = &self.spans[0];
+        let is_append = span.k_stop == k_start;
+        let is_prepend = !is_append && span.k_start == k_stop;
         if !is_append && !is_prepend {
             return None;
         }
-        if self.scratch_vals.len() != ncol {
-            self.scratch_vals.resize(ncol, f64::NAN);
-            self.scratch_edge.resize(ncol, 0);
-        }
-        self.scratch_has_nan = false;
-
-        let spans = self.spans.as_slice();
-        if is_append {
-            let (last, earlier) = spans.split_last()?;
-            let SpanBoundary::PerCol {
-                vals: ref neighbor_vals,
-                at_edge: ref neighbor_edge,
-                ..
-            } = last.hi
-            else {
-                return None;
-            };
-            Some(FusedSeamSpec {
-                is_append: true,
-                neighbor_vals,
-                neighbor_edge,
-                fallback: earlier,
-                out_vals: &mut self.scratch_vals,
-                out_edge: &mut self.scratch_edge,
-                out_has_nan: &mut self.scratch_has_nan,
-            })
+        let eligible = if is_append {
+            matches!(
+                &span.hi,
+                SpanBoundary::PerCol {
+                    vals,
+                    at_edge,
+                    has_nan: false,
+                } if vals.len() == ncol && at_edge.is_empty()
+            )
         } else {
-            let (first, later) = spans.split_first()?;
-            let SpanBoundary::PerCol {
-                vals: ref neighbor_vals,
-                at_edge: ref neighbor_edge,
-                ..
-            } = first.lo
-            else {
-                return None;
-            };
-            Some(FusedSeamSpec {
-                is_append: false,
-                neighbor_vals,
-                neighbor_edge,
-                fallback: later,
-                out_vals: &mut self.scratch_vals,
-                out_edge: &mut self.scratch_edge,
-                out_has_nan: &mut self.scratch_has_nan,
-            })
+            matches!(
+                &span.lo,
+                SpanBoundary::PerCol {
+                    vals,
+                    at_edge,
+                    has_nan: false,
+                } if vals.len() == ncol && at_edge.is_empty()
+            )
+        };
+        if !eligible {
+            return None;
+        }
+        if self.scratch_vals.len() != ncol {
+            self.scratch_vals.resize(ncol, 0.0);
+        }
+        let neighbor_vals = if is_append {
+            match self.spans[0].hi {
+                SpanBoundary::PerCol { ref vals, .. } => vals.as_slice(),
+                _ => return None,
+            }
+        } else {
+            match self.spans[0].lo {
+                SpanBoundary::PerCol { ref vals, .. } => vals.as_slice(),
+                _ => return None,
+            }
+        };
+        Some(FusedSeamSpec {
+            is_append,
+            neighbor_vals,
+            out_vals: &mut self.scratch_vals,
+        })
+    }
+
+    /// Construct a `HalfPressureSpan` for Chunk 0 from finite outer-edge vectors (`at_edge` empty).
+    pub(crate) fn make_all_edge_span(
+        k_start: usize,
+        k_stop: usize,
+        lo_vals: Vec<f64>,
+        hi_vals: Vec<f64>,
+    ) -> HalfPressureSpan {
+        HalfPressureSpan {
+            k_start,
+            k_stop,
+            lo: SpanBoundary::PerCol {
+                vals: lo_vals,
+                at_edge: Vec::new(),
+                has_nan: false,
+            },
+            hi: SpanBoundary::PerCol {
+                vals: hi_vals,
+                at_edge: Vec::new(),
+                has_nan: false,
+            },
         }
     }
 
@@ -3599,6 +3608,9 @@ impl HalfPressureSeamTracker {
                 } = last.lo
                 {
                     if *lo_nan {
+                        if lo_edge.is_empty() {
+                            *lo_edge = vec![1_u8; lo_vals.len()];
+                        }
                         match p_s {
                             FloatSlice::F32(s) => fill_nan_fallback_inplace(
                                 s,
@@ -3633,8 +3645,8 @@ impl HalfPressureSeamTracker {
                 {
                     debug_assert_eq!(hi_vals.len(), self.scratch_vals.len());
                     std::mem::swap(hi_vals, &mut self.scratch_vals);
-                    std::mem::swap(hi_edge, &mut self.scratch_edge);
-                    *hi_nan = self.scratch_has_nan;
+                    hi_edge.clear();
+                    *hi_nan = false;
                 }
             }
             PendingHalfSpan::PrependInPlace => {
@@ -3651,6 +3663,9 @@ impl HalfPressureSeamTracker {
                 } = first.hi
                 {
                     if *hi_nan {
+                        if hi_edge.is_empty() {
+                            *hi_edge = vec![1_u8; hi_vals.len()];
+                        }
                         match p_s {
                             FloatSlice::F32(s) => fill_nan_fallback_inplace(
                                 s,
@@ -3685,8 +3700,8 @@ impl HalfPressureSeamTracker {
                 {
                     debug_assert_eq!(lo_vals.len(), self.scratch_vals.len());
                     std::mem::swap(lo_vals, &mut self.scratch_vals);
-                    std::mem::swap(lo_edge, &mut self.scratch_edge);
-                    *lo_nan = self.scratch_has_nan;
+                    lo_edge.clear();
+                    *lo_nan = false;
                 }
             }
             PendingHalfSpan::Extracted(span) => self.commit_span(span),
@@ -3803,15 +3818,11 @@ impl HalfPressureSeamTracker {
     pub(crate) fn reset(&mut self) {
         self.spans.clear();
         self.scratch_vals.clear();
-        self.scratch_edge.clear();
-        self.scratch_has_nan = false;
     }
 
     pub(crate) fn release_working_buffers(&mut self) {
         self.spans = Vec::new();
         self.scratch_vals = Vec::new();
-        self.scratch_edge = Vec::new();
-        self.scratch_has_nan = false;
     }
 
     pub(crate) fn memory_bytes(&self) -> u64 {
@@ -3819,8 +3830,7 @@ impl HalfPressureSeamTracker {
             .saturating_mul(std::mem::size_of::<HalfPressureSpan>() as u64)
             .saturating_add(
                 (self.scratch_vals.len() as u64).saturating_mul(std::mem::size_of::<f64>() as u64),
-            )
-            .saturating_add(self.scratch_edge.len() as u64);
+            );
         for span in &self.spans {
             total = total
                 .saturating_add(span.lo.heap_bytes())
