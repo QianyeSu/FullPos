@@ -3818,10 +3818,9 @@ impl HalfPressureSeamTracker {
         let mut total = (self.spans.len() as u64)
             .saturating_mul(std::mem::size_of::<HalfPressureSpan>() as u64)
             .saturating_add(
-                (self.scratch_vals.capacity() as u64)
-                    .saturating_mul(std::mem::size_of::<f64>() as u64),
+                (self.scratch_vals.len() as u64).saturating_mul(std::mem::size_of::<f64>() as u64),
             )
-            .saturating_add(self.scratch_edge.capacity() as u64);
+            .saturating_add(self.scratch_edge.len() as u64);
         for span in &self.spans {
             total = total
                 .saturating_add(span.lo.heap_bytes())

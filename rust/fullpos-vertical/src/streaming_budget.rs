@@ -3817,7 +3817,12 @@ mod tests {
                 )
                 .unwrap();
                 let mem2 = acc.estimate_memory_bytes(2).unwrap().state_bytes;
-                assert_eq!(mem2, mem1);
+                let expected_scratch = if p_is_1d {
+                    0
+                } else {
+                    (ncol * (std::mem::size_of::<f64>() + 1)) as u64
+                };
+                assert_eq!(mem2, mem1 + expected_scratch);
                 let got = acc.finalize().unwrap();
                 for &md in &got.m_dry {
                     assert!((md - (1.0 - 0.004) * 100_000.0 / tc.g).abs() < 1.0e-6);
