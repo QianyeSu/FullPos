@@ -3335,8 +3335,8 @@ fn eval_sparse_csr_2nd_range_slow<T: FullposFloat>(
             let end = row_ptr[t + 1];
             let mut acc = 0.0_f64;
             let mut wsum = 0.0_f64;
-            let mut heaviest_w = f64::NEG_INFINITY;
-            let mut heaviest_missing = false;
+            let mut heaviest_w = 0.0_f64;
+            let mut heaviest_missing = check_heaviest;
             for j in start..end {
                 let s = col_idx[j] as usize;
                 let w = weights[j];
