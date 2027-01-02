@@ -32,6 +32,7 @@ from .._xarray_compat import (
 )
 from ..metadata import append_history
 from ..native import load_native_fn
+from ._common import align_labeled_dataarray
 from ._stream_dispatch import resolve_column_slab_size
 
 if TYPE_CHECKING:
@@ -281,8 +282,14 @@ def _align_verderfe_aux(
             target_dims = tuple(
                 other_vdims[0] if str(d) == vdim else str(d) for d in primary.dims
             )
-            if val_dims != target_dims:
-                val = val.transpose(*target_dims)
+            val = align_labeled_dataarray(
+                primary,
+                val,
+                target_dims=target_dims,
+                name=name,
+                allow_broadcast=False,
+                align_dims=spatial_dims,
+            )
 
     raw = _raw_array(val)
     if getattr(raw, "ndim", -1) == 1 and _opt_dim_size(raw.shape[0]) == expected_vlen:
@@ -304,6 +311,7 @@ def _align_pcorr(
     pcorr: Any,
     *,
     is_primary_da: bool,
+    primary: Any = None,
     spatial_dims: tuple[str, ...],
     spatial_shape: tuple[int | None, ...],
     work_dtype: np.dtype[Any],
@@ -316,13 +324,24 @@ def _align_pcorr(
     if isinstance(pcorr, (int, float, np.number)):
         return np.asarray([float(pcorr)], dtype=work_dtype), True
     if is_primary_da and is_dataarray(pcorr) and pcorr.ndim > 0:
-        pcorr_dims = tuple(str(d) for d in pcorr.dims)
-        if len(pcorr_dims) != len(spatial_dims) or set(pcorr_dims) != set(spatial_dims):
-            raise ValueError(
-                f"pcorr dims {pcorr_dims!r} do not match expected spatial dims {spatial_dims!r}"
+        if primary is not None and is_dataarray(primary):
+            pcorr = align_labeled_dataarray(
+                primary,
+                pcorr,
+                target_dims=spatial_dims,
+                name="pcorr",
+                allow_broadcast=False,
             )
-        if pcorr_dims != spatial_dims:
-            pcorr = pcorr.transpose(*spatial_dims)
+        else:
+            pcorr_dims = tuple(str(d) for d in pcorr.dims)
+            if len(pcorr_dims) != len(spatial_dims) or set(pcorr_dims) != set(
+                spatial_dims
+            ):
+                raise ValueError(
+                    f"pcorr dims {pcorr_dims!r} do not match expected spatial dims {spatial_dims!r}"
+                )
+            if pcorr_dims != spatial_dims:
+                pcorr = pcorr.transpose(*spatial_dims)
     raw = _raw_array(pcorr)
     raw_dtype = getattr(raw, "dtype", None)
     if raw_dtype is not None and np.dtype(raw_dtype) == np.dtype(np.bool_):
@@ -677,6 +696,7 @@ def verderfe(
     pcorr_raw, pcorr_scalar = _align_pcorr(
         pcorr,
         is_primary_da=is_da,
+        primary=pin,
         spatial_dims=spatial_dims,
         spatial_shape=spatial_shape,
         work_dtype=work_dtype,

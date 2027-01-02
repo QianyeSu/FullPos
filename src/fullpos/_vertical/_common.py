@@ -13,6 +13,7 @@ from .._units import (
     resolve_unit_conversion,
 )
 from .._xarray_compat import is_dataarray
+from ..errors import FullposDimensionError
 from ._hybrid import _normalize_surface_pressure, _pressure_unit_scale_to_pa
 from ._shape_utils import (
     dim_sizes_equal,
@@ -576,7 +577,219 @@ def align_nd_da_canonical(
     )
 
 
+def _extract_coord_token_and_array(var: Any) -> tuple[Any, Any]:
+    """Return ``(identity_token, ndarray_or_adapter)`` for an xarray coordinate variable."""
+    raw_data = var._data
+    if isinstance(raw_data, np.ndarray) or hasattr(raw_data, "key"):
+        return raw_data, raw_data
+    inner = getattr(raw_data, "array", raw_data)
+    if hasattr(inner, "key"):
+        return raw_data, raw_data
+    backing = getattr(inner, "_values", None)
+    if isinstance(backing, np.ndarray):
+        return backing, backing
+    return raw_data, raw_data
+
+
+def _coord_arrays_equal(ref_arr: Any, aux_arr: Any) -> bool:
+    """Compare two coordinate arrays safely, treating matching NaNs as equal for float/complex."""
+    tv = ref_arr if isinstance(ref_arr, np.ndarray) else np.asarray(ref_arr)
+    av = aux_arr if isinstance(aux_arr, np.ndarray) else np.asarray(aux_arr)
+    if tv.shape != av.shape:
+        return False
+    if tv.dtype.kind in ("f", "c") and av.dtype.kind in ("f", "c"):
+        return bool((tv == av).all()) or bool(np.array_equal(tv, av, equal_nan=True))
+    return bool(np.array_equal(tv, av))
+
+
+def _validate_shared_nd_coords(
+    reference: xr.DataArray,
+    aux: xr.DataArray,
+    *,
+    shared_dims: frozenset[str],
+    name: str,
+) -> None:
+    """Validate shared multi-dimensional (and non-dimension 1D) coordinates against ``reference``."""
+    ref_vars = reference.coords.variables
+    aux_vars = aux.coords.variables
+    for cname in ref_vars.keys() & aux_vars.keys():
+        ref_var = ref_vars[cname]
+        aux_var = aux_vars[cname]
+        if ref_var.ndim == 0 or aux_var.ndim == 0:
+            continue
+        ref_dims = tuple(str(d) for d in ref_var.dims)
+        aux_dims = tuple(str(d) for d in aux_var.dims)
+        # 1D dimension coordinates are already checked/reindexed in the 1D pass.
+        if ref_var.ndim == 1 and str(cname) == ref_dims[0]:
+            continue
+        ref_dim_set = set(ref_dims)
+        if not ref_dim_set.issubset(shared_dims) or ref_dim_set != set(aux_dims):
+            continue
+        if ref_dims == aux_dims:
+            if not shapes_equal(aux_var.shape, ref_var.shape):
+                raise ValueError(
+                    f"{name} coordinate {cname!r} shape {aux_var.shape!r} "
+                    f"does not match reference shape {ref_var.shape!r}"
+                )
+            ref_tok, ref_arr = _extract_coord_token_and_array(ref_var)
+            aux_tok, aux_arr = _extract_coord_token_and_array(aux_var)
+            if ref_tok is aux_tok:
+                continue
+            if not _coord_arrays_equal(ref_arr, aux_arr):
+                raise ValueError(
+                    f"{name} coordinate {cname!r} values do not match reference coordinate {cname!r}"
+                )
+        else:
+            perm = [aux_dims.index(d) for d in ref_dims]
+            aux_aligned_shape = tuple(aux_var.shape[i] for i in perm)
+            if not shapes_equal(aux_aligned_shape, ref_var.shape):
+                raise ValueError(
+                    f"{name} coordinate {cname!r} shape {aux_aligned_shape!r} "
+                    f"does not match reference shape {ref_var.shape!r}"
+                )
+            _, ref_arr = _extract_coord_token_and_array(ref_var)
+            _, aux_arr = _extract_coord_token_and_array(aux_var)
+            aux_np = (
+                aux_arr if isinstance(aux_arr, np.ndarray) else np.asarray(aux_arr)
+            ).transpose(perm)
+            if not _coord_arrays_equal(ref_arr, aux_np):
+                raise ValueError(
+                    f"{name} coordinate {cname!r} values do not match reference coordinate {cname!r}"
+                )
+
+
+def align_labeled_dataarray(
+    reference: xr.DataArray,
+    aux: xr.DataArray,
+    *,
+    target_dims: tuple[str, ...],
+    name: str,
+    allow_broadcast: bool = False,
+    required_dims: tuple[str, ...] = (),
+    align_dims: tuple[str, ...] | None = None,
+    validate_nd_coords: bool = True,
+) -> xr.DataArray:
+    """Align a labeled auxiliary ``DataArray`` to ``reference`` coordinates and ``target_dims``.
+
+    Validates dimension membership via set comparison, reindexes shared 1D dimension
+    coordinates lazily via ``.sel(...)`` when they differ (taking a zero-copy fast
+    path when values already match and the auxiliary index is unique), validates shared
+    multi-dimensional coordinates (such as 2D curvilinear ``latitude``/``longitude``),
+    optionally broadcasts missing dimensions (guarding unknown ``NaN`` Dask chunk sizes
+    with :class:`FullposDimensionError`), and transposes lazily to ``target_dims``.
+    """
+    aux_dims = tuple(str(d) for d in aux.dims)
+    aux_dim_set = set(aux_dims)
+    target_dim_set = set(target_dims)
+
+    for req_dim in required_dims:
+        if req_dim not in aux_dim_set:
+            raise ValueError(
+                f"{name} must include a {req_dim!r} dimension when the reference field has {req_dim!r}"
+            )
+
+    if allow_broadcast:
+        if not aux_dim_set.issubset(target_dim_set):
+            raise ValueError(
+                f"{name} dims {aux_dims!r} must be a subset of expected dims {target_dims!r}"
+            )
+    elif aux_dim_set != target_dim_set:
+        raise ValueError(
+            f"{name} dims {aux_dims!r} must match expected dims {target_dims!r}"
+        )
+
+    dims_to_align = target_dims if align_dims is None else align_dims
+    ref_dim_set = {str(d) for d in reference.dims}
+    shared_align_dims = tuple(
+        d for d in dims_to_align if d in aux_dim_set and d in ref_dim_set
+    )
+
+    ref_coord_vars = reference.coords.variables
+    for dim in shared_align_dims:
+        aux_coord_vars = aux.coords.variables
+        if dim in ref_coord_vars and dim in aux_coord_vars:
+            ref_var = ref_coord_vars[dim]
+            aux_var = aux_coord_vars[dim]
+            if (
+                ref_var.ndim == 1
+                and aux_var.ndim == 1
+                and tuple(str(d) for d in ref_var.dims) == (dim,)
+                and tuple(str(d) for d in aux_var.dims) == (dim,)
+            ):
+                is_unique = (dim not in aux.indexes) or bool(aux.indexes[dim].is_unique)
+                same_size = dim_sizes_equal(aux.sizes[dim], reference.sizes[dim])
+                ref_tok, ref_arr = _extract_coord_token_and_array(ref_var)
+                aux_tok, aux_arr = _extract_coord_token_and_array(aux_var)
+                same_coord = (
+                    same_size
+                    and is_unique
+                    and (ref_tok is aux_tok or _coord_arrays_equal(ref_arr, aux_arr))
+                )
+                if not same_coord:
+                    if not is_unique:
+                        raise ValueError(
+                            f"{name} coordinate {dim!r} contains duplicate labels and cannot be uniquely aligned"
+                        )
+                    ref_sel_vals = (
+                        ref_arr
+                        if isinstance(ref_arr, np.ndarray)
+                        else np.asarray(ref_arr)
+                    )
+                    try:
+                        aux = aux.sel({dim: ref_sel_vals})
+                    except Exception as exc:
+                        raise ValueError(
+                            f"{name} coordinate {dim!r} does not cover the reference {dim!r} coordinate values"
+                        ) from exc
+
+    for dim in shared_align_dims:
+        if not dim_sizes_equal(aux.sizes[dim], reference.sizes[dim]):
+            if is_unknown_size(aux.sizes[dim]) or is_unknown_size(reference.sizes[dim]):
+                raise FullposDimensionError(
+                    f"{name} dimension {dim!r} has size {aux.sizes[dim]}, expected {reference.sizes[dim]}; "
+                    "call .compute_chunk_sizes() on inputs with unknown (nan) Dask chunk sizes first"
+                )
+            raise ValueError(
+                f"{name} dimension {dim!r} has size {aux.sizes[dim]}, expected {reference.sizes[dim]}"
+            )
+
+    if validate_nd_coords and shared_align_dims:
+        _validate_shared_nd_coords(
+            reference,
+            aux,
+            shared_dims=frozenset(shared_align_dims),
+            name=name,
+        )
+
+    if allow_broadcast:
+        missing = [d for d in target_dims if d not in aux_dim_set]
+        if missing:
+            expand_spec: dict[Any, Any] = {}
+            for dim in missing:
+                if is_unknown_size(reference.sizes[dim]):
+                    raise FullposDimensionError(
+                        f"cannot expand {name} along dimension {dim!r} with unknown (nan) Dask "
+                        "chunk size; call .compute_chunk_sizes() on the input first"
+                    )
+                if (
+                    dim in ref_coord_vars
+                    and ref_coord_vars[dim].ndim == 1
+                    and tuple(str(d) for d in ref_coord_vars[dim].dims) == (dim,)
+                ):
+                    expand_spec[dim] = reference.coords[dim]
+                else:
+                    expand_spec[dim] = int(reference.sizes[dim])
+            aux = aux.expand_dims(expand_spec)
+
+    return (
+        aux
+        if tuple(str(d) for d in aux.dims) == target_dims
+        else aux.transpose(*target_dims)
+    )
+
+
 __all__ = [
+    "align_labeled_dataarray",
     "align_nd_da_canonical",
     "align_shared_1d_coords",
     "align_surface_da_canonical",
