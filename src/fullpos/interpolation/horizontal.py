@@ -5,6 +5,11 @@ from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
+from .._dataset_dispatch import (
+    project_chunks_for_var,
+    resolve_named_chunks,
+    validate_dataset_chunks,
+)
 from .._grid_utils import (
     _effective_dataset_var_source_grid,
     _infer_dataset_source_grid_fallback,
@@ -631,6 +636,27 @@ def average_interpolate(
     return horizontal_interpolate(values, method="average", **kwargs)
 
 
+def _source_is_latlon_like(*, source_grid=None, src_lats=None, attrs=None) -> bool:
+    """Return ``True`` when the source behaves as a regular lat/lon grid (pole-inclusive rows)."""
+    if source_grid is not None and is_regular_latlon_grid(source_grid):
+        return True
+    if (
+        attrs
+        and str(attrs.get("GRIB_gridType", attrs.get("gridType", ""))).strip()
+        == "regular_ll"
+    ):
+        return True
+    if src_lats is not None:
+        arr = np.asarray(src_lats, dtype=np.float64)
+        if arr.size >= 2 and (arr[0] < arr[-1] or float(np.max(np.abs(arr))) >= 89.999):
+            return True
+        if arr.size >= 4:
+            diffs = np.diff(arr)
+            if np.allclose(diffs, diffs[0], rtol=1.0e-5, atol=1.0e-6):
+                return True
+    return False
+
+
 def _should_use_masked_engine(
     *,
     method: str,
@@ -665,23 +691,9 @@ def _should_use_masked_engine(
         or int(fallback_radius) > 0
     ):
         return True
-    if source_grid is not None and is_regular_latlon_grid(source_grid):
-        return True
-    if (
-        attrs
-        and str(attrs.get("GRIB_gridType", attrs.get("gridType", ""))).strip()
-        == "regular_ll"
-    ):
-        return True
-    if src_lats is not None:
-        arr = np.asarray(src_lats, dtype=np.float64)
-        if arr.size >= 2 and (arr[0] < arr[-1] or float(np.max(np.abs(arr))) >= 89.999):
-            return True
-        if arr.size >= 4:
-            diffs = np.diff(arr)
-            if np.allclose(diffs, diffs[0], rtol=1.0e-5, atol=1.0e-6):
-                return True
-    return False
+    return _source_is_latlon_like(
+        source_grid=source_grid, src_lats=src_lats, attrs=attrs
+    )
 
 
 _PACKED_1D_MASK_DIMS: tuple[tuple[str, ...], ...] = (
@@ -1118,6 +1130,15 @@ def _build_horizontal_slab_runner(
         attrs=attrs,
     )
     eff_missing_mode = missing_mode or "renormalize"
+    # Regular lat/lon sources keep pole-inclusive SLEXTPOL rows on the masked engine; every
+    # other source honors the requested polar_mode so finite planes are invariant to NaN siblings.
+    masked_polar_mode = (
+        "slextpol"
+        if _source_is_latlon_like(
+            source_grid=source_grid, src_lats=src_lats, attrs=attrs
+        )
+        else polar_mode
+    )
     normalized_method = _normalize_method(method)
     mono = bool(shape_preserving or _method_implies_shape_preserving(method))
     kslw = int(average_radius) if normalized_method in {"nearest", "average"} else 1
@@ -1271,6 +1292,7 @@ def _build_horizontal_slab_runner(
             f1 = fields_c if is_single else fields_c[0]
             if use_masked:
                 norm_m = _normalize_any_method(normalized_method)
+                norm_p = _normalize_polar_mode(masked_polar_mode)
                 if n_rows == 1:
                     sm1 = (
                         None
@@ -1293,6 +1315,7 @@ def _build_horizontal_slab_runner(
                         fallback_radius=fallback_radius,
                         fill_value=float("nan"),
                         missing_mode=eff_missing_mode,
+                        polar_mode=norm_p,
                     )
                 else:
                     out = _horizontal_masked_regular_kernel_batch_prepared(
@@ -1311,6 +1334,7 @@ def _build_horizontal_slab_runner(
                         fallback_radius=fallback_radius,
                         fill_value=float("nan"),
                         missing_mode=eff_missing_mode,
+                        polar_mode=norm_p,
                     )
             elif use_prepared_regular:
                 norm_m = _normalize_regular_method(normalized_method)
@@ -1412,6 +1436,7 @@ def _build_horizontal_slab_runner(
                     missing_value=missing_value,
                     fallback_radius=fallback_radius,
                     missing_mode=eff_missing_mode,
+                    polar_mode=masked_polar_mode,
                 )
             else:
                 active_fn = kernel if n_rows == 1 else batch_kernel
@@ -1905,7 +1930,7 @@ def _horizontal_interpolate_dataset(
             source_grid=eff_var_source_grid,
             source_pl=source_pl,
             chunk_size=chunk_size,
-            chunks=chunks,
+            chunks=project_chunks_for_var(data_array, chunks),
             num_threads=num_threads,
             keep_attrs=keep_attrs,
             average_radius=average_radius,
@@ -2386,7 +2411,7 @@ def _validate_data_array_request(
     chunks: dict[str, int] | None,
 ) -> dict:
     source = _resolve_labeled_source(obj, source_grid=source_grid, source_pl=source_pl)
-    _resolve_named_chunks(
+    resolve_named_chunks(
         obj, [str(dim) for dim in obj.dims if dim not in source["dims"]], chunks
     )
     return source
@@ -2405,6 +2430,7 @@ def _validate_dataset_request(
     missing = [name for name in selected if name not in obj.data_vars]
     if missing:
         raise KeyError(f"variables not found in dataset: {missing}")
+    validate_dataset_chunks(obj, chunks)
     ds_source_grid = (
         _infer_dataset_source_grid_fallback(obj)
         if (source_grid is None and source_pl is None)
@@ -2434,36 +2460,15 @@ def _validate_dataset_request(
             raise ValueError(
                 f"variable {name!r} does not have supported horizontal dimensions"
             ) from exc
-        _resolve_named_chunks(
+        resolve_named_chunks(
             data_array,
             [str(dim) for dim in data_array.dims if dim not in source["dims"]],
-            chunks,
+            project_chunks_for_var(data_array, chunks),
         )
         if eff_src is not None:
             source["source_grid"] = eff_src
         resolved[name_key] = source
     return resolved
-
-
-def _resolve_named_chunks(
-    obj: xr.DataArray,
-    leading_dims: list[str],
-    chunks: dict[str, int] | None,
-) -> tuple[int, ...] | None:
-    if chunks is None:
-        return None
-    unknown = set(chunks) - set(obj.dims)
-    if unknown:
-        raise ValueError(
-            f"chunks contains dimensions not present in object: {sorted(unknown)}"
-        )
-    resolved = []
-    for dim in leading_dims:
-        size = int(chunks.get(dim, obj.sizes[dim]))
-        if size <= 0:
-            raise ValueError("chunk sizes must be positive")
-        resolved.append(size)
-    return tuple(resolved)
 
 
 def _target_dims_and_coords(

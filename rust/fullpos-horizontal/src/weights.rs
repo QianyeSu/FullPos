@@ -1098,7 +1098,7 @@ impl KnnPlan {
         let n_src = self.n_src;
         let n_tgt = self.n_tgt;
         match &self.kernel {
-            KnnKernel::NearestMap(map) => {
+            KnnKernel::NearestMap { map, .. } => {
                 let mut row_ptr = Vec::with_capacity(n_tgt + 1);
                 let mut col_idx = Vec::with_capacity(n_tgt);
                 let mut weights = Vec::with_capacity(n_tgt);

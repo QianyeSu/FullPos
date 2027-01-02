@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
+from .._dataset_dispatch import project_chunks_for_var, validate_dataset_chunks
 from .._grid_utils import (
     _infer_dataset_source_grid_fallback,
     _is_invalid_grid_metadata,
@@ -152,7 +153,7 @@ def resolve_unstructured_dispatch(
     normalized = str(method).strip().lower().replace("-", "_")
     kw = dict(method_kwargs or {})
     if is_unstructured_method(normalized):
-        return str(method), kw
+        return _canonical_unstructured_method(normalized), kw
     resolved_src = source_grid
     if isinstance(source_grid, (str, Mapping)):
         try:
@@ -569,6 +570,7 @@ def _run_dataset_loop(
     source_grid,
     source_lats,
     source_lons,
+    chunks: Mapping[str, int] | None,
     per_var_fn,
 ) -> xr.Dataset:
     xr = import_xarray()
@@ -576,6 +578,7 @@ def _run_dataset_loop(
     missing = [name for name in selected if name not in ds.data_vars]
     if missing:
         raise KeyError(f"variables not found in dataset: {missing}")
+    validate_dataset_chunks(ds, chunks)
     out = xr.Dataset(attrs=clear_grid_grib_attrs(ds.attrs) if keep_attrs else {})
     shared_src: dict[str, object] | None = None
     shared_ds_src: dict[str, object] | None = None
@@ -627,7 +630,9 @@ def _run_dataset_loop(
             ):
                 continue
             raise
-        out[name] = per_var_fn(da, src_info, hdims, leading_dims)
+        out[name] = per_var_fn(
+            da, src_info, hdims, leading_dims, project_chunks_for_var(da, chunks)
+        )
     if variables is None and skip_non_horizontal:
         ds_refs = _referenced_grid_mapping_names(ds)
         for name, da in ds.data_vars.items():
@@ -766,6 +771,7 @@ def _dispatch_unstructured_entry(
     source_grid: Any,
     source_lats: Any,
     source_lons: Any,
+    chunks: Mapping[str, int] | None,
     run_one,
 ) -> Any:
     if is_dataset(values):
@@ -777,8 +783,12 @@ def _dispatch_unstructured_entry(
             source_grid=source_grid,
             source_lats=source_lats,
             source_lons=source_lons,
-            per_var_fn=lambda da, src_info, hdims, leading_dims: run_one(
-                da, src_info, pre_hdims=(hdims, leading_dims)
+            chunks=chunks,
+            per_var_fn=lambda da, src_info, hdims, leading_dims, var_chunks: run_one(
+                da,
+                src_info,
+                pre_hdims=(hdims, leading_dims),
+                var_chunks=var_chunks,
             ),
         )
     src = _resolve_source_geometry(
@@ -787,7 +797,7 @@ def _dispatch_unstructured_entry(
         source_lats=source_lats,
         source_lons=source_lons,
     )
-    return run_one(values, src)
+    return run_one(values, src, var_chunks=chunks)
 
 
 @overload
@@ -999,7 +1009,7 @@ def knn_interpolate(
         else "knn"
     )
 
-    def _run_one_knn(obj, src_info, pre_hdims=None):
+    def _run_one_knn(obj, src_info, pre_hdims=None, var_chunks=None):
         s_lsm = _prepare_bool_1d_lsm(
             src_lsm,
             expected_shape=src_info["shape"],
@@ -1048,7 +1058,7 @@ def knn_interpolate(
             method_label=method_label,
             keep_attrs=keep_attrs,
             chunk_size=chunk_size,
-            chunks=chunks,
+            chunks=var_chunks,
             num_threads=num_threads,
             pre_hdims=pre_hdims,
             kernel_call=_knn_kernel,
@@ -1062,6 +1072,7 @@ def knn_interpolate(
         source_grid=source_grid,
         source_lats=source_lats,
         source_lons=source_lons,
+        chunks=chunks,
         run_one=_run_one_knn,
     )
 
@@ -1177,7 +1188,7 @@ def restructure_interpolate(
     )
     fn = _load_native_fn("restructure_batch")
 
-    def _run_one_restructure(obj, src_info, pre_hdims=None):
+    def _run_one_restructure(obj, src_info, pre_hdims=None, var_chunks=None):
         def _restructure_kernel(flat, mask_arg):
             s_lats, s_lons, flat_s, mask_s, _ = _subset_valid_source(
                 src_info, flat, mask_arg
@@ -1202,7 +1213,7 @@ def restructure_interpolate(
             method_label="restructure",
             keep_attrs=keep_attrs,
             chunk_size=chunk_size,
-            chunks=chunks,
+            chunks=var_chunks,
             num_threads=num_threads,
             pre_hdims=pre_hdims,
             kernel_call=_restructure_kernel,
@@ -1216,6 +1227,7 @@ def restructure_interpolate(
         source_grid=source_grid,
         source_lats=source_lats,
         source_lons=source_lons,
+        chunks=chunks,
         run_one=_run_one_restructure,
     )
 
@@ -1399,7 +1411,7 @@ def voronoi_interpolate(
     )
     method_label = "voronoi" if stat is None else f"voronoi:{stat}"
 
-    def _run_one_voronoi(obj, src_info, pre_hdims=None):
+    def _run_one_voronoi(obj, src_info, pre_hdims=None, var_chunks=None):
         src_grid_obj = src_info["grid"]
         eff_areas = src_areas
         if (
@@ -1486,7 +1498,7 @@ def voronoi_interpolate(
             method_label=method_label,
             keep_attrs=keep_attrs,
             chunk_size=chunk_size,
-            chunks=chunks,
+            chunks=var_chunks,
             num_threads=num_threads,
             pre_hdims=pre_hdims,
             kernel_call=_voronoi_kernel,
@@ -1500,6 +1512,7 @@ def voronoi_interpolate(
         source_grid=source_grid,
         source_lats=source_lats,
         source_lons=source_lons,
+        chunks=chunks,
         run_one=_run_one_voronoi,
     )
 
@@ -1969,7 +1982,7 @@ def fe_interpolate(
     )
     fn = _load_native_fn("fe_interpolate_batch")
 
-    def _run_one_fe(obj, src_info, pre_hdims=None):
+    def _run_one_fe(obj, src_info, pre_hdims=None, var_chunks=None):
         conn = _resolve_fe_connectivity_kwargs(
             src_info,
             triangles=triangles,
@@ -2041,7 +2054,7 @@ def fe_interpolate(
             method_label="fe",
             keep_attrs=keep_attrs,
             chunk_size=chunk_size,
-            chunks=chunks,
+            chunks=var_chunks,
             num_threads=num_threads,
             pre_hdims=pre_hdims,
             kernel_call=_fe_kernel,
@@ -2055,6 +2068,7 @@ def fe_interpolate(
         source_grid=source_grid,
         source_lats=source_lats,
         source_lons=source_lons,
+        chunks=chunks,
         run_one=_run_one_fe,
     )
 

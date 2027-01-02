@@ -11,8 +11,8 @@
 
 use fullpos_core::constants::{RATM, RDTDZ1, RZTROP};
 use fullpos_core::streaming::{
-    par_chunks_mut, try_par_chunks_mut, try_par_chunks_mut_with_scratch,
-    try_par_for_each_vec_with_scratch,
+    par_chunks_mut, par_chunks_mut_with_scratch, try_par_chunks_mut,
+    try_par_chunks_mut_with_scratch, try_par_for_each_vec_with_scratch,
 };
 use fullpos_core::{FloatSliceRef, FullposError, FullposFloat, Result};
 
@@ -22,8 +22,9 @@ use crate::constants::{
     ThermodynamicConstants,
 };
 use crate::hydrostatic::{
-    build_vdelb_vc, compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix,
-    gprcp_point_with, should_parallelize, validate_hybrid_ab, HybridTopPrefix, PP_PRESSURE_FLOOR,
+    build_vdelb_vc, compute_pp_pressures_col_with_prefix, gpgeo_col_monotonic,
+    gphpre_col_with_prefix, gprcp_point_with, should_parallelize, validate_hybrid_ab,
+    HybridTopPrefix, PP_PRESSURE_FLOOR,
 };
 use crate::pp_chain::{
     ctstar_point_with_tc, fortran_sign, isrchfge, isrchflt, isrchfltpv, pppmer_point_with_config,
@@ -300,6 +301,7 @@ fn pplteta_impl(
         theta: Vec<f64>,
         t_buf: ColBuf,
         q_buf: ColBuf,
+        prefix_min_theta: Vec<f64>,
         t_rev: Vec<f64>,
         q_rev: Vec<f64>,
     }
@@ -317,6 +319,7 @@ fn pplteta_impl(
                 theta: vec![0.0_f64; nlev],
                 t_buf: ColBuf::for_slice(temperature, nlev),
                 q_buf: ColBuf::for_opt_slice(specific_humidity, nlev),
+                prefix_min_theta: vec![0.0_f64; nlev],
                 t_rev: if reversed {
                     Vec::with_capacity(nlev)
                 } else {
@@ -358,6 +361,7 @@ fn pplteta_impl(
                 });
 
                 let mut any_nonfinite = false;
+                let mut running_min_theta = f64::INFINITY;
                 for k in 0..nlev {
                     let pf = sc.presf[k];
                     if pf <= 0.0 || !pf.is_finite() {
@@ -374,6 +378,10 @@ fn pplteta_impl(
                         any_nonfinite = true;
                     }
                     sc.theta[k] = th;
+                    if th < running_min_theta {
+                        running_min_theta = th;
+                    }
+                    sc.prefix_min_theta[k] = running_min_theta;
                 }
 
                 let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
@@ -383,12 +391,11 @@ fn pplteta_impl(
                 }
                 for (lev, &pxteta) in theta_levels.iter().enumerate() {
                     // pplteta.F90 lines 88-111: find topmost level where theta < pxteta
-                    let mut ilev = nlev - 1;
-                    for jss in (0..nlev).rev() {
-                        if sc.theta[jss] < pxteta {
-                            ilev = jss;
-                        }
-                    }
+                    // via binary search on the fused non-increasing prefix_min_theta envelope.
+                    let ilev = sc
+                        .prefix_min_theta
+                        .partition_point(|&m| m >= pxteta)
+                        .min(nlev - 1);
                     let p_target = if ilev == nlev - 1 {
                         sc.presf[nlev - 1]
                     } else if ilev == 0 {
@@ -1003,6 +1010,45 @@ fn ppltw_impl<T: FullposFloat>(
     Ok(out)
 }
 
+/// Build a `NaN`-safe non-increasing prefix-minimum envelope over `geoph_levels` (`pin_geoph[1..=nlev]`).
+///
+/// Uses `+inf` as the identity element because `target_phi - (+inf) >= 0.0` is `false` for
+/// every IEEE-754 `f64` value of `target_phi` (including `+inf`, `-inf`, and `NaN`).
+#[inline]
+fn build_prefix_min_geoph(geoph_levels: &[f64], out: &mut [f64]) {
+    let mut running_min = f64::INFINITY;
+    for (dst, &phi) in out.iter_mut().zip(geoph_levels.iter()) {
+        if phi < running_min {
+            running_min = phi;
+        }
+        *dst = running_min;
+    }
+}
+
+/// Select the 1-based half-level bracket index `il` in `1..=nlev` on a non-increasing,
+/// `NaN`-free slice (`pin_geoph[1..=nlev]` or its `prefix_min_geoph` envelope) using
+/// `partition_point` with exact IEEE-754 predicate `!(target_phi - phi >= 0.0)`.
+#[inline]
+fn fpps_select_bracket_sorted(non_increasing_levels: &[f64], target_phi: f64) -> usize {
+    let nlev = non_increasing_levels.len();
+    let pos = non_increasing_levels.partition_point(|&phi| !(target_phi - phi >= 0.0));
+    pos.min(nlev - 1) + 1
+}
+
+/// Select the 1-based half-level bracket index `il` in `1..=nlev` via a forward early-exit
+/// scan, preserving exact parity with the reverse scan for arbitrary (non-monotonic or `NaN`)
+/// profiles when `nout == 1`.
+#[inline]
+fn fpps_select_bracket_linear(geoph_levels: &[f64], target_phi: f64) -> usize {
+    let nlev = geoph_levels.len();
+    for (idx, &phi) in geoph_levels.iter().enumerate() {
+        if target_phi - phi >= 0.0 {
+            return idx + 1;
+        }
+    }
+    nlev
+}
+
 /// Single-column OpenIFS `FPPS` pressure inversion (`fpps.F90` lines 113-164).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fpps_col_with_tc(
@@ -1015,11 +1061,16 @@ pub(crate) fn fpps_col_with_tc(
     out_pres: &mut [f64],
     tc: &CustomThermo,
     extrap: &PpExtrapConfig,
+    geoph_monotonic_finite: bool,
+    mut prefix_min_geoph: Option<&mut [f64]>,
 ) {
     let nlev = pt.len();
     let zdtdphi = RDTDZ1 / tc.g();
     let zsurf_pres = presh[nlev];
     let zin_orog = pin_geoph[nlev];
+    let geoph_levels = &pin_geoph[1..=nlev];
+    let use_envelope = !geoph_monotonic_finite && pout_geop.len() > 1 && prefix_min_geoph.is_some();
+    let mut envelope_ready = false;
 
     for (jlp, &target_phi) in pout_geop.iter().enumerate() {
         let zmdphis = zin_orog - target_phi;
@@ -1033,13 +1084,22 @@ pub(crate) fn fpps_col_with_tc(
         };
 
         let zpabv = if za < 1.0 {
-            // Find smallest half-level index il in 1..=nlev with target_phi >= pin_geoph[il].
-            let mut il = nlev;
-            for jlev in (1..=nlev).rev() {
-                if target_phi - pin_geoph[jlev] >= 0.0 {
-                    il = jlev;
+            // Find smallest half-level index il in 1..=nlev with target_phi - pin_geoph[il] >= 0.0.
+            let il = if geoph_monotonic_finite {
+                fpps_select_bracket_sorted(geoph_levels, target_phi)
+            } else if use_envelope {
+                if let Some(env) = prefix_min_geoph.as_deref_mut() {
+                    if !envelope_ready {
+                        build_prefix_min_geoph(geoph_levels, &mut env[..nlev]);
+                        envelope_ready = true;
+                    }
+                    fpps_select_bracket_sorted(&env[..nlev], target_phi)
+                } else {
+                    fpps_select_bracket_linear(geoph_levels, target_phi)
                 }
-            }
+            } else {
+                fpps_select_bracket_linear(geoph_levels, target_phi)
+            };
             presh[il] * ((pin_geoph[il] - target_phi) / (pr[il - 1] * pt[il - 1])).exp()
         } else {
             0.0
@@ -1138,10 +1198,15 @@ fn fpps_raw_impl(
     }
 
     let mut out = vec![0.0_f64; ncol * nout];
-    let run_tile = |col_start: usize, out_chunk: &mut [f64]| {
+    let run_tile = |col_start: usize, out_chunk: &mut [f64], prefix_min_geoph: &mut [f64]| {
         let tile_cols = out_chunk.len() / nout;
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
+            let env = if nout > 1 {
+                Some(&mut prefix_min_geoph[..])
+            } else {
+                None
+            };
             fpps_col_with_tc(
                 &pin_geoph[j * nlev_h..(j + 1) * nlev_h],
                 &pout_geop[j * nout..(j + 1) * nout],
@@ -1152,17 +1217,34 @@ fn fpps_raw_impl(
                 &mut out_chunk[local_j * nout..(local_j + 1) * nout],
                 tc,
                 &PpExtrapConfig::default(),
+                false,
+                env,
             );
+        }
+    };
+
+    let make_scratch = || {
+        if nout > 1 {
+            vec![0.0_f64; nlev]
+        } else {
+            Vec::new()
         }
     };
 
     if should_parallelize(ncol * nlev.max(nout)) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        par_chunks_mut(&mut out, tile_cols * nout, true, |start, chunk| {
-            run_tile(start / nout, chunk);
-        });
+        par_chunks_mut_with_scratch(
+            &mut out,
+            tile_cols * nout,
+            true,
+            make_scratch,
+            |start, chunk, sc| {
+                run_tile(start / nout, chunk, sc);
+            },
+        );
     } else {
-        run_tile(0, &mut out);
+        let mut sc = make_scratch();
+        run_tile(0, &mut out, &mut sc);
     }
     Ok(out)
 }
@@ -1394,6 +1476,7 @@ fn fpps_impl(
         rgas: Vec<f64>,
         geoph: Vec<f64>,
         geopf: Vec<f64>,
+        prefix_min_geoph: Vec<f64>,
         target_geop: Vec<f64>,
         t_buf: ColBuf,
         q_buf: ColBuf,
@@ -1421,6 +1504,11 @@ fn fpps_impl(
                 rgas: vec![rd; nlev],
                 geoph: vec![0.0_f64; nlev + 1],
                 geopf: vec![0.0_f64; nlev],
+                prefix_min_geoph: if nout > 1 {
+                    vec![0.0_f64; nlev]
+                } else {
+                    Vec::new()
+                },
                 target_geop: vec![0.0_f64; nout],
                 t_buf: ColBuf::for_slice(temperature, nlev),
                 q_buf: ColBuf::for_opt_slice(specific_humidity, nlev),
@@ -1479,7 +1567,7 @@ fn fpps_impl(
             }
 
             let orog = orography_geopotential[j];
-            gpgeo_col(
+            let geoph_monotonic = gpgeo_col_monotonic(
                 t_col,
                 &sc.rgas,
                 &sc.lnpr,
@@ -1496,6 +1584,11 @@ fn fpps_impl(
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
             let (tstar, _) =
                 ctstar_point_with_tc(t_col[nlev - 1], ps_j, sc.presf[nlev - 1], orog, *tc);
+            let env = if nout > 1 {
+                Some(&mut sc.prefix_min_geoph[..])
+            } else {
+                None
+            };
             fpps_col_with_tc(
                 &sc.geoph,
                 &sc.target_geop,
@@ -1506,6 +1599,8 @@ fn fpps_impl(
                 dst,
                 tc,
                 extrap,
+                geoph_monotonic,
+                env,
             );
             for (lev, &p) in dst.iter().enumerate() {
                 if !p.is_nan() && (!p.is_finite() || p <= 0.0) {
@@ -1917,6 +2012,7 @@ fn temperature_pressures_impl(
         rtgr: Vec<f64>,
         geoph: Vec<f64>,
         geopf: Vec<f64>,
+        prefix_min_geoph: Vec<f64>,
         out_geop: Vec<f64>,
         t_buf: ColBuf,
         t_rev: Vec<f64>,
@@ -1934,6 +2030,11 @@ fn temperature_pressures_impl(
                 rtgr: vec![0.0_f64; nlev],
                 geoph: vec![0.0_f64; nlev + 1],
                 geopf: vec![0.0_f64; nlev],
+                prefix_min_geoph: if nout > 1 {
+                    vec![0.0_f64; nlev]
+                } else {
+                    Vec::new()
+                },
                 out_geop: vec![0.0_f64; nout],
                 t_buf: ColBuf::for_slice(temperature, nlev),
                 t_rev: if reversed {
@@ -1978,7 +2079,7 @@ fn temperature_pressures_impl(
                 )?;
                 let t_raw = temperature.read_col_into(j * nlev, nlev, &mut sc.t_buf);
                 let t_col = copy_ordered_f64(t_raw, reversed, &mut sc.t_rev);
-                gpgeo_col(
+                let geoph_monotonic = gpgeo_col_monotonic(
                     t_col,
                     &rgas,
                     &sc.lnpr,
@@ -1994,6 +2095,11 @@ fn temperature_pressures_impl(
                 let (tstar, _) =
                     ctstar_point_with_tc(t_col[nlev - 1], ps_j, sc.presf[nlev - 1], 0.0, *tc);
                 let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
+                let env = if nout > 1 {
+                    Some(&mut sc.prefix_min_geoph[..])
+                } else {
+                    None
+                };
                 fpps_col_with_tc(
                     &sc.geoph,
                     &sc.out_geop,
@@ -2004,6 +2110,8 @@ fn temperature_pressures_impl(
                     dst,
                     tc,
                     extrap,
+                    geoph_monotonic,
+                    env,
                 );
                 for (lev, &p) in dst.iter().enumerate() {
                     if !p.is_nan() && (!p.is_finite() || p <= 0.0) {
@@ -2228,6 +2336,7 @@ pub fn potential_vorticity_pressures(
 mod tests {
     use super::*;
     use crate::constants::DefaultThermo;
+    use crate::hydrostatic::gpgeo_col;
     use fullpos_core::constants::{RD, RG};
 
     #[test]
@@ -2990,6 +3099,238 @@ mod tests {
             )
             .unwrap();
             assert_close(&f32_pv, &ref_pv, &format!("ppltp f32 rev={is_rev}"));
+        }
+    }
+
+    /// Reference reverse linear scan from `fpps.F90` for 0.0 ULP index parity verification.
+    fn ref_fpps_reverse_scan(geoph_levels: &[f64], target_phi: f64) -> usize {
+        let nlev = geoph_levels.len();
+        let mut il = nlev;
+        for jlev in (1..=nlev).rev() {
+            if target_phi - geoph_levels[jlev - 1] >= 0.0 {
+                il = jlev;
+            }
+        }
+        il
+    }
+
+    /// Reference reverse linear scan from `pplteta.F90` for 0.0 ULP index parity verification.
+    fn ref_pplteta_reverse_scan(theta: &[f64], pxteta: f64) -> usize {
+        let nlev = theta.len();
+        let mut ilev = nlev - 1;
+        for jss in (0..nlev).rev() {
+            if theta[jss] < pxteta {
+                ilev = jss;
+            }
+        }
+        ilev
+    }
+
+    #[test]
+    fn test_binary_search_helpers_exact_index_parity_edge_cases() {
+        // 1. FPPS bracket selection: monotonic, plateau, inverted, NaN, +/-inf, nlev=1..L137
+        let fpps_profiles: &[&[f64]] = &[
+            // Monotonic decreasing
+            &[100_000.0, 80_000.0, 50_000.0, 20_000.0, 0.0],
+            // Equal-value plateaus
+            &[100_000.0, 50_000.0, 50_000.0, 50_000.0, 10_000.0, 0.0],
+            // Single level
+            &[12_345.0],
+            // Two levels
+            &[50_000.0, 10_000.0],
+            // Non-monotonic / inverted profiles
+            &[100_000.0, 40_000.0, 70_000.0, 30_000.0, 60_000.0, 0.0],
+            &[10_000.0, 20_000.0, 30_000.0, 40_000.0],
+            // Profiles with NaN at start, middle, end, and all-NaN
+            &[f64::NAN, 80_000.0, 40_000.0, 10_000.0],
+            &[80_000.0, f64::NAN, 40_000.0, 10_000.0],
+            &[80_000.0, 40_000.0, f64::NAN],
+            &[f64::NAN, f64::NAN, f64::NAN],
+            // Profiles with +/-inf and mixed NaN
+            &[f64::INFINITY, 80_000.0, 40_000.0, f64::NEG_INFINITY],
+            &[f64::INFINITY, f64::NAN, 50_000.0, f64::INFINITY, 10_000.0],
+            &[f64::NEG_INFINITY, 50_000.0, f64::INFINITY],
+            // Zeroes and negative values
+            &[10.0, 0.0, -0.0, -10.0],
+        ];
+
+        let fpps_targets: &[f64] = &[
+            f64::NEG_INFINITY,
+            -100.0,
+            -0.0,
+            0.0,
+            10_000.0,
+            35_000.0,
+            40_000.0,
+            50_000.0,
+            65_000.0,
+            80_000.0,
+            100_000.0,
+            200_000.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+
+        let mut total_cases = 0usize;
+        for &prof in fpps_profiles {
+            let is_mono_finite =
+                prof.iter().all(|v| v.is_finite()) && prof.windows(2).all(|w| w[0] >= w[1]);
+            let mut env = vec![0.0_f64; prof.len()];
+            build_prefix_min_geoph(prof, &mut env);
+
+            for &target in fpps_targets {
+                let expected = ref_fpps_reverse_scan(prof, target);
+                assert_eq!(
+                    fpps_select_bracket_linear(prof, target),
+                    expected,
+                    "linear mismatch for prof={prof:?}, target={target}"
+                );
+                assert_eq!(
+                    fpps_select_bracket_sorted(&env, target),
+                    expected,
+                    "envelope binary search mismatch for prof={prof:?}, target={target}"
+                );
+                if is_mono_finite {
+                    assert_eq!(
+                        fpps_select_bracket_sorted(prof, target),
+                        expected,
+                        "direct binary search mismatch for prof={prof:?}, target={target}"
+                    );
+                }
+                total_cases += 1;
+            }
+        }
+        assert!(total_cases >= 109);
+
+        // 2. PPLTETA prefix-min binary search parity (monotonic, inverted, plateau, out-of-range)
+        let theta_profiles: &[&[f64]] = &[
+            &[420.0, 380.0, 340.0, 310.0, 290.0],
+            &[400.0, 350.0, 350.0, 350.0, 300.0],
+            &[400.0, 310.0, 345.0, 305.0, 330.0, 285.0],
+            &[290.0, 310.0, 330.0, 350.0],
+            &[300.0, 300.0],
+        ];
+        let theta_targets: &[f64] = &[
+            250.0, 285.0, 290.0, 300.0, 305.0, 310.0, 340.0, 350.0, 420.0, 500.0,
+        ];
+        for &th in theta_profiles {
+            let mut prefix_min = vec![0.0_f64; th.len()];
+            let mut rmin = f64::INFINITY;
+            for (dst, &v) in prefix_min.iter_mut().zip(th.iter()) {
+                if v < rmin {
+                    rmin = v;
+                }
+                *dst = rmin;
+            }
+            for &pxteta in theta_targets {
+                let expected = ref_pplteta_reverse_scan(th, pxteta);
+                let got = prefix_min
+                    .partition_point(|&m| m >= pxteta)
+                    .min(th.len() - 1);
+                assert_eq!(
+                    got, expected,
+                    "pplteta mismatch for th={th:?}, pxteta={pxteta}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_fpps_raw_nonmonotonic_and_nan_parity_single_and_multi_target() {
+        let nlev = 5usize;
+        let pin_geoph = [
+            120_000.0, // half-level 0 (unused in 1..=nlev search)
+            90_000.0,
+            f64::NAN,
+            30_000.0,
+            60_000.0, // inversion above level 3
+            10_000.0, // surface orography
+        ];
+        let pt = [220.0, 240.0, 260.0, 275.0, 290.0];
+        let pr = [RD; 5];
+        let presh = [100.0, 10_000.0, 30_000.0, 60_000.0, 85_000.0, 100_000.0];
+        let pst = [292.0];
+        let targets = [5_000.0, 10_000.0, 35_000.0, 50_000.0, 95_000.0, f64::NAN];
+
+        // Multi-target (envelope path)
+        let multi = fpps_raw(
+            &pin_geoph,
+            &targets,
+            &pt,
+            &pr,
+            &presh,
+            &pst,
+            1,
+            nlev,
+            targets.len(),
+        )
+        .unwrap();
+
+        // Single-target (forward early-exit scan path) must match multi-target bit-for-bit
+        for (i, &target) in targets.iter().enumerate() {
+            let single =
+                fpps_raw(&pin_geoph, &[target], &pt, &pr, &presh, &pst, 1, nlev, 1).unwrap();
+            if multi[i].is_nan() {
+                assert!(single[0].is_nan());
+            } else {
+                assert_eq!(single[0].to_bits(), multi[i].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn test_ppltp_full_sorted_pvcap_nan_and_nonmonotonic_zpvplus_regression() {
+        let ak = [0.0, 5_000.0, 15_000.0, 20_000.0, 10_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.05, 0.25, 0.65, 1.0];
+        let nlev = 5usize;
+        let ps = [101_325.0];
+        let cor = [1.0e-4];
+        // Non-monotonic PV profile with a tropopause fold (drops below 2e-6 then rises back above 2e-6)
+        let pv = [5.0e-6, 3.0e-6, 1.0e-6, 2.8e-6, 0.5e-6];
+        let pv_levels = [2.0e-6];
+
+        // 1. Non-monotonic zpvplus fold detection (isrchfge at targets.rs:L578) must detect the fold.
+        let (p_fold, cp_fold) = ppltp_full(
+            &pv, 1, nlev, &ak, &bk, &ps, &cor, &pv_levels, 5_000.0, 1, false, true,
+        )
+        .unwrap();
+        assert!(p_fold[0].is_finite() && p_fold[0] > 0.0);
+        assert_eq!(
+            cp_fold[0], 1.0,
+            "expected tropopause fold flag cp2d=1.0 on non-monotonic zpvplus"
+        );
+
+        // Monotonic PV profile has no fold -> cp2d = 0.0.
+        let pv_mono = [5.0e-6, 3.0e-6, 1.5e-6, 1.0e-6, 0.5e-6];
+        let (_p_mono, cp_mono) = ppltp_full(
+            &pv_mono, 1, nlev, &ak, &bk, &ps, &cor, &pv_levels, 5_000.0, 1, false, true,
+        )
+        .unwrap();
+        assert_eq!(cp_mono[0], 0.0);
+
+        // 2. pvcap = NaN must match isrchfge(&sc.presf, f64::NAN) == nlev + 1 (same as pvcap > max presf).
+        for ldcp in [false, true] {
+            let (p_nan, cp_nan) = ppltp_full(
+                &pv,
+                1,
+                nlev,
+                &ak,
+                &bk,
+                &ps,
+                &cor,
+                &pv_levels,
+                f64::NAN,
+                1,
+                false,
+                ldcp,
+            )
+            .unwrap();
+            let (p_hi, cp_hi) = ppltp_full(
+                &pv, 1, nlev, &ak, &bk, &ps, &cor, &pv_levels, 1.0e9, 1, false, ldcp,
+            )
+            .unwrap();
+            assert_eq!(p_nan[0].to_bits(), p_hi[0].to_bits());
+            assert_eq!(cp_nan[0].to_bits(), cp_hi[0].to_bits());
         }
     }
 }
