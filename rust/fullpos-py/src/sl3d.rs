@@ -842,7 +842,7 @@ macro_rules! define_sl3d_interp_fn {
             $in_arg: $in_ty,
             nloen: &Bound<'_, PyAny>,
             src_lats_rad: &Bound<'_, PyAny>,
-            lon0_rad: f64,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_f64)] lon0_rad: f64,
             lat_reversed: bool,
             $($coord_arg: $coord_ty,)+
             target_lats_rad: &Bound<'_, PyAny>,
@@ -855,7 +855,7 @@ macro_rules! define_sl3d_interp_fn {
             stencil: Option<&str>,
             conserve_vertical: bool,
             vetah: Option<&Bound<'_, PyAny>>,
-            nlev_out: Option<usize>,
+            nlev_out: Option<crate::ffi::StrictUsize>,
             comad: bool,
             comad_horiz: bool,
             comad_vert: bool,
@@ -894,7 +894,7 @@ macro_rules! define_sl3d_interp_fn {
                 two_dimensional,
                 conserve_vertical,
                 vetah: vetah_b.as_ref().map(|b| b.as_slice()),
-                nlev_out,
+                nlev_out: nlev_out.map(|v| v.0),
             };
             let $tgt = s.target(
                 qlat_b.as_slice(),

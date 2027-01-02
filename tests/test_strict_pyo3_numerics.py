@@ -489,3 +489,86 @@ def test_no_unguarded_raw_numeric_params_in_pyo3_entrypoints() -> None:
     assert not violations, "Unguarded raw numeric PyO3 parameters found:\n" + "\n".join(
         violations
     )
+
+
+@pytest.mark.parametrize("bad", BOOL_BAD_VALUES)
+def test_projected_grid_scale_factors_rejects_bool_numeric_args(bad: object) -> None:
+    with pytest.raises(FullposTypeError):
+        rs.projected_grid_scale_factors("lambert", bad, 4)  # type: ignore[arg-type]
+    with pytest.raises(FullposTypeError):
+        rs.projected_grid_scale_factors("lambert", 4, bad)  # type: ignore[arg-type]
+    for kw in (
+        "dx",
+        "dy",
+        "x0",
+        "y0",
+        "lat0",
+        "lon0",
+        "lat_ts",
+        "south_pole_lat",
+        "south_pole_lon",
+        "angle_of_rotation",
+        "rlat_start",
+        "rlon_start",
+        "dlat",
+        "dlon",
+        "earth_radius",
+        "altitude",
+        "k0",
+    ):
+        with pytest.raises(FullposTypeError):
+            rs.projected_grid_scale_factors("lambert", 4, 4, **{kw: bad})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", BOOL_BAD_VALUES)
+def test_sl3d_interpolate_pressure_rejects_bool_numeric_args(bad: object) -> None:
+    data = np.ones((2, 8), dtype=np.float64)
+    nloen = np.array([4, 4], dtype=np.int64)
+    src_lats = np.array([0.1, -0.1], dtype=np.float64)
+    levels = np.array([500.0, 1000.0], dtype=np.float64)
+    t_lat = np.array([0.0], dtype=np.float64)
+    t_lon = np.array([0.0], dtype=np.float64)
+    t_lev = np.array([750.0], dtype=np.float64)
+    with pytest.raises(FullposTypeError):
+        rs.sl3d_interpolate_pressure(
+            data,
+            nloen,
+            src_lats,
+            bad,  # type: ignore[arg-type]
+            False,
+            levels,
+            t_lat,
+            t_lon,
+            t_lev,
+        )
+    with pytest.raises(FullposTypeError):
+        rs.sl3d_interpolate_pressure(
+            data,
+            nloen,
+            src_lats,
+            0.0,
+            False,
+            levels,
+            t_lat,
+            t_lon,
+            t_lev,
+            nlev_out=bad,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("bad", BOOL_BAD_VALUES)
+def test_streaming_hydrostatic_pressure_and_seam_state_reject_bools(
+    bad: object,
+) -> None:
+    with pytest.raises(FullposTypeError):
+        rs.HydrostaticStreamState.new_pressure(bad, 4)  # type: ignore[arg-type]
+    with pytest.raises(FullposTypeError):
+        rs.HydrostaticStreamState.new_pressure(4, bad)  # type: ignore[arg-type]
+    with pytest.raises(FullposTypeError):
+        rs.ChunkSeamState(bad, 4)  # type: ignore[arg-type]
+    with pytest.raises(FullposTypeError):
+        rs.ChunkSeamState(4, bad)  # type: ignore[arg-type]
+    with pytest.raises(FullposTypeError):
+        rs.ChunkSeamState(4, 4, overlap_levels=bad)  # type: ignore[arg-type]
+    with pytest.raises(FullposTypeError):
+        rs.ChunkSeamState(4, 4, n_fields=bad)  # type: ignore[arg-type]

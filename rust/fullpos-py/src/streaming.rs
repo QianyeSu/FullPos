@@ -807,9 +807,13 @@ macro_rules! impl_stream_state_pymethods {
                 self.inner.reset();
             }
 
-            fn validate_chunk_range(&self, k_start: crate::ffi::StrictUsize, k_stop: crate::ffi::StrictUsize) -> PyResult<()> {
-    let k_start = k_start.0;
-    let k_stop = k_stop.0;
+            fn validate_chunk_range(
+                &self,
+                k_start: crate::ffi::StrictUsize,
+                k_stop: crate::ffi::StrictUsize,
+            ) -> PyResult<()> {
+                let k_start = k_start.0;
+                let k_stop = k_stop.0;
                 self.inner
                     .validate_chunk_range(k_start, k_stop)
                     .map_err(error_to_py)
@@ -870,8 +874,11 @@ macro_rules! impl_streaming_pymethods {
                 }
             )?
 
-            fn estimate_memory_bytes(&self, chunk_levels: crate::ffi::StrictUsize) -> PyResult<StreamingMemoryEstimate> {
-    let chunk_levels = chunk_levels.0;
+            fn estimate_memory_bytes(
+                &self,
+                chunk_levels: crate::ffi::StrictUsize,
+            ) -> PyResult<StreamingMemoryEstimate> {
+                let chunk_levels = chunk_levels.0;
                 estimate_mem(&self.inner, chunk_levels)
             }
 
@@ -982,12 +989,14 @@ impl_stream_state_pymethods!(
         #[pyo3(signature = (ncol, nlev, reversed=false, phis=None, constants=None))]
         fn new_pressure(
             py: Python<'_>,
-            ncol: usize,
-            nlev: usize,
+            ncol: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
             reversed: bool,
             phis: Option<&Bound<'_, PyAny>>,
             constants: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
+            let ncol = ncol.0;
+            let nlev = nlev.0;
             let phis_v = extract_opt_flat_f64(phis, "phis")?;
             let tc = parse_constants(py, constants)?;
             let inner = RsHydrostaticStreamState::new_pressure(
@@ -1035,14 +1044,16 @@ impl_stream_state_pymethods!(
         #[new]
         #[pyo3(signature = (ncol, nlev, overlap_levels=1, n_fields=1, direction="bottom_up", track_done=false, half_seam=false))]
         fn new(
-            ncol: usize,
-            nlev: usize,
-            overlap_levels: usize,
-            n_fields: usize,
+            ncol: crate::ffi::StrictUsize,
+            nlev: crate::ffi::StrictUsize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] overlap_levels: usize,
+            #[pyo3(from_py_with = crate::ffi::extract_strict_usize)] n_fields: usize,
             direction: &str,
             track_done: bool,
             half_seam: bool,
         ) -> PyResult<Self> {
+            let ncol = ncol.0;
+            let nlev = nlev.0;
             let dir = parse_direction(direction)?;
             let mut inner =
                 RsChunkSeamState::new(ncol, nlev, overlap_levels, n_fields, dir, track_done)
@@ -1170,7 +1181,7 @@ impl_streaming_pymethods!(
             has_q: bool,
             has_ke: bool,
         ) -> PyResult<Self> {
-    let ncol = ncol.0;
+            let ncol = ncol.0;
             let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
             let ph_v = extract_1d_f64(p_half_1d, "p_half_1d")?;
             let ps_v = extract_opt_flat_f64(ps, "ps")?;
@@ -1211,8 +1222,8 @@ impl_streaming_pymethods!(
             has_q: bool,
             has_ke: bool,
         ) -> PyResult<Self> {
-    let ncol = ncol.0;
-    let nlev = nlev.0;
+            let ncol = ncol.0;
+            let nlev = nlev.0;
             let m = parse_col_mode(mode, divide_by_g, skipna, has_q, has_ke)?;
             let ps_v = extract_opt_flat_f64(ps, "ps")?;
             let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;

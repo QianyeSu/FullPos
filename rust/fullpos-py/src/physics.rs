@@ -323,7 +323,7 @@ macro_rules! impl_dual_stream_acc_common {
                 py: Python<'py>,
                 chunk_levels: crate::ffi::StrictUsize,
             ) -> PyResult<Bound<'py, PyDict>> {
-    let chunk_levels = chunk_levels.0;
+                let chunk_levels = chunk_levels.0;
                 let est = match_dual!(&self.inner, |acc| acc.estimate_memory_bytes(chunk_levels))
                     .map_err($crate::error_to_py)?;
                 $crate::ffi::mem_est_to_pydict(py, est)
