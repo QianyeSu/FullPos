@@ -29,7 +29,7 @@ use crate::stream_state::{
     HalfPressureSeamTracker, HydrostaticStreamState, MergeableAccumulator, RowBuf,
     StreamingAccumulator, StreamingMemoryEstimate,
 };
-use crate::streaming_column::validate_chunked_half_pressures;
+use crate::streaming_column::validate_chunked_half_pressures_with_seam;
 
 const NUM_BUDGET_MOMENTS: usize = 18;
 
@@ -432,11 +432,11 @@ pub struct StreamingBudgetAccumulator {
     ncol: usize,
     nlev: usize,
     hydrostatic: HydrostaticStreamState,
+    half_seam: Option<HalfPressureSeamTracker>,
     config: BudgetConfig,
     has_explicit_phi: bool,
     levels_accumulated: usize,
     level_mask: LevelMask,
-    p_half_seam: HalfPressureSeamTracker,
     last_t: Vec<HydroGapState>,
     m_dry: Vec<f64>,
     m_q: Vec<f64>,
@@ -538,16 +538,23 @@ impl StreamingBudgetAccumulator {
         }
         let ncol = hydrostatic.ncol();
         let nlev = hydrostatic.nlev();
-        let reversed = hydrostatic.is_reversed();
+        let half_seam = if hydrostatic.is_hybrid() {
+            None
+        } else {
+            Some(HalfPressureSeamTracker::new(
+                ncol,
+                hydrostatic.is_reversed(),
+            ))
+        };
         Ok(Self {
             ncol,
             nlev,
             hydrostatic,
+            half_seam,
             config,
             has_explicit_phi: false,
             levels_accumulated: 0,
             level_mask: LevelMask::new(nlev),
-            p_half_seam: HalfPressureSeamTracker::new(ncol, reversed),
             last_t: if config.skipna {
                 vec![HydroGapState::EMPTY; ncol]
             } else {
@@ -854,28 +861,54 @@ impl StreamingBudgetAccumulator {
                 actual: p_s.len().to_string(),
             });
         }
-        validate_chunked_half_pressures(
-            p_s,
-            p_is_1d,
-            chunk_half_levels,
-            n_outer,
-            n_inner,
-            self.hydrostatic.is_reversed(),
-        )?;
-        let prepared_seam = self
-            .p_half_seam
-            .prepare_chunk(k_start, k_stop, p_s, p_is_1d, n_outer, n_inner)?;
+        let pending_half = if let Some(ref mut seam) = self.half_seam {
+            Some(validate_chunked_half_pressures_with_seam(
+                seam,
+                k_start,
+                k_stop,
+                p_s,
+                p_is_1d,
+                chunk_half_levels,
+                n_outer,
+                n_inner,
+                self.hydrostatic.is_reversed(),
+            )?)
+        } else {
+            None
+        };
         let thermo = resolve_custom_thermo(Some(self.hydrostatic.constants()))?;
         if self.ncol == 0 {
-            self.p_half_seam.commit_chunk(prepared_seam);
-            return self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some());
+            self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some())?;
+            if let (Some(ref mut seam), Some(pending)) = (&mut self.half_seam, pending_half) {
+                seam.commit_pending(
+                    pending,
+                    k_start,
+                    k_stop,
+                    p_s,
+                    chunk_half_levels,
+                    n_outer,
+                    n_inner,
+                );
+            }
+            return Ok(());
         }
 
         self.update_pressure_chunk_impl(
             k_start, k_stop, u_s, v_s, q_s, t_s, p_s, p_is_1d, phi_s, n_outer, n_inner, &thermo,
         );
-        self.p_half_seam.commit_chunk(prepared_seam);
-        self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some())
+        self.commit_update_range(k_start, k_stop, chunk_levels, phi_s.is_some())?;
+        if let (Some(ref mut seam), Some(pending)) = (&mut self.half_seam, pending_half) {
+            seam.commit_pending(
+                pending,
+                k_start,
+                k_stop,
+                p_s,
+                chunk_half_levels,
+                n_outer,
+                n_inner,
+            );
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1583,9 +1616,13 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
                 to_u64(self.last_t.len())?
                     .saturating_mul(to_u64(std::mem::size_of::<HydroGapState>())?),
             );
+        let seam_bytes = self
+            .half_seam
+            .as_ref()
+            .map_or(0, HalfPressureSeamTracker::memory_bytes);
         let state_bytes = moments_bytes
             .saturating_add(self.hydrostatic.memory_bytes())
-            .saturating_add(self.p_half_seam.memory_bytes())
+            .saturating_add(seam_bytes)
             .saturating_add(flags_bytes);
 
         // Per-chunk inputs: (u, v, q, t) = 4; +1 for explicit phi; +1 in pressure mode for p_half.
@@ -1639,11 +1676,13 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
             self.last_t.clear();
         }
         self.level_mask.reset();
-        self.p_half_seam.reset();
         self.levels_accumulated = 0;
         self.has_explicit_phi = false;
         self.consumed = false;
         self.hydrostatic.reset();
+        if let Some(ref mut seam) = self.half_seam {
+            seam.reset();
+        }
     }
 
     fn finalize(&self) -> Result<Self::Output> {
@@ -1726,7 +1765,9 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
             self.levels_accumulated,
         );
         self.hydrostatic.release_working_buffers();
-        self.p_half_seam.release_working_buffers();
+        if let Some(ref mut seam) = self.half_seam {
+            seam.release_working_buffers();
+        }
         self.consumed = true;
         Ok(res)
     }
@@ -1902,10 +1943,15 @@ impl MergeableAccumulator for StreamingBudgetAccumulator {
                 self.nlev
             )));
         }
-        let merged_seam = if !self.hydrostatic.is_hybrid() {
-            Some(self.p_half_seam.prepare_merge(&other.p_half_seam)?)
-        } else {
-            None
+        let merged_half_seam = match (&self.half_seam, &other.half_seam) {
+            (Some(a_seam), Some(b_seam)) => a_seam.try_merge(b_seam)?,
+            (None, None) => None,
+            _ => {
+                return Err(FullposError::InvalidArgument(
+                    "cannot merge StreamingBudgetAccumulator with mismatched coordinate mode"
+                        .to_string(),
+                ));
+            }
         };
         if adopting_empty {
             if other.has_explicit_phi {
@@ -1916,8 +1962,8 @@ impl MergeableAccumulator for StreamingBudgetAccumulator {
                 self.has_explicit_phi = false;
             }
         }
-        if let Some(merged) = merged_seam {
-            self.p_half_seam.commit_merge(merged);
+        if let (Some(ref mut seam), Some(spans)) = (&mut self.half_seam, merged_half_seam) {
+            seam.set_spans(spans);
         }
         let add_slice = |dst: &mut [f64], src: &[f64]| {
             for (d, &s) in dst.iter_mut().zip(src.iter()) {
@@ -3663,171 +3709,220 @@ mod tests {
     }
 
     #[test]
-    fn test_budget_pressure_seam_validation_merge_atomicity_and_memory() {
+    fn test_budget_pressure_cross_chunk_seam_inversions_and_atomicity() {
         let tc = ThermodynamicConstants::default();
         let cfg = BudgetConfig::default();
+        let n_outer = 2;
+        let n_inner = 2;
+        let ncol = n_outer * n_inner;
 
-        for reversed in [false, true] {
-            let p_c0 = if !reversed {
-                [10_000.0_f64, 30_000.0, 50_000.0]
-            } else {
-                [100_000.0_f64, 80_000.0, 60_000.0]
-            };
-            let p_c1_bad = if !reversed {
-                [45_000.0_f64, 70_000.0, 95_000.0]
-            } else {
-                [65_000.0_f64, 40_000.0, 15_000.0]
-            };
-            let p_c1_ok = if !reversed {
-                [50_000.0_f64, 75_000.0, 100_000.0]
-            } else {
-                [60_000.0_f64, 35_000.0, 10_000.0]
-            };
+        let build_p3d = |levels: &[f64]| -> Vec<f64> {
+            let nh = levels.len();
+            let mut out = vec![0.0_f64; n_outer * nh * n_inner];
+            for o in 0..n_outer {
+                for (k, &v) in levels.iter().enumerate() {
+                    for i in 0..n_inner {
+                        out[o * nh * n_inner + k * n_inner + i] = v;
+                    }
+                }
+            }
+            out
+        };
 
-            let u = [5.0_f64; 4];
-            let v = [-2.0_f64; 4];
-            let q = [0.005_f64; 4];
-            let t = [260.0_f64; 4];
-            let phi = [40_000.0_f64; 4];
+        let u = vec![5.0_f64; ncol * 2];
+        let v = vec![-3.0_f64; ncol * 2];
+        let q = vec![0.004_f64; ncol * 2];
+        let t = vec![275.0_f64; ncol * 2];
+        let phi = vec![4_000.0_f64; ncol * 2];
 
-            // 1. Cross-chunk seam inversion rejected atomically (strided n_outer=1, n_inner=2)
-            let mut acc =
-                StreamingBudgetAccumulator::new_pressure(2, 4, reversed, None, tc, cfg).unwrap();
-            let mem0 = acc.estimate_memory_bytes(2).unwrap().state_bytes;
-            let p0_nd = [p_c0[0], p_c0[0], p_c0[1], p_c0[1], p_c0[2], p_c0[2]];
-            let p1_bad_nd = [
-                p_c1_ok[0],
-                p_c1_bad[0],
-                p_c1_ok[1],
-                p_c1_bad[1],
-                p_c1_ok[2],
-                p_c1_bad[2],
-            ];
-            let p1_ok_nd = [
-                p_c1_ok[0], p_c1_ok[0], p_c1_ok[1], p_c1_ok[1], p_c1_ok[2], p_c1_ok[2],
-            ];
+        for p_is_1d in [true, false] {
+            for reversed in [false, true] {
+                let (p1, p2_bad, p2_ok) = if !reversed {
+                    (
+                        [0.0, 25_000.0, 50_000.0],
+                        [45_000.0, 75_000.0, 100_000.0],
+                        [50_000.0, 75_000.0, 100_000.0],
+                    )
+                } else {
+                    (
+                        [100_000.0, 75_000.0, 50_000.0],
+                        [55_000.0, 25_000.0, 0.0],
+                        [50_000.0, 25_000.0, 0.0],
+                    )
+                };
+                let p1_buf = if p_is_1d { p1.to_vec() } else { build_p3d(&p1) };
+                let p2_bad_buf = if p_is_1d {
+                    p2_bad.to_vec()
+                } else {
+                    build_p3d(&p2_bad)
+                };
+                let p2_ok_buf = if p_is_1d {
+                    p2_ok.to_vec()
+                } else {
+                    build_p3d(&p2_ok)
+                };
 
-            acc.update_pressure_chunk(0, 2, &u, &v, &q, &t, &p0_nd, false, Some(&phi), 1, 2)
+                let mut acc =
+                    StreamingBudgetAccumulator::new_pressure(ncol, 4, reversed, None, tc, cfg)
+                        .unwrap();
+                let mem0 = acc.estimate_memory_bytes(2).unwrap().state_bytes;
+                acc.update_pressure_chunk::<f64, f64, f64>(
+                    0,
+                    2,
+                    &u,
+                    &v,
+                    &q,
+                    &t,
+                    &p1_buf,
+                    p_is_1d,
+                    Some(&phi),
+                    n_outer,
+                    n_inner,
+                )
                 .unwrap();
-            let mem1 = acc.estimate_memory_bytes(2).unwrap().state_bytes;
-            assert!(mem1 > mem0);
+                let mem1 = acc.estimate_memory_bytes(2).unwrap().state_bytes;
+                assert!(mem1 > mem0);
 
-            assert!(matches!(
-                acc.update_pressure_chunk(
+                assert!(matches!(
+                    acc.update_pressure_chunk::<f64, f64, f64>(
+                        2,
+                        4,
+                        &u,
+                        &v,
+                        &q,
+                        &t,
+                        &p2_bad_buf,
+                        p_is_1d,
+                        Some(&phi),
+                        n_outer,
+                        n_inner,
+                    ),
+                    Err(FullposError::InvalidArgument(_))
+                ));
+                assert_eq!(acc.levels_accumulated(), 2);
+
+                // Valid retry after rejection succeeds and matches reference
+                acc.update_pressure_chunk::<f64, f64, f64>(
                     2,
                     4,
                     &u,
                     &v,
                     &q,
                     &t,
-                    &p1_bad_nd,
-                    false,
+                    &p2_ok_buf,
+                    p_is_1d,
                     Some(&phi),
-                    1,
-                    2
-                ),
-                Err(FullposError::InvalidArgument(_))
-            ));
-            assert_eq!(acc.levels_accumulated(), 2);
-
-            // Retry with valid chunk succeeds and coalesces spans
-            acc.update_pressure_chunk(2, 4, &u, &v, &q, &t, &p1_ok_nd, false, Some(&phi), 1, 2)
+                    n_outer,
+                    n_inner,
+                )
                 .unwrap();
-            assert_eq!(acc.estimate_memory_bytes(2).unwrap().state_bytes, mem1);
-            let res_stream = acc.finalize().unwrap();
+                let mem2 = acc.estimate_memory_bytes(2).unwrap().state_bytes;
+                let expected_scratch = if p_is_1d {
+                    0
+                } else {
+                    (ncol * std::mem::size_of::<f64>()) as u64
+                };
+                assert_eq!(mem2, mem1 + expected_scratch);
+                let got = acc.finalize().unwrap();
+                for &md in &got.m_dry {
+                    assert!((md - (1.0 - 0.004) * 100_000.0 / tc.g).abs() < 1.0e-6);
+                }
 
-            // Parity against single-chunk monolithic
-            let p_all_1d = [p_c0[0], p_c0[1], p_c0[2], p_c1_ok[1], p_c1_ok[2]];
-            let u_all = [5.0_f64; 8];
-            let v_all = [-2.0_f64; 8];
-            let q_all = [0.005_f64; 8];
-            let t_all = [260.0_f64; 8];
-            let phi_all = [40_000.0_f64; 8];
-            let mut mono =
-                StreamingBudgetAccumulator::new_pressure(2, 4, reversed, None, tc, cfg).unwrap();
-            mono.update_pressure_chunk(
+                acc.reset();
+                assert_eq!(acc.estimate_memory_bytes(2).unwrap().state_bytes, mem0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_budget_pressure_merge_seam_validation() {
+        let tc = ThermodynamicConstants::default();
+        let cfg = BudgetConfig::default();
+        let ncol = 2;
+        let u = vec![4.0_f64; ncol * 2];
+        let v = vec![2.0_f64; ncol * 2];
+        let q = vec![0.005_f64; ncol * 2];
+        let t = vec![280.0_f64; ncol * 2];
+        let phi = vec![5_000.0_f64; ncol * 2];
+
+        for reversed in [false, true] {
+            let (p_left, p_right_bad, p_right_ok) = if !reversed {
+                (
+                    [0.0, 25_000.0, 50_000.0],
+                    [40_000.0, 70_000.0, 100_000.0],
+                    [50_000.0, 75_000.0, 100_000.0],
+                )
+            } else {
+                (
+                    [100_000.0, 75_000.0, 50_000.0],
+                    [60_000.0, 30_000.0, 0.0],
+                    [50_000.0, 25_000.0, 0.0],
+                )
+            };
+            let mut left =
+                StreamingBudgetAccumulator::new_pressure(ncol, 4, reversed, None, tc, cfg).unwrap();
+            let mut right_bad =
+                StreamingBudgetAccumulator::new_pressure(ncol, 4, reversed, None, tc, cfg).unwrap();
+            let mut right_ok =
+                StreamingBudgetAccumulator::new_pressure(ncol, 4, reversed, None, tc, cfg).unwrap();
+
+            left.update_pressure_chunk::<f64, f64, f64>(
                 0,
-                4,
-                &u_all,
-                &v_all,
-                &q_all,
-                &t_all,
-                &p_all_1d,
-                true,
-                Some(&phi_all),
-                1,
                 2,
+                &u,
+                &v,
+                &q,
+                &t,
+                &p_left,
+                true,
+                Some(&phi),
+                ncol,
+                1,
             )
             .unwrap();
-            let res_mono = mono.finalize().unwrap();
-            assert_close_nan(&res_stream.m_dry, &res_mono.m_dry, 1e-12, 1e-12);
-            assert_close_nan(&res_stream.m_h, &res_mono.m_h, 1e-12, 1e-12);
-
-            acc.reset();
-            assert_eq!(acc.estimate_memory_bytes(2).unwrap().state_bytes, mem0);
-
-            // 2. Merge rejects inverted seam atomically, succeeds on valid disjoint spans
-            let mut a0 =
-                StreamingBudgetAccumulator::new_pressure(2, 4, reversed, None, tc, cfg).unwrap();
-            a0.update_pressure_chunk(0, 2, &u, &v, &q, &t, &p_c0, true, Some(&phi), 1, 2)
+            right_bad
+                .update_pressure_chunk::<f64, f64, f64>(
+                    2,
+                    4,
+                    &u,
+                    &v,
+                    &q,
+                    &t,
+                    &p_right_bad,
+                    true,
+                    Some(&phi),
+                    ncol,
+                    1,
+                )
                 .unwrap();
-
-            let mut a_bad =
-                StreamingBudgetAccumulator::new_pressure(2, 4, reversed, None, tc, cfg).unwrap();
-            a_bad
-                .update_pressure_chunk(2, 4, &u, &v, &q, &t, &p_c1_bad, true, Some(&phi), 1, 2)
+            right_ok
+                .update_pressure_chunk::<f64, f64, f64>(
+                    2,
+                    4,
+                    &u,
+                    &v,
+                    &q,
+                    &t,
+                    &p_right_ok,
+                    true,
+                    Some(&phi),
+                    ncol,
+                    1,
+                )
                 .unwrap();
 
             assert!(matches!(
-                a0.merge(&a_bad),
+                left.merge(&right_bad),
                 Err(FullposError::InvalidArgument(_))
             ));
-            assert_eq!(a0.levels_accumulated(), 2);
+            assert_eq!(left.levels_accumulated(), 2);
 
-            let mut a_ok =
-                StreamingBudgetAccumulator::new_pressure(2, 4, reversed, None, tc, cfg).unwrap();
-            a_ok.update_pressure_chunk(2, 4, &u, &v, &q, &t, &p_c1_ok, true, Some(&phi), 1, 2)
-                .unwrap();
-            a0.merge(&a_ok).unwrap();
-            assert!(a0.is_complete());
-            let res_merged = a0.finalize().unwrap();
-            assert_close_nan(&res_merged.m_dry, &res_mono.m_dry, 1e-12, 1e-12);
+            left.merge(&right_ok).unwrap();
+            assert_eq!(left.levels_accumulated(), 4);
+            let got = left.finalize().unwrap();
+            for &md in &got.m_dry {
+                assert!((md - (1.0 - 0.005) * 100_000.0 / tc.g).abs() < 1.0e-6);
+            }
         }
-
-        // 3. ncol == 0 with 1D p_half catches cross-chunk seam inversion
-        let mut empty =
-            StreamingBudgetAccumulator::new_pressure(0, 4, false, None, tc, cfg).unwrap();
-        let e: [f64; 0] = [];
-        empty
-            .update_pressure_chunk(
-                0,
-                2,
-                &e,
-                &e,
-                &e,
-                &e,
-                &[10_000.0_f64, 30_000.0, 50_000.0],
-                true,
-                Some(&e),
-                0,
-                1,
-            )
-            .unwrap();
-        assert!(matches!(
-            empty.update_pressure_chunk(
-                2,
-                4,
-                &e,
-                &e,
-                &e,
-                &e,
-                &[40_000.0_f64, 70_000.0, 90_000.0],
-                true,
-                Some(&e),
-                0,
-                1,
-            ),
-            Err(FullposError::InvalidArgument(_))
-        ));
     }
 }

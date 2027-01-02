@@ -1952,38 +1952,48 @@ def _block_hybrid_layout(
     return blk_nlev, blk_inner_stride
 
 
+if TYPE_CHECKING:
+    from typing import TypedDict
+
+    import xarray as xr
+    from typing_extensions import Unpack
+
+    class _MassWeightedConservativeKwargs(TypedDict, total=False):
+        source_grid: Any
+        dp: Any
+        surface_pressure: Any
+        sp: Any
+        hybrid_coefficients: Any
+        a: Any
+        b: Any
+        order: int
+        limiter: str | None
+        property_preservation: str | None
+        bounds: str
+        min_val: float | None
+        max_val: float | None
+        src_mask: Any
+        source_mask: Any
+        missing_policy: str | None
+        nonlinear: str | None
+        axis: int | tuple[int, ...]
+        level_axis: int | None
+        empty_dp: str | float
+        keep_attrs: bool
+        variables: Any
+        skip_non_horizontal: bool
+        chunk_size: ChunkSizeSpec
+        chunks: dict[str, int] | None
+        num_threads: int | None
+
+
 @overload
 def mass_weighted_conservative_interpolate(
     values: _TArray,
     *,
-    source_grid: Any = None,
     target_grid: Any,
-    dp: Any = None,
-    surface_pressure: Any = None,
-    sp: Any = None,
-    hybrid_coefficients: Any = None,
-    a: Any = None,
-    b: Any = None,
-    order: int = 1,
-    limiter: str | None = "barth_jespersen",
-    property_preservation: str | None = None,
-    bounds: str = "local",
-    min_val: float | None = None,
-    max_val: float | None = None,
-    src_mask: Any = None,
-    source_mask: Any = None,
-    missing_policy: str | None = None,
-    nonlinear: str | None = None,
-    axis: int | tuple[int, ...] = -1,
-    level_axis: int | None = None,
-    empty_dp: str | float = "nan",
-    keep_attrs: bool = True,
-    variables: Any = None,
-    skip_non_horizontal: bool = True,
-    chunk_size: ChunkSizeSpec = "auto",
-    chunks: dict[str, int] | None = None,
-    num_threads: int | None = None,
     return_dp: Literal[False] = False,
+    **kwargs: Unpack[_MassWeightedConservativeKwargs],
 ) -> _TArray: ...
 
 
@@ -1991,34 +2001,9 @@ def mass_weighted_conservative_interpolate(
 def mass_weighted_conservative_interpolate(
     values: _TArray,
     *,
-    source_grid: Any = None,
     target_grid: Any,
-    dp: Any = None,
-    surface_pressure: Any = None,
-    sp: Any = None,
-    hybrid_coefficients: Any = None,
-    a: Any = None,
-    b: Any = None,
-    order: int = 1,
-    limiter: str | None = "barth_jespersen",
-    property_preservation: str | None = None,
-    bounds: str = "local",
-    min_val: float | None = None,
-    max_val: float | None = None,
-    src_mask: Any = None,
-    source_mask: Any = None,
-    missing_policy: str | None = None,
-    nonlinear: str | None = None,
-    axis: int | tuple[int, ...] = -1,
-    level_axis: int | None = None,
-    empty_dp: str | float = "nan",
-    keep_attrs: bool = True,
-    variables: Any = None,
-    skip_non_horizontal: bool = True,
-    chunk_size: ChunkSizeSpec = "auto",
-    chunks: dict[str, int] | None = None,
-    num_threads: int | None = None,
     return_dp: Literal[True],
+    **kwargs: Unpack[_MassWeightedConservativeKwargs],
 ) -> tuple[_TArray, _TArray]: ...
 
 
@@ -2026,34 +2011,9 @@ def mass_weighted_conservative_interpolate(
 def mass_weighted_conservative_interpolate(
     values: xr.Dataset,
     *,
-    source_grid: Any = None,
     target_grid: Any,
-    dp: Any = None,
-    surface_pressure: Any = None,
-    sp: Any = None,
-    hybrid_coefficients: Any = None,
-    a: Any = None,
-    b: Any = None,
-    order: int = 1,
-    limiter: str | None = "barth_jespersen",
-    property_preservation: str | None = None,
-    bounds: str = "local",
-    min_val: float | None = None,
-    max_val: float | None = None,
-    src_mask: Any = None,
-    source_mask: Any = None,
-    missing_policy: str | None = None,
-    nonlinear: str | None = None,
-    axis: int | tuple[int, ...] = -1,
-    level_axis: int | None = None,
-    empty_dp: str | float = "nan",
-    keep_attrs: bool = True,
-    variables: Any = None,
-    skip_non_horizontal: bool = True,
-    chunk_size: ChunkSizeSpec = "auto",
-    chunks: dict[str, int] | None = None,
-    num_threads: int | None = None,
     return_dp: bool = False,
+    **kwargs: Unpack[_MassWeightedConservativeKwargs],
 ) -> xr.Dataset | tuple[xr.Dataset, xr.DataArray | dict[str, xr.DataArray]]: ...
 
 
