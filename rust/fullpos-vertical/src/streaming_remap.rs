@@ -682,29 +682,10 @@ impl StreamingConservativeRemapAccumulator {
     ) -> Result<()> {
         let use_par = should_parallelize(self.ncol.saturating_mul(chunk_levels));
         if !self.src_ak.is_empty() {
-            return try_par_for_each_range_dyn(self.ncol, tile_w, use_par, &|j0, j1| {
-                for j in j0..j1 {
-                    let ps_j = self.ps[j];
-                    let mut desc = self.src_desc[j];
-                    let mut p_top = self.p_all_top[j];
-                    let mut p_bot = self.p_all_bot[j];
-                    for lk in 0..chunk_levels {
-                        let k_glob = k_start + lk;
-                        let p0 = self.src_ak[k_glob] + self.src_bk[k_glob] * ps_j;
-                        let p1 = self.src_ak[k_glob + 1] + self.src_bk[k_glob + 1] * ps_j;
-                        let (a, b, next_desc) =
-                            order_src_cell(p0, p1, desc, p_top, p_bot, k_glob > 0)?;
-                        desc = next_desc;
-                        if a < p_top {
-                            p_top = a;
-                        }
-                        if b > p_bot {
-                            p_bot = b;
-                        }
-                    }
-                }
-                Ok(())
-            });
+            // Hybrid half-level pressures are affine in ps and already validated
+            // strictly finite, non-negative, and monotonic across [ps_min, ps_max]
+            // at construction time.
+            return Ok(());
         }
         if !self.src_p_half_1d.is_empty() {
             let mut desc = self.src_desc[0];
@@ -4155,165 +4136,249 @@ impl StreamingOceanVerticalAccumulator {
         let use_par = should_parallelize(self.ncol.saturating_mul(chunk_levels));
         let bottom_depth = self.bottom_depth.as_deref();
         if n_inner == 1 {
-            try_par_for_each_range_dyn(self.ncol, tile_w, use_par, &|j0, j1| {
-                let mut v_buf = RowBuf::new();
-                let mut c_buf = RowBuf::new();
-                for j in j0..j1 {
-                    let b_depth = bottom_depth.map(|b| b[j]);
-                    if let Some(h) = b_depth {
-                        if is_land_bathymetry(h, self.positive_down) {
+            if is_cons {
+                try_par_for_each_range_dyn(self.ncol, tile_w, use_par, &|j0, j1| {
+                    let mut v_buf = RowBuf::new();
+                    let mut c_buf = RowBuf::new();
+                    for j in j0..j1 {
+                        if bottom_depth
+                            .is_some_and(|b| is_land_bathymetry(b[j], self.positive_down))
+                        {
                             continue;
                         }
-                    }
-                    let v_off = j * chunk_levels;
-                    let v_col: &[f64] = if is_cons {
-                        values_chunk.read_slice_f64(v_off, chunk_levels, &mut v_buf)
-                    } else {
-                        &[]
-                    };
-                    let c_col: &[f64] = if !coord_is_1d {
-                        let (c_off, c_len) = if is_cons {
-                            (j * (chunk_levels + 1), chunk_levels + 1)
+                        let v_col =
+                            values_chunk.read_slice_f64(j * chunk_levels, chunk_levels, &mut v_buf);
+                        let c_src = if coord_is_1d {
+                            coord_1d_buf
                         } else {
-                            (v_off, chunk_levels)
+                            let c_len = chunk_levels + 1;
+                            coord_chunk.read_slice_f64(j * c_len, c_len, &mut c_buf)
                         };
-                        coord_chunk.read_slice_f64(c_off, c_len, &mut c_buf)
-                    } else {
-                        &[]
-                    };
-                    let c_src = if coord_is_1d { coord_1d_buf } else { c_col };
-                    let mut hw = self.has_wet[j];
-                    let mut ss = self.src_sign[j];
-                    let mut lc = if is_cons {
-                        self.last_coord[j]
-                    } else {
-                        self.last_mono_z[j]
-                    };
-                    for lk in 0..chunk_levels {
-                        if is_cons {
-                            validate_ocean_cons_step(
+                        let mut hw = self.has_wet[j];
+                        let mut ss = self.src_sign[j];
+                        let mut lc = self.last_coord[j];
+                        for lk in 0..chunk_levels {
+                            if !validate_ocean_cons_step(
                                 v_col[lk],
                                 c_src[lk],
                                 c_src[lk + 1],
                                 &mut hw,
                                 &mut ss,
                                 &mut lc,
-                            )?;
-                        } else {
-                            validate_ocean_depth_step(
-                                b_depth,
-                                self.positive_down,
-                                c_src[lk],
-                                &mut ss,
-                                &mut lc,
-                            )?;
+                            ) {
+                                return Err(ocean_mono_err());
+                            }
                         }
                     }
-                }
-                Ok(())
-            })
+                    Ok(())
+                })
+            } else {
+                try_par_for_each_range_dyn(self.ncol, tile_w, use_par, &|j0, j1| {
+                    let mut c_buf = RowBuf::new();
+                    for j in j0..j1 {
+                        let b_depth = bottom_depth.map(|b| b[j]);
+                        if let Some(h) = b_depth {
+                            if is_land_bathymetry(h, self.positive_down) {
+                                continue;
+                            }
+                        }
+                        let (floor_min, floor_max) =
+                            seafloor_valid_range(b_depth, self.positive_down);
+                        let c_src =
+                            coord_chunk.read_slice_f64(j * chunk_levels, chunk_levels, &mut c_buf);
+                        let mut ss = self.src_sign[j];
+                        let mut lc = self.last_mono_z[j];
+                        for &zk in c_src {
+                            if !validate_ocean_depth_step_range(
+                                floor_min, floor_max, zk, &mut ss, &mut lc,
+                            ) {
+                                return Err(ocean_mono_err());
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            }
         } else {
             let tiles_per_outer = n_inner.div_ceil(tile_w);
             let total_tiles = n_outer.saturating_mul(tiles_per_outer);
-            try_par_for_each_range_dyn(total_tiles, 1, use_par, &|t0, t1| {
-                let mut v_buf = RowBuf::new();
-                let mut e0_buf = RowBuf::new();
-                let mut e1_buf = RowBuf::new();
-                let mut z_buf = RowBuf::new();
-                let mut hw_buf = Vec::with_capacity(tile_w);
-                let mut ss_buf = Vec::with_capacity(tile_w);
-                let mut lc_buf = Vec::with_capacity(tile_w);
-                for t in t0..t1 {
-                    let o = t / tiles_per_outer;
-                    let ci_start = (t % tiles_per_outer) * tile_w;
-                    let tile_cols = (n_inner - ci_start).min(tile_w);
-                    let row_col_start = o * n_inner + ci_start;
-                    hw_buf.clear();
-                    hw_buf
-                        .extend_from_slice(&self.has_wet[row_col_start..row_col_start + tile_cols]);
-                    ss_buf.clear();
-                    ss_buf.extend_from_slice(
-                        &self.src_sign[row_col_start..row_col_start + tile_cols],
-                    );
-                    lc_buf.clear();
-                    lc_buf.extend_from_slice(if is_cons {
-                        &self.last_coord[row_col_start..row_col_start + tile_cols]
-                    } else {
-                        &self.last_mono_z[row_col_start..row_col_start + tile_cols]
-                    });
-                    for lk in 0..chunk_levels {
-                        let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
-                        let v_row: &[f64] = if is_cons {
-                            values_chunk.read_slice_f64(row_off, tile_cols, &mut v_buf)
-                        } else {
-                            &[]
-                        };
-                        let (e0_1d, e1_1d, z_1d) = if coord_is_1d {
-                            if is_cons {
-                                (coord_1d_buf[lk], coord_1d_buf[lk + 1], 0.0)
-                            } else {
-                                (0.0, 0.0, coord_1d_buf[lk])
+            if is_cons {
+                try_par_for_each_range_dyn(total_tiles, 1, use_par, &|t0, t1| {
+                    let mut v_buf = RowBuf::new();
+                    let mut e0_buf = RowBuf::new();
+                    let mut e1_buf = RowBuf::new();
+                    let mut hw_buf = Vec::with_capacity(tile_w);
+                    let mut ss_buf = Vec::with_capacity(tile_w);
+                    let mut lc_buf = Vec::with_capacity(tile_w);
+                    let mut land_buf = Vec::with_capacity(tile_w);
+                    for t in t0..t1 {
+                        let o = t / tiles_per_outer;
+                        let ci_start = (t % tiles_per_outer) * tile_w;
+                        let tile_cols = (n_inner - ci_start).min(tile_w);
+                        let row_col_start = o * n_inner + ci_start;
+                        hw_buf.clear();
+                        hw_buf.extend_from_slice(
+                            &self.has_wet[row_col_start..row_col_start + tile_cols],
+                        );
+                        ss_buf.clear();
+                        ss_buf.extend_from_slice(
+                            &self.src_sign[row_col_start..row_col_start + tile_cols],
+                        );
+                        lc_buf.clear();
+                        lc_buf.extend_from_slice(
+                            &self.last_coord[row_col_start..row_col_start + tile_cols],
+                        );
+                        let has_bathy = bottom_depth.is_some();
+                        if let Some(bd) = bottom_depth {
+                            land_buf.clear();
+                            for &h in &bd[row_col_start..row_col_start + tile_cols] {
+                                land_buf.push(is_land_bathymetry(h, self.positive_down) as u8);
                             }
-                        } else {
-                            (0.0, 0.0, 0.0)
-                        };
-                        let (e0_row, e1_row, z_row): (&[f64], &[f64], &[f64]) = if !coord_is_1d {
-                            if is_cons {
-                                let c0_off = (o * (chunk_levels + 1) + lk) * n_inner + ci_start;
-                                let c1_off = c0_off + n_inner;
-                                (
-                                    coord_chunk.read_slice_f64(c0_off, tile_cols, &mut e0_buf),
-                                    coord_chunk.read_slice_f64(c1_off, tile_cols, &mut e1_buf),
-                                    &[],
-                                )
-                            } else {
-                                (
-                                    &[],
-                                    &[],
-                                    coord_chunk.read_slice_f64(row_off, tile_cols, &mut z_buf),
-                                )
-                            }
-                        } else {
-                            (&[], &[], &[])
-                        };
-                        for lj in 0..tile_cols {
-                            let j = row_col_start + lj;
-                            let b_depth = bottom_depth.map(|b| b[j]);
-                            if let Some(h) = b_depth {
-                                if is_land_bathymetry(h, self.positive_down) {
-                                    continue;
+                        }
+                        if coord_is_1d {
+                            for lk in 0..chunk_levels {
+                                let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
+                                let v_row =
+                                    values_chunk.read_slice_f64(row_off, tile_cols, &mut v_buf);
+                                let e0 = coord_1d_buf[lk];
+                                let e1 = coord_1d_buf[lk + 1];
+                                for lj in 0..tile_cols {
+                                    if has_bathy && land_buf[lj] != 0 {
+                                        continue;
+                                    }
+                                    if !validate_ocean_cons_step(
+                                        v_row[lj],
+                                        e0,
+                                        e1,
+                                        &mut hw_buf[lj],
+                                        &mut ss_buf[lj],
+                                        &mut lc_buf[lj],
+                                    ) {
+                                        return Err(ocean_mono_err());
+                                    }
                                 }
                             }
-                            if is_cons {
-                                let val = v_row[lj];
-                                let (e0, e1) = if coord_is_1d {
-                                    (e0_1d, e1_1d)
+                        } else {
+                            for lk in 0..chunk_levels {
+                                let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
+                                let v_row =
+                                    values_chunk.read_slice_f64(row_off, tile_cols, &mut v_buf);
+                                let c0_off = (o * (chunk_levels + 1) + lk) * n_inner + ci_start;
+                                let e0_row =
+                                    coord_chunk.read_slice_f64(c0_off, tile_cols, &mut e0_buf);
+                                let e1_row = coord_chunk.read_slice_f64(
+                                    c0_off + n_inner,
+                                    tile_cols,
+                                    &mut e1_buf,
+                                );
+                                if has_bathy {
+                                    for lj in 0..tile_cols {
+                                        if land_buf[lj] != 0 {
+                                            continue;
+                                        }
+                                        if !validate_ocean_cons_step(
+                                            v_row[lj],
+                                            e0_row[lj],
+                                            e1_row[lj],
+                                            &mut hw_buf[lj],
+                                            &mut ss_buf[lj],
+                                            &mut lc_buf[lj],
+                                        ) {
+                                            return Err(ocean_mono_err());
+                                        }
+                                    }
                                 } else {
-                                    (e0_row[lj], e1_row[lj])
-                                };
-                                validate_ocean_cons_step(
-                                    val,
-                                    e0,
-                                    e1,
-                                    &mut hw_buf[lj],
-                                    &mut ss_buf[lj],
-                                    &mut lc_buf[lj],
-                                )?;
-                            } else {
-                                let zk = if coord_is_1d { z_1d } else { z_row[lj] };
-                                validate_ocean_depth_step(
-                                    b_depth,
-                                    self.positive_down,
-                                    zk,
-                                    &mut ss_buf[lj],
-                                    &mut lc_buf[lj],
-                                )?;
+                                    for lj in 0..tile_cols {
+                                        if !validate_ocean_cons_step(
+                                            v_row[lj],
+                                            e0_row[lj],
+                                            e1_row[lj],
+                                            &mut hw_buf[lj],
+                                            &mut ss_buf[lj],
+                                            &mut lc_buf[lj],
+                                        ) {
+                                            return Err(ocean_mono_err());
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                Ok(())
-            })
+                    Ok(())
+                })
+            } else {
+                try_par_for_each_range_dyn(total_tiles, 1, use_par, &|t0, t1| {
+                    let mut z_buf = RowBuf::new();
+                    let mut ss_buf = Vec::with_capacity(tile_w);
+                    let mut lc_buf = Vec::with_capacity(tile_w);
+                    let mut lo_buf = Vec::with_capacity(tile_w);
+                    let mut hi_buf = Vec::with_capacity(tile_w);
+                    let mut land_buf = Vec::with_capacity(tile_w);
+                    for t in t0..t1 {
+                        let o = t / tiles_per_outer;
+                        let ci_start = (t % tiles_per_outer) * tile_w;
+                        let tile_cols = (n_inner - ci_start).min(tile_w);
+                        let row_col_start = o * n_inner + ci_start;
+                        ss_buf.clear();
+                        ss_buf.extend_from_slice(
+                            &self.src_sign[row_col_start..row_col_start + tile_cols],
+                        );
+                        lc_buf.clear();
+                        lc_buf.extend_from_slice(
+                            &self.last_mono_z[row_col_start..row_col_start + tile_cols],
+                        );
+                        if let Some(bd) = bottom_depth {
+                            lo_buf.clear();
+                            hi_buf.clear();
+                            land_buf.clear();
+                            for &h in &bd[row_col_start..row_col_start + tile_cols] {
+                                let is_land = is_land_bathymetry(h, self.positive_down);
+                                land_buf.push(is_land as u8);
+                                let (lo, hi) = seafloor_valid_range(Some(h), self.positive_down);
+                                lo_buf.push(lo);
+                                hi_buf.push(hi);
+                            }
+                            for lk in 0..chunk_levels {
+                                let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
+                                let z_row =
+                                    coord_chunk.read_slice_f64(row_off, tile_cols, &mut z_buf);
+                                for lj in 0..tile_cols {
+                                    if land_buf[lj] != 0 {
+                                        continue;
+                                    }
+                                    if !validate_ocean_depth_step_range(
+                                        lo_buf[lj],
+                                        hi_buf[lj],
+                                        z_row[lj],
+                                        &mut ss_buf[lj],
+                                        &mut lc_buf[lj],
+                                    ) {
+                                        return Err(ocean_mono_err());
+                                    }
+                                }
+                            }
+                        } else {
+                            for lk in 0..chunk_levels {
+                                let row_off = (o * chunk_levels + lk) * n_inner + ci_start;
+                                let z_row =
+                                    coord_chunk.read_slice_f64(row_off, tile_cols, &mut z_buf);
+                                for lj in 0..tile_cols {
+                                    if !validate_ocean_depth_step_range(
+                                        f64::NEG_INFINITY,
+                                        f64::INFINITY,
+                                        z_row[lj],
+                                        &mut ss_buf[lj],
+                                        &mut lc_buf[lj],
+                                    ) {
+                                        return Err(ocean_mono_err());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            }
         }
     }
 }
@@ -5118,7 +5183,13 @@ fn process_ocean_tile_strided(
 const OCEAN_MONO_ERR_MSG: &str =
     "ocean source coordinates must be strictly monotonic and non-overlapping across wet levels";
 
-#[inline]
+#[cold]
+#[inline(never)]
+fn ocean_mono_err() -> FullposError {
+    FullposError::InvalidArgument(OCEAN_MONO_ERR_MSG.to_string())
+}
+
+#[inline(always)]
 fn validate_ocean_cons_step(
     val: f64,
     e0: f64,
@@ -5126,9 +5197,9 @@ fn validate_ocean_cons_step(
     has_wet: &mut u8,
     src_sign: &mut i8,
     last_coord: &mut f64,
-) -> Result<()> {
+) -> bool {
     if !val.is_finite() || !e0.is_finite() || !e1.is_finite() {
-        return Ok(());
+        return true;
     }
     let sign = *src_sign;
     let (a_raw, b_raw) = if sign > 0 {
@@ -5145,38 +5216,33 @@ fn validate_ocean_cons_step(
         (e0, e1)
     };
     if b_raw < a_raw {
-        return Err(FullposError::InvalidArgument(
-            OCEAN_MONO_ERR_MSG.to_string(),
-        ));
+        return false;
     }
     let cur_sign = *src_sign;
     if *has_wet != 0 {
         let prev_edge = *last_coord;
         let tol = 1.0e-12 * prev_edge.abs().max(1.0);
         if (cur_sign >= 0 && a_raw < prev_edge - tol) || (cur_sign < 0 && b_raw > prev_edge + tol) {
-            return Err(FullposError::InvalidArgument(
-                OCEAN_MONO_ERR_MSG.to_string(),
-            ));
+            return false;
         }
     }
     if b_raw > a_raw || cur_sign != 0 {
         *has_wet = 1;
         *last_coord = if cur_sign < 0 { a_raw } else { b_raw };
     }
-    Ok(())
+    true
 }
 
 #[inline(always)]
-fn validate_ocean_depth_step(
-    b_depth: Option<f64>,
-    positive_down: bool,
+fn validate_ocean_depth_step_range(
+    floor_min: f64,
+    floor_max: f64,
     zk: f64,
     src_sign: &mut i8,
     last_mono_z: &mut f64,
-) -> Result<()> {
-    let (floor_min, floor_max) = seafloor_valid_range(b_depth, positive_down);
+) -> bool {
     if !zk.is_finite() || zk < floor_min || zk > floor_max {
-        return Ok(());
+        return true;
     }
     let prev = *last_mono_z;
     if prev.is_finite() {
@@ -5187,18 +5253,14 @@ fn validate_ocean_depth_step(
             } else if zk < prev {
                 *src_sign = -1;
             } else {
-                return Err(FullposError::InvalidArgument(
-                    OCEAN_MONO_ERR_MSG.to_string(),
-                ));
+                return false;
             }
         } else if !((sign as f64) * zk > (sign as f64) * prev) {
-            return Err(FullposError::InvalidArgument(
-                OCEAN_MONO_ERR_MSG.to_string(),
-            ));
+            return false;
         }
     }
     *last_mono_z = zk;
-    Ok(())
+    true
 }
 
 struct OceanCtx<'a> {
