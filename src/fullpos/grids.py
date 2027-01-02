@@ -1451,6 +1451,21 @@ def _validate_unrotated_lambert_south_pole(
         )
 
 
+def _validate_unrotated_grid_orientation(
+    orientation_of_grid: float | None, projection: str
+) -> None:
+    if orientation_of_grid is None:
+        return
+    ang = float(orientation_of_grid)
+    if not math.isfinite(ang):
+        raise ValueError(f"{projection}: orientation_of_grid must be finite")
+    rem = ang % 360.0
+    if min(rem, 360.0 - rem) > 1.0e-9:
+        raise ValueError(
+            f"{projection}: non-zero orientation_of_grid ({ang}) is not supported"
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class ProjectedGrid:
     """Regional meteorological map-projection grid specification.
@@ -4074,6 +4089,9 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
             )
 
         if gtype == "space_view":
+            _validate_unrotated_grid_orientation(
+                _get_opt_float(spec, "orientation_of_grid"), "space_view"
+            )
             nr = _get_float(spec, "nr", default=6.6107)
             eff_a = semi_a if semi_a is not None else earth_r
             eff_b = semi_b if semi_b is not None else eff_a
@@ -4199,12 +4217,13 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
             )
 
         if gtype in {"mercator", "mercator_lam"}:
+            _validate_unrotated_grid_orientation(
+                _get_opt_float(spec, "orientation_of_grid"), "mercator"
+            )
             kw = {
                 "lat_ts": _get_float(spec, "lad", "lat_ts", default=0.0),
                 "lat0": _get_float(spec, "lat0", default=0.0),
-                "lon0": _get_float(
-                    spec, "lov", "orientation_of_grid", "lon0", default=0.0
-                ),
+                "lon0": _get_float(spec, "lov", "lon0", default=0.0),
                 "earth_radius": earth_r,
             }
             x0, y0 = _resolve_projected_origin_from_first_latlon(
@@ -4222,11 +4241,21 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
             )
 
         if gtype in {"polar_stereographic", "polar_stereographic_lam"}:
-            npole = not bool(spec.get("south_pole_on_plane", False))
+            lat_ts_raw = _get_opt_float(spec, "lad", "lat_ts")
+            if spec.get("north_pole") is not None:
+                npole = bool(spec["north_pole"])
+            elif spec.get("south_pole_on_plane") is not None:
+                npole = not bool(spec["south_pole_on_plane"])
+            elif (pcf := _get_opt_int(spec, "projection_centre_flag")) is not None:
+                npole = (pcf & 0x80) == 0
+            elif lat_ts_raw is not None:
+                npole = lat_ts_raw >= 0.0
+            else:
+                npole = True
             kw = {
                 "north_pole": npole,
-                "lat_ts": _get_float(
-                    spec, "lad", "lat_ts", default=60.0 if npole else -60.0
+                "lat_ts": (
+                    lat_ts_raw if lat_ts_raw is not None else (60.0 if npole else -60.0)
                 ),
                 "lon0": _get_float(
                     spec, "lov", "orientation_of_grid", "lon0", default=0.0
