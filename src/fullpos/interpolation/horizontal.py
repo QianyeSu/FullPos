@@ -2572,45 +2572,6 @@ def _rotate_field_tuple(
             dask_inputs = [
                 da.from_array(np.asarray(r), chunks=base_chunks) for r in raws
             ]
-        if factors_need_bcast:
-            rechunk_spec: dict[int, int] = {
-                ax: -1
-                for ax in range(ref.ndim)
-                if (
-                    (c_obj.ndim == ref.ndim and c_obj.shape[ax] > 1)
-                    or (s_obj.ndim == ref.ndim and s_obj.shape[ax] > 1)
-                    or (c_obj.ndim < ref.ndim and ax >= ref.ndim - c_obj.ndim)
-                    or (s_obj.ndim < ref.ndim and ax >= ref.ndim - s_obj.ndim)
-                )
-                and any(len(inp.chunks[ax]) > 1 for inp in dask_inputs)
-            }
-            if rechunk_spec:
-                dask_inputs = [inp.rechunk(rechunk_spec) for inp in dask_inputs]
-        else:
-            if (
-                c_obj.ndim >= 1
-                and ref.ndim >= c_obj.ndim
-                and ref.shape[-c_obj.ndim :] == c_obj.shape
-            ):
-                eff_hndim = c_obj.ndim
-            else:
-                eff_hndim = next(
-                    (
-                        k
-                        for k in range(1, ref.ndim + 1)
-                        if math.prod(ref.shape[-k:]) == c_obj.size
-                    ),
-                    c_obj.ndim,
-                )
-            if eff_hndim > 0:
-                horiz_start = max(0, ref.ndim - eff_hndim)
-                rechunk_spec = {
-                    ax: -1
-                    for ax in range(horiz_start, ref.ndim)
-                    if any(len(inp.chunks[ax]) > 1 for inp in dask_inputs)
-                }
-                if rechunk_spec:
-                    dask_inputs = [inp.rechunk(rechunk_spec) for inp in dask_inputs]
         ref_chunks = dask_inputs[0].chunks
         dask_inputs = [
             inp if inp.chunks == ref_chunks else inp.rechunk(ref_chunks)
@@ -2627,34 +2588,73 @@ def _rotate_field_tuple(
         ]
         stacked = da.stack(dask_inputs, axis=0).rechunk({0: -1})
 
-        def _prep_lazy_factor(f_d: Any) -> Any:
-            if f_d.shape == ref.shape:
-                return f_d if f_d.chunks == ref_chunks else f_d.rechunk(ref_chunks)
-            if f_d.ndim == 0:
-                return f_d
-            rechunk_all = {ax: -1 for ax in range(f_d.ndim) if len(f_d.chunks[ax]) > 1}
-            return f_d.rechunk(rechunk_all) if rechunk_all else f_d
+        def _prep_lazy_factor(f_obj: Any) -> tuple[Any, bool]:
+            if f_obj.ndim == 0:
+                return f_obj, is_dask_array(f_obj)
+            is_bcastable = f_obj.ndim <= ref.ndim and all(
+                f_obj.shape[-ax] in (1, ref.shape[-ax])
+                for ax in range(1, f_obj.ndim + 1)
+            )
+            if not is_bcastable:
+                flat_k = next(
+                    (
+                        k
+                        for k in range(1, ref.ndim + 1)
+                        if math.prod(ref.shape[-k:]) == f_obj.size
+                    ),
+                    None,
+                )
+                if flat_k is None:
+                    raise ValueError(
+                        f"rotation factor shape {f_obj.shape} is not broadcastable to field shape {ref.shape}"
+                    )
+                target_shape = ref.shape[-flat_k:]
+                if is_dask_array(f_obj):
+                    try:
+                        f_obj = f_obj.reshape(target_shape)
+                    except ValueError:
+                        f_obj = f_obj.rechunk(-1).reshape(target_shape)
+                else:
+                    f_obj = f_obj.reshape(target_shape)
+            offset = ref.ndim - f_obj.ndim
+            native_chunks = tuple(
+                (1,) if f_obj.shape[i] == 1 else ref_chunks[offset + i]
+                for i in range(f_obj.ndim)
+            )
+            if is_dask_array(f_obj):
+                f_d = (
+                    f_obj
+                    if f_obj.chunks == native_chunks
+                    else f_obj.rechunk(native_chunks)
+                )
+            else:
+                f_d = da.from_array(np.asarray(f_obj), chunks=native_chunks)
+            if f_d.shape != ref.shape or f_d.chunks != ref_chunks:
+                f_d = da.broadcast_to(f_d, ref.shape, chunks=ref_chunks)
+            return f_d, True
 
+        c_arg, c_is_block = _prep_lazy_factor(c_obj)
+        s_arg, s_is_block = _prep_lazy_factor(s_obj)
         extra_args: list[Any] = []
-        if c_is_dask:
-            extra_args.append(_prep_lazy_factor(c_obj))
-        if s_is_dask:
-            extra_args.append(_prep_lazy_factor(s_obj))
+        if c_is_block:
+            extra_args.append(c_arg)
+        if s_is_block:
+            extra_args.append(s_arg)
 
         def _rot_block(blk: np.ndarray, *factor_blks: np.ndarray) -> np.ndarray:
             if blk.size == 0:
                 return np.empty(blk.shape, dtype=out_dtype)
             f_idx = 0
-            if c_is_dask:
+            if c_is_block:
                 c_blk = np.asarray(factor_blks[f_idx])
                 f_idx += 1
             else:
-                c_blk = c_obj
-            if s_is_dask:
+                c_blk = c_arg
+            if s_is_block:
                 s_blk = np.asarray(factor_blks[f_idx])
             else:
-                s_blk = s_obj
-            if factors_need_bcast:
+                s_blk = s_arg
+            if c_blk.shape != s_blk.shape:
                 blk_shape = blk.shape[1:]
                 c_blk = np.ascontiguousarray(np.broadcast_to(c_blk, blk_shape))
                 s_blk = np.ascontiguousarray(np.broadcast_to(s_blk, blk_shape))
