@@ -11,8 +11,8 @@
 
 use fullpos_core::constants::RDAY;
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
+use fullpos_core::streaming::try_par_for_each_vec_with_scratch;
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
-use fullpos_core::streaming::{try_par_for_each_range, try_par_for_each_vec_with_scratch};
 use fullpos_core::thermo::clamp_min_nan;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, ThermoConstSource, ThermodynamicConstants,
@@ -23,7 +23,9 @@ use fullpos_core::{
 };
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
-use crate::execution::{validate_top_down_tile, TopDownOrderField, VerticalOrder};
+use crate::execution::{
+    validate_top_down_field, validate_top_down_tile, TopDownOrderField, VerticalOrder,
+};
 use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
 
 // ---------------------------------------------------------------------------
@@ -1156,26 +1158,7 @@ fn run_mcica_tiled<T: FullposFloat>(
     if ncol == 0 || nx_loc == 0 {
         if ncol > 0 {
             if let McicaInputMode::Clouds { pap, .. } = &mode {
-                let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
-                try_par_for_each_range(n_tiles, 1, should_parallelize(expected_2d), |s, e| {
-                    for tile_idx in s..e {
-                        let start = tile_idx * STREAM_TILE_COLS;
-                        let width = (ncol - start).min(STREAM_TILE_COLS);
-                        validate_top_down_tile(
-                            caller,
-                            ncol,
-                            start,
-                            width,
-                            &[TopDownOrderField {
-                                name: "pap",
-                                slice: pap,
-                                nlev,
-                                order: VerticalOrder::Pressure,
-                            }],
-                        )?;
-                    }
-                    Ok(())
-                })?;
+                validate_top_down_field(caller, "pap", pap, nlev, ncol, VerticalOrder::Pressure)?;
             }
         }
         return Ok(McicaBatch {
