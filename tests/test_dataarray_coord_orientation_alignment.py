@@ -1579,6 +1579,15 @@ def test_streaming_vertical_velocity_accumulator_regular_orientation(
     div_v_da = _reorient_regular_da(
         xr.DataArray(div_c, dims=u3d_c.dims, coords=u3d_c.coords), variant
     )
+    acc_hd_ref = fp.StreamingVerticalVelocityAccumulator(
+        u3d_c.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_c,
+        grid="F16",
+        output="omega",
+    )
+    ref_hd = acc_hd_ref.update(div_chunk=div_c, u_chunk=u3d_c, v_chunk=v3d_c)
     acc_hd = fp.StreamingVerticalVelocityAccumulator(
         u3d_v.shape,
         axis=0,
@@ -1593,7 +1602,7 @@ def test_streaming_vertical_velocity_accumulator_regular_orientation(
     got_hd_da = xr.DataArray(got_hd, dims=u3d_v.dims, coords=u3d_v.coords)
     np.testing.assert_allclose(
         _align_to_canonical(got_hd_da, variant).values,
-        ref_h,
+        ref_hd,
         rtol=1e-10,
         atol=1e-10,
     )
