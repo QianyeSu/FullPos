@@ -485,6 +485,14 @@ impl FloatBuf2Or3D<'_> {
             Self::F64(b) => FloatSlice::F64(b.as_slice()),
         }
     }
+
+    #[inline]
+    pub(crate) fn as_slice_ref(&self) -> fullpos_core::FloatSliceRef<'_> {
+        match self {
+            Self::F32(b) => fullpos_core::FloatSliceRef::F32(b.as_slice()),
+            Self::F64(b) => fullpos_core::FloatSliceRef::F64(b.as_slice()),
+        }
+    }
 }
 
 pub(crate) enum FloatBufND<'py> {
@@ -3093,6 +3101,22 @@ pub(crate) fn borrow_float_1d<'py>(
         Ok(FloatBuf1D::F32(borrow_1d::<f32>(py, obj, name, "float32")?))
     } else {
         Ok(FloatBuf1D::F64(borrow_1d::<f64>(py, obj, name, "float64")?))
+    }
+}
+
+#[inline(never)]
+pub(crate) fn borrow_float_2d_or_3d<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    use_f32: bool,
+) -> PyResult<(bool, usize, usize, usize, FloatBuf2Or3D<'py>)> {
+    if use_f32 {
+        let (is_3d, d0, d1, d2, buf) = borrow_2d_or_3d::<f32>(py, obj, name, "float32")?;
+        Ok((is_3d, d0, d1, d2, FloatBuf2Or3D::F32(buf)))
+    } else {
+        let (is_3d, d0, d1, d2, buf) = borrow_2d_or_3d::<f64>(py, obj, name, "float64")?;
+        Ok((is_3d, d0, d1, d2, FloatBuf2Or3D::F64(buf)))
     }
 }
 
