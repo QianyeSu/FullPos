@@ -2212,3 +2212,55 @@ def test_target_mask_and_target_orography_orientation_normalized() -> None:
     np.testing.assert_allclose(
         got_r["t"].values, ref_r["t"].values, rtol=1e-10, atol=1e-9, equal_nan=True
     )
+    np.testing.assert_allclose(
+        got_r["sp"].values, ref_r["sp"].values, rtol=1e-10, atol=1e-9, equal_nan=True
+    )
+
+    # Non-canonical target_surface_pressure on target_grid with target_hybrid_coefficients
+    sp_tgt_2d = (
+        97000.0
+        + 4000.0
+        * np.sin(np.deg2rad(lats_tgt))[:, None]
+        * np.cos(np.deg2rad(lons_tgt))[None, :]
+    )
+    sp_tgt_canon = _make_oriented_da(sp_tgt_2d, lats_tgt, lons_tgt, name="sp_tgt")
+    sp_tgt_nc = _make_oriented_da(
+        sp_tgt_2d,
+        lats_tgt,
+        lons_tgt,
+        ascending_lat=True,
+        lon_neg180=True,
+        name="sp_tgt",
+    )
+    ref_sp_t = fp.remap_model_levels_3d(
+        ds_src,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak, bk),
+        target_surface_pressure=sp_tgt_canon,
+        source_grid="F16",
+        target_grid="F8",
+        method="bilinear",
+    )
+    got_sp_t = fp.remap_model_levels_3d(
+        ds_src,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak, bk),
+        target_surface_pressure=sp_tgt_nc,
+        source_grid="F16",
+        target_grid="F8",
+        method="bilinear",
+    )
+    np.testing.assert_allclose(
+        got_sp_t["t"].values,
+        ref_sp_t["t"].values,
+        rtol=1e-10,
+        atol=1e-9,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        got_sp_t["sp"].values,
+        ref_sp_t["sp"].values,
+        rtol=1e-10,
+        atol=1e-9,
+        equal_nan=True,
+    )

@@ -2377,27 +2377,15 @@ def mass_weighted_conservative_interpolate(
         )
         has_mask_orient = not mask_orient.is_identity
 
-        def _orient_dp_vals(dp_vals: np.ndarray) -> np.ndarray:
-            dp_orient = _resolve_mask_orient(
-                dp, hdims, src_parsed, fallback_orient=orient
+        def _orient_aux_vals(aux_obj: Any, aux_vals: np.ndarray) -> np.ndarray:
+            aux_orient = _resolve_mask_orient(
+                aux_obj, hdims, src_parsed, fallback_orient=orient
             )
-            if (
-                not dp_orient.is_identity
-                and dp_vals.shape[-len(actual_hshape) :] == actual_hshape
-            ):
-                return _apply_regular_grid_orient(dp_vals, dp_orient)
-            return dp_vals
-
-        def _orient_sp_vals(sp_obj: Any, sp_vals: np.ndarray) -> np.ndarray:
-            sp_orient = _resolve_mask_orient(
-                sp_obj, hdims, src_parsed, fallback_orient=orient
-            )
-            if (
-                not sp_orient.is_identity
-                and sp_vals.shape[-len(actual_hshape) :] == actual_hshape
-            ):
-                return _apply_regular_grid_orient(sp_vals, sp_orient)
-            return sp_vals
+            if not aux_orient.is_identity:
+                return _apply_regular_grid_orient_to_mask(
+                    aux_vals, aux_orient, horiz_shape=actual_hshape
+                )
+            return aux_vals
 
         if is_dask_xarray(transposed):
             if return_dp:
@@ -2457,7 +2445,7 @@ def mass_weighted_conservative_interpolate(
                         dp_vals = np.asarray(dp.transpose(*transposed.dims).values)
                 else:
                     dp_vals = np.asarray(dp)
-                dp_vals = _orient_dp_vals(dp_vals)
+                dp_vals = _orient_aux_vals(dp, dp_vals)
                 flat_dp_d = (
                     dp_vals.reshape((n_src,))
                     if dp_vals.shape == src_shape or dp_vals.shape == (n_src,)
@@ -2483,7 +2471,7 @@ def mass_weighted_conservative_interpolate(
                     da=da_in,
                     hybrid_dim=hdim,
                 )
-                sp_vals = _orient_sp_vals(
+                sp_vals = _orient_aux_vals(
                     sp_obj,
                     _align_labeled_surface_pressure(
                         sp_obj,
@@ -2612,10 +2600,12 @@ def mass_weighted_conservative_interpolate(
         if dp is not None:
             if is_dataarray(dp):
                 if tuple(dp.dims) == hdims:
-                    dp_vals = _orient_dp_vals(np.asarray(dp.values))
+                    dp_vals = _orient_aux_vals(dp, np.asarray(dp.values))
                     flat_dp = dp_vals.reshape((n_src,))
                 elif set(dp.dims) == set(hdims):
-                    dp_vals = _orient_dp_vals(np.asarray(dp.transpose(*hdims).values))
+                    dp_vals = _orient_aux_vals(
+                        dp, np.asarray(dp.transpose(*hdims).values)
+                    )
                     flat_dp = dp_vals.reshape((n_src,))
                 else:
                     dp_b = (
@@ -2625,14 +2615,14 @@ def mass_weighted_conservative_interpolate(
                     )
                     if dp_b.dims != transposed.dims:
                         dp_b = dp_b.transpose(*transposed.dims)
-                    dp_vals = _orient_dp_vals(np.asarray(dp_b.values))
+                    dp_vals = _orient_aux_vals(dp, np.asarray(dp_b.values))
                     flat_dp = (
                         dp_vals.reshape((n_src,))
                         if not leading_shape
                         else dp_vals.reshape((-1, n_src))
                     )
             else:
-                dp_np = _orient_dp_vals(np.asarray(dp))
+                dp_np = _orient_aux_vals(dp, np.asarray(dp))
                 if dp_np.shape == src_shape:
                     flat_dp = dp_np.reshape((n_src,))
                 else:
@@ -2660,7 +2650,7 @@ def mass_weighted_conservative_interpolate(
                 da=da_in,
                 hybrid_dim=hdim,
             )
-            sp_vals = _orient_sp_vals(
+            sp_vals = _orient_aux_vals(
                 sp_obj,
                 _align_labeled_surface_pressure(
                     sp_obj,

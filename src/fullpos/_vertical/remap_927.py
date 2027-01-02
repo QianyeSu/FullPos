@@ -795,6 +795,7 @@ def _surface_array_for_columns(
     h_dims: tuple[str, ...],
     h_shape: tuple[int, ...],
     regridder=None,
+    orient_grid: Any = None,
     chunk_size: int | None = None,
     allow_lnsp: bool = False,
     field_name: str = "surface",
@@ -841,14 +842,20 @@ def _surface_array_for_columns(
                 arr_val = regridder.regrid_values(
                     arr_val, axis=h_ax, chunk_size=chunk_size
                 )
-            elif regridder is not None:
+            elif (
+                eff_orient_grid := (
+                    orient_grid
+                    if orient_grid is not None
+                    else (regridder.target_grid if regridder is not None else None)
+                )
+            ) is not None:
                 from .._grid_utils import (
                     _apply_regular_grid_orient,
                     _resolve_regular_grid_orient,
                 )
 
                 tgt_orient = _resolve_regular_grid_orient(
-                    da_t, h_dims_sel, regridder.target_grid
+                    da_t, h_dims_sel, eff_orient_grid
                 )
                 if not tgt_orient.is_identity:
                     arr_val = _apply_regular_grid_orient(arr_val, tgt_orient)
@@ -1785,6 +1792,7 @@ def remap_model_levels_3d(
                 h_dims: tuple[str, ...],
                 h_shape: tuple[int, ...],
                 regridder_arg: Any,
+                orient_grid: Any = None,
                 allow_lnsp: bool,
                 field_name: str,
                 _selection: dict[str, slice] = selection,
@@ -1804,6 +1812,7 @@ def remap_model_levels_3d(
                     h_dims=h_dims,
                     h_shape=h_shape,
                     regridder=regridder_arg,
+                    orient_grid=orient_grid,
                     chunk_size=chunk_size,
                     allow_lnsp=allow_lnsp,
                     field_name=field_name,
@@ -1845,6 +1854,11 @@ def remap_model_levels_3d(
                         h_dims=tgt_h_dims_oro,
                         h_shape=tgt_h_shape,
                         regridder_arg=None,
+                        orient_grid=(
+                            active_regridder.target_grid
+                            if active_regridder is not None
+                            else None
+                        ),
                         allow_lnsp=False,
                         field_name="target_orography",
                     )[0],
@@ -1967,6 +1981,11 @@ def remap_model_levels_3d(
                     h_dims=tps_h_dims,
                     h_shape=tps_h_shape,
                     regridder_arg=tps_regridder,
+                    orient_grid=(
+                        active_regridder.target_grid
+                        if tps_regridder is None and active_regridder is not None
+                        else None
+                    ),
                     allow_lnsp=True,
                     field_name="target_surface_pressure",
                 )
