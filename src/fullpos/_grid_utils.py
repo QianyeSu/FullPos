@@ -890,6 +890,34 @@ def _apply_regular_grid_orient(arr: Any, orient: RegularGridOrient) -> Any:
     return _apply_regular_orient_block(np.asarray(arr), orient=orient)
 
 
+def _extract_oriented_regular_da_data(
+    da: Any,
+    horizontal_dims: tuple[str, ...],
+    grid: Any,
+    *,
+    keep_lazy: bool = False,
+) -> tuple[Any, RegularGridOrient]:
+    """Extract canonical-oriented array data from a transposed regular-grid ``DataArray``.
+
+    Preserves lazy Dask arrays when ``keep_lazy=True`` and returns a zero-copy
+    view when ``orient.is_identity`` is ``True``.
+    """
+    parsed_grid = parse_grid(grid) if isinstance(grid, str) else grid
+    orient = (
+        _resolve_regular_grid_orient(da, horizontal_dims, parsed_grid)
+        if (parsed_grid is not None and len(horizontal_dims) == 2)
+        else _IDENTITY_ORIENT
+    )
+    from ._xarray_compat import is_dask_array
+
+    raw_data: Any = (
+        da.data if (keep_lazy and is_dask_array(da.data)) else np.asarray(da.values)
+    )
+    if not orient.is_identity:
+        raw_data = _apply_regular_grid_orient(raw_data, orient)
+    return raw_data, orient
+
+
 def _apply_regular_grid_orient_to_mask(
     mask: Any,
     orient: RegularGridOrient,

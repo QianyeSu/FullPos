@@ -9,12 +9,14 @@ import numpy as np
 
 from .._grid_utils import (
     _extract_cubed_sphere_da_dims,
+    _extract_oriented_regular_da_data,
     _leading_coords,
     _move_horizontal_from_end,
     _move_horizontal_to_end,
     _normalize_horizontal_axes,
     _referenced_grid_mapping_names,
     _resolve_horizontal_axes,
+    _resolve_regular_grid_orient,
     _restore_horizontal_order,
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
@@ -357,16 +359,25 @@ def _extract_da_horiz_dims(
                 ("j", "i"),
                 ("target_y", "target_x"),
             )
+        is_regular = isinstance(grid, RegularLatLonGrid) or (
+            isinstance(grid, GaussianGrid) and not grid.is_reduced
+        )
         for d0, d1 in pairs:
-            if (
-                d0 in da.dims
-                and d1 in da.dims
-                and (da.sizes[d0], da.sizes[d1]) == shape
-            ):
-                return (d0, d1), [str(d) for d in da.dims if d not in (d0, d1)]
+            if d0 in da.dims and d1 in da.dims:
+                dim_shape = (da.sizes[d0], da.sizes[d1])
+                if dim_shape == shape or (
+                    is_regular
+                    and dim_shape == (shape[0], shape[1] + 1)
+                    and _resolve_regular_grid_orient(da, (d0, d1), grid).drop_seam
+                ):
+                    return (d0, d1), [str(d) for d in da.dims if d not in (d0, d1)]
         if da.ndim >= 2 and da.shape[-2:] == shape:
             hdims = (str(da.dims[-2]), str(da.dims[-1]))
             return hdims, [str(d) for d in da.dims if str(d) not in hdims]
+        if is_regular and da.ndim >= 2 and da.shape[-2:] == (shape[0], shape[1] + 1):
+            hdims = (str(da.dims[-2]), str(da.dims[-1]))
+            if _resolve_regular_grid_orient(da, hdims, grid).drop_seam:
+                return hdims, [str(d) for d in da.dims if str(d) not in hdims]
         raise ValueError(
             f"could not identify 2D horizontal dims of shape {shape} in {da.dims}"
         )
@@ -395,10 +406,11 @@ def _prepare_horiz_aux_or_mask(
     if raw is None:
         return None
     if is_dataarray(raw):
+        resolved_hdims: tuple[str, ...] | None = None
+        aligned_da = raw
         if hdims is not None and raw.ndim == len(hdims) and set(raw.dims) == set(hdims):
-            raw_vals = (
-                raw if tuple(raw.dims) == hdims else raw.transpose(*hdims)
-            ).values
+            aligned_da = raw if tuple(raw.dims) == hdims else raw.transpose(*hdims)
+            resolved_hdims = hdims
         elif raw.ndim == len(expected_shape) and raw.ndim >= 2:
             if isinstance(grid, CubedSphereGrid) or (
                 grid is None
@@ -410,26 +422,33 @@ def _prepare_horiz_aux_or_mask(
                     set(raw.dims) == set(canon)
                     and tuple(int(raw.sizes[d]) for d in canon) == expected_shape
                 ):
-                    raw_vals = (
+                    aligned_da = (
                         raw if tuple(raw.dims) == canon else raw.transpose(*canon)
-                    ).values
-                else:
-                    raw_vals = raw.values
+                    )
             else:
                 try:
                     raw_hdims, raw_lead = _extract_da_horiz_dims(
                         raw, grid=grid, expected_shape=expected_shape
                     )
                 except ValueError:
-                    raw_vals = raw.values
+                    pass
                 else:
-                    raw_vals = (
-                        raw
-                        if raw_lead or tuple(raw.dims) == raw_hdims
-                        else raw.transpose(*raw_hdims)
-                    ).values
+                    if not raw_lead:
+                        aligned_da = (
+                            raw
+                            if tuple(raw.dims) == raw_hdims
+                            else raw.transpose(*raw_hdims)
+                        )
+                        resolved_hdims = raw_hdims
+        if resolved_hdims is not None and grid is not None and len(resolved_hdims) == 2:
+            raw_vals, _ = _extract_oriented_regular_da_data(
+                aligned_da,
+                resolved_hdims,
+                grid,
+                keep_lazy=False,
+            )
         else:
-            raw_vals = raw.values
+            raw_vals = aligned_da.values
     else:
         raw_vals = raw
     arr = np.asarray(raw_vals)

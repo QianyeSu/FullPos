@@ -2583,6 +2583,7 @@ def regrid_staggered_vector(
             target_mask,
             tgt_shape,
             target_dims=tgt_info["dims"],
+            target_grid=parsed_tgt,
             allow_flat_1d=True,
         )
 
