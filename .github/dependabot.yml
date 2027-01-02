@@ -37,6 +37,10 @@ updates:
 
   - package-ecosystem: "pip"
     directory: "/.github/requirements"
+    # Keep smoke-test-numpy1.txt pinned to a NumPy 1.x compatible xarray
+    # release (<2026.10) while tracking smoke-test-numpy2.txt and other CI pins.
+    exclude-paths:
+      - ".github/requirements/smoke-test-numpy1.txt"
     schedule:
       interval: "weekly"
       day: "monday"
